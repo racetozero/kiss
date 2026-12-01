@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+### Changed
+
+- Autoresearch jobs use the tool contract of pi-autoresearch v2.0.0. The job
+  gets two tools. `init_experiment` records the primary metric. `run_experiment`
+  runs `.auto/measure.sh` and the optional `.auto/checks.sh`, reads
+  `METRIC name=value` lines, and decides keep, discard, crash, or
+  checks_failed by a fixed rule. It commits a kept change, reverts every other
+  change, appends the run to `.auto/log.jsonl`, and commits `.auto/` on every
+  run. The model can no longer keep a regression, and the history survives
+  restarts and compaction. Each run reports timing and, after three runs, a
+  marginal confidence score against the noise floor.
+- An autoresearch job starts only in a Git repository with no uncommitted
+  changes outside `.auto/`, and only when no other job is active. No other job
+  starts while it runs. It pauses after more than 20 consecutive discards or
+  crashes and after 3 turns that log no experiment, and it completes when
+  `maxIterations` in `.auto/config.json` is reached.
+- When an autoresearch job compacts its conversation, the summary is built
+  from `.auto/` (session state, kept milestones, playbook, ideas backlog, and
+  the last 50 runs), with no model call, as in pi-autoresearch v2. After a turn
+  that logged a run, the job also compacts when the context is 70% full;
+  `compactAtPercent` in `.auto/config.json` changes or disables this.
+
 ## 0.0.45 - 2026-11-27
 
 ### Added

@@ -1,5 +1,6 @@
 //! Bounded loop and autoresearch jobs in persistent child sessions.
 
+use crate::autoresearch::{self, Halt};
 use crate::child_turn;
 use crate::session_runner::AgentSession;
 use crate::subagents::{AgentStatus, ForkTurns};
@@ -14,6 +15,8 @@ pub type JobId = u64;
 const MAX_ACTIVE_JOBS: usize = 4;
 const MAX_RETAINED_JOBS: usize = 20;
 pub const MAX_ITERATIONS: u32 = 100;
+/// Consecutive autoresearch turns without a logged experiment before the job pauses.
+const MAX_TURNS_WITHOUT_RUN: u32 = 3;
 
 pub fn format_interval(interval: Duration) -> String {
     let mut nanos = interval.as_nanos();
@@ -192,6 +195,12 @@ impl JobRecord {
         }
     }
 
+    /// Pause between iterations and say why in the job's error line.
+    fn pause_with(&self, reason: String) {
+        self.state.lock().unwrap().error = Some(reason);
+        self.pause();
+    }
+
     pub fn is_paused(&self) -> bool {
         self.state.lock().unwrap().status == JobStatus::Paused
     }
@@ -279,6 +288,30 @@ impl IterativeRuntime {
             .parent
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("the parent session has closed"))?;
+        // An autoresearch job reverts every discarded experiment with Git, so
+        // it must be the only job that edits the working tree.
+        let active: Vec<JobKind> = self
+            .jobs
+            .lock()
+            .map_err(|_| anyhow::anyhow!("the job list is unavailable"))?
+            .iter()
+            .filter(|job| !job.state.lock().unwrap().status.is_finished())
+            .map(|job| job.kind)
+            .collect();
+        if kind == JobKind::Autoresearch && !active.is_empty() {
+            anyhow::bail!(
+                "{} other job(s) are active. Autoresearch reverts discarded experiments with Git and needs the working tree to itself. Stop the other jobs in /jobs, then start autoresearch again.",
+                active.len()
+            );
+        }
+        if active.contains(&JobKind::Autoresearch) {
+            anyhow::bail!(
+                "an autoresearch job is active, and it reverts discarded experiments with Git. Wait for it to finish or stop it in /jobs, then start this job again."
+            );
+        }
+        if kind == JobKind::Autoresearch {
+            autoresearch::check_clean_tree(parent.manager.lock().unwrap().cwd())?;
+        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let limit = limit.map(|limit| limit.clamp(1, MAX_ITERATIONS));
         let task_name = format!("{}_{}", kind.label(), id);
@@ -290,6 +323,18 @@ impl IterativeRuntime {
             None,
         )?;
         let session_id = child.manager.lock().unwrap().session_id().to_string();
+        if kind == JobKind::Autoresearch {
+            let settings = child.settings();
+            let cwd = child.manager.lock().unwrap().cwd().to_path_buf();
+            for tool in autoresearch::experiment_tools(
+                cwd.clone(),
+                settings.shell_path,
+                settings.shell_command_prefix,
+            ) {
+                child.install_session_tool(tool);
+            }
+            child.set_compaction_summary(Arc::new(move || autoresearch::compaction_summary(&cwd)));
+        }
         let (version, _) = watch::channel(0);
         let record = Arc::new(JobRecord {
             id,
@@ -351,6 +396,9 @@ impl IterativeRuntime {
         }
         job.mark_running();
 
+        let research = job.kind == JobKind::Autoresearch;
+        let cwd = job.child.manager.lock().unwrap().cwd().to_path_buf();
+        let mut turns_without_run = 0_u32;
         let mut iteration = 1_u32;
         loop {
             if !job.wait_until_ready().await {
@@ -360,6 +408,7 @@ impl IterativeRuntime {
             job.state.lock().unwrap().iteration = iteration;
             job.signal();
 
+            let runs_before = research.then(|| autoresearch::Log::read(&cwd).runs.len());
             let outcome = child_turn::run_child_turn(
                 &job.parent,
                 &job.child,
@@ -391,6 +440,42 @@ impl IterativeRuntime {
             {
                 job.finish(JobStatus::Completed);
                 return;
+            }
+            if research {
+                match autoresearch::halt(&cwd) {
+                    Some(Halt::LimitReached(limit)) => {
+                        job.state.lock().unwrap().error = Some(format!(
+                            "Done: maxIterations ({limit}) in .auto/config.json is reached. Raise it to continue."
+                        ));
+                        job.finish(JobStatus::Completed);
+                        return;
+                    }
+                    Some(Halt::FailureStreak(streak)) => job.pause_with(format!(
+                        "Paused after {streak} consecutive discards or crashes. Press p to resume, or x to stop."
+                    )),
+                    None => {}
+                }
+                if runs_before == Some(autoresearch::Log::read(&cwd).runs.len()) {
+                    turns_without_run += 1;
+                } else {
+                    turns_without_run = 0;
+                    // The turn logged a run, so the tree is committed or
+                    // reverted: a clean point to rebuild the context from
+                    // `.auto/` before it fills up.
+                    let (used, window) = job.child.context_usage();
+                    if let Some(percent) = autoresearch::compact_at_percent(&cwd)
+                        && window > 0
+                        && used as f64 >= window as f64 * percent / 100.0
+                    {
+                        let _ = job.child.compact(None).await;
+                    }
+                }
+                if turns_without_run >= MAX_TURNS_WITHOUT_RUN {
+                    turns_without_run = 0;
+                    job.pause_with(format!(
+                        "Paused after {MAX_TURNS_WITHOUT_RUN} turns that logged no experiment. Press p to resume, or x to stop."
+                    ));
+                }
             }
             if job.limit == Some(iteration) {
                 job.finish(JobStatus::Completed);
@@ -588,16 +673,42 @@ fn iteration_prompt(kind: JobKind, goal: &str, iteration: u32, limit: Option<u32
         || format!("iteration {iteration}"),
         |limit| format!("iteration {iteration} of {limit}"),
     );
-    let common = format!(
-        "You are in {position} for this goal:\n\n{goal}\n\nWork directly in the shared repository. Make one useful, verified unit of progress. Do not ask for permission. End the answer with exactly [goal-complete] if the goal is fully achieved and verified. Otherwise end with exactly [continue]."
-    );
     match kind {
-        JobKind::Loop => common,
+        JobKind::Loop => format!(
+            "You are in {position} for this goal:\n\n{goal}\n\nWork directly in the shared repository. Make one useful, verified unit of progress. Do not ask for permission. End the answer with exactly [goal-complete] if the goal is fully achieved and verified. Otherwise end with exactly [continue]."
+        ),
         JobKind::Autoresearch => format!(
-            "Autoresearch job. On the first iteration, establish a repeatable baseline and success metric. On each iteration, test one small idea, run the same verification, keep an improvement, and revert a regression. Protect existing behavior with focused tests. Record the measured result and the decision in the answer.\n\n{common}"
+            "Autoresearch job, {position}, for this goal:
+
+{goal}
+
+{AUTORESEARCH_RULES}"
         ),
     }
 }
+
+/// The autoresearch contract, from the pi-autoresearch v2.0.0 create skill.
+const AUTORESEARCH_RULES: &str = "Work directly in the shared repository. Do not ask for permission: nobody answers a background job. Use the init_experiment and run_experiment tools. They are the only way to run and record an experiment. Do not replace them with bash benchmarks or handwritten logs.
+
+Setup, when .auto/prompt.md does not exist:
+1. Infer the goal, the primary metric, its unit, and whether lower or higher is better. Call init_experiment at once, before you implement, optimize, or explore at length.
+2. Read enough source to define a representative benchmark. Write .auto/prompt.md with these sections: Objective, Metrics (primary and secondary), How to Run, Files in Scope, Off Limits, Constraints, and What's Been Tried. A new agent must be able to continue from this file alone.
+3. Write .auto/measure.sh and make it executable. Use `set -euo pipefail`, fail fast on syntax errors, run the workload, and print `METRIC <name>=<number>` for the primary metric and any secondary metrics. For a fast, noisy benchmark, run the workload several times and print the median. Print data that helps you choose the next experiment, such as phase times.
+4. Write .auto/checks.sh only when the goal requires correctness (tests, types, lint). Keep its output short: only the last 80 lines reach you when it fails. Keep every benchmark helper file inside .auto/: a discarded or crashed run reverts all uncommitted files outside .auto/.
+5. Call run_experiment. The first successful run is the baseline.
+
+Resume, when .auto/prompt.md exists: read it, .auto/ideas.md if it exists, the end of .auto/log.jsonl, and git log. Do not call init_experiment again unless the benchmark, metric, or workload changes.
+
+Loop rules:
+- Make one focused change, then call run_experiment with a description and a hypothesis. It decides keep or discard from the primary metric, commits a kept change, reverts every other change outside .auto/, and logs the run. Do not commit, revert, or edit .auto/log.jsonl yourself. Run at least one experiment in each turn.
+- Pass prev_learning with the takeaway from the previous run, and asi with what you learned. A discarded change is reverted, so the log is its only record. Annotate failures and crashes well.
+- The primary metric decides. Simpler is better: use keep_on_tie for a simplification with equal performance, and do not keep ugly complexity for a tiny gain. When marginal confidence is below 1.0, consider a verification rerun.
+- Do not thrash. Do not repeat a discarded idea unless an assumption changed; then pass revisits_run. When stuck, re-read the source and the profile data and think about where the time goes.
+- If a crash is trivial to fix, fix it. Otherwise log it and move on.
+- If run_experiment reports a format error, fix the METRIC output of .auto/measure.sh and run it again.
+- Add promising ideas that you will not try now to .auto/ideas.md. Update What's Been Tried in .auto/prompt.md as results accumulate, with why each discarded idea failed and what would justify a retry.
+
+End the answer with a short report of the runs in this turn and their results. Then end with exactly [continue]. End with exactly [goal-complete] only when no promising idea remains: first delete .auto/ideas.md and write a final summary in .auto/prompt.md.";
 
 #[cfg(test)]
 mod tests {
@@ -664,9 +775,9 @@ mod tests {
         assert!(loop_prompt.contains("[continue]"));
 
         let research = iteration_prompt(JobKind::Autoresearch, "make it faster", 1, None);
-        assert!(research.contains("baseline"));
-        assert!(research.contains("success metric"));
-        assert!(research.contains("revert a regression"));
+        assert!(research.contains("init_experiment"));
+        assert!(research.contains("run_experiment"));
+        assert!(research.contains("[continue]"));
     }
 
     #[test]
@@ -676,10 +787,14 @@ mod tests {
     }
 
     fn parent_session() -> Arc<AgentSession> {
+        parent_session_in(std::path::Path::new("/test"))
+    }
+
+    fn parent_session_in(cwd: &std::path::Path) -> Arc<AgentSession> {
         let registry = kiss_ai::Registry::from_builtin();
         let model = registry.all().first().unwrap().clone();
         AgentSession::new(
-            crate::SessionManager::in_memory(std::path::Path::new("/test")),
+            crate::SessionManager::in_memory(cwd),
             Vec::new(),
             registry,
             crate::Settings::default(),
@@ -689,6 +804,305 @@ mod tests {
             None,
             Arc::new(|_| {}),
         )
+    }
+
+    #[tokio::test]
+    async fn autoresearch_gets_the_experiment_tools_and_the_working_tree_to_itself() {
+        let directory = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .args(args)
+                .current_dir(directory.path())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+        };
+        git(&["init", "-q"]);
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "start",
+        ]);
+        let parent = parent_session_in(directory.path());
+        let runtime = parent.iterative_jobs().unwrap();
+        let start = |kind| runtime.start(kind, JobRequest::parse(kind, "go").unwrap());
+
+        let research = start(JobKind::Autoresearch).unwrap();
+        research.pause();
+        let tools = research.child.available_tool_names();
+        assert!(tools.contains(&"init_experiment".to_string()));
+        assert!(tools.contains(&"run_experiment".to_string()));
+        assert!(
+            !parent
+                .available_tool_names()
+                .contains(&"run_experiment".to_string())
+        );
+        let error = start(JobKind::Loop).err().unwrap().to_string();
+        assert!(error.contains("autoresearch job is active"), "{error}");
+        research.stop();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut updates = research.subscribe();
+            while !research.snapshot().status.is_finished() {
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        let looping = start(JobKind::Loop).unwrap();
+        looping.pause();
+        assert!(
+            !looping
+                .child
+                .available_tool_names()
+                .contains(&"run_experiment".to_string())
+        );
+        let error = start(JobKind::Autoresearch).err().unwrap().to_string();
+        assert!(error.contains("other job(s) are active"), "{error}");
+        looping.stop();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut updates = looping.subscribe();
+            while !looping.snapshot().status.is_finished() {
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        std::fs::write(directory.path().join("work.txt"), "unsaved").unwrap();
+        let error = start(JobKind::Autoresearch).err().unwrap().to_string();
+        assert!(error.contains("uncommitted changes"), "{error}");
+    }
+
+    /// A fake model that answers with `script` in order, then with `[continue]`.
+    fn scripted(parent: &AgentSession, script: Vec<AssistantMessage>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        parent.set_stream_fn(Some(Arc::new(move |_, _, _| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            let message = script.get(call).cloned().unwrap_or_else(|| {
+                let mut message = AssistantMessage::empty("fake", "fake", "fake");
+                message
+                    .content
+                    .push(ContentBlock::text("thinking\n[continue]"));
+                message.stop_reason = StopReason::Stop;
+                // Context use is read from the usage a reply reports.
+                message.usage.input = 50_000;
+                message
+            });
+            let (sink, stream) = EventStream::channel();
+            sink.send(AssistantEvent::Start {
+                partial: message.clone(),
+            });
+            sink.done(message);
+            stream
+        })));
+    }
+
+    fn tool_call(name: &str, arguments: serde_json::Value) -> AssistantMessage {
+        let mut message = AssistantMessage::empty("fake", "fake", "fake");
+        message
+            .content
+            .push(ContentBlock::ToolCall(kiss_ai::ToolCall {
+                id: format!("call_{name}"),
+                name: name.into(),
+                arguments,
+                thought_signature: None,
+                arguments_error: None,
+            }));
+        message.stop_reason = StopReason::ToolUse;
+        message
+    }
+
+    /// Start autoresearch in `cwd` and wait until it pauses or finishes.
+    async fn settle_autoresearch(
+        cwd: &std::path::Path,
+        script: Vec<AssistantMessage>,
+    ) -> JobSnapshot {
+        let parent = parent_session_in(cwd);
+        scripted(&parent, script);
+        let job = parent
+            .iterative_jobs()
+            .unwrap()
+            .start(
+                JobKind::Autoresearch,
+                JobRequest::parse(JobKind::Autoresearch, "make t smaller").unwrap(),
+            )
+            .unwrap();
+        let mut updates = job.subscribe();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let status = job.snapshot().status;
+                if status.is_finished() || status == JobStatus::Paused {
+                    break;
+                }
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let snapshot = job.snapshot();
+        job.stop();
+        snapshot
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_autoresearch_turn_runs_the_tools_through_the_agent_loop() {
+        let directory = crate::autoresearch::test_repo();
+        let cwd = directory.path();
+        let mut done = AssistantMessage::empty("fake", "fake", "fake");
+        done.content
+            .push(ContentBlock::text("baseline kept\n[goal-complete]"));
+        done.stop_reason = StopReason::Stop;
+        let snapshot = settle_autoresearch(
+            cwd,
+            vec![
+                tool_call(
+                    "init_experiment",
+                    serde_json::json!({"name": "speed", "metric_name": "t"}),
+                ),
+                tool_call(
+                    "run_experiment",
+                    serde_json::json!({"description": "baseline"}),
+                ),
+                done,
+            ],
+        )
+        .await;
+        assert_eq!(snapshot.status, JobStatus::Completed, "{snapshot:?}");
+        let log = autoresearch::Log::read(cwd);
+        assert_eq!(log.runs.len(), 1);
+        assert_eq!(log.baseline(), Some(10.0));
+        let status = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(cwd)
+            .output()
+            .unwrap();
+        assert!(status.stdout.is_empty(), "{status:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_full_context_is_rebuilt_from_the_saved_files_between_turns() {
+        let directory = crate::autoresearch::test_repo();
+        let cwd = directory.path();
+        std::fs::write(
+            cwd.join(".auto/config.json"),
+            "{\"compactAtPercent\": 0.001}",
+        )
+        .unwrap();
+        std::fs::write(cwd.join(".auto/prompt.md"), "# Autoresearch: smaller t").unwrap();
+        let parent = parent_session_in(cwd);
+        // Enough earlier conversation that compaction has something to drop.
+        parent
+            .manager
+            .lock()
+            .unwrap()
+            .append_message(kiss_agent::AgentMessage::user("x".repeat(200_000)))
+            .unwrap();
+        scripted(
+            &parent,
+            vec![
+                tool_call(
+                    "init_experiment",
+                    serde_json::json!({"name": "speed", "metric_name": "t"}),
+                ),
+                tool_call(
+                    "run_experiment",
+                    serde_json::json!({"description": "baseline"}),
+                ),
+            ],
+        );
+        let job = parent
+            .iterative_jobs()
+            .unwrap()
+            .start(
+                JobKind::Autoresearch,
+                JobRequest::parse(JobKind::Autoresearch, "make t smaller").unwrap(),
+            )
+            .unwrap();
+        let mut updates = job.subscribe();
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while job.snapshot().status != JobStatus::Paused {
+                updates.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        let messages = job
+            .child
+            .manager
+            .lock()
+            .unwrap()
+            .build_session_context()
+            .messages;
+        job.stop();
+        let summary = messages
+            .iter()
+            .find_map(|message| match message {
+                kiss_agent::AgentMessage::CompactionSummary(summary) => {
+                    Some(summary.summary.clone())
+                }
+                _ => None,
+            })
+            .expect("the job compacted");
+        assert!(
+            summary.starts_with("# Autoresearch Compaction Summary"),
+            "{summary}"
+        );
+        assert!(summary.contains("# Autoresearch: smaller t"), "{summary}");
+        assert!(summary.contains("Baseline (#1): 10"), "{summary}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn autoresearch_pauses_after_turns_without_an_experiment() {
+        let directory = crate::autoresearch::test_repo();
+        let snapshot = settle_autoresearch(directory.path(), Vec::new()).await;
+        assert_eq!(snapshot.status, JobStatus::Paused);
+        assert_eq!(snapshot.iteration, MAX_TURNS_WITHOUT_RUN);
+        assert!(snapshot.error.unwrap().contains("logged no experiment"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn autoresearch_stops_at_max_iterations_and_pauses_on_a_failure_streak() {
+        let config = "{\"type\":\"config\",\"name\":\"s\",\"metricName\":\"t\",\"bestDirection\":\"lower\"}\n";
+
+        let directory = crate::autoresearch::test_repo();
+        std::fs::write(
+            directory.path().join(".auto/log.jsonl"),
+            format!("{config}{{\"run\":1,\"metric\":10,\"status\":\"keep\"}}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            directory.path().join(".auto/config.json"),
+            "{\"maxIterations\": 1}",
+        )
+        .unwrap();
+        let snapshot = settle_autoresearch(directory.path(), Vec::new()).await;
+        assert_eq!(snapshot.status, JobStatus::Completed);
+        assert_eq!(snapshot.iteration, 1);
+        assert!(snapshot.error.unwrap().contains("maxIterations (1)"));
+
+        let directory = crate::autoresearch::test_repo();
+        let mut log = format!("{config}{{\"run\":1,\"metric\":10,\"status\":\"keep\"}}\n");
+        for run in 2..=23 {
+            log.push_str(&format!(
+                "{{\"run\":{run},\"metric\":11,\"status\":\"discard\"}}\n"
+            ));
+        }
+        std::fs::write(directory.path().join(".auto/log.jsonl"), log).unwrap();
+        let snapshot = settle_autoresearch(directory.path(), Vec::new()).await;
+        assert_eq!(snapshot.status, JobStatus::Paused);
+        assert_eq!(snapshot.iteration, 1);
+        assert!(snapshot.error.unwrap().contains("22 consecutive"));
     }
 
     #[tokio::test]

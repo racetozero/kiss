@@ -273,6 +273,9 @@ pub struct AgentSession {
     /// Optional replacement for the provider streaming function. Embedders and
     /// tests install one to run the whole loop against a scripted fake model.
     stream_fn: Mutex<Option<StreamFn>>,
+    /// Writes the compaction summary from saved state instead of asking a
+    /// model. Autoresearch jobs set it, so their summary comes from `.auto/`.
+    compaction_summary: OnceLock<Arc<dyn Fn() -> String + Send + Sync>>,
 }
 
 struct ReasoningRunState {
@@ -410,6 +413,7 @@ impl AgentSession {
             advisor_tool: OnceLock::new(),
             advisor_calls: Default::default(),
             stream_fn: Mutex::new(None),
+            compaction_summary: OnceLock::new(),
         });
         if subagents_allowed {
             let tool: DynTool = Arc::new(AdvisorTool(Arc::downgrade(&session)));
@@ -436,6 +440,12 @@ impl AgentSession {
 
     pub fn model(&self) -> Model {
         self.model.lock().unwrap().clone()
+    }
+
+    /// Make every later compaction use `summarize` for its summary, with no
+    /// model call. It can be set once.
+    pub(crate) fn set_compaction_summary(&self, summarize: Arc<dyn Fn() -> String + Send + Sync>) {
+        let _ = self.compaction_summary.set(summarize);
     }
 
     /// The model and thinking level the `advisor` tool asks, if one is set.
@@ -2212,6 +2222,28 @@ impl AgentSession {
             return;
         }
 
+        if let Some(summarize) = self.compaction_summary.get() {
+            let summary = summarize();
+            let saved = self.manager.lock().unwrap().append_compaction(
+                summary.clone(),
+                plan.tokens_before,
+                plan.kept,
+                None,
+                Some(serde_json::json!({"mode": "saved-state"})),
+            );
+            let error = saved.err().map(|error| format!("{error:#}"));
+            (self.sink)(SessionEvent::CompactionEnd {
+                summary: if error.is_none() {
+                    summary
+                } else {
+                    String::new()
+                },
+                tokens_before: plan.tokens_before,
+                error,
+            });
+            return;
+        }
+
         if let Some(decision_model) = settings.compaction.mode.decision_model()
             && let Ok(client) = crate::decision::DecisionClient::connect(
                 decision_model,
@@ -2880,6 +2912,29 @@ mod ephemeral_tests {
         let mut reply = scripted_reply(StopReason::Length, "partial", None);
         reply.usage.input = 95_000;
         reply
+    }
+
+    #[tokio::test]
+    async fn a_saved_state_summary_replaces_the_model_summary() {
+        let (session, requests) = scripted_session(
+            openai_model(),
+            compaction_settings(),
+            old_history(),
+            Vec::new(),
+        );
+        session.set_compaction_summary(Arc::new(|| "# Saved state".to_string()));
+        session.compact(None).await.unwrap();
+        assert!(requests.lock().unwrap().is_empty(), "no model call");
+        let messages = session
+            .manager
+            .lock()
+            .unwrap()
+            .build_session_context()
+            .messages;
+        assert!(matches!(
+            messages.first(),
+            Some(AgentMessage::CompactionSummary(summary)) if summary.summary == "# Saved state"
+        ));
     }
 
     #[tokio::test]

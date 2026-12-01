@@ -280,18 +280,41 @@ Use `--iterations` for a fixed number of turns:
 /loop make the parser tests pass --iterations 8
 ```
 
-Autoresearch establishes a baseline, tests one small change at a time, keeps
-improvements, and reverts regressions. It is also unlimited by default:
+Autoresearch measures one small change at a time, keeps it only when the
+benchmark improves, and reverts the rest. It is also unlimited by default:
 
 ```text
 /autoresearch reduce Markdown render time and verify it with the existing benchmark
 /autoresearch reduce Markdown render time and verify it with the existing benchmark --iterations 20
 ```
 
+The job keeps its state in `.auto/`: a playbook (`prompt.md`), a benchmark
+(`measure.sh`) that prints `METRIC name=value` lines, optional checks
+(`checks.sh`), and a log of every run (`log.jsonl`, in the pi-autoresearch v2
+format). KISS, not the model, decides each result and commits or reverts it.
+When the job's context fills up, KISS rebuilds it from `.auto/` instead of
+asking the model for a summary. Run `/autoresearch <text>` again to continue
+a session with added context.
+
+A discard reverts with Git, so autoresearch starts only in a clean Git
+repository and only when no other job is active. Run it on its own branch or
+worktree and do not edit that folder while it runs. Pause with `p`; stopping
+with `x` in the middle of a turn can leave edits that you must discard before
+the next start.
+
+Options in `.auto/config.json`:
+
+- `maxIterations`: stop after this many experiments.
+- `compactAtPercent`: after a run, rebuild the context when it is this full
+  (default `70`; `false` turns it off).
+
 Limits:
 
 - A loop accepts an interval or `--iterations`, but not both.
 - Autoresearch does not accept an interval.
+- `--iterations` counts turns. `maxIterations` counts experiments.
+- Autoresearch pauses after more than 20 discards or crashes in a row, or
+  after 3 turns with no experiment.
 - The maximum explicit iteration limit is 100.
 
 Each job branches from the current conversation into a persistent KISS
