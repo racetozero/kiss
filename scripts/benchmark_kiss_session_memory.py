@@ -10,7 +10,9 @@ import json
 import os
 import platform
 import pty
+import random
 import select
+import signal
 import statistics
 import struct
 import subprocess
@@ -18,6 +20,7 @@ import sys
 import tempfile
 import termios
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
@@ -87,13 +90,22 @@ class Trial(TypedDict):
     trial: int
     history_file_bytes: int
     loaded_memory: list[MemorySample]
+    loaded_idle_memory: list[MemorySample]
     ready_memory: list[MemorySample]
     updated_memory: list[MemorySample]
     idle_memory: list[MemorySample]
+    resized_memory: list[MemorySample]
     saved_updates: int
 
 
-def fixture(path: Path, cwd: Path, entries: int, text: str, compacted: bool) -> int:
+def fixture(
+    path: Path,
+    cwd: Path,
+    entries: int,
+    entry_text: Callable[[int], str],
+    compacted: bool,
+    tools: bool = False,
+) -> int:
     usage: Usage = {
         'input': 0,
         'output': 0,
@@ -112,6 +124,7 @@ def fixture(path: Path, cwd: Path, entries: int, text: str, compacted: bool) -> 
     with path.open('w') as output:
         output.write(json.dumps(header) + '\n')
         for index in range(entries):
+            text = entry_text(index)
             message: Message = {'role': 'user', 'timestamp': index, 'content': text}
             if index % 3 == 1:
                 message = {
@@ -123,6 +136,38 @@ def fixture(path: Path, cwd: Path, entries: int, text: str, compacted: bool) -> 
                     'model': 'claude-sonnet-4-5',
                     'usage': usage,
                     'stopReason': 'stop',
+                }
+            if tools and index % 3 == 1:
+                # A tool call whose arguments carry the text, as edits do.
+                message = {
+                    'role': 'assistant',
+                    'timestamp': index,
+                    'content': [
+                        {'type': 'text', 'text': 'Reading the file.'},
+                        {
+                            'type': 'toolCall',
+                            'id': f'call{index}',
+                            'name': 'write',
+                            'arguments': {
+                                'path': f'src/file{index}.rs',
+                                'content': text,
+                            },
+                        },
+                    ],
+                    'api': 'anthropic-messages',
+                    'provider': 'anthropic',
+                    'model': 'claude-sonnet-4-5',
+                    'usage': usage,
+                    'stopReason': 'toolUse',
+                }
+            elif tools and index % 3 == 2:
+                message = {
+                    'role': 'toolResult',
+                    'timestamp': index,
+                    'toolCallId': f'call{index - 1}',
+                    'toolName': 'write',
+                    'content': [{'type': 'text', 'text': text}],
+                    'isError': False,
                 }
             elif index % 3 == 2:
                 message = {
@@ -149,7 +194,7 @@ def fixture(path: Path, cwd: Path, entries: int, text: str, compacted: bool) -> 
                 'parentId': f'{entries - 1:08x}',
                 'timestamp': '2026-01-01T00:00:00Z',
                 'summary': 'Older work is complete.',
-                'tokensBefore': entries * len(text) // 4,
+                'tokensBefore': entries * len(entry_text(0)) // 4,
                 'firstKeptEntryId': f'{max(0, entries - 32):08x}',
             }
             output.write(json.dumps(compaction) + '\n')
@@ -172,7 +217,17 @@ def fixture(path: Path, cwd: Path, entries: int, text: str, compacted: bool) -> 
     return path.stat().st_size
 
 
-def sample_memory(process: subprocess.Popen[bytes], master: int) -> list[MemorySample]:
+def sample_memory(
+    process: subprocess.Popen[bytes], master: int, quiet: float = 0
+) -> list[MemorySample]:
+    """Sample memory, first draining output for `quiet` seconds.
+
+    KISS returns freed memory two seconds after the last activity.
+    """
+    deadline = time.monotonic() + quiet
+    while (remaining := deadline - time.monotonic()) > 0:
+        if select.select([master], [], [], min(remaining, 0.05))[0]:
+            os.read(master, 65_536)
     observations: list[MemorySample] = []
     library = (
         ctypes.CDLL('/usr/lib/libproc.dylib') if sys.platform == 'darwin' else None
@@ -237,13 +292,20 @@ def run_update(master: int, token: bytes) -> None:
 
 
 def run(
-    binary: Path, entries: int, compacted: bool, text: str, updates: int, trial: int
+    binary: Path,
+    entries: int,
+    compacted: bool,
+    text: str,
+    entry_text: Callable[[int], str],
+    updates: int,
+    trial: int,
+    tools: bool,
 ) -> Trial:
     with tempfile.TemporaryDirectory(prefix='kiss-memory-') as directory:
         root = Path(directory)
         history = root / 'sessions' / 'project' / 'history.jsonl'
         history.parent.mkdir(parents=True)
-        file_bytes = fixture(history, root, entries, text, compacted)
+        file_bytes = fixture(history, root, entries, entry_text, compacted, tools)
         original_lines = entries + 2 + int(compacted)
         models = root / 'models.json'
         models.write_text('{"providers": {}}\n')
@@ -282,16 +344,17 @@ def run(
         )
         os.close(slave)
         try:
-            wait_for(master, b'$ skills', time.perf_counter(), 30)
+            # --session restores the transcript; the marker is its last cell.
+            wait_for(master, b'KISS_HISTORY_READY', time.perf_counter(), 30)
             if termios.tcgetattr(master)[3] & termios.ECHO:
                 raise RuntimeError(
                     'Terminal echo is enabled. Use an interactive release binary and repeat the benchmark.'
                 )
             loaded = sample_memory(process, master)
-            # CLI --session loads entries but starts with an empty transcript.
+            loaded_idle = sample_memory(process, master, quiet=3)
             # /clone rebuilds every active-branch cell through the public UI.
             os.write(master, b'/clone\r')
-            wait_for(master, b'KISS_HISTORY_READY', time.perf_counter(), 30)
+            wait_for(master, b'cloned to a new session', time.perf_counter(), 30)
             clones = [
                 path for path in (root / 'sessions').rglob('*.jsonl') if path != history
             ]
@@ -321,7 +384,11 @@ def run(
                     if select.select([master], [], [], 0.05)[0]:
                         os.read(master, 65_536)
             updated = sample_memory(process, master)
-            idle = sample_memory(process, master)
+            idle = sample_memory(process, master, quiet=3)
+            # A width change renders every restored cell again.
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack('HHHH', 40, 150, 0, 0))
+            os.killpg(process.pid, signal.SIGWINCH)
+            resized = sample_memory(process, master, quiet=3)
             saved_updates = 0
             with history.open() as source:
                 for line_index, line in enumerate(source):
@@ -348,9 +415,11 @@ def run(
                 'trial': trial,
                 'history_file_bytes': file_bytes,
                 'loaded_memory': loaded,
+                'loaded_idle_memory': loaded_idle,
                 'ready_memory': ready,
                 'updated_memory': updated,
                 'idle_memory': idle,
+                'resized_memory': resized,
                 'saved_updates': saved_updates,
             }
         finally:
@@ -363,6 +432,18 @@ if __name__ == '__main__':
     parser.add_argument('--baseline', type=Path)
     parser.add_argument('--entries', type=int, nargs='+', default=[0, 1000, 5000])
     parser.add_argument('--text-bytes', type=int, default=2048)
+    parser.add_argument(
+        '--shape',
+        choices=['chat', 'tools'],
+        default='chat',
+        help='chat rotates user, assistant, and shell entries; tools rotates user, tool-call, and tool-result entries, as coding sessions do',
+    )
+    parser.add_argument(
+        '--text-kind',
+        choices=['paragraph', 'words'],
+        default='paragraph',
+        help='paragraph repeats one paragraph; words writes different, seeded text for each entry, which compresses like real prose or worse',
+    )
     parser.add_argument('--trials', type=int, default=3)
     parser.add_argument('--updates', type=int, default=20)
     parser.add_argument('--json', type=Path)
@@ -378,6 +459,32 @@ if __name__ == '__main__':
         )
     paragraph = 'A measured long session contains **styled text**, source/path.rs, and saved work.\n\n'
     text = (paragraph * (args.text_bytes // len(paragraph) + 1))[: args.text_bytes]
+    vocabulary_source = random.Random(0)
+    vocabulary = [
+        ''.join(
+            vocabulary_source.choice('abcdefghijklmnopqrstuvwxyz')
+            for _ in range(vocabulary_source.randint(1, 12))
+        )
+        for _ in range(4096)
+    ]
+    # Word frequencies follow Zipf's law, as in prose.
+    weights = [1 / (rank + 1) for rank in range(len(vocabulary))]
+
+    def entry_text(index: int) -> str:
+        if args.text_kind == 'paragraph':
+            return text
+        words = random.Random(index + 1)
+        parts: list[str] = []
+        size = 0
+        while size < args.text_bytes:
+            sentence = ' '.join(
+                words.choices(vocabulary, weights, k=words.randint(6, 18))
+            )
+            part = sentence.capitalize() + ('.\n\n' if words.random() < 0.2 else '. ')
+            parts.append(part)
+            size += len(part)
+        return ''.join(parts)[: args.text_bytes]
+
     cases = [
         (count, compacted)
         for count in args.entries
@@ -400,7 +507,14 @@ if __name__ == '__main__':
                 variants if (trial + case_index) % 2 == 0 else reversed(variants)
             ):
                 result = run(
-                    executable, count, compacted, text, args.updates, trial + 1
+                    executable,
+                    count,
+                    compacted,
+                    text,
+                    entry_text,
+                    args.updates,
+                    trial + 1,
+                    args.shape == 'tools',
                 )
                 result['variant'] = variant
                 results.append(result)
@@ -422,8 +536,10 @@ if __name__ == '__main__':
                     'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(),
                     'host': platform.platform(),
                     'text_bytes_per_entry': args.text_bytes,
+                    'text_kind': args.text_kind,
+                    'shape': args.shape,
                     'updates_per_trial': args.updates,
-                    'method': 'Release CLI RSS via ps (KiB converted to MiB), plus macOS physical footprint via proc_pid_rusage v0; 160x40 drained PTY; fresh files/processes; three observations per phase 0.2 seconds apart; user/assistant/bash entries in equal rotation; compaction retains last 32 messages; --session loads entries, /clone reconstructs the transcript; !!cat adds local shell results; no model turns. Reads global user settings. RSS includes allocator retention, excludes child processes and terminal emulator. No peak or memory p99 claim.',
+                    'method': 'Release CLI RSS via ps (KiB converted to MiB), plus macOS physical footprint via proc_pid_rusage v0; 160x40 drained PTY; fresh files/processes; three observations per phase 0.2 seconds apart; user/assistant/bash entries in equal rotation; compaction retains last 32 messages; --session restores the transcript, /clone rebuilds it in a new session; !!cat adds local shell results; loaded_idle, idle, and resized (after a width change to 150 columns) are sampled after 3 quiet seconds; no model turns. Reads global user settings. RSS includes allocator retention, excludes child processes and terminal emulator. No peak or memory p99 claim.',
                     'trials': results,
                 },
                 indent=2,
@@ -444,9 +560,11 @@ if __name__ == '__main__':
             )
             for phase in [
                 'loaded_memory',
+                'loaded_idle_memory',
                 'ready_memory',
                 'updated_memory',
                 'idle_memory',
+                'resized_memory',
             ]:
                 for metric in ['rss_mib', 'footprint_mib']:
                     medians = [

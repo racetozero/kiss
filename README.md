@@ -836,22 +836,39 @@ KISS 0.0.42, 2026-11-22. Mean of 20 warm launches (startup) and 3 trials (memory
 
 ### Long-session memory
 
-KISS 0.0.42, macOS 27.0.1, Rust 1.100.0, mimalloc.
+macOS 27.0.1, Rust 1.100.0, mimalloc. 5,000 restored entries of 2 KiB non-repetitive text (`--text-kind words`), 160x40 terminal. Physical footprint in MiB: median of process medians, range in brackets. "Settled" is 3 seconds after load; "after updates" is 3 seconds after 10 `!!` shell results. An empty session uses 8.5 MiB.
 
-| History entries | Compacted | Footprint, MiB [range] |
-| --------------- | --------- | ---------------------: |
-| 0               | No        |    9.001 [8.938–9.047] |
-| 1,000           | No        | 33.126 [33.094–34.594] |
-| 1,000           | Yes       | 33.532 [33.516–33.594] |
-| 5,000           | No        | 99.126 [98.704–99.266] |
-| 5,000           | Yes       | 99.094 [96.016–99.344] |
+| Session shape                   | Settled, before | Settled, after | After updates, before | After updates, after |
+| ------------------------------- | --------------- | -------------- | --------------------- | -------------------- |
+| Tool calls and results          | 37.0 [36.9–37.0] | 28.1 [28.1–28.1] | 40.9 [40.8–40.9]    | 35.3 [35.3–35.3]     |
+| Tool calls and results, compacted | 36.9 [36.9–36.9] | 15.3 [15.3–15.3] | 40.8 [40.8–40.8]  | 19.0 [19.0–19.0]     |
+| Chat and shell                  | 50.8 [50.8–50.8] | 33.6 [33.6–33.6] | 59.3 [59.2–59.5]    | 39.1 [39.1–39.2]     |
+| Chat and shell, compacted       | 50.8 [50.8–50.8] | 21.5 [21.5–21.5] | 59.4 [59.3–59.5]    | 26.8 [26.8–26.9]     |
 
-macOS physical footprint after 20 `!!` shell updates; median of three processes, process range in brackets.
+"Before" is commit 34c5c51. A saved session keeps its active context in memory and reads older history from the session file when needed, so compacted sessions gain most. Real compacted sessions of 17 MB and 13 MB went from 32.0 to 21.1 MiB and from 32.1 to 23.5 MiB. Use `--shape tools` or `--shape chat`. After a width change the footprint rises, because every row renders again and restored text read from the file is kept compressed: tools compacted 40.5 MiB (before: 53.2), chat compacted 61.7 MiB (before: 76.4). The first such render is about 10 percent slower than before (108 against 98 ms for 5,000 restored entries).
 
 Run `just bench-session-memory`, or:
 
 ```sh
-uv run --no-project python scripts/benchmark_kiss_session_memory.py --binary /path/to/kiss --entries 0 1000 5000 --trials 3 --updates 20 --json target/session-memory-benchmark.json
+uv run --no-project python scripts/benchmark_kiss_session_memory.py --binary /path/to/kiss --entries 0 1000 5000 --trials 3 --updates 10 --text-kind words --json target/session-memory-benchmark.json
+```
+
+### Transcript frames
+
+Cells that have scrolled above the viewport freeze: their rows are kept compressed, and frames do not copy or compare them. Median ms, Apple M4, counting sink (no terminal I/O), repeated paragraph text. "Before" is the full-frame path of commit 34c5c51.
+
+| Operation                            | Source text | Before | After |
+| ------------------------------------ | ----------: | -----: | ----: |
+| Cached frame                         |      40 MiB |  10.3  | 0.004 |
+| Spinner frame                        |      40 MiB |  25.8  | 0.006 |
+| Full replay at the same width        |      40 MiB | 121.6  |   8.5 |
+| First frame, nothing cached          |       2 MiB |  27.6  |  28.2 |
+| First frame, nothing cached          |      10 MiB | 143.2  | 144.4 |
+
+Terminal bytes are the same as before. Repeat with `KISS_PERF_MIB` set to `0`, `2`, `10`, or `40`, and `KISS_PERF_TEXT=words` for non-repetitive text:
+
+```sh
+KISS_PERF_MIB=40 cargo test --release -p kiss --bin kiss benchmark_frozen_transcript_pipeline -- --ignored --nocapture --test-threads=1
 ```
 
 ### Large sessions (2026-10-10)

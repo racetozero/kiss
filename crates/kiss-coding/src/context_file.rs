@@ -252,7 +252,7 @@ mod tests {
         // Formatting changes are accepted without a checkpoint.
         std::fs::write(file.path.as_path(), serde_json::to_vec(&messages).unwrap()).unwrap();
         assert!(!file.sync(&mut manager).unwrap());
-        assert_eq!(manager.entries().len(), 2);
+        assert_eq!(manager.entry_count(), 2);
         let exported: Vec<AgentMessage> =
             serde_json::from_slice(&std::fs::read(file.path.as_path()).unwrap()).unwrap();
         assert_eq!(exported, messages);
@@ -287,7 +287,7 @@ mod tests {
         let exported: Vec<AgentMessage> =
             serde_json::from_slice(&std::fs::read(file.path.as_path()).unwrap()).unwrap();
         assert_eq!(exported, manager.build_session_context().messages);
-        assert_eq!(manager.entries().len(), 3);
+        assert_eq!(manager.entry_count(), 3);
     }
 
     #[test]
@@ -308,6 +308,6 @@ mod tests {
                 .to_string()
                 .contains("exceeds 16 MiB")
         );
-        assert_eq!(manager.entries().len(), 1);
+        assert_eq!(manager.entry_count(), 1);
     }
 }

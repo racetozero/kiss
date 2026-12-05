@@ -4,6 +4,28 @@
 
 ### Changed
 
+- A saved session keeps only its active context in memory: entries before
+  the latest compaction and on other branches are read from the session file
+  when needed. A 13 MB tool-heavy session uses 23.5 MiB instead of 32.1 MiB.
+  Costs: the first width or theme change after load renders restored cells
+  about 10 percent slower (they are read from the file once), and `/tree`,
+  `/cache-usage`, and exports read a 17 MB session in about 20 ms more.
+- When another program changes or replaces the session file during a run,
+  KISS scans it again and finds saved entries by id, as Codex does with a
+  changed rollout. New lines go to the new file. Only an entry that is no
+  longer in the file gives an error.
+- Long transcripts use less memory and draw faster: rows that scrolled above
+  the viewport are kept compressed and are not compared on each frame.
+- **Breaking (`kiss-coding`, `kiss-agent-sdk`):** `SessionManager` no longer
+  lends entries from memory. `entries()` is an iterator of
+  `Result<Cow<SessionEntry>>`; `get_entry`, `branch_entries`, `children`, and
+  `branch_messages_after` return `Result`, because history can come from the
+  file. New: `entry_count`, `entry_at`, `entry_ids`, `has_entry`, `branch_ids`,
+  `branch_info`, `entry_infos` (role and kind without reading the entry),
+  `message`, and `release_history`. An opened session keeps its history until
+  `release_history` or a change of context; call it after you show the
+  history.
+
 - Autoresearch jobs use the tool contract of pi-autoresearch v2.0.0. The job
   gets two tools. `init_experiment` records the primary metric. `run_experiment`
   runs `.auto/measure.sh` and the optional `.auto/checks.sh`, reads

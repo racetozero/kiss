@@ -772,19 +772,23 @@ impl Session {
             Command::GetMessages {} => Ok(Some(json!({"messages": self.messages()}))),
             Command::GetEntries { since } => {
                 let manager = self.inner.manager.lock().unwrap();
-                let entries = manager.entries();
-                let selected: Vec<&kiss_coding::SessionEntry> = match &since {
-                    None => entries.iter().collect(),
+                let start = match &since {
+                    None => 0,
                     Some(cursor) => {
-                        let position = entries
-                            .iter()
-                            .position(|entry| entry.id() == cursor)
+                        manager
+                            .entry_ids()
+                            .position(|id| id == cursor)
                             .ok_or_else(|| {
                                 SdkErrorText(format!("no entry matches cursor '{cursor}'"))
-                            })?;
-                        entries[position + 1..].iter().collect()
+                            })?
+                            + 1
                     }
                 };
+                let selected = manager
+                    .entries()
+                    .skip(start)
+                    .collect::<anyhow::Result<Vec<_>>>()
+                    .map_err(|error| SdkErrorText(format!("{error:#}")))?;
                 Ok(Some(json!({
                     "entries": selected,
                     "leafId": manager.leaf_id(),
@@ -793,7 +797,8 @@ impl Session {
             Command::GetTree {} => {
                 let manager = self.inner.manager.lock().unwrap();
                 Ok(Some(json!({
-                    "tree": build_tree(&manager, None),
+                    "tree": build_tree(&manager, None)
+                        .map_err(|error| SdkErrorText(format!("{error:#}")))?,
                     "leafId": manager.leaf_id(),
                 })))
             }
@@ -919,9 +924,10 @@ impl Session {
                 Ok(Some(json!({"path": path})))
             }
             Command::SwitchSession { session_path } => {
-                let manager =
+                let mut manager =
                     kiss_coding::SessionManager::open(std::path::Path::new(&session_path))
                         .map_err(|error| SdkErrorText(format!("{error:#}")))?;
+                manager.release_history();
                 self.replace_manager(manager)?;
                 Ok(Some(json!({"cancelled": false})))
             }
@@ -941,8 +947,9 @@ impl Session {
                 let manager = self.inner.manager.lock().unwrap();
                 let messages: Vec<Value> = manager
                     .branch_entries(manager.leaf_id())
+                    .map_err(|error| SdkErrorText(format!("{error:#}")))?
                     .into_iter()
-                    .filter_map(|entry| match entry {
+                    .filter_map(|entry| match &*entry {
                         kiss_coding::SessionEntry::Message {
                             base,
                             message: AgentMessage::User(user),
@@ -1073,17 +1080,20 @@ fn user_message(args: &PromptArgs) -> AgentMessage {
 }
 
 /// Recursively build `{entry, children}` nodes for `get_tree`.
-fn build_tree(manager: &kiss_coding::SessionManager, parent: Option<&str>) -> Vec<Value> {
+fn build_tree(
+    manager: &kiss_coding::SessionManager,
+    parent: Option<&str>,
+) -> anyhow::Result<Vec<Value>> {
     manager
-        .children(parent)
+        .children(parent)?
         .into_iter()
         .map(|entry| {
             let id = entry.id().to_string();
-            json!({
+            Ok(json!({
                 "entry": entry,
                 "label": manager.label_of(&id),
-                "children": build_tree(manager, Some(&id)),
-            })
+                "children": build_tree(manager, Some(&id))?,
+            }))
         })
         .collect()
 }

@@ -30,6 +30,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+mod transcript;
+use transcript::{CellStyle, Transcript};
+
 /// One rendered transcript cell.
 enum Cell {
     User(String),
@@ -56,6 +59,112 @@ enum Cell {
         output: String,
         exclude_from_context: bool,
     },
+    /// A cell restored from the session. It reads its text from the saved
+    /// entry when it renders, so the transcript keeps no second copy of the
+    /// history. Saved entries never change.
+    Saved {
+        entry: Box<str>,
+        part: SavedPart,
+        text: SavedText,
+    },
+}
+
+/// The text of a restored cell after its first read, compressed. A width
+/// or theme change renders every cell again; this spares a read and parse
+/// of each saved line.
+#[derive(Default)]
+struct SavedText(std::sync::OnceLock<transcript::Packed>);
+
+impl SavedText {
+    fn get(&self, part: SavedPart) -> Option<Cell> {
+        let text = self.0.get()?.unpack();
+        Some(match part {
+            SavedPart::User => Cell::User(text.into_owned()),
+            SavedPart::Thinking => Cell::Thinking(text.into_owned()),
+            SavedPart::Answer => Cell::AssistantFinal(text.into_owned()),
+            SavedPart::Shell => {
+                // "<flag><command length>:<command><output>"
+                let (flag, rest) = text.split_at(1);
+                let (length, rest) = rest.split_once(':')?;
+                let (command, output) = rest.split_at(length.parse().ok()?);
+                Cell::BashExecution {
+                    command: command.into(),
+                    output: output.into(),
+                    exclude_from_context: flag == "1",
+                }
+            }
+        })
+    }
+
+    fn keep(&self, cell: &Cell) {
+        let text = match cell {
+            Cell::User(text) | Cell::Thinking(text) | Cell::AssistantFinal(text) => {
+                std::borrow::Cow::Borrowed(text.as_str())
+            }
+            Cell::BashExecution {
+                command,
+                output,
+                exclude_from_context,
+            } => std::borrow::Cow::Owned(format!(
+                "{}{}:{command}{output}",
+                u8::from(*exclude_from_context),
+                command.len()
+            )),
+            _ => return,
+        };
+        let _ = self.0.set(transcript::Packed::new(&text));
+    }
+}
+
+/// The text of a saved message that a restored cell shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SavedPart {
+    User,
+    Thinking,
+    Answer,
+    Shell,
+}
+
+/// The cell that a restored cell stands for, with its own copy of the text.
+/// `None` when the session no longer has the entry.
+fn saved_cell(manager: &kiss_coding::SessionManager, entry: &str, part: SavedPart) -> Option<Cell> {
+    saved_cell_read(manager, entry, part).map(|(cell, _)| cell)
+}
+
+/// Like [`saved_cell`], and whether the text was read from the session file
+/// rather than from memory.
+fn saved_cell_read(
+    manager: &kiss_coding::SessionManager,
+    entry: &str,
+    part: SavedPart,
+) -> Option<(Cell, bool)> {
+    let message = manager.message(entry).ok()??;
+    let from_file = matches!(message, std::borrow::Cow::Owned(_));
+    let cell = match (&*message, part) {
+        (AgentMessage::User(user), SavedPart::User) => {
+            Cell::User(visible_user_text(&user.content.as_text()))
+        }
+        (AgentMessage::Assistant(assistant), SavedPart::Thinking) => Cell::Thinking(
+            assistant
+                .content
+                .iter()
+                .filter_map(|block| match block {
+                    ContentBlock::Thinking { thinking, .. } => Some(thinking.as_str()),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        (AgentMessage::Assistant(assistant), SavedPart::Answer) => {
+            Cell::AssistantFinal(assistant.text())
+        }
+        (AgentMessage::BashExecution(bash), SavedPart::Shell) => Cell::BashExecution {
+            command: bash.command.clone(),
+            output: bash.output.clone(),
+            exclude_from_context: bash.exclude_from_context,
+        },
+        _ => return None,
+    };
+    Some((cell, from_file))
 }
 
 struct CachedCellLines {
@@ -68,15 +177,16 @@ struct CachedCellLines {
 struct App {
     theme: Theme,
     md: MarkdownRenderer,
-    cells: Vec<Cell>,
-    cell_render_cache: Vec<Option<CachedCellLines>>,
+    cells: Transcript,
     editor: Editor,
     voice_mode: VoiceMode,
     voice: VoiceState,
     /// Identifies the current capture, so late events of a cancelled one drop.
     voice_generation: u64,
     keybindings: Keybindings,
-    startup_lines: Vec<String>,
+    /// The first rows of the transcript. They never change: the frozen
+    /// transcript prefix starts with them.
+    startup_lines: Vec<Arc<str>>,
     queue_note: Option<String>,
     spinner_frame: usize,
     session_title: Option<String>,
@@ -776,17 +886,34 @@ impl App {
         self.picker = Some(picker);
     }
 
+    /// Render the whole frame, as one list of rows.
+    #[cfg(test)]
     fn render(&mut self, width: usize, session: &Arc<kiss_coding::AgentSession>) -> Vec<Arc<str>> {
-        let mut lines: Vec<String> = Vec::new();
-        lines.extend(self.startup_lines.iter().cloned());
+        self.render_with(width, None, session)
+    }
 
+    /// Render a frame. With `renderer`, transcript cells above its viewport
+    /// freeze, and the rows start after the frozen prefix that
+    /// `self.cells.frozen_view` returns.
+    fn render_with(
+        &mut self,
+        width: usize,
+        renderer: Option<&DiffRenderer>,
+        session: &Arc<kiss_coding::AgentSession>,
+    ) -> Vec<Arc<str>> {
         // The progress view takes the place of the transcript while it is open.
         // It needs the height, and `esc` brings the transcript straight back.
         let layer = self.input_layer();
         if layer == InputLayer::WorkflowView
             && let Some(view) = &mut self.workflow_view
         {
+            self.cells.hidden_frame();
             let theme = self.theme.clone();
+            let mut lines: Vec<String> = self
+                .startup_lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect();
             lines.push(String::new());
             lines.extend(view.render(width, &theme));
             lines.push(String::new());
@@ -798,6 +925,12 @@ impl App {
         if layer == InputLayer::JobView
             && let Some(view) = &mut self.job_view
         {
+            self.cells.hidden_frame();
+            let mut lines: Vec<String> = self
+                .startup_lines
+                .iter()
+                .map(|line| line.to_string())
+                .collect();
             lines.push(String::new());
             lines.extend(view.render(width, &self.theme));
             lines.push(String::new());
@@ -805,172 +938,25 @@ impl App {
             return lines.into_iter().map(Arc::from).collect();
         }
 
-        let mut frame: Vec<Arc<str>> = lines.into_iter().map(Arc::from).collect();
-
-        if self.cell_render_cache.len() < self.cells.len() {
-            self.cell_render_cache
-                .resize_with(self.cells.len(), || None);
-        } else {
-            self.cell_render_cache.truncate(self.cells.len());
-        }
-
-        let blank: Arc<str> = Arc::from("");
-        for (cell_index, cell) in self.cells.iter().enumerate() {
-            if !frame.is_empty() {
-                frame.push(blank.clone());
-            }
-            let key = cell_render_key(
-                cell,
-                self.hide_thinking,
-                self.expand_tools,
-                self.mermaid_mode,
-            );
-            if let Some(cached) = self.cell_render_cache[cell_index].as_ref()
-                && cached.width == width
-                && cached.key == key
-            {
-                frame.extend(cached.lines.iter().cloned());
-                continue;
-            }
-            if let Cell::AssistantStreaming(text) = cell {
-                let mut streaming = self.cell_render_cache[cell_index]
-                    .take()
-                    .and_then(|cached| cached.streaming)
-                    .unwrap_or_default();
-                let rendered: Vec<Arc<str>> = streaming
-                    .render(&self.md, text, width, self.mermaid_mode)
-                    .into_iter()
-                    .map(Arc::from)
-                    .collect();
-                frame.extend(rendered.iter().cloned());
-                self.cell_render_cache[cell_index] = Some(CachedCellLines {
-                    width,
-                    key,
-                    lines: rendered,
-                    streaming: Some(streaming),
-                });
-                continue;
-            }
-            let mut lines = Vec::new();
-            match cell {
-                Cell::User(text) => {
-                    for l in kiss_tui::text::wrap_text(text, width.saturating_sub(2)) {
-                        lines.push(format!(
-                            "{}{}\x1b[49m",
-                            self.theme.color("userMessageBg").bg_code(),
-                            kiss_tui::text::fit_to_width(&format!(" {l}"), width)
-                        ));
-                    }
-                }
-                Cell::AssistantStreaming(text) => {
-                    unreachable!("streaming assistant cells use their incremental cache: {text}")
-                }
-                Cell::AssistantFinal(text) => {
-                    lines.extend(
-                        self.md
-                            .render_with_state(text, width, false, self.mermaid_mode),
-                    )
-                }
-                Cell::Thinking(text) => {
-                    if !self.hide_thinking {
-                        for l in kiss_tui::text::wrap_text(text, width.saturating_sub(2)) {
-                            lines.push(
-                                self.theme
-                                    .fg("thinkingText", &self.theme.italic(&format!("  {l}"))),
-                            );
-                        }
-                    }
-                }
-                Cell::ToolCall {
-                    id: _,
-                    title,
-                    output,
-                    is_error,
-                    done,
-                } => {
-                    let marker = if !*done {
-                        self.theme.fg("warning", "●")
-                    } else if *is_error {
-                        self.theme.fg("error", "●")
-                    } else {
-                        self.theme.fg("success", "●")
-                    };
-                    lines.push(format!(
-                        "{marker} {}",
-                        self.theme.fg("toolTitle", &self.theme.bold(title))
-                    ));
-                    let max_lines = if self.expand_tools { usize::MAX } else { 6 };
-                    let all: Vec<&str> = output.lines().collect();
-                    let shown = all.len().min(max_lines);
-                    for l in &all[..shown] {
-                        lines.push(self.theme.fg(
-                            "toolOutput",
-                            &format!(
-                                "  {}",
-                                kiss_tui::text::truncate_to_width(l, width.saturating_sub(2))
-                            ),
-                        ));
-                    }
-                    if all.len() > shown {
-                        lines.push(self.theme.fg(
-                            "dim",
-                            &format!("  … {} more lines (ctrl+r expands)", all.len() - shown),
-                        ));
-                    }
-                }
-                Cell::Notice(text) => {
-                    for source_line in text.lines() {
-                        for line in kiss_tui::text::wrap_text(source_line, width) {
-                            lines.push(self.theme.fg("muted", &line));
-                        }
-                    }
-                }
-                Cell::ReasoningEffort {
-                    decision_model,
-                    level,
-                    generations,
-                } => {
-                    let message = format!(
-                        "◆ {decision_model} changed reasoning to {} for {generations} generation{}",
-                        level.as_str(),
-                        if *generations == 1 { "" } else { "s" }
-                    );
-                    for line in kiss_tui::text::wrap_text(&message, width) {
-                        lines.push(self.theme.fg(thinking_color_token(*level), &line));
-                    }
-                }
-                Cell::Error(text) => {
-                    for l in kiss_tui::text::wrap_text(text, width.saturating_sub(2)) {
-                        lines.push(self.theme.fg("error", &format!("✗ {l}")));
-                    }
-                }
-                Cell::BashExecution {
-                    command,
-                    output,
-                    exclude_from_context,
-                } => {
-                    let marker = if *exclude_from_context { "!!" } else { "!" };
-                    lines.push(self.theme.fg("success", &format!("{marker} {command}")));
-                    for l in output.lines().take(20) {
-                        lines.push(self.theme.fg(
-                            "toolOutput",
-                            &format!(
-                                "  {}",
-                                kiss_tui::text::truncate_to_width(l, width.saturating_sub(2))
-                            ),
-                        ));
-                    }
-                }
-            }
-            let rendered: Vec<Arc<str>> = lines.into_iter().map(Arc::from).collect();
-            frame.extend(rendered.iter().cloned());
-            self.cell_render_cache[cell_index] = Some(CachedCellLines {
-                width,
-                key,
-                lines: rendered,
-                streaming: None,
-            });
-        }
+        let saved =
+            |entry: &str, part| saved_cell_read(&session.manager.lock().unwrap(), entry, part);
+        let style = CellStyle {
+            saved: &saved,
+            theme: &self.theme,
+            md: &self.md,
+            hide_thinking: self.hide_thinking,
+            expand_tools: self.expand_tools,
+            mermaid_mode: self.mermaid_mode,
+        };
+        let settings = cell_render_key(
+            &Cell::Notice(String::new()),
+            self.hide_thinking,
+            self.expand_tools,
+            self.mermaid_mode,
+        );
+        let mut frame = self
+            .cells
+            .render(&self.startup_lines, width, settings, &style, renderer);
 
         let mut lines = vec![String::new()];
         let activity = match session.run_phase() {
@@ -1265,8 +1251,145 @@ impl App {
         self.md = MarkdownRenderer::new(theme.clone());
         self.md.code_indent = code_indent;
         self.editor.set_theme(theme);
-        self.cell_render_cache.clear();
+        self.cells.clear_rows();
     }
+}
+
+/// The styled rows of one cell. A streaming answer renders through its
+/// incremental cache instead.
+fn render_cell_lines(cell: &Cell, width: usize, style: &CellStyle<'_>) -> Vec<String> {
+    let mut lines = Vec::new();
+    match cell {
+        Cell::Saved { entry, part, text } => match text.get(*part).or_else(|| {
+            let (cell, from_file) = (style.saved)(entry, *part)?;
+            // Text in memory is cheap to read again; text from the file is not.
+            if from_file {
+                text.keep(&cell);
+            }
+            Some(cell)
+        }) {
+            Some(cell) => return render_cell_lines(&cell, width, style),
+            // The transcript rebuilds when the session changes, so this
+            // means a bug; show it rather than hide the message.
+            None => lines.push(style.theme.fg(
+                "muted",
+                &kiss_tui::text::truncate_to_width(
+                    &format!("(saved message {entry} is not in this session)"),
+                    width,
+                ),
+            )),
+        },
+        Cell::User(text) => {
+            for l in kiss_tui::text::wrap_text(text, width.saturating_sub(2)) {
+                lines.push(format!(
+                    "{}{}\x1b[49m",
+                    style.theme.color("userMessageBg").bg_code(),
+                    kiss_tui::text::fit_to_width(&format!(" {l}"), width)
+                ));
+            }
+        }
+        Cell::AssistantStreaming(text) => {
+            unreachable!("streaming assistant cells use their incremental cache: {text}")
+        }
+        Cell::AssistantFinal(text) => lines.extend(style.md.render_with_state(
+            text,
+            width,
+            false,
+            style.mermaid_mode,
+        )),
+        Cell::Thinking(text) => {
+            if !style.hide_thinking {
+                for l in kiss_tui::text::wrap_text(text, width.saturating_sub(2)) {
+                    lines.push(
+                        style
+                            .theme
+                            .fg("thinkingText", &style.theme.italic(&format!("  {l}"))),
+                    );
+                }
+            }
+        }
+        Cell::ToolCall {
+            id: _,
+            title,
+            output,
+            is_error,
+            done,
+        } => {
+            let marker = if !*done {
+                style.theme.fg("warning", "●")
+            } else if *is_error {
+                style.theme.fg("error", "●")
+            } else {
+                style.theme.fg("success", "●")
+            };
+            lines.push(format!(
+                "{marker} {}",
+                style.theme.fg("toolTitle", &style.theme.bold(title))
+            ));
+            let max_lines = if style.expand_tools { usize::MAX } else { 6 };
+            let all: Vec<&str> = output.lines().collect();
+            let shown = all.len().min(max_lines);
+            for l in &all[..shown] {
+                lines.push(style.theme.fg(
+                    "toolOutput",
+                    &format!(
+                        "  {}",
+                        kiss_tui::text::truncate_to_width(l, width.saturating_sub(2))
+                    ),
+                ));
+            }
+            if all.len() > shown {
+                lines.push(style.theme.fg(
+                    "dim",
+                    &format!("  … {} more lines (ctrl+r expands)", all.len() - shown),
+                ));
+            }
+        }
+        Cell::Notice(text) => {
+            for source_line in text.lines() {
+                for line in kiss_tui::text::wrap_text(source_line, width) {
+                    lines.push(style.theme.fg("muted", &line));
+                }
+            }
+        }
+        Cell::ReasoningEffort {
+            decision_model,
+            level,
+            generations,
+        } => {
+            let message = format!(
+                "◆ {decision_model} changed reasoning to {} for {generations} generation{}",
+                level.as_str(),
+                if *generations == 1 { "" } else { "s" }
+            );
+            for line in kiss_tui::text::wrap_text(&message, width) {
+                lines.push(style.theme.fg(thinking_color_token(*level), &line));
+            }
+        }
+        Cell::Error(text) => {
+            for l in kiss_tui::text::wrap_text(text, width.saturating_sub(2)) {
+                lines.push(style.theme.fg("error", &format!("✗ {l}")));
+            }
+        }
+        Cell::BashExecution {
+            command,
+            output,
+            exclude_from_context,
+        } => {
+            let marker = if *exclude_from_context { "!!" } else { "!" };
+            lines.push(style.theme.fg("success", &format!("{marker} {command}")));
+            for l in output.lines().take(20) {
+                lines.push(style.theme.fg(
+                    "toolOutput",
+                    &format!(
+                        "  {}",
+                        kiss_tui::text::truncate_to_width(l, width.saturating_sub(2))
+                    ),
+                ));
+            }
+        }
+    }
+    lines
 }
 
 fn cell_render_key(
@@ -1317,6 +1440,10 @@ fn cell_render_key(
             command.hash(&mut hasher);
             output.hash(&mut hasher);
             exclude_from_context.hash(&mut hasher);
+        }
+        Cell::Saved { entry, part, .. } => {
+            entry.hash(&mut hasher);
+            part.hash(&mut hasher);
         }
     }
     hasher.finish()
@@ -1897,10 +2024,9 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
         theme,
         // A session opened with --session, -c, or the startup picker shows
         // its earlier messages, as after /resume.
-        cells: session_cells(&session),
-        cell_render_cache: Vec::new(),
+        cells: Transcript::new(session_cells(&session)),
         keybindings,
-        startup_lines,
+        startup_lines: startup_lines.into_iter().map(Arc::from).collect(),
         queue_note: None,
         spinner_frame: 0,
         session_title,
@@ -2041,9 +2167,14 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
             && ((!render_is_active && stdin_rx.is_empty()) || Instant::now() >= next_render_at)
         {
             let (width, height) = resize_state.accepted;
-            let lines = app.render(width, &session);
+            let lines = app.render_with(width, Some(&renderer), &session);
+            let frozen = app.cells.frozen_view(&app.startup_lines);
             let mut out = std::io::stdout().lock();
-            renderer.render_shared_frame(&lines, width, height, &mut out)?;
+            renderer.render_frozen_frame(frozen.prefix(), &lines, width, height, &mut out)?;
+            app.cells.freeze(&mut renderer, width);
+            // The restored transcript has rendered from memory; history
+            // outside the context can now leave it.
+            session.manager.lock().unwrap().release_history();
             out.flush()?;
             dirty = false;
             next_render_at = Instant::now()
@@ -2240,12 +2371,19 @@ fn streaming_cell(app: &App) -> Option<usize> {
         .rposition(|cell| matches!(cell, Cell::AssistantStreaming(_)))
 }
 
+/// The last shell command cell, which receives the output of a running command.
+fn last_shell_cell(app: &App) -> Option<usize> {
+    app.cells
+        .iter()
+        .rposition(|cell| matches!(cell, Cell::BashExecution { .. }))
+}
+
 /// The unfinished cell of one tool call.
 fn active_tool_cell<'a>(app: &'a mut App, tool_call_id: &str) -> Option<&'a mut Cell> {
-    app.cells
-        .iter_mut()
-        .rev()
-        .find(|cell| matches!(cell, Cell::ToolCall { id, done: false, .. } if id == tool_call_id))
+    let index = app.cells.iter().rposition(
+        |cell| matches!(cell, Cell::ToolCall { id, done: false, .. } if id == tool_call_id),
+    )?;
+    Some(&mut app.cells[index])
 }
 
 fn handle_session_event(
@@ -2285,7 +2423,18 @@ fn handle_session_event(
                     // initial prompt cell is pushed by the submitter.
                     let text = u.content.as_text();
                     let display = visible_user_text(&text);
-                    let already = matches!(app.cells.last(), Some(Cell::User(t)) if *t == display);
+                    let already = match app.cells.last() {
+                        Some(Cell::User(t)) => *t == display,
+                        Some(Cell::Saved {
+                            entry,
+                            part: SavedPart::User,
+                            ..
+                        }) => matches!(
+                            saved_cell(&session.manager.lock().unwrap(), entry, SavedPart::User),
+                            Some(Cell::User(t)) if t == display
+                        ),
+                        _ => false,
+                    };
                     if !already {
                         app.cells.push(Cell::User(display));
                     }
@@ -2316,7 +2465,6 @@ fn handle_session_event(
                         && (position == 0 || !matches!(app.cells[position - 1], Cell::Thinking(_)))
                     {
                         app.cells.insert(position, Cell::Thinking(String::new()));
-                        app.cell_render_cache.truncate(position);
                     }
                 }
                 AssistantEvent::ThinkingDelta { delta, .. } => {
@@ -2327,7 +2475,6 @@ fn handle_session_event(
                             thinking.push_str(&delta);
                         } else {
                             app.cells.insert(position, Cell::Thinking(delta));
-                            app.cell_render_cache.truncate(position);
                         }
                     }
                 }
@@ -2976,11 +3123,8 @@ fn handle_command_event(
             }
         }
         CommandEvent::ShellOutput(chunk) => {
-            if let Some(Cell::BashExecution { output, .. }) = app
-                .cells
-                .iter_mut()
-                .rev()
-                .find(|cell| matches!(cell, Cell::BashExecution { .. }))
+            if let Some(index) = last_shell_cell(app)
+                && let Cell::BashExecution { output, .. } = &mut app.cells[index]
             {
                 output.push_str(&chunk);
                 // While it runs, show the tail, as the finished result keeps.
@@ -2999,11 +3143,8 @@ fn handle_command_event(
             // Show what the session recorded, including where the full
             // output was saved when it was long.
             if let Ok(result) = &result
-                && let Some(Cell::BashExecution { output, .. }) = app
-                    .cells
-                    .iter_mut()
-                    .rev()
-                    .find(|cell| matches!(cell, Cell::BashExecution { .. }))
+                && let Some(index) = last_shell_cell(app)
+                && let Cell::BashExecution { output, .. } = &mut app.cells[index]
             {
                 output.clone_from(&result.output);
             }
@@ -4190,7 +4331,7 @@ fn handle_input(
                 return Flow::Continue;
             }
             Some(Action::CopyLastResponse) => {
-                copy_last_response(app);
+                copy_last_response(app, session);
                 return Flow::Continue;
             }
             _ => {}
@@ -4601,9 +4742,17 @@ fn thinking_color_token(level: ThinkingLevel) -> &'static str {
     }
 }
 
-fn copy_last_response(app: &mut App) {
+fn copy_last_response(app: &mut App, session: &Arc<kiss_coding::AgentSession>) {
     let text = app.cells.iter().rev().find_map(|cell| match cell {
         Cell::AssistantFinal(text) | Cell::AssistantStreaming(text) => Some(text.clone()),
+        Cell::Saved {
+            entry,
+            part: SavedPart::Answer,
+            ..
+        } => match saved_cell(&session.manager.lock().unwrap(), entry, SavedPart::Answer) {
+            Some(Cell::AssistantFinal(text)) => Some(text),
+            _ => None,
+        },
         _ => None,
     });
     match text {
@@ -4669,7 +4818,7 @@ fn set_session_title(app: &mut App, title: Option<String>) {
 /// Reset what belongs to the previous session after the active session changes.
 /// What the transcript shows after the session changes.
 #[derive(Clone, Copy, PartialEq)]
-enum Transcript {
+enum TranscriptStart {
     /// Rebuild it from the new session's history.
     Rebuild,
     /// Start it empty, as after /new or a fork from a message.
@@ -4679,16 +4828,19 @@ enum Transcript {
 /// Reset everything that belonged to the previous session after
 /// `replace_manager`, `new_session` or a fork: the title, the transcript,
 /// the git branch, the thinking border, and any recap or side answer.
-fn adopt_session(app: &mut App, session: &Arc<kiss_coding::AgentSession>, transcript: Transcript) {
+fn adopt_session(
+    app: &mut App,
+    session: &Arc<kiss_coding::AgentSession>,
+    transcript: TranscriptStart,
+) {
     let title = session.manager.lock().unwrap().session_name();
     set_session_title(app, title);
     app.title_generation_pending = false;
     app.idle_status = ProgramStatus::Idle;
-    app.cells = match transcript {
-        Transcript::Rebuild => session_cells(session),
-        Transcript::Empty => Vec::new(),
-    };
-    app.cell_render_cache.clear();
+    app.cells.replace(match transcript {
+        TranscriptStart::Rebuild => session_cells(session),
+        TranscriptStart::Empty => Vec::new(),
+    });
     if let Some(job) = app.recap_job.take() {
         job.cancel.cancel();
     }
@@ -4958,9 +5110,17 @@ async fn run_shell_command(
 fn open_tree_picker(app: &mut App, session: &Arc<kiss_coding::AgentSession>) {
     let manager = session.manager.lock().unwrap();
     let mut items = Vec::new();
-    for (i, entry) in manager.entries().iter().enumerate() {
+    let mut failure = None;
+    for (i, entry) in manager.entries().enumerate() {
         use kiss_coding::SessionEntry;
-        let label = match entry {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                failure = Some(format!("{error:#}"));
+                break;
+            }
+        };
+        let label = match &*entry {
             SessionEntry::Message { message, .. } => match message {
                 AgentMessage::User(u) => {
                     format!(
@@ -4989,6 +5149,10 @@ fn open_tree_picker(app: &mut App, session: &Arc<kiss_coding::AgentSession>) {
         });
     }
     drop(manager);
+    if let Some(error) = failure {
+        app.cells.push(Cell::Error(error));
+        return;
+    }
     if items.is_empty() {
         app.cells.push(Cell::Notice("session is empty".into()));
         return;
@@ -5449,22 +5613,35 @@ fn handle_session_picker_key(
 
 fn open_fork_picker(app: &mut App, session: &Arc<kiss_coding::AgentSession>) {
     let manager = session.manager.lock().unwrap();
-    let items: Vec<SelectItem> = manager
-        .entries()
-        .iter()
+    // Only user messages are read from the session.
+    let items: Result<Vec<SelectItem>> = manager
+        .entry_infos()
         .enumerate()
-        .filter_map(|(value, entry)| match entry {
-            kiss_coding::SessionEntry::Message {
-                message: AgentMessage::User(user),
-                ..
-            } => Some(SelectItem {
-                label: preview(&visible_user_text(&user.content.as_text())),
-                detail: None,
-                value,
-            }),
-            _ => None,
+        .filter(|(_, info)| info.role == Some(kiss_coding::MessageRole::User))
+        .filter_map(|(value, _)| match manager.entry_at(value) {
+            Ok(Some(entry)) => match &*entry {
+                kiss_coding::SessionEntry::Message {
+                    message: AgentMessage::User(user),
+                    ..
+                } => Some(Ok(SelectItem {
+                    label: preview(&visible_user_text(&user.content.as_text())),
+                    detail: None,
+                    value,
+                })),
+                _ => None,
+            },
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
         })
         .collect();
+    let items = match items {
+        Ok(items) => items,
+        Err(error) => {
+            drop(manager);
+            app.cells.push(Cell::Error(format!("{error:#}")));
+            return;
+        }
+    };
     drop(manager);
     if items.is_empty() {
         app.cells
@@ -6843,9 +7020,10 @@ fn handle_picker_key(
                 .manager
                 .lock()
                 .unwrap()
-                .entries()
-                .get(value)
-                .cloned()
+                .entry_at(value)
+                .ok()
+                .flatten()
+                .map(std::borrow::Cow::into_owned)
         }) {
             if *key == KeyEvent::ctrl('y') {
                 let text = match &entry {
@@ -7002,9 +7180,9 @@ fn apply_picker_selection(
                 .manager
                 .lock()
                 .unwrap()
-                .entries()
-                .get(value)
-                .map(|entry| entry.id().to_string());
+                .entry_ids()
+                .nth(value)
+                .map(str::to_string);
             if let Some(target_id) = target_id {
                 if session.manager.lock().unwrap().leaf_id() == Some(target_id.as_str()) {
                     app.cells
@@ -7030,9 +7208,10 @@ fn apply_picker_selection(
                 .manager
                 .lock()
                 .unwrap()
-                .entries()
-                .get(value)
-                .cloned();
+                .entry_at(value)
+                .ok()
+                .flatten()
+                .map(std::borrow::Cow::into_owned);
             let selected_id = selected.as_ref().map(|entry| entry.id().to_string());
             if let Some(kiss_coding::SessionEntry::Message {
                 message: AgentMessage::User(user),
@@ -7044,7 +7223,7 @@ fn apply_picker_selection(
                     current.fork_active_branch(selected_id.as_deref(), false)
                 }) {
                     Ok(()) => {
-                        adopt_session(app, session, Transcript::Empty);
+                        adopt_session(app, session, TranscriptStart::Empty);
                         app.editor.set_text(&text);
                         app.cells
                             .push(Cell::Notice("forked to a new session".into()));
@@ -7152,7 +7331,7 @@ fn apply_picker_selection(
             };
             match result {
                 Ok(()) => {
-                    adopt_session(app, session, Transcript::Rebuild);
+                    adopt_session(app, session, TranscriptStart::Rebuild);
                     let id = session.manager.lock().unwrap().session_id().to_string();
                     app.cells.push(Cell::Notice(
                         if choice == Some(crate::setup::MissingCwdChoice::Fork) {
@@ -7465,7 +7644,7 @@ fn switch_session(app: &mut App, session: &Arc<kiss_coding::AgentSession>, recor
     });
     match result {
         Ok(()) => {
-            adopt_session(app, session, Transcript::Rebuild);
+            adopt_session(app, session, TranscriptStart::Rebuild);
             app.cells.push(Cell::Notice(format!(
                 "resumed {} session {}",
                 record.source.name(),
@@ -7481,33 +7660,24 @@ fn switch_session(app: &mut App, session: &Arc<kiss_coding::AgentSession>, recor
 fn session_cells(session: &Arc<kiss_coding::AgentSession>) -> Vec<Cell> {
     let manager = session.manager.lock().unwrap();
     let mut cells = Vec::new();
-    for entry in manager.branch_entries(None) {
-        if let kiss_coding::SessionEntry::Message { message, .. } = entry {
-            match message {
-                AgentMessage::User(user) => {
-                    cells.push(Cell::User(visible_user_text(&user.content.as_text())))
+    // Restored cells need no payload: the session knows each role.
+    for info in manager.branch_info(None) {
+        let saved = |part| Cell::Saved {
+            text: SavedText::default(),
+            entry: info.id.into(),
+            part,
+        };
+        use kiss_coding::MessageRole;
+        match info.role {
+            Some(MessageRole::User) => cells.push(saved(SavedPart::User)),
+            Some(MessageRole::Assistant) => {
+                if info.has_thinking {
+                    cells.push(saved(SavedPart::Thinking));
                 }
-                AgentMessage::Assistant(assistant) => {
-                    let thinking: String = assistant
-                        .content
-                        .iter()
-                        .filter_map(|block| match block {
-                            ContentBlock::Thinking { thinking, .. } => Some(thinking.as_str()),
-                            _ => None,
-                        })
-                        .collect();
-                    if !thinking.is_empty() {
-                        cells.push(Cell::Thinking(thinking));
-                    }
-                    cells.push(Cell::AssistantFinal(assistant.text()));
-                }
-                AgentMessage::BashExecution(bash) => cells.push(Cell::BashExecution {
-                    command: bash.command.clone(),
-                    output: bash.output.clone(),
-                    exclude_from_context: bash.exclude_from_context,
-                }),
-                _ => {}
+                cells.push(saved(SavedPart::Answer));
             }
+            Some(MessageRole::BashExecution) => cells.push(saved(SavedPart::Shell)),
+            _ => {}
         }
     }
     cells
@@ -8157,18 +8327,14 @@ fn run_slash_command(
         "cache-usage" => {
             let values = rest.split_whitespace().collect::<Vec<_>>();
             let report = match values.as_slice() {
-                [] => Ok(crate::cache::render_manager(
-                    &session.manager.lock().unwrap(),
-                    None,
-                )),
+                [] => crate::cache::render_manager(&session.manager.lock().unwrap(), None),
                 ["all"] => {
                     let session_dir = session.manager.lock().unwrap().session_dir().to_path_buf();
                     crate::cache::render_saved(&session_dir, None, None)
                 }
-                [provider] => Ok(crate::cache::render_manager(
-                    &session.manager.lock().unwrap(),
-                    Some(provider),
-                )),
+                [provider] => {
+                    crate::cache::render_manager(&session.manager.lock().unwrap(), Some(provider))
+                }
                 ["all", provider] => {
                     let session_dir = session.manager.lock().unwrap().session_dir().to_path_buf();
                     crate::cache::render_saved(&session_dir, None, Some(provider))
@@ -8377,7 +8543,7 @@ fn run_slash_command(
                 .replace_manager(|current| current.fork_active_branch(current.leaf_id(), true))
             {
                 Ok(()) => {
-                    adopt_session(app, session, Transcript::Rebuild);
+                    adopt_session(app, session, TranscriptStart::Rebuild);
                     app.cells
                         .push(Cell::Notice("cloned to a new session".into()));
                 }
@@ -8448,16 +8614,14 @@ fn run_slash_command(
             let mut tools = 0;
             let mut shell = 0;
             let mut compactions = 0;
-            for entry in manager.entries() {
-                match entry {
-                    kiss_coding::SessionEntry::Message { message, .. } => match message {
-                        AgentMessage::User(_) => user += 1,
-                        AgentMessage::Assistant(_) => assistant += 1,
-                        AgentMessage::ToolResult(_) => tools += 1,
-                        AgentMessage::BashExecution(_) => shell += 1,
-                        _ => {}
-                    },
-                    kiss_coding::SessionEntry::Compaction { .. } => compactions += 1,
+            for info in manager.entry_infos() {
+                use kiss_coding::{EntryKind, MessageRole};
+                match (info.kind, info.role) {
+                    (_, Some(MessageRole::User)) => user += 1,
+                    (_, Some(MessageRole::Assistant)) => assistant += 1,
+                    (_, Some(MessageRole::ToolResult)) => tools += 1,
+                    (_, Some(MessageRole::BashExecution)) => shell += 1,
+                    (EntryKind::Compaction, _) => compactions += 1,
                     _ => {}
                 }
             }
@@ -8468,7 +8632,7 @@ fn run_slash_command(
                 manager.session_name().unwrap_or_else(|| "(unnamed)".into()),
                 manager.cwd().display(),
                 file,
-                manager.entries().len(),
+                manager.entry_count(),
                 model.provider,
                 model.id,
                 session.thinking_level().as_str(),
@@ -8488,14 +8652,14 @@ fn run_slash_command(
             tokio::spawn(session.compact(instructions));
         }
         "copy" => {
-            copy_last_response(app);
+            copy_last_response(app, session);
         }
         "changelog" => app.cells.push(Cell::Notice(
             include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../CHANGELOG.md")).into(),
         )),
         "new" => match session.new_session() {
             Ok(()) => {
-                adopt_session(app, session, Transcript::Empty);
+                adopt_session(app, session, TranscriptStart::Empty);
                 app.cells.push(Cell::Notice("started a new session".into()));
             }
             Err(error) => app
@@ -8744,7 +8908,7 @@ fn import_session(
     });
     match session.replace_manager(|current| current.fork_like(source, &cwd)) {
         Ok(()) => {
-            adopt_session(app, session, Transcript::Rebuild);
+            adopt_session(app, session, TranscriptStart::Rebuild);
             app.cells.push(Cell::Notice(format!(
                 "imported {} into a new Kiss session",
                 kiss_ai::paths::abbreviate_home(&source.display().to_string())
@@ -9006,8 +9170,7 @@ mod tests {
             voice: VoiceState::Idle,
             voice_generation: 0,
             theme,
-            cells: Vec::new(),
-            cell_render_cache: Vec::new(),
+            cells: Transcript::new(Vec::new()),
             keybindings: Keybindings::default(),
             startup_lines: Vec::new(),
             queue_note: None,
@@ -10776,6 +10939,272 @@ mod tests {
         assert_eq!(session.context_usage().0, 1879);
     }
 
+    /// Restored cells read their text from the session; they must render the
+    /// rows that cells with their own copy of the text render.
+    #[test]
+    fn restored_cells_render_the_rows_of_copied_text() {
+        let session = synthetic_session();
+        {
+            let mut manager = session.manager.lock().unwrap();
+            manager
+                .append_message(AgentMessage::user("a **restored** question"))
+                .unwrap();
+            let mut answer = kiss_ai::AssistantMessage::empty("test", "test", "test");
+            answer.content = vec![
+                ContentBlock::Thinking {
+                    thinking: "a plan".into(),
+                    thinking_signature: None,
+                    redacted: false,
+                },
+                ContentBlock::Text {
+                    text: "an answer with `code`\n\n- and a list".into(),
+                    text_signature: None,
+                },
+            ];
+            manager
+                .append_message(AgentMessage::Assistant(answer))
+                .unwrap();
+            manager
+                .append_message(AgentMessage::BashExecution(
+                    kiss_agent::BashExecutionMessage {
+                        command: "ls".into(),
+                        output: "one\ntwo".into(),
+                        exit_code: Some(0),
+                        cancelled: false,
+                        truncated: false,
+                        full_output_path: None,
+                        exclude_from_context: true,
+                        timestamp: 0,
+                    },
+                ))
+                .unwrap();
+        }
+        let restored = session_cells(&session);
+        assert_eq!(restored.len(), 4, "user, thinking, answer, and shell cells");
+        let manager = session.manager.lock().unwrap();
+        let copied: Vec<Cell> = restored
+            .iter()
+            .map(|cell| match cell {
+                Cell::Saved { entry, part, .. } => saved_cell(&manager, entry, *part).unwrap(),
+                _ => unreachable!("session cells are restored cells"),
+            })
+            .collect();
+        drop(manager);
+        let (mut restored_app, mut copied_app) = (test_app(), test_app());
+        restored_app.cells.replace(restored);
+        copied_app.cells.replace(copied);
+        assert_eq!(
+            restored_app.render(70, &session),
+            copied_app.render(70, &session)
+        );
+    }
+
+    #[test]
+    fn a_restored_cell_without_its_entry_says_so() {
+        let session = synthetic_session();
+        let mut app = test_app();
+        app.cells.push(Cell::Saved {
+            entry: "missing0".into(),
+            part: SavedPart::Answer,
+            text: SavedText::default(),
+        });
+        let rows = app.render(80, &session);
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("saved message missing0 is not in this session"))
+        );
+    }
+
+    /// Frames with frozen transcript cells must write the same terminal bytes
+    /// as frames that render every cell, through appends, edits of old
+    /// cells, streaming, inserts, resizes, setting toggles, and theme changes.
+    #[test]
+    fn frozen_transcript_frames_write_the_same_bytes_as_full_frames() {
+        let session = synthetic_session();
+        let mut frozen_frames = 0;
+        let seeds: u64 =
+            std::env::var("KISS_FROZEN_SEEDS").map_or(12, |seeds| seeds.parse().unwrap());
+        for seed in 1..=seeds {
+            let mut seed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut next = move |bound: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % bound as u64) as usize
+            };
+            let text = |next: &mut dyn FnMut(usize) -> usize| -> String {
+                (0..=next(6))
+                    .map(|line| match next(5) {
+                        0 => format!("**bold {line}** and `code` {}", next(1000)),
+                        1 => String::new(),
+                        2 => format!("- item {} {}", line, "word ".repeat(next(30))),
+                        _ => format!("plain {} {}", next(100_000), "x".repeat(next(90))),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let (mut flat_app, mut frozen_app) = (test_app(), test_app());
+            let (mut flat, mut frozen) = (DiffRenderer::new(), DiffRenderer::new());
+            let (mut width, mut height) = (60, 10);
+            for step in 0..250 {
+                let choice = next(20);
+                let value = text(&mut next);
+                let index = next(usize::MAX);
+                // A restored cell reads its text from the session.
+                let saved = (choice == 18 && index % 4 != 0).then(|| {
+                    let mut manager = session.manager.lock().unwrap();
+                    if index % 4 == 1 {
+                        let id = manager
+                            .append_message(AgentMessage::user(value.clone()))
+                            .unwrap();
+                        Cell::Saved {
+                            entry: id.into(),
+                            part: SavedPart::User,
+                            text: SavedText::default(),
+                        }
+                    } else {
+                        let mut answer = kiss_ai::AssistantMessage::empty("test", "test", "test");
+                        answer.content = vec![ContentBlock::Text {
+                            text: value.clone(),
+                            text_signature: None,
+                        }];
+                        let id = manager
+                            .append_message(AgentMessage::Assistant(answer))
+                            .unwrap();
+                        Cell::Saved {
+                            entry: id.into(),
+                            part: SavedPart::Answer,
+                            text: SavedText::default(),
+                        }
+                    }
+                });
+                for app in [&mut flat_app, &mut frozen_app] {
+                    let count = app.cells.len();
+                    match choice {
+                        0..=2 => app.cells.push(Cell::User(value.clone())),
+                        3..=5 => app.cells.push(Cell::AssistantFinal(value.clone())),
+                        6 => app.cells.push(Cell::ToolCall {
+                            id: format!("tool-{step}"),
+                            title: format!("read {}", "path/".repeat(index % 20)),
+                            output: value.clone(),
+                            is_error: index % 7 == 0,
+                            done: index % 3 != 0,
+                        }),
+                        7 => app.cells.push(Cell::BashExecution {
+                            command: "cat log".into(),
+                            output: value.clone(),
+                            exclude_from_context: index % 2 == 0,
+                        }),
+                        8 => app.cells.push(Cell::Notice(value.clone())),
+                        9 => app.cells.push(Cell::Thinking(value.clone())),
+                        10 => app.cells.push(Cell::AssistantStreaming(value.clone())),
+                        // Grow the last streaming answer, or start one.
+                        11 => match app
+                            .cells
+                            .iter()
+                            .rposition(|cell| matches!(cell, Cell::AssistantStreaming(_)))
+                        {
+                            Some(position) => {
+                                if let Cell::AssistantStreaming(text) = &mut app.cells[position] {
+                                    text.push_str(&value);
+                                }
+                            }
+                            None => app.cells.push(Cell::AssistantStreaming(value.clone())),
+                        },
+                        // Edit any cell, often a frozen one.
+                        12 | 13 if count > 0 => match &mut app.cells[index % count] {
+                            Cell::ToolCall { output, done, .. } => {
+                                output.push_str(&value);
+                                *done = true;
+                            }
+                            Cell::BashExecution { output, .. } => output.push_str(&value),
+                            Cell::User(text)
+                            | Cell::AssistantFinal(text)
+                            | Cell::AssistantStreaming(text)
+                            | Cell::Thinking(text)
+                            | Cell::Notice(text)
+                            | Cell::Error(text) => {
+                                if index % 2 == 0 {
+                                    text.push_str(&value);
+                                }
+                            }
+                            Cell::ReasoningEffort { .. } | Cell::Saved { .. } => {}
+                        },
+                        14 if count > 0 => app
+                            .cells
+                            .insert(index % count, Cell::Thinking(value.clone())),
+                        15 => width = 30 + index % 70,
+                        16 => height = 4 + index % 20,
+                        17 if index % 4 == 0 => app.hide_thinking = !app.hide_thinking,
+                        17 if index % 4 == 1 => app.expand_tools = !app.expand_tools,
+                        17 if index % 4 == 2 => app.apply_theme(if index % 8 == 2 {
+                            Theme::light()
+                        } else {
+                            Theme::dark()
+                        }),
+                        18 if index % 4 != 0 => {
+                            let Some(Cell::Saved { entry, part, .. }) = &saved else {
+                                unreachable!("a saved cell exists for this choice");
+                            };
+                            app.cells.push(Cell::Saved {
+                                entry: entry.clone(),
+                                part: *part,
+                                text: SavedText::default(),
+                            });
+                        }
+                        18 => app.cells.replace(vec![
+                            Cell::User(value.clone()),
+                            Cell::AssistantFinal(value.clone()),
+                        ]),
+                        _ => {}
+                    }
+                }
+                // A workflow or job view takes the place of the transcript.
+                if choice == 19 && index % 2 == 0 {
+                    frozen_app.cells.hidden_frame();
+                    // A long view also scrolls rows above the viewport.
+                    let rows: Vec<Arc<str>> = (0..1 + index % 40)
+                        .map(|row| Arc::from(format!("view {row} {value}").as_str()))
+                        .collect();
+                    let mut expected = Vec::new();
+                    flat.render_shared_frame(&rows, width, height, &mut expected)
+                        .unwrap();
+                    let mut actual = Vec::new();
+                    let view = frozen_app.cells.frozen_view(&frozen_app.startup_lines);
+                    frozen
+                        .render_frozen_frame(view.prefix(), &rows, width, height, &mut actual)
+                        .unwrap();
+                    frozen_app.cells.freeze(&mut frozen, width);
+                    assert_eq!(actual, expected, "view frame at step {step}");
+                    continue;
+                }
+                let rows = flat_app.render(width, &session);
+                let mut expected = Vec::new();
+                flat.render_shared_frame(&rows, width, height, &mut expected)
+                    .unwrap();
+                let rows = frozen_app.render_with(width, Some(&frozen), &session);
+                let mut actual = Vec::new();
+                let view = frozen_app.cells.frozen_view(&frozen_app.startup_lines);
+                frozen
+                    .render_frozen_frame(view.prefix(), &rows, width, height, &mut actual)
+                    .unwrap();
+                frozen_app.cells.freeze(&mut frozen, width);
+                assert_eq!(
+                    String::from_utf8_lossy(&actual),
+                    String::from_utf8_lossy(&expected),
+                    "step {step}, choice {choice}, {} frozen of {} cells",
+                    frozen_app.cells.frozen_cells(),
+                    frozen_app.cells.len()
+                );
+                frozen_frames += usize::from(frozen_app.cells.frozen_cells() > 0);
+            }
+        }
+        assert!(
+            frozen_frames > 500,
+            "only {frozen_frames} frames froze cells"
+        );
+    }
+
     #[test]
     fn delta_only_updates_build_the_streaming_cells() {
         let session = synthetic_session();
@@ -10806,7 +11235,7 @@ mod tests {
             );
         }
         let _ = app.render(80, &session);
-        assert_eq!(app.cell_render_cache.len(), 1);
+        assert_eq!(app.cells.cached_cells(), 1);
         handle_session_event(
             &mut app,
             SessionEvent::Agent(Box::new(AgentEvent::MessageUpdate {
@@ -10818,7 +11247,10 @@ mod tests {
             &mut file_search,
             &session,
         );
-        assert!(app.cell_render_cache.is_empty());
+        // The inserted cell renders; it does not reuse the answer's rows.
+        let rows = app.render(80, &session);
+        assert!(rows.iter().any(|row| row.contains("think")));
+        assert!(rows.iter().any(|row| row.contains("hello")));
         partial.content = vec![ContentBlock::Text {
             text: "hello!".into(),
             text_signature: None,
@@ -11549,6 +11981,21 @@ mod tests {
                 sink.bytes
             },
         );
+        kiss_bench::measure(
+            "cold_full_app_renderer",
+            5,
+            1,
+            &format!("{mib}mib_uncached_app_counting_sink_no_terminal_io"),
+            || {
+                app.cells.clear_rows();
+                let rows = app.render(100, &session);
+                let mut sink = Sink::default();
+                kiss_tui::renderer::DiffRenderer::new()
+                    .render_shared_frame(&rows, 100, 40, &mut sink)
+                    .unwrap();
+                sink.bytes
+            },
+        );
         let mut renderer = kiss_tui::renderer::DiffRenderer::new();
         renderer
             .render_shared_frame(&rows, 100, 40, &mut Sink::default())
@@ -11567,6 +12014,241 @@ mod tests {
                     .render_shared_frame(&rows, 100, 40, &mut sink)
                     .unwrap();
                 sink.bytes
+            },
+        );
+    }
+
+    /// The production frame path: frozen cells above the viewport, one
+    /// renderer, freezing after each frame. Run it in its own process for the
+    /// peak memory of this path.
+    #[test]
+    #[ignore = "release-mode transcript benchmark; KISS_PERF_MIB=0, 2, 10, or 40"]
+    fn benchmark_frozen_transcript_pipeline() {
+        use std::io::{self, Write};
+        #[derive(Default)]
+        struct Sink {
+            bytes: usize,
+            hash: u64,
+        }
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.bytes += bytes.len();
+                if self.hash != 0 {
+                    for byte in bytes {
+                        self.hash = (self.hash ^ u64::from(*byte)).wrapping_mul(1099511628211);
+                    }
+                }
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        fn frame(
+            app: &mut App,
+            renderer: &mut DiffRenderer,
+            height: usize,
+            session: &Arc<kiss_coding::AgentSession>,
+            sink: &mut Sink,
+        ) {
+            let rows = app.render_with(100, Some(renderer), session);
+            let view = app.cells.frozen_view(&app.startup_lines);
+            renderer
+                .render_frozen_frame(view.prefix(), &rows, 100, height, sink)
+                .unwrap();
+            app.cells.freeze(renderer, 100);
+        }
+        let mib: usize = std::env::var("KISS_PERF_MIB")
+            .unwrap_or_else(|_| "2".into())
+            .parse()
+            .unwrap();
+        assert!(
+            [0, 2, 10, 40].contains(&mib),
+            "Use KISS_PERF_MIB=0, 2, 10, or 40; 0 selects one small cell."
+        );
+        let session = synthetic_session();
+        let paragraph = "A deterministic assistant paragraph has **styled text**, a source/path.rs name, and enough words to wrap across terminal rows.\n\n";
+        let repeated = paragraph.repeat(8192 / paragraph.len() + 1);
+        // KISS_PERF_TEXT=words writes different text in each cell, which
+        // compresses like prose or worse; the default repeats one paragraph.
+        let words = std::env::var("KISS_PERF_TEXT").is_ok_and(|kind| kind == "words");
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let vocabulary: Vec<String> = (0..4096)
+            .map(|_| {
+                let length = 1 + (next() % 12) as usize;
+                (0..length)
+                    .map(|_| char::from(b'a' + (next() % 26) as u8))
+                    .collect()
+            })
+            .collect();
+        let cells = (mib * 1024 * 1024).div_ceil(repeated.len()).max(1);
+        let texts: Vec<String> = (0..cells)
+            .map(|_| {
+                if !words {
+                    return repeated.clone();
+                }
+                let mut text = String::new();
+                while text.len() < repeated.len() {
+                    // Zipf-like: low ranks are much more frequent.
+                    let rank = (next() % 4096) as usize * (next() % 4096) as usize / 4096;
+                    text.push_str(&vocabulary[rank]);
+                    text.push_str(match next() % 16 {
+                        0 => ".\n\n",
+                        1 | 2 => ". ",
+                        _ => " ",
+                    });
+                }
+                text
+            })
+            .collect();
+        let mut app = test_app();
+        for text in &texts {
+            app.cells.push(Cell::AssistantFinal(text.clone()));
+        }
+        let mut renderer = DiffRenderer::new();
+        let mut sink = Sink {
+            hash: 14695981039346656037,
+            ..Default::default()
+        };
+        frame(&mut app, &mut renderer, 40, &session, &mut sink);
+        println!(
+            "KISS_OUTPUT\tmib={mib}\tfrozen_cells={}\tbytes={}\thash={}",
+            app.cells.frozen_cells(),
+            sink.bytes,
+            sink.hash
+        );
+        kiss_bench::measure(
+            "frozen_first_frame",
+            5,
+            1,
+            &format!("{mib}mib_uncached_app_counting_sink_no_terminal_io"),
+            || {
+                app.cells.forget_rows();
+                let mut renderer = DiffRenderer::new();
+                let mut sink = Sink::default();
+                frame(&mut app, &mut renderer, 40, &session, &mut sink);
+                sink.bytes
+            },
+        );
+        kiss_bench::measure(
+            "frozen_cached_frame",
+            15,
+            2,
+            &format!("{mib}mib_source"),
+            || app.render_with(100, Some(&renderer), &session).len(),
+        );
+        // A height change replays every row at the same width.
+        let mut height = 40;
+        kiss_bench::measure(
+            "frozen_height_replay",
+            15,
+            1,
+            &format!("{mib}mib_cached_app_counting_sink_no_terminal_io"),
+            || {
+                height = if height == 40 { 41 } else { 40 };
+                let mut sink = Sink::default();
+                frame(&mut app, &mut renderer, height, &session, &mut sink);
+                sink.bytes
+            },
+        );
+        let _active_run = session.prompt(vec![AgentMessage::user("busy")]);
+        kiss_bench::measure(
+            "frozen_spinner_frame",
+            15,
+            2,
+            &format!("{mib}mib_cached_app_counting_sink_no_terminal_io"),
+            || {
+                app.spinner_frame = app.spinner_frame.wrapping_add(1);
+                let mut sink = Sink::default();
+                frame(&mut app, &mut renderer, height, &session, &mut sink);
+                sink.bytes
+            },
+        );
+    }
+
+    /// A width change renders every restored cell again. In a compacted
+    /// session their text comes from the session file instead of memory.
+    #[test]
+    #[ignore = "release-mode restored transcript benchmark"]
+    fn benchmark_performance_restored_cold_render() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = kiss_coding::SessionManager::create(
+            Path::new("/synthetic"),
+            Some(dir.path().to_path_buf()),
+        )
+        .unwrap();
+        let paragraph = "A restored paragraph with **styled text** and a source/path.rs name.\n\n";
+        for index in 0..5000 {
+            let text = format!("{index} {}", paragraph.repeat(24));
+            if index % 2 == 0 {
+                writer.append_message(AgentMessage::user(text)).unwrap();
+            } else {
+                let mut answer = kiss_ai::AssistantMessage::empty("test", "test", "test");
+                answer.content = vec![ContentBlock::Text {
+                    text,
+                    text_signature: None,
+                }];
+                writer
+                    .append_message(AgentMessage::Assistant(answer))
+                    .unwrap();
+            }
+        }
+        writer
+            .append_compaction("earlier work".into(), 1, Vec::new(), None, None)
+            .unwrap();
+        let path = writer.session_file().unwrap().to_path_buf();
+        drop(writer);
+        let resident = test_session(kiss_coding::SessionManager::open(&path).unwrap());
+        let mut paged_manager = kiss_coding::SessionManager::open(&path).unwrap();
+        paged_manager.release_history();
+        let paged = test_session(paged_manager);
+        let (mut resident_app, mut paged_app) = (test_app(), test_app());
+        resident_app.cells.replace(session_cells(&resident));
+        paged_app.cells.replace(session_cells(&paged));
+        assert_eq!(
+            resident_app.render(100, &resident),
+            paged_app.render(100, &paged)
+        );
+        kiss_bench::measure_pair(
+            (
+                "restored_cold_render_resident",
+                "restored_cold_render_paged",
+            ),
+            11,
+            1,
+            ("5000_entries", "5000_entries"),
+            || {
+                resident_app.cells.forget_rows();
+                resident_app.render(100, &resident).len()
+            },
+            || {
+                paged_app.cells.forget_rows();
+                paged_app.render(100, &paged).len()
+            },
+        );
+        // The first render after the history left memory reads every cell
+        // from the file; the renders above reuse the text it kept.
+        kiss_bench::measure_pair(
+            (
+                "restored_first_render_resident",
+                "restored_first_render_paged",
+            ),
+            11,
+            1,
+            ("5000_entries", "5000_entries"),
+            || {
+                resident_app.cells.replace(session_cells(&resident));
+                resident_app.render(100, &resident).len()
+            },
+            || {
+                paged_app.cells.replace(session_cells(&paged));
+                paged_app.render(100, &paged).len()
             },
         );
     }

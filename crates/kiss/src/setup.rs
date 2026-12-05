@@ -322,6 +322,10 @@ pub async fn build_startup(
     if let Some(name) = &args.name {
         manager.append_session_info(name)?;
     }
+    // Interactive mode releases history after it shows the transcript.
+    if !interactive {
+        manager.release_history();
+    }
 
     let (model, thinking) = model_choice::for_session(
         &model_request(args),

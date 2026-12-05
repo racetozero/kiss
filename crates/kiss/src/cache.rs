@@ -64,12 +64,15 @@ pub(crate) fn usage_rate(usage: &Usage) -> Option<f64> {
     })
 }
 
-pub(crate) fn render_manager(manager: &SessionManager, provider: Option<&str>) -> String {
-    render(
+pub(crate) fn render_manager(
+    manager: &SessionManager,
+    provider: Option<&str>,
+) -> anyhow::Result<String> {
+    Ok(render(
         &format!("session {}", short_id(manager.session_id())),
-        vec![history(manager)],
+        vec![history(manager)?],
         provider,
-    )
+    ))
 }
 
 pub(crate) fn render_saved(
@@ -90,7 +93,7 @@ pub(crate) fn render_saved(
     for path in paths {
         let manager = SessionManager::open(&path)
             .with_context(|| format!("could not read session {}", path.display()))?;
-        sessions.push(history(&manager));
+        sessions.push(history(&manager)?);
     }
     let title = session.map_or_else(
         || "all sessions".to_string(),
@@ -99,11 +102,12 @@ pub(crate) fn render_saved(
     Ok(render(&title, sessions, provider))
 }
 
-fn history(manager: &SessionManager) -> SessionHistory {
+fn history(manager: &SessionManager) -> anyhow::Result<SessionHistory> {
     let mut provider = None;
     let mut samples = Vec::new();
     for entry in manager.entries() {
-        match entry {
+        let entry = entry?;
+        match &*entry {
             SessionEntry::ModelChange {
                 provider: changed, ..
             } => provider = Some(changed.clone()),
@@ -152,12 +156,12 @@ fn history(manager: &SessionManager) -> SessionHistory {
         }
     }
     samples.sort_by_key(|sample| sample.timestamp);
-    SessionHistory {
+    Ok(SessionHistory {
         id: manager.session_id().to_string(),
         name: manager.session_name(),
         started: manager.header().timestamp.clone(),
         samples,
-    }
+    })
 }
 
 fn cache_metrics_available(usage: &Usage) -> bool {
@@ -356,7 +360,7 @@ mod tests {
         add_sample(&mut manager, "anthropic", 1, 75, 25, 0, true);
         add_sample(&mut manager, "openai", 2, 0, 100, 0, true);
 
-        let report = render_manager(&manager, None);
+        let report = render_manager(&manager, None).unwrap();
         assert!(report.contains("Provider history"));
         assert!(report.contains("anthropic"));
         assert!(report.contains("openai"));
@@ -371,7 +375,7 @@ mod tests {
         add_sample(&mut manager, "anthropic", 1, 80, 20, 0, true);
         add_sample(&mut manager, "openai", 2, 0, 100, 0, true);
 
-        let report = render_manager(&manager, Some("anthropic"));
+        let report = render_manager(&manager, Some("anthropic")).unwrap();
         assert!(report.contains("20.0% · 20 / 100 input tokens"));
         assert!(report.contains("anthropic"));
         assert!(!report.contains("\n  openai\n"));
@@ -381,7 +385,7 @@ mod tests {
     fn old_positive_cache_counts_are_still_available() {
         let mut manager = SessionManager::in_memory(Path::new("/test"));
         add_sample(&mut manager, "legacy", 1, 50, 50, 0, false);
-        assert!(render_manager(&manager, None).contains("50.0%"));
+        assert!(render_manager(&manager, None).unwrap().contains("50.0%"));
     }
 
     #[test]
@@ -392,7 +396,7 @@ mod tests {
 
         let report = render(
             "all sessions",
-            vec![history(&manager), history(&fork)],
+            vec![history(&manager).unwrap(), history(&fork).unwrap()],
             None,
         );
         let total = report.split("Provider history").next().unwrap();
@@ -420,7 +424,7 @@ mod tests {
     fn unavailable_metrics_do_not_claim_zero_percent() {
         let mut manager = SessionManager::in_memory(Path::new("/test"));
         add_sample(&mut manager, "unknown", 1, 100, 0, 0, false);
-        let report = render_manager(&manager, None);
+        let report = render_manager(&manager, None).unwrap();
         assert!(report.contains("No upstream cache metrics were found"));
         assert!(!report.contains("0.0%"));
     }

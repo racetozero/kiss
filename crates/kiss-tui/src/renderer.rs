@@ -31,9 +31,37 @@ struct ReusableLines<'a> {
     prepared: &'a [Arc<str>],
 }
 
+/// Rows at the start of a frame that the caller keeps in its own compact form.
+///
+/// The renderer does not store these rows. While the epoch of the
+/// [`FrozenPrefix`] stays the same, the caller promises three things: each row
+/// is the same as when an earlier frame gave it, each row fits the width, and
+/// no row contains [`CURSOR_MARKER`]. The renderer reads the rows only to
+/// replay the whole frame, for example after a resize.
+pub trait FrozenRows {
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    /// Call `row` once for each row, in order.
+    fn for_each_row(&self, row: &mut dyn FnMut(&str));
+}
+
+/// The frozen first rows of a frame and the epoch that vouches for them.
+pub struct FrozenPrefix<'a> {
+    pub rows: &'a dyn FrozenRows,
+    /// Change this whenever a frozen row can differ from the previous frame.
+    pub epoch: u64,
+}
+
 pub struct DiffRenderer {
+    /// Rows from logical row `base` to the end of the previous frame. Rows
+    /// before `base` belong to the caller's frozen prefix.
     previous: Vec<Arc<str>>,
     source: Vec<Arc<str>>,
+    base: usize,
+    /// The epoch of the previous frozen prefix; `None` for a flat frame.
+    epoch: Option<u64>,
     width: usize,
     height: usize,
     /// Logical row at the end of the rendered content.
@@ -57,6 +85,8 @@ impl DiffRenderer {
         Self {
             previous: Vec::new(),
             source: Vec::new(),
+            base: 0,
+            epoch: None,
             width: 0,
             height: 0,
             cursor_row: 0,
@@ -73,7 +103,46 @@ impl DiffRenderer {
     }
 
     pub fn line_count(&self) -> usize {
-        self.previous.len()
+        self.base + self.previous.len()
+    }
+
+    /// Logical rows above the visible viewport. A differential update never
+    /// writes them; a change there replays the whole frame.
+    pub fn rows_above_viewport(&self) -> usize {
+        self.previous_viewport_top
+    }
+
+    /// Stop holding the rows before logical row `rows`, which the caller has
+    /// frozen. They must be rows of the previous frame that it holds
+    /// verbatim above the viewport; the next frame passes them as its
+    /// frozen prefix with the same epoch.
+    pub fn release_rows(&mut self, rows: usize) {
+        let leaving = rows.saturating_sub(self.base).min(self.previous.len());
+        self.previous.drain(..leaving);
+        self.source.drain(..leaving);
+        self.base += leaving;
+        // After a long transcript freezes, the lists hold the viewport only.
+        if self.previous.capacity() > 2 * self.previous.len() + 1024 {
+            self.previous.shrink_to_fit();
+            self.source.shrink_to_fit();
+        }
+    }
+
+    /// The first logical row that the renderer holds. Rows before it belong
+    /// to the caller's frozen prefix of the previous frame.
+    pub fn held_from(&self) -> usize {
+        self.base
+    }
+
+    /// Whether the previous frame, at `width`, wrote `line` at logical `row`
+    /// as the same allocation: the row fit the width, had no cursor marker,
+    /// and was not wrapped. Only such rows can join a frozen prefix.
+    pub fn holds_verbatim(&self, row: usize, line: &Arc<str>, width: usize) -> bool {
+        self.width == width.max(1)
+            && row
+                .checked_sub(self.base)
+                .and_then(|row| self.previous.get(row))
+                .is_some_and(|held| Arc::ptr_eq(held, line))
     }
 
     /// Render one logical frame for a terminal of `width` by `height` cells.
@@ -84,7 +153,7 @@ impl DiffRenderer {
         height: usize,
         out: &mut impl Write,
     ) -> std::io::Result<()> {
-        self.render_frame_lines(new_lines, width, height, out, |line, old| {
+        self.render_frame_lines(None, new_lines, width, height, out, |line, old| {
             old.cloned().unwrap_or_else(|| Arc::from(line.as_str()))
         })
     }
@@ -99,11 +168,29 @@ impl DiffRenderer {
     ) -> std::io::Result<()> {
         // Keep the caller's row, not an equal older one, so the renderer
         // never holds a row that the transcript cache has dropped.
-        self.render_frame_lines(new_lines, width, height, out, |line, _| line.clone())
+        self.render_frame_lines(None, new_lines, width, height, out, |line, _| line.clone())
+    }
+
+    /// Render a frame that starts with `frozen` rows, followed by `new_lines`
+    /// shared with the caller. The output bytes are the same as for
+    /// [`Self::render_shared_frame`] with all rows, while the frozen rows stay
+    /// unchanged and above the viewport.
+    pub fn render_frozen_frame(
+        &mut self,
+        frozen: FrozenPrefix<'_>,
+        new_lines: &[Arc<str>],
+        width: usize,
+        height: usize,
+        out: &mut impl Write,
+    ) -> std::io::Result<()> {
+        self.render_frame_lines(Some(frozen), new_lines, width, height, out, |line, _| {
+            line.clone()
+        })
     }
 
     fn render_frame_lines<S: AsRef<str>>(
         &mut self,
+        frozen: Option<FrozenPrefix<'_>>,
         new_lines: &[S],
         width: usize,
         height: usize,
@@ -112,7 +199,37 @@ impl DiffRenderer {
     ) -> std::io::Result<()> {
         let width = width.max(1);
         let height = height.max(1);
-        let reusable = (self.width == width).then_some(ReusableLines {
+        let frozen_rows = frozen.as_ref().map(|prefix| prefix.rows);
+        let frozen_len = frozen_rows.map_or(0, |rows| rows.len());
+        let epoch = frozen.as_ref().map(|prefix| prefix.epoch);
+        // Line the stored rows up with the first unfrozen row of the new frame.
+        let mut aligned = (frozen_len == 0 && self.base == 0) || epoch == self.epoch;
+        if aligned && frozen_len >= self.base {
+            let leaving = frozen_len - self.base;
+            if leaving <= self.previous.len() {
+                self.release_rows(frozen_len);
+            } else {
+                aligned = false;
+            }
+        } else if aligned {
+            // The caller thawed unchanged rows, so the new frame holds them again.
+            let returning = self.base - frozen_len;
+            if returning <= new_lines.len() {
+                let rows: Vec<Arc<str>> = new_lines[..returning]
+                    .iter()
+                    .map(|line| share_source(line, None))
+                    .collect();
+                self.previous.splice(0..0, rows.iter().cloned());
+                self.source.splice(0..0, rows);
+            } else {
+                aligned = false;
+            }
+        }
+        if aligned {
+            self.base = frozen_len;
+        }
+        self.epoch = epoch;
+        let reusable = (aligned && self.width == width).then_some(ReusableLines {
             source: &self.source,
             prepared: &self.previous,
         });
@@ -136,40 +253,53 @@ impl DiffRenderer {
                     }
                 })
                 .collect();
-            prepare_lines(&wrapped, width, height, reusable, |line, old| {
-                old.cloned().unwrap_or_else(|| Arc::from(line.as_str()))
-            })
+            prepare_lines(
+                &wrapped,
+                frozen_len,
+                width,
+                height,
+                reusable,
+                |line, old| old.cloned().unwrap_or_else(|| Arc::from(line.as_str())),
+            )
         } else {
-            prepare_lines(new_lines, width, height, reusable, share_source)
+            prepare_lines(new_lines, frozen_len, width, height, reusable, share_source)
         };
 
-        let first_render = self.width == 0 && self.height == 0 && self.previous.is_empty();
+        let first_render =
+            self.width == 0 && self.height == 0 && self.previous.is_empty() && self.base == 0;
         let width_changed = self.width != 0 && self.width != width;
         let height_changed = self.height != 0 && self.height != height;
 
         if first_render {
-            self.full_render(prepared, width, height, self.invalidated, out)?;
+            self.full_render(frozen_rows, prepared, width, height, self.invalidated, out)?;
             return Ok(());
         }
         // A shorter frame does not need a full redraw. Clearing the screen
         // and scrollback to drop a few rows at the bottom replays the whole
         // transcript, which flickers while a completion menu changes height.
-        if self.invalidated || width_changed || height_changed || prepared.lines.is_empty() {
-            self.full_render(prepared, width, height, true, out)?;
+        if !aligned
+            || self.invalidated
+            || width_changed
+            || height_changed
+            || prepared.lines.is_empty()
+        {
+            self.full_render(frozen_rows, prepared, width, height, true, out)?;
             return Ok(());
         }
 
+        let base = self.base;
+        let previous_len = base + self.previous.len();
         let (first_changed, last_changed) = changed_range(&self.previous, &prepared.lines);
-        let Some(first_changed) = first_changed else {
+        let Some(first_changed) = first_changed.map(|row| base + row) else {
             self.position_hardware_cursor(prepared.cursor_position, false, out)?;
             self.width = width;
             self.height = height;
             return Ok(());
         };
-        let last_changed = last_changed.expect("a first changed row has a last changed row");
+        let last_changed = base + last_changed.expect("a first changed row has a last changed row");
 
-        let new_len = prepared.lines.len();
-        let shrank = new_len < self.previous.len();
+        let new_len = base + prepared.lines.len();
+        let shrank = new_len < previous_len;
         // When only rows were dropped, rewrite the last kept row so the
         // cursor ends on it and `\x1b[J` can clear everything below.
         let first_changed = first_changed.min(new_len - 1);
@@ -177,12 +307,12 @@ impl DiffRenderer {
         // A differential write cannot change a row that has left the visible
         // viewport. Rebuild the frame so the logical-to-screen map is valid.
         if first_changed < self.previous_viewport_top {
-            self.full_render(prepared, width, height, true, out)?;
+            self.full_render(frozen_rows, prepared, width, height, true, out)?;
             return Ok(());
         }
 
-        let appended = new_len > self.previous.len();
-        let append_start = appended && first_changed == self.previous.len() && first_changed > 0;
+        let appended = new_len > previous_len;
+        let append_start = appended && first_changed == previous_len && first_changed > 0;
         let mut previous_viewport_top = self.previous_viewport_top;
         let mut viewport_top = previous_viewport_top;
         let mut hardware_cursor_row = self.hardware_cursor_row;
@@ -224,7 +354,7 @@ impl DiffRenderer {
             buffer.write_all(movement.as_bytes())?;
             buffer.write_all(if append_start { b"\r\n" } else { b"\r" })?;
 
-            for (offset, line) in prepared.lines[first_changed..=render_end]
+            for (offset, line) in prepared.lines[first_changed - base..=render_end - base]
                 .iter()
                 .enumerate()
             {
@@ -264,12 +394,18 @@ impl DiffRenderer {
 
     fn full_render(
         &mut self,
+        frozen: Option<&dyn FrozenRows>,
         prepared: PreparedFrame,
         width: usize,
         height: usize,
         clear: bool,
         out: &mut impl Write,
     ) -> std::io::Result<()> {
+        let frozen_len = frozen.map_or(0, |rows| rows.len());
+        let new_len = frozen_len + prepared.lines.len();
+        let viewport_top = height.max(new_len) - height;
+        // Frozen rows that stay visible must be held for differential writes.
+        let mut visible_frozen: Vec<Arc<str>> = Vec::new();
         let mut buffer = BufWriter::with_capacity(64 * 1024, &mut *out);
         let result = (|| -> std::io::Result<()> {
             buffer.write_all(b"\x1b[?2026h")?;
@@ -280,13 +416,36 @@ impl DiffRenderer {
             } else {
                 buffer.write_all(b"\r")?;
             }
-            for (index, line) in prepared.lines.iter().enumerate() {
+            let mut index = 0;
+            let mut write_row = |line: &str| -> std::io::Result<()> {
                 if index > 0 {
                     buffer.write_all(b"\r\n")?;
                 }
+                index += 1;
                 buffer.write_all(b"\x1b[2K")?;
                 buffer.write_all(line.as_bytes())?;
-                buffer.write_all(ROW_RESET)?;
+                buffer.write_all(ROW_RESET)
+            };
+            if let Some(frozen) = frozen {
+                let mut failure = None;
+                let mut row = 0;
+                frozen.for_each_row(&mut |line| {
+                    if row >= viewport_top {
+                        visible_frozen.push(Arc::from(line));
+                    }
+                    row += 1;
+                    if failure.is_none()
+                        && let Err(error) = write_row(line)
+                    {
+                        failure = Some(error);
+                    }
+                });
+                if let Some(error) = failure {
+                    return Err(error);
+                }
+            }
+            for line in &prepared.lines {
+                write_row(line)?;
             }
             buffer.write_all(b"\x1b[?2026l")?;
             buffer.flush()
@@ -298,12 +457,14 @@ impl DiffRenderer {
         }
         result?;
 
-        self.cursor_row = prepared.lines.len().saturating_sub(1);
+        self.cursor_row = new_len.saturating_sub(1);
         self.hardware_cursor_row = self.cursor_row;
-        let buffer_length = height.max(prepared.lines.len());
-        self.previous_viewport_top = buffer_length.saturating_sub(height);
-        self.previous = prepared.lines;
-        self.source = prepared.source;
+        self.previous_viewport_top = viewport_top;
+        self.base = frozen_len - visible_frozen.len();
+        self.source = visible_frozen.to_vec();
+        self.source.extend(prepared.source);
+        visible_frozen.extend(prepared.lines);
+        self.previous = visible_frozen;
         self.width = width;
         self.height = height;
         self.invalidated = false;
@@ -352,14 +513,18 @@ fn same_row(old: &str, new: &str) -> bool {
     (old.len() == new.len() && std::ptr::eq(old.as_ptr(), new.as_ptr())) || old == new
 }
 
+/// Prepare the unfrozen rows of a frame. `lines[0]` is logical row `offset`.
 fn prepare_lines<S: AsRef<str>>(
     lines: &[S],
+    offset: usize,
     width: usize,
     height: usize,
     reusable: Option<ReusableLines<'_>>,
     share_source: impl Fn(&S, Option<&Arc<str>>) -> Arc<str>,
 ) -> PreparedFrame {
-    let viewport_top = lines.len().saturating_sub(height);
+    let viewport_top = (offset + lines.len())
+        .saturating_sub(height)
+        .saturating_sub(offset);
     let mut position = None;
     let mut source_lines = Vec::with_capacity(lines.len());
     let mut prepared = Vec::with_capacity(lines.len());
@@ -373,7 +538,7 @@ fn prepare_lines<S: AsRef<str>>(
             && row >= viewport_top
         {
             position = Some(CursorPosition {
-                row,
+                row: offset + row,
                 col: display_width(&source[..index]).min(width.saturating_sub(1)),
             });
         }
@@ -606,6 +771,145 @@ mod tests {
                 16_542_310_529_929_354_599
             ),
             "the terminal bytes changed"
+        );
+    }
+
+    /// A caller that freezes rows above the viewport must write the same
+    /// bytes as a caller that passes every row in every frame.
+    #[test]
+    fn frozen_prefix_frames_write_the_same_bytes_as_full_frames() {
+        struct Prefix<'a>(&'a [Arc<str>]);
+        impl FrozenRows for Prefix<'_> {
+            fn len(&self) -> usize {
+                self.0.len()
+            }
+            fn for_each_row(&self, row: &mut dyn FnMut(&str)) {
+                self.0.iter().for_each(|line| row(line));
+            }
+        }
+        let mut frozen_frames = 0;
+        for seed in 1..=40_u64 {
+            let mut seed = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+            let mut next = move |bound: usize| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % bound as u64) as usize
+            };
+            let row = |next: &mut dyn FnMut(usize) -> usize| -> Arc<str> {
+                Arc::from(match next(6) {
+                    0 => String::new(),
+                    1 => format!("\x1b[38;2;90;170;255mstyled {}\x1b[39m", next(1000)),
+                    // Mostly narrow, sometimes wider than the terminal.
+                    2 => {
+                        let limit = next(70) + 1;
+                        format!("wide 界 {}", "x".repeat(next(limit)))
+                    }
+                    _ => format!("plain row {}", next(100_000)),
+                })
+            };
+            let mut rows: Vec<Arc<str>> = Vec::new();
+            let (mut width, mut height) = (40, 8);
+            let mut flat = DiffRenderer::new();
+            let mut frozen = DiffRenderer::new();
+            let mut frozen_count = 0;
+            let mut epoch = 0;
+            for step in 0..300 {
+                let before = rows.clone();
+                match next(14) {
+                    0..=5 => {
+                        for _ in 0..=next(5) {
+                            rows.push(row(&mut next));
+                        }
+                    }
+                    6 if !rows.is_empty() => {
+                        let index = rows.len() - 1 - next(rows.len().min(height + 3));
+                        rows[index] = row(&mut next);
+                    }
+                    // An edit anywhere, often inside the frozen prefix.
+                    7 if !rows.is_empty() => {
+                        let index = next(rows.len());
+                        rows[index] = row(&mut next);
+                    }
+                    8 if rows.len() > 2 => rows.truncate(rows.len() - 1 - next(2)),
+                    9 => {
+                        let resized = 20 + next(60);
+                        if resized != width {
+                            width = resized;
+                            frozen_count = 0;
+                            epoch += 1;
+                        }
+                    }
+                    10 => height = 4 + next(16),
+                    11 if !rows.is_empty() => {
+                        let index = next(rows.len());
+                        rows.insert(index, row(&mut next));
+                    }
+                    // Thaw unchanged rows without a new epoch.
+                    12 => frozen_count = next(frozen_count + 1),
+                    _ => {}
+                }
+                // The first row whose text differs from the last frame.
+                let changed_from = (0..rows.len().max(before.len()))
+                    .find(|&index| {
+                        rows.get(index).map(|row| &**row) != before.get(index).map(|row| &**row)
+                    })
+                    .unwrap_or(usize::MAX);
+                // Frozen rows must stay above the viewport of the last frame.
+                frozen_count = frozen_count.min(frozen.rows_above_viewport());
+                if changed_from < frozen_count {
+                    frozen_count = changed_from;
+                    epoch += 1;
+                }
+                // Freeze unchanged rows that the last frame wrote verbatim.
+                while frozen_count < rows.len().min(changed_from)
+                    && frozen_count < frozen.rows_above_viewport()
+                    && frozen.holds_verbatim(frozen_count, &rows[frozen_count], width)
+                {
+                    frozen_count += 1;
+                }
+                let mut expected = Vec::new();
+                let mut actual = Vec::new();
+                flat.render_shared_frame(&rows, width, height, &mut expected)
+                    .unwrap();
+                frozen
+                    .render_frozen_frame(
+                        FrozenPrefix {
+                            rows: &Prefix(&rows[..frozen_count]),
+                            epoch,
+                        },
+                        &rows[frozen_count..],
+                        width,
+                        height,
+                        &mut actual,
+                    )
+                    .unwrap();
+                assert_eq!(
+                    String::from_utf8_lossy(&actual),
+                    String::from_utf8_lossy(&expected),
+                    "step {step}, frozen {frozen_count} of {}",
+                    rows.len()
+                );
+                assert_eq!(frozen.line_count(), flat.line_count());
+                frozen_frames += usize::from(frozen_count > 0);
+                // Sometimes freeze at once, as the transcript does after a frame.
+                if next(2) == 0 {
+                    let before = frozen_count;
+                    while frozen_count < rows.len()
+                        && frozen_count < frozen.rows_above_viewport()
+                        && frozen.holds_verbatim(frozen_count, &rows[frozen_count], width)
+                    {
+                        frozen_count += 1;
+                    }
+                    if frozen_count > before {
+                        frozen.release_rows(frozen_count);
+                    }
+                }
+            }
+        }
+        assert!(
+            frozen_frames > 2_000,
+            "only {frozen_frames} frames had a frozen prefix"
         );
     }
 

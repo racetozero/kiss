@@ -188,7 +188,7 @@ impl TerminalHosts {
         let manager = session.manager.lock().unwrap();
         let resume = manager
             .session_file()
-            .filter(|_| !manager.entries().is_empty())
+            .filter(|_| manager.entry_count() > 0)
             .and_then(|file| {
                 let file = std::path::absolute(file)
                     .ok()?

@@ -19,6 +19,7 @@ use kiss_agent::{
     TurnUpdate,
 };
 use kiss_ai::{Model, Registry, StopReason, ThinkingLevel, Usage};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -946,8 +947,8 @@ impl AgentSession {
                 return Err(error);
             }
             let target = manager
-                .get_entry(target_id)
-                .cloned()
+                .get_entry(target_id)?
+                .map(Cow::into_owned)
                 .ok_or_else(|| anyhow::anyhow!("unknown tree entry {target_id}"))?;
             let old_leaf = manager.leaf_id().map(str::to_string);
             if old_leaf.as_deref() == Some(target_id) {
@@ -973,23 +974,24 @@ impl AgentSession {
                 .as_deref()
                 .map(|leaf| {
                     manager
-                        .branch_entries(Some(leaf))
+                        .branch_ids(Some(leaf))
                         .into_iter()
-                        .map(|entry| entry.id().to_string())
+                        .map(str::to_string)
                         .collect()
                 })
                 .unwrap_or_default();
             let common_ancestor = old_leaf.as_deref().and_then(|leaf| {
                 manager
-                    .branch_entries(Some(leaf))
+                    .branch_ids(Some(leaf))
                     .into_iter()
                     .rev()
-                    .find(|entry| target_ancestors.contains(entry.id()))
-                    .map(|entry| entry.id().to_string())
+                    .find(|id| target_ancestors.contains(*id))
+                    .map(str::to_string)
             });
             let abandoned_messages = old_leaf
                 .as_deref()
                 .map(|leaf| manager.branch_messages_after(leaf, common_ancestor.as_deref()))
+                .transpose()?
                 .unwrap_or_default();
             (old_leaf, new_leaf, editor_text, abandoned_messages)
         };
@@ -2837,6 +2839,8 @@ mod ephemeral_tests {
         for message in history {
             manager.append_message(message).unwrap();
         }
+        // Never the real credentials of the person who runs the tests.
+        let api_key = Some((model.provider.clone(), "test-key".into()));
         let session = AgentSession::new(
             manager,
             Vec::new(),
@@ -2845,7 +2849,7 @@ mod ephemeral_tests {
             "test".into(),
             model,
             ThinkingLevel::Off,
-            None,
+            api_key,
             Arc::new(|_| {}),
         );
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -2896,11 +2900,10 @@ mod ephemeral_tests {
             .lock()
             .unwrap()
             .entries()
-            .iter()
             .filter(|entry| {
                 matches!(
-                    entry,
-                    crate::session::entry::SessionEntry::Compaction { .. }
+                    entry.as_deref(),
+                    Ok(crate::session::entry::SessionEntry::Compaction { .. })
                 )
             })
             .count()
@@ -3106,7 +3109,8 @@ mod ephemeral_tests {
                 "test".into(),
                 openai_model(),
                 ThinkingLevel::Off,
-                None,
+                // Never the real credentials of the person who runs the tests.
+                Some((openai_model().provider.clone(), "test-key".into())),
                 Arc::new(move |event| saved_events.lock().unwrap().push(event)),
             );
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3195,7 +3199,8 @@ mod ephemeral_tests {
             "root prompt".into(),
             openai_model(),
             ThinkingLevel::Off,
-            None,
+            // Never the real credentials of the person who runs the tests.
+            Some((openai_model().provider.clone(), "test-key".into())),
             Arc::new(|_| {}),
         );
         let mut advisor = openai_model();
@@ -3344,7 +3349,8 @@ mod ephemeral_tests {
             "test".into(),
             openai_model(),
             ThinkingLevel::Off,
-            None,
+            // Never the real credentials of the person who runs the tests.
+            Some((openai_model().provider.clone(), "test-key".into())),
             Arc::new(|_| {}),
         );
         session.set_stream_fn(Some(Arc::new(|_, _, _| {
@@ -3389,7 +3395,8 @@ mod ephemeral_tests {
             "test".into(),
             openai_model(),
             ThinkingLevel::Off,
-            None,
+            // Never the real credentials of the person who runs the tests.
+            Some((openai_model().provider.clone(), "test-key".into())),
             Arc::new(|_| {}),
         );
         let requests: Arc<Mutex<Vec<Vec<kiss_ai::Message>>>> = Arc::default();
@@ -3474,7 +3481,8 @@ mod ephemeral_tests {
             "test".into(),
             openai_model(),
             ThinkingLevel::Off,
-            None,
+            // Never the real credentials of the person who runs the tests.
+            Some((openai_model().provider.clone(), "test-key".into())),
             Arc::new(move |event| saved_events.lock().unwrap().push(event)),
         );
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -3548,7 +3556,8 @@ mod ephemeral_tests {
             "test".into(),
             openai_model(),
             ThinkingLevel::Off,
-            None,
+            // Never the real credentials of the person who runs the tests.
+            Some((openai_model().provider.clone(), "test-key".into())),
             Arc::new(|_| {}),
         );
         session
@@ -3816,7 +3825,8 @@ mod ephemeral_tests {
             "test".into(),
             openai_model(),
             ThinkingLevel::Off,
-            None,
+            // Never the real credentials of the person who runs the tests.
+            Some((openai_model().provider.clone(), "test-key".into())),
             Arc::new(move |event| saved_events.lock().unwrap().push(event)),
         );
         let weak = Arc::downgrade(&session);
@@ -3925,7 +3935,8 @@ mod ephemeral_tests {
             "test".into(),
             openai_model(),
             ThinkingLevel::Off,
-            None,
+            // Never the real credentials of the person who runs the tests.
+            Some((openai_model().provider.clone(), "test-key".into())),
             Arc::new(|_| {}),
         );
         assert!(!session.sync_context_file());
@@ -4149,7 +4160,8 @@ mod ephemeral_tests {
             "test".into(),
             openai_model(),
             ThinkingLevel::Off,
-            None,
+            // Never the real credentials of the person who runs the tests.
+            Some((openai_model().provider.clone(), "test-key".into())),
             Arc::new(|_| {}),
         );
         let tool = || {

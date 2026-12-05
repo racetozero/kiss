@@ -371,7 +371,11 @@ impl SessionOptions {
             }
             SessionSource::Create => SessionManager::create(cwd, Some(dir))?,
             SessionSource::ContinueRecent => SessionManager::continue_recent(cwd, Some(dir))?,
-            SessionSource::Open(path) => SessionManager::open(path)?,
+            SessionSource::Open(path) => {
+                let mut manager = SessionManager::open(path)?;
+                manager.release_history();
+                manager
+            }
             SessionSource::Fork(path) => SessionManager::fork_from(path, cwd, Some(dir))?,
         })
     }
@@ -398,7 +402,12 @@ mod tests {
             .unwrap();
         let options = SessionOptions {
             cwd: cwd.into(),
-            session: SessionSource::InMemoryEntries(original.entries().to_vec()),
+            session: SessionSource::InMemoryEntries(
+                original
+                    .entries()
+                    .map(|entry| entry.unwrap().into_owned())
+                    .collect(),
+            ),
             ..Default::default()
         };
         let restored = options.open_manager(cwd, &Settings::default()).unwrap();
