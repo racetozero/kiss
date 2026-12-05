@@ -387,7 +387,7 @@
       "baseUrl": "https://api.individual.githubcopilot.com",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 0 },
+      "cost": { "input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 65536,
       "headers": {
@@ -425,7 +425,7 @@
       "baseUrl": "https://api.individual.githubcopilot.com",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 0 },
+      "cost": { "input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 65536,
       "headers": {

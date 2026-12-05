@@ -167,7 +167,7 @@
       "baseUrl": "https://opencode.ai/inference/go/google/v1beta",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 0 },
+      "cost": { "input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 65536,
       "thinkingLevelMap": {
@@ -188,9 +188,9 @@
     }
   },
   "openai-completions": {
-    "chat:beam-free": {
-      "id": "beam-free",
-      "name": "Beam Free",
+    "chat:beam-contributor": {
+      "id": "beam-contributor",
+      "name": "Beam Contributor",
       "api": "openai-completions",
       "provider": "opencode-go",
       "baseUrl": "https://opencode.ai/inference/go/openai/v1",
@@ -335,21 +335,30 @@
       },
       "type": "chat"
     },
-    "chat:hungerg-free": {
-      "id": "hungerg-free",
-      "name": "HungerG Free",
+    "chat:glm-5.4": {
+      "id": "glm-5.4",
+      "name": "GLM-5.4",
       "api": "openai-completions",
       "provider": "opencode-go",
       "baseUrl": "https://opencode.ai/inference/go/openai/v1",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+      "cost": { "input": 1.4, "output": 4.4, "cacheRead": 0.26, "cacheWrite": 0 },
       "contextWindow": 1000000,
-      "maxTokens": 65536,
+      "maxTokens": 131072,
       "compat": {
         "supportsStore": false,
         "supportsStrictMode": true,
         "maxTokensField": "max_tokens"
+      },
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
       },
       "inputLimits": {
         "images": {
@@ -417,15 +426,15 @@
       },
       "type": "chat"
     },
-    "chat:hy4-flash-free": {
-      "id": "hy4-flash-free",
-      "name": "Hy4 flash Free",
+    "chat:hy4-flash": {
+      "id": "hy4-flash",
+      "name": "Hy4 flash",
       "api": "openai-completions",
       "provider": "opencode-go",
       "baseUrl": "https://opencode.ai/inference/go/openai/v1",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+      "cost": { "input": 0.07, "output": 0.281, "cacheRead": 0.003, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 65536,
       "compat": {
@@ -491,29 +500,6 @@
         "supportsStore": false,
         "supportsStrictMode": true,
         "maxTokensField": "max_tokens"
-      },
-      "type": "chat"
-    },
-    "chat:kimi-k2.7-code": {
-      "id": "kimi-k2.7-code",
-      "name": "Kimi K2.7 Code",
-      "api": "openai-completions",
-      "provider": "opencode-go",
-      "baseUrl": "https://opencode.ai/inference/go/openai/v1",
-      "reasoning": true,
-      "input": ["text", "image"],
-      "cost": { "input": 0.95, "output": 4, "cacheRead": 0.19, "cacheWrite": 0 },
-      "contextWindow": 262144,
-      "maxTokens": 262144,
-      "compat": {
-        "supportsStore": false,
-        "supportsStrictMode": true,
-        "maxTokensField": "max_tokens"
-      },
-      "inputLimits": {
-        "images": {
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
       },
       "type": "chat"
     },
@@ -686,9 +672,9 @@
       },
       "type": "chat"
     },
-    "chat:step-5-preview": {
-      "id": "step-5-preview",
-      "name": "Step 5 Preview",
+    "chat:step-5": {
+      "id": "step-5",
+      "name": "Step 5",
       "api": "openai-completions",
       "provider": "opencode-go",
       "baseUrl": "https://opencode.ai/inference/go/openai/v1",
@@ -701,15 +687,6 @@
         "supportsStore": false,
         "supportsStrictMode": true,
         "maxTokensField": "max_tokens"
-      },
-      "thinkingLevelMap": {
-        "off": null,
-        "minimal": null,
-        "low": "low",
-        "medium": "medium",
-        "high": "high",
-        "xhigh": null,
-        "max": null
       },
       "inputLimits": {
         "images": {
@@ -903,6 +880,58 @@
         }
       },
       "type": "chat"
+    }
+  },
+  "typesafe-system-one": {
+    "classifier:gemini-decision-1": {
+      "type": "classifier",
+      "id": "gemini-decision-1",
+      "name": "Gemini Decision 1",
+      "api": "typesafe-system-one",
+      "provider": "opencode-go",
+      "baseUrl": "https://opencode.ai/inference/go/systemone/v1",
+      "input": ["text", "image"],
+      "cost": { "input": 0.1, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+      "contextWindow": 262144,
+      "compat": { "imageInput": "state-image-urls", "sendImageOptInHeader": false }
+    },
+    "classifier:gpt-6-luna-decision": {
+      "type": "classifier",
+      "id": "gpt-6-luna-decision",
+      "name": "GPT-6 Luna Decision",
+      "api": "typesafe-system-one",
+      "provider": "opencode-go",
+      "baseUrl": "https://opencode.ai/inference/go/systemone/v1",
+      "input": ["text", "image"],
+      "cost": {
+        "input": 0.1,
+        "output": 0,
+        "cacheRead": 0.01,
+        "cacheWrite": 0.125,
+        "tiers": [
+          {
+            "inputTokensAbove": 272000,
+            "input": 0.2,
+            "output": 0,
+            "cacheRead": 0.02,
+            "cacheWrite": 0.25
+          }
+        ]
+      },
+      "contextWindow": 922000,
+      "compat": { "imageInput": "state-image-urls", "sendImageOptInHeader": false }
+    },
+    "classifier:jev-1.14": {
+      "type": "classifier",
+      "id": "jev-1.14",
+      "name": "Jev 1.14",
+      "api": "typesafe-system-one",
+      "provider": "opencode-go",
+      "baseUrl": "https://opencode.ai/inference/go/systemone/v1",
+      "input": ["text", "image"],
+      "cost": { "input": 0.042, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+      "contextWindow": 64000,
+      "compat": { "imageInput": "state-image-urls", "sendImageOptInHeader": false }
     }
   }
 }

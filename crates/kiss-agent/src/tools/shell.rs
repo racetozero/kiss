@@ -134,6 +134,38 @@ fn windows_shell() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("cmd.exe"))
 }
 
+/// The environment variable that carries the command to Bash on Windows.
+#[cfg(any(windows, test))]
+const BASH_COMMAND_VARIABLE: &str = "KISS_BASH_COMMAND";
+
+/// The `bash -c` script that runs the command in [`BASH_COMMAND_VARIABLE`].
+/// It removes the variable first, so child processes do not inherit it. The
+/// `unset` is on the command's first line, so `$LINENO` matches `bash -c`.
+/// `--` keeps a command that starts with `-` from being an `eval` option.
+#[cfg(any(windows, test))]
+const BASH_COMMAND_RUNNER: &str = concat!(
+    ": \"${KISS_BASH_COMMAND?kiss: the command was not passed in KISS_BASH_COMMAND}\"; ",
+    "eval -- \"unset KISS_BASH_COMMAND; $KISS_BASH_COMMAND\""
+);
+
+/// Whether `shell` is a Windows Bash (Git Bash, MSYS2, Cygwin) that must get
+/// the command in an environment variable. These builds parse their command
+/// line with the Cygwin runtime, which cuts a quoted argument after 8,186
+/// characters and splits an unquoted one at newlines, so `bash -c <command>`
+/// can run part of the command and exit 0 (Pi #12340). WSL launchers in
+/// System32, Sysnative, and WindowsApps do not receive Windows environment
+/// variables, so they keep the argument.
+#[cfg(any(windows, test))]
+fn bash_takes_command_from_environment(shell: &Path) -> bool {
+    let path = shell.to_string_lossy().to_ascii_lowercase();
+    let mut segments = path
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty());
+    let name = segments.next_back().unwrap_or_default();
+    matches!(name, "bash" | "bash.exe")
+        && !segments.any(|segment| matches!(segment, "windowsapps" | "system32" | "sysnative"))
+}
+
 pub fn command(shell_path: Option<&str>, source: &str, prefix: Option<&str>) -> Command {
     let shell = resolve(shell_path);
     let name = shell
@@ -146,6 +178,14 @@ pub fn command(shell_path: Option<&str>, source: &str, prefix: Option<&str>) -> 
         Some(prefix) => format!("{prefix}\n{source}"),
         None => source.to_string(),
     };
+    #[cfg(windows)]
+    if bash_takes_command_from_environment(&shell) {
+        let mut command = Command::new(shell);
+        command
+            .args(["-c", BASH_COMMAND_RUNNER])
+            .env(BASH_COMMAND_VARIABLE, source);
+        return command;
+    }
     let mut command = Command::new(shell);
     #[cfg(windows)]
     if name == "cmd" {
@@ -166,6 +206,66 @@ pub fn command(shell_path: Option<&str>, source: &str, prefix: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_bash_gets_the_command_in_the_environment_except_wsl_launchers() {
+        for (shell, expected) in [
+            (r"C:\Program Files\Git\bin\bash.exe", true),
+            (r"C:\msys64\usr\bin\bash", true),
+            (r"C:\Windows\System32\bash.exe", false),
+            (r"C:\Windows\Sysnative\bash.exe", false),
+            (
+                r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\bash.exe",
+                false,
+            ),
+            (r"C:\Program Files\PowerShell\7\pwsh.exe", false),
+            (r"C:\tools\bashful.exe", false),
+        ] {
+            assert_eq!(
+                bash_takes_command_from_environment(Path::new(shell)),
+                expected,
+                "{shell}"
+            );
+        }
+    }
+
+    /// The runner script itself, with the local Bash: a long command and
+    /// newline-separated words run whole, the exit status and `$LINENO`
+    /// match `bash -c`, and children do not see the variable.
+    #[cfg(unix)]
+    #[test]
+    fn bash_command_runner_runs_the_whole_command() {
+        let run = |source: &str| {
+            std::process::Command::new("bash")
+                .args(["-c", BASH_COMMAND_RUNNER])
+                .env(BASH_COMMAND_VARIABLE, source)
+                .output()
+                .unwrap()
+        };
+        let long = format!(
+            "printf 'START\\n'; # {}\nprintf 'DONE\\n'",
+            "a".repeat(8_300)
+        );
+        let output = run(&long);
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "START\nDONE\n");
+        assert_eq!(run("true\nfalse").status.code(), Some(1));
+        let lines = "echo $LINENO\necho $LINENO";
+        let direct = std::process::Command::new("bash")
+            .args(["-c", lines])
+            .output()
+            .unwrap();
+        assert_eq!(run(lines).stdout, direct.stdout);
+        let output = run("bash -c 'echo \"[${KISS_BASH_COMMAND-}]\"'");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "[]\n");
+        assert_eq!(run("-n() { echo dash; }; -n").status.code(), Some(0));
+        let missing = std::process::Command::new("bash")
+            .args(["-c", BASH_COMMAND_RUNNER])
+            .env_remove(BASH_COMMAND_VARIABLE)
+            .output()
+            .unwrap();
+        assert!(!missing.status.success());
+        assert!(String::from_utf8_lossy(&missing.stderr).contains("was not passed"));
+    }
 
     #[test]
     fn windows_shell_selection() {

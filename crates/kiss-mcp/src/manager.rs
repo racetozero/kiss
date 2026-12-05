@@ -4,14 +4,14 @@ use crate::config::{AuthMode, LoadedConfig, ServerEntry};
 use crate::oauth;
 use anyhow::{Context as _, Result, anyhow, bail};
 use rmcp::model::{
-    CallToolRequestParams, ClientInfo, GetPromptRequestParams, JsonObject,
-    ReadResourceRequestParams,
+    CallToolRequestParams, CallToolResponse, ClientConfig, GetPromptRequestParams, JsonObject,
+    ProtocolVersion, ReadResourceRequestParams,
 };
-use rmcp::service::RunningService;
+use rmcp::service::{ClientInitializeError, RunningService};
 use rmcp::transport::auth::AuthClient;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
-use rmcp::{RoleClient, ServiceExt as _};
+use rmcp::{ClientLifecycleMode, ClientServiceExt as _, RoleClient};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest as _, Sha256};
@@ -25,8 +25,13 @@ use tokio_util::sync::CancellationToken;
 
 const CACHE_VERSION: u32 = 1;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+/// The `protocol` value for the MCP revision without the `initialize` handshake.
+const STATELESS_PROTOCOL: &str = "2026-07-28";
+/// Bounds `server/discover` after a rejected `initialize`, so that a legacy
+/// server that ignores the request does not hold up the error.
+const DISCOVER_AFTER_REJECTION: Duration = Duration::from_secs(10);
 
-type Client = RunningService<RoleClient, ClientInfo>;
+type Client = RunningService<RoleClient, ClientConfig>;
 
 /// The tools a list or search found. A server that could not answer is
 /// named in `unavailable` with the reason, so one broken server does not
@@ -407,10 +412,20 @@ impl McpManager {
             )
         }
         let params = CallToolRequestParams::new(tool_name.to_string()).with_arguments(arguments);
-        self.request(server_name, "MCP tool call", cancel, |peer| async move {
-            peer.call_tool(params).await
-        })
-        .await
+        match self
+            .request(server_name, "MCP tool call", cancel, |peer| async move {
+                peer.call_tool_once(params).await
+            })
+            .await?
+        {
+            CallToolResponse::Complete(result) => Ok(result),
+            CallToolResponse::InputRequired(_) => bail!(
+                "MCP tool `{server_name}/{tool_name}` asked KISS for more input (MCP 2026-07-28 elicitation, sampling, or roots), which KISS does not support. Call the tool with arguments that need no input, or use a client that supports input requests"
+            ),
+            _ => bail!(
+                "MCP tool `{server_name}/{tool_name}` answered with a result type that KISS does not support, such as a task. KISS supports only complete tool results. Call a tool that returns its result at once"
+            ),
+        }
     }
 
     pub async fn list_resources(
@@ -711,11 +726,74 @@ impl McpManager {
     }
 }
 
+/// `initialize` first, as servers of earlier MCP revisions expect: some stop
+/// answering after a request that they do not know. Only a server that
+/// answers `initialize` with an error is asked again, on a new connection,
+/// with `server/discover` of MCP 2026-07-28. `"protocol": "2026-07-28"`
+/// skips `initialize`.
 async fn connect(
     server_name: &str,
     server: &ServerEntry,
     credential_path: Option<PathBuf>,
 ) -> Result<Client> {
+    if server.protocol.as_deref() == Some(STATELESS_PROTOCOL) {
+        return open(server_name, server, credential_path, stateless_lifecycle())
+            .await?
+            .with_context(|| {
+                format!(
+                    "MCP server `{server_name}` did not accept `server/discover` of MCP 2026-07-28, which its `\"protocol\": \"2026-07-28\"` setting requires. Remove `protocol`, or set it to \"auto\" to start with `initialize`"
+                )
+            });
+    }
+    let rejection = match open(
+        server_name,
+        server,
+        credential_path.clone(),
+        ClientLifecycleMode::Initialize,
+    )
+    .await?
+    {
+        Ok(client) => return Ok(client),
+        Err(
+            error @ (ClientInitializeError::JsonRpcError(_)
+            | ClientInitializeError::UncorrelatedErrorResponse { .. }),
+        ) => error,
+        Err(error) => return Err(error.into()),
+    };
+    let discovered = tokio::time::timeout(
+        DISCOVER_AFTER_REJECTION,
+        open(server_name, server, credential_path, stateless_lifecycle()),
+    )
+    .await;
+    let discover_error = match discovered {
+        Ok(Ok(Ok(client))) => return Ok(client),
+        Ok(Ok(Err(error))) => error.to_string(),
+        Ok(Err(error)) => format!("{error:#}"),
+        Err(_) => format!("no answer in {} s", DISCOVER_AFTER_REJECTION.as_secs()),
+    };
+    bail!(
+        "MCP server `{server_name}` rejected `initialize` ({rejection}), and `server/discover` of MCP 2026-07-28 failed too ({discover_error}). Check that the server speaks an MCP revision from 2024-11-05 to 2026-07-28, and read its log for the cause"
+    )
+}
+
+fn stateless_lifecycle() -> ClientLifecycleMode {
+    ClientLifecycleMode::Discover {
+        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+    }
+}
+
+/// Start the server's transport and run `lifecycle` on it. The outer error is
+/// a transport that did not start; the inner one is a failed handshake.
+async fn open(
+    server_name: &str,
+    server: &ServerEntry,
+    credential_path: Option<PathBuf>,
+    lifecycle: ClientLifecycleMode,
+) -> Result<Result<Client, ClientInitializeError>> {
+    // rmcp otherwise sends 2026-07-28 in `initialize`, which servers of both
+    // revisions answer with the stateless one.
+    let config =
+        ClientConfig::default().with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE);
     if let Some(command) = &server.command {
         let command = expand_env(command);
         let cwd = server
@@ -747,7 +825,7 @@ async fn connect(
         }
         let transport = TokioChildProcess::new(process)
             .with_context(|| format!("start MCP server `{server_name}`"))?;
-        return Ok(ClientInfo::default().serve(transport).await?);
+        return Ok(config.serve_with_lifecycle(transport, lifecycle).await);
     }
 
     crate::ensure_tls_crypto_provider();
@@ -764,20 +842,20 @@ async fn connect(
         }
         let client = AuthClient::new(reqwest_mcp::Client::default(), manager);
         let transport = StreamableHttpClientTransport::with_client(client, transport_config);
-        return Ok(ClientInfo::default().serve(transport).await?);
+        return Ok(config.serve_with_lifecycle(transport, lifecycle).await);
     }
 
     if let Some(provider) = server.auth_provider() {
         let client = crate::provider_auth::ProviderTokenClient::new(provider);
         let transport = StreamableHttpClientTransport::with_client(client, transport_config);
-        return Ok(ClientInfo::default().serve(transport).await?);
+        return Ok(config.serve_with_lifecycle(transport, lifecycle).await);
     }
 
     let transport = StreamableHttpClientTransport::with_client(
         reqwest_mcp::Client::default(),
         transport_config,
     );
-    Ok(ClientInfo::default().serve(transport).await?)
+    Ok(config.serve_with_lifecycle(transport, lifecycle).await)
 }
 
 pub async fn probe_oauth_challenge(server: &ServerEntry) -> Result<Option<String>> {
@@ -787,11 +865,23 @@ pub async fn probe_oauth_challenge(server: &ServerEntry) -> Result<Option<String
         reqwest_mcp::Client::default(),
         http_transport_config(server, &url)?,
     );
-    match ClientInfo::default().serve(transport).await {
+    let lifecycle = if server.protocol.as_deref() == Some(STATELESS_PROTOCOL) {
+        stateless_lifecycle()
+    } else {
+        ClientLifecycleMode::Initialize
+    };
+    let config =
+        ClientConfig::default().with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE);
+    match config.serve_with_lifecycle(transport, lifecycle).await {
         Ok(client) => {
             let _ = client.cancel().await;
             Ok(None)
         }
+        // The server answered without asking for a sign-in.
+        Err(
+            ClientInitializeError::JsonRpcError(_)
+            | ClientInitializeError::UncorrelatedErrorResponse { .. },
+        ) => Ok(None),
         Err(error) => match error.auth_challenge() {
             Some(challenge) => Ok(Some(challenge.to_string())),
             None => Err(error.into()),
@@ -989,7 +1079,6 @@ mod tests {
     use crate::config::{ConfigPaths, McpConfig};
     use kiss_agent::AgentTool as _;
     use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     fn loaded(temp: &tempfile::TempDir, server: ServerEntry) -> LoadedConfig {
@@ -1197,6 +1286,84 @@ done
         manager.disconnect_all().await;
     }
 
+    /// A stdio server that runs the `sh` script with `args` as `$1`, `$2`, ...
+    /// On Windows, a `.cmd` launcher on `PATH` runs the script with Git Bash.
+    fn stdio_server(temp: &tempfile::TempDir, script: &str, args: &[&str]) -> ServerEntry {
+        let args = args.iter().map(|arg| arg.to_string());
+        if !cfg!(windows) {
+            return ServerEntry {
+                command: Some("sh".to_string()),
+                args: ["-c".to_string(), script.to_string(), "fixture".into()]
+                    .into_iter()
+                    .chain(args)
+                    .collect(),
+                ..Default::default()
+            };
+        }
+        let shell = kiss_agent::tools::shell::command(None, "", None);
+        let script_path = temp.path().join("fixture with spaces.sh");
+        std::fs::write(&script_path, script).unwrap();
+        std::fs::write(
+            temp.path().join("mcp-fixture.cmd"),
+            format!(
+                "@echo off\r\n@\"{}\" \"{}\" %*\r\n",
+                shell.as_std().get_program().to_string_lossy(),
+                script_path.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let path = std::env::join_paths(std::iter::once(temp.path().to_path_buf()).chain(
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
+        ))
+        .unwrap();
+        ServerEntry {
+            command: Some("mcp-fixture".into()),
+            args: args.collect(),
+            env: BTreeMap::from([("PATH".into(), path.to_string_lossy().into_owned())]),
+            cwd: Some(temp.path().display().to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stdio_server_that_rejects_initialize_is_started_again_with_2026_07_28() {
+        let temp = tempfile::tempdir().unwrap();
+        let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  printf '%s\n' "$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')" >> "$1"
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32022,"message":"Unsupported protocol version","data":{"supported":["2026-07-28"]}}}\n' "$id"
+      ;;
+    *'"method":"server/discover"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"resultType":"complete","supportedVersions":["2026-07-28"],"capabilities":{"tools":{}},"ttlMs":0,"cacheScope":"private"}}\n' "$id"
+      ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"stateless"}],"isError":false}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        let log = temp.path().join("methods.log");
+        let log_arg = log.display().to_string().replace('\\', "/");
+        let server = stdio_server(&temp, script, &[&log_arg]);
+        let manager =
+            McpManager::with_paths(loaded(&temp, server), temp.path().join("cache.json"), None);
+        let cancel = CancellationToken::new();
+        let result = manager
+            .call_tool("demo", "echo", Value::Null, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(result.content[0].as_text().unwrap().text, "stateless");
+        let methods = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            methods.lines().collect::<Vec<_>>(),
+            ["initialize", "server/discover", "tools/call"]
+        );
+        manager.disconnect_all().await;
+    }
+
     #[tokio::test]
     async fn stdio_fixture_lists_and_calls_a_tool() {
         let temp = tempfile::tempdir().unwrap();
@@ -1217,40 +1384,7 @@ while IFS= read -r line; do
 done
 "#;
         let text = "https://cursor.com/loginDeepControl?challenge=test&uuid=test&mode=login";
-        let mut server = ServerEntry {
-            command: Some("sh".to_string()),
-            args: vec![
-                "-c".to_string(),
-                script.to_string(),
-                "fixture".into(),
-                text.into(),
-            ],
-            ..Default::default()
-        };
-        if cfg!(windows) {
-            let shell = kiss_agent::tools::shell::command(None, "", None);
-            let script_path = temp.path().join("fixture with spaces.sh");
-            std::fs::write(&script_path, script).unwrap();
-            std::fs::write(
-                temp.path().join("mcp-fixture.cmd"),
-                format!(
-                    "@echo off\r\n@\"{}\" \"{}\" %*\r\n",
-                    shell.as_std().get_program().to_string_lossy(),
-                    script_path.display().to_string().replace('\\', "/")
-                ),
-            )
-            .unwrap();
-            server.command = Some("mcp-fixture".into());
-            server.args = vec![text.into()];
-            let path = std::env::join_paths(std::iter::once(temp.path().to_path_buf()).chain(
-                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()),
-            ))
-            .unwrap();
-            server
-                .env
-                .insert("PATH".into(), path.to_string_lossy().into_owned());
-            server.cwd = Some(temp.path().display().to_string());
-        }
+        let server = stdio_server(&temp, script, &[text]);
         let manager = McpManager::with_paths(
             loaded(&temp, server),
             temp.path().join("cache.json"),
@@ -1271,11 +1405,16 @@ done
         manager.disconnect_all().await;
     }
 
-    async fn start_http_fixture() -> (String, Arc<AtomicUsize>, CancellationToken) {
+    type Received = Arc<std::sync::Mutex<Vec<Value>>>;
+
+    /// An HTTP MCP server that records each message it receives. A
+    /// `stateless` server speaks only MCP 2026-07-28 and answers `initialize`
+    /// as SDK servers without legacy support do.
+    async fn start_http_fixture(stateless: bool) -> (String, Received, CancellationToken) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let requests = Arc::new(AtomicUsize::new(0));
-        let request_count = requests.clone();
+        let requests = Received::default();
+        let received = requests.clone();
         let cancel = CancellationToken::new();
         let server_cancel = cancel.clone();
         tokio::spawn(async move {
@@ -1285,7 +1424,7 @@ done
                     accepted = listener.accept() => accepted,
                 };
                 let Ok((mut socket, _)) = accepted else { break };
-                request_count.fetch_add(1, Ordering::Relaxed);
+                let received = received.clone();
                 tokio::spawn(async move {
                     let mut request = Vec::new();
                     let mut buffer = [0_u8; 4096];
@@ -1322,12 +1461,45 @@ done
                     let value: Value =
                         serde_json::from_slice(&request[header_end..header_end + length])
                             .unwrap_or(Value::Null);
+                    received.lock().unwrap().push(value.clone());
                     let Some(id) = value.get("id").cloned() else {
                         let _ = socket.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
                         return;
                     };
                     let method = value.get("method").and_then(Value::as_str).unwrap_or("");
+                    // Each server rejects what its revision does not know.
+                    let rejection = match method {
+                        "initialize" if stateless => Some((
+                            "400 Bad Request",
+                            json!({"code": -32022, "message": "Unsupported protocol version", "data": {"supported": ["2026-07-28"]}}),
+                        )),
+                        "server/discover" if !stateless => Some((
+                            "200 OK",
+                            json!({"code": -32601, "message": "Method not found"}),
+                        )),
+                        _ => None,
+                    };
+                    if let Some((status, error)) = rejection {
+                        let body = serde_json::to_vec(
+                            &json!({"jsonrpc": "2.0", "id": id, "error": error}),
+                        )
+                        .unwrap();
+                        let response = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                        let _ = socket.write_all(&body).await;
+                        return;
+                    }
                     let result = match method {
+                        "server/discover" => json!({
+                            "resultType": "complete",
+                            "supportedVersions": ["2026-07-28"],
+                            "capabilities": {"tools": {}},
+                            "ttlMs": 0,
+                            "cacheScope": "private"
+                        }),
                         "initialize" => json!({
                             "protocolVersion": value.pointer("/params/protocolVersion").cloned().unwrap_or(json!("2025-11-25")),
                             "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
@@ -1338,6 +1510,12 @@ done
                             "description": "Echo a value",
                             "inputSchema": {"type": "object", "properties": {"value": {"type": "string"}}}
                         }]}),
+                        "tools/call"
+                            if value.pointer("/params/name").and_then(Value::as_str)
+                                == Some("ask") =>
+                        {
+                            json!({"resultType": "input_required", "requestState": "sealed"})
+                        }
                         "tools/call" => {
                             if value.pointer("/params/name").and_then(Value::as_str) == Some("slow")
                             {
@@ -1377,7 +1555,7 @@ done
     #[tokio::test]
     async fn http_fixture_supports_proxy_tools_resources_and_prompts() {
         let temp = tempfile::tempdir().unwrap();
-        let (url, requests, fixture_cancel) = start_http_fixture().await;
+        let (url, requests, fixture_cancel) = start_http_fixture(false).await;
         let manager = McpManager::with_paths(
             loaded(
                 &temp,
@@ -1389,9 +1567,9 @@ done
             temp.path().join("cache.json"),
             Some(temp.path().join("oauth.json")),
         );
-        assert_eq!(requests.load(Ordering::Relaxed), 0);
+        assert!(requests.lock().unwrap().is_empty());
         assert_eq!(manager.status().await.len(), 1);
-        assert_eq!(requests.load(Ordering::Relaxed), 0);
+        assert!(requests.lock().unwrap().is_empty());
 
         let cancel = CancellationToken::new();
         let tools = manager
@@ -1400,6 +1578,11 @@ done
             .unwrap()
             .tools;
         assert_eq!(tools[0].name, "echo");
+        // A server of an earlier revision sees only `initialize` at the
+        // version it knows, never `server/discover`.
+        let first = requests.lock().unwrap()[0].clone();
+        assert_eq!(first["method"], "initialize");
+        assert_eq!(first["params"]["protocolVersion"], "2025-11-25");
         let called = manager
             .call_tool("demo", "echo", json!({"value": "hello"}), &cancel)
             .await
@@ -1464,8 +1647,116 @@ done
                 .idle_for()
                 .is_some()
         );
-        assert!(requests.load(Ordering::Relaxed) > 0);
+        assert!(
+            !requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|message| message["method"] == "server/discover")
+        );
         manager.disconnect_all().await;
+        fixture_cancel.cancel();
+    }
+
+    fn methods(received: &Received) -> Vec<String> {
+        received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|message| message["method"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn an_http_server_that_rejects_initialize_is_spoken_to_with_2026_07_28() {
+        let temp = tempfile::tempdir().unwrap();
+        let (url, requests, fixture_cancel) = start_http_fixture(true).await;
+        let manager = McpManager::with_paths(
+            loaded(
+                &temp,
+                ServerEntry {
+                    url: Some(url),
+                    ..Default::default()
+                },
+            ),
+            temp.path().join("cache.json"),
+            None,
+        );
+        let cancel = CancellationToken::new();
+        let tools = manager
+            .list_tools(Some("demo"), &cancel)
+            .await
+            .unwrap()
+            .tools;
+        assert_eq!(tools[0].name, "echo");
+        let called = manager
+            .call_tool("demo", "echo", json!({"value": "hello"}), &cancel)
+            .await
+            .unwrap();
+        assert_eq!(called.content[0].as_text().unwrap().text, "hello from MCP");
+        assert_eq!(
+            methods(&requests),
+            ["initialize", "server/discover", "tools/list", "tools/call"]
+        );
+        let error = manager
+            .call_tool("demo", "ask", Value::Null, &cancel)
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("asked KISS for more input"),
+            "{error}"
+        );
+        manager.disconnect_all().await;
+        fixture_cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn protocol_2026_07_28_skips_initialize() {
+        let temp = tempfile::tempdir().unwrap();
+        let (url, requests, fixture_cancel) = start_http_fixture(true).await;
+        let manager = McpManager::with_paths(
+            loaded(
+                &temp,
+                ServerEntry {
+                    url: Some(url),
+                    protocol: Some("2026-07-28".into()),
+                    ..Default::default()
+                },
+            ),
+            temp.path().join("cache.json"),
+            None,
+        );
+        let cancel = CancellationToken::new();
+        manager.list_tools(Some("demo"), &cancel).await.unwrap();
+        assert_eq!(methods(&requests), ["server/discover", "tools/list"]);
+        manager.disconnect_all().await;
+        fixture_cancel.cancel();
+    }
+
+    #[tokio::test]
+    async fn protocol_2026_07_28_with_an_older_server_names_the_setting() {
+        let temp = tempfile::tempdir().unwrap();
+        let (url, _requests, fixture_cancel) = start_http_fixture(false).await;
+        let manager = McpManager::with_paths(
+            loaded(
+                &temp,
+                ServerEntry {
+                    url: Some(url),
+                    protocol: Some("2026-07-28".into()),
+                    ..Default::default()
+                },
+            ),
+            temp.path().join("cache.json"),
+            None,
+        );
+        let error = manager
+            .list_tools(Some("demo"), &CancellationToken::new())
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("set it to \"auto\""),
+            "{error:#}"
+        );
         fixture_cancel.cancel();
     }
 

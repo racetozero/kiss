@@ -615,6 +615,10 @@ Some servers need special sign-in settings in `mcp.json`:
 - **Name the client:** Set `oauth.clientName` for servers that accept only
   known client names.
 
+KISS speaks MCP 2026-07-28, the stateless revision, with servers that reject
+`initialize`. Set `"protocol": "2026-07-28"` on a server to use it with a
+server that speaks both revisions.
+
 ### WebMCP
 
 KISS can discover and call tools that Chrome pages expose through the
@@ -857,7 +861,7 @@ uv run --no-project python scripts/benchmark_kiss_session_memory.py --binary /pa
 
 Median ms, Apple M4, counting sink (no terminal I/O).
 
-| Operation                     | Source text |  ms   |
+| Operation                     | Source text |    ms |
 | ----------------------------- | ----------: | ----: |
 | Cached frame                  |      40 MiB | 0.004 |
 | Spinner frame                 |      40 MiB | 0.006 |

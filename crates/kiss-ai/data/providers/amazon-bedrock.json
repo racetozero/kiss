@@ -1143,6 +1143,20 @@
       },
       "type": "chat"
     },
+    "chat:global.amazon.ergo-1.0": {
+      "id": "global.amazon.ergo-1.0",
+      "name": "Ergo 1.0 (Global)",
+      "api": "bedrock-converse-stream",
+      "provider": "amazon-bedrock",
+      "baseUrl": "https://bedrock-runtime.us-east-1.amazonaws.com",
+      "reasoning": true,
+      "input": ["text"],
+      "cost": { "input": 1, "output": 3, "cacheRead": 0.03, "cacheWrite": 1.25 },
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "compat": { "supportsStrictMode": true },
+      "type": "chat"
+    },
     "chat:global.amazon.nova-2-lite-v1:0": {
       "id": "global.amazon.nova-2-lite-v1:0",
       "name": "Nova 2 Lite (Global)",
@@ -3374,6 +3388,20 @@
       "cost": { "input": 0.084, "output": 0.36, "cacheRead": 0, "cacheWrite": 0 },
       "contextWindow": 128000,
       "maxTokens": 16384,
+      "compat": { "supportsStrictMode": true },
+      "type": "chat"
+    },
+    "chat:us.amazon.ergo-1.0": {
+      "id": "us.amazon.ergo-1.0",
+      "name": "Ergo 1.0 (US)",
+      "api": "bedrock-converse-stream",
+      "provider": "amazon-bedrock",
+      "baseUrl": "https://bedrock-runtime.us-east-1.amazonaws.com",
+      "reasoning": true,
+      "input": ["text"],
+      "cost": { "input": 1.1, "output": 3.3, "cacheRead": 0.033, "cacheWrite": 1.375 },
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
       "compat": { "supportsStrictMode": true },
       "type": "chat"
     },

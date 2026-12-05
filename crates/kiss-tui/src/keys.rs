@@ -421,6 +421,16 @@ impl InputDecoder {
                     .and_then(char::from_u32)
                 {
                     Some('\r') | Some('\n') => Key::Enter,
+                    Some('\t') if event.shift => {
+                        event.shift = false;
+                        Key::BackTab
+                    }
+                    Some('\t') => Key::Tab,
+                    Some('\x1b') => Key::Escape,
+                    // Shift+Backspace is CSI 27;2;127~.
+                    Some('\x7f') | Some('\x08') => Key::Backspace,
+                    // Other control codes (C0 and C1) are not text.
+                    Some(c) if c.is_control() => return Some((None, consumed)),
                     Some(c) => Key::Char(c),
                     None => return Some((None, consumed)),
                 }
@@ -647,6 +657,24 @@ mod tests {
                 ..Default::default()
             })]
         );
+        // A shifted character is text; Shift+Backspace is not.
+        assert_eq!(
+            decode(b"\x1b[27;2;34~"),
+            vec![InputEvent::Key(KeyEvent {
+                key: Key::Char('"'),
+                shift: true,
+                ..Default::default()
+            })]
+        );
+        assert_eq!(
+            decode(b"\x1b[27;2;127~"),
+            vec![InputEvent::Key(KeyEvent {
+                key: Key::Backspace,
+                shift: true,
+                ..Default::default()
+            })]
+        );
+        assert_eq!(decode(b"\x1b[27;1;155~"), vec![]);
     }
 
     #[test]

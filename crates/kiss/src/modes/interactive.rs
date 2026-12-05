@@ -7184,7 +7184,23 @@ fn apply_picker_selection(
                 .nth(value)
                 .map(str::to_string);
             if let Some(target_id) = target_id {
-                if session.manager.lock().unwrap().leaf_id() == Some(target_id.as_str()) {
+                // A prompt or custom message at the leaf still moves to its
+                // parent and goes back to the editor.
+                let stays_leaf = {
+                    let manager = session.manager.lock().unwrap();
+                    manager.leaf_id() == Some(target_id.as_str())
+                        && !matches!(
+                            manager.get_entry(&target_id).ok().flatten().as_deref(),
+                            Some(
+                                kiss_coding::session::entry::SessionEntry::Message {
+                                    message: kiss_agent::AgentMessage::User(_)
+                                        | kiss_agent::AgentMessage::Custom(_),
+                                    ..
+                                } | kiss_coding::session::entry::SessionEntry::CustomMessage { .. }
+                            )
+                        )
+                };
+                if stays_leaf {
                     app.cells
                         .push(Cell::Notice("already at the selected entry".into()));
                 } else {
@@ -7315,11 +7331,16 @@ fn apply_picker_selection(
                 .get(value)
                 .map(|(choice, _)| *choice);
             let result = match choice {
-                Some(crate::setup::MissingCwdChoice::Continue) => session.replace_manager(|_| {
-                    let mut manager = kiss_coding::SessionManager::open(&path)?;
-                    manager.continue_in(&cwd);
-                    Ok(manager)
-                }),
+                Some(crate::setup::MissingCwdChoice::Continue) => {
+                    session.replace_manager(|current| {
+                        let mut manager = kiss_coding::SessionManager::open_in(
+                            &path,
+                            current.session_dir().to_path_buf(),
+                        )?;
+                        manager.continue_in(&cwd);
+                        Ok(manager)
+                    })
+                }
                 // Fork like --fork, so the next resume does not ask again.
                 Some(crate::setup::MissingCwdChoice::Fork) => {
                     session.replace_manager(|current| current.fork_like(&path, &cwd))
@@ -7631,7 +7652,9 @@ fn open_missing_cwd_picker(
 
 fn switch_session(app: &mut App, session: &Arc<kiss_coding::AgentSession>, record: &SessionRecord) {
     let result = session.replace_manager(|current| match &record.source {
-        SessionSource::Kiss(path) => kiss_coding::SessionManager::open(path),
+        SessionSource::Kiss(path) => {
+            kiss_coding::SessionManager::open_in(path, current.session_dir().to_path_buf())
+        }
         source => {
             let messages = session_sources::import(source)?;
             if messages.is_empty() {

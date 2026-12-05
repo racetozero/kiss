@@ -270,33 +270,6 @@
       },
       "type": "chat"
     },
-    "chat:Prism-ML/Ternary-Bonsai-27B": {
-      "id": "Prism-ML/Ternary-Bonsai-27B",
-      "name": "Ternary Bonsai 27B",
-      "api": "openai-completions",
-      "provider": "together",
-      "baseUrl": "https://api.together.ai/v1",
-      "reasoning": true,
-      "input": ["text", "image"],
-      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-      "contextWindow": 262144,
-      "maxTokens": 65536,
-      "compat": {
-        "supportsStore": false,
-        "supportsReasoningEffort": false,
-        "maxTokensField": "max_tokens",
-        "thinkingFormat": "together",
-        "supportsLongCacheRetention": false,
-        "supportsStrictMode": false
-      },
-      "thinkingLevelMap": { "minimal": null, "low": null, "medium": null },
-      "inputLimits": {
-        "images": {
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
-      },
-      "type": "chat"
-    },
     "chat:Qwen/Qwen3.5-9B": {
       "id": "Qwen/Qwen3.5-9B",
       "name": "Qwen3.5 9B",
@@ -525,7 +498,7 @@
       "input": ["text", "image"],
       "cost": { "input": 0.3, "output": 1, "cacheRead": 0.03, "cacheWrite": 0 },
       "contextWindow": 1048576,
-      "maxTokens": 131072,
+      "maxTokens": 262144,
       "compat": {
         "supportsStore": false,
         "supportsReasoningEffort": false,

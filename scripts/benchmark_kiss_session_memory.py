@@ -133,7 +133,7 @@ def fixture(
                     'content': [{'type': 'text', 'text': text}],
                     'api': 'anthropic-messages',
                     'provider': 'anthropic',
-                    'model': 'claude-sonnet-4-5',
+                    'model': 'claude-sonnet-5-5',
                     'usage': usage,
                     'stopReason': 'stop',
                 }
@@ -156,7 +156,7 @@ def fixture(
                     ],
                     'api': 'anthropic-messages',
                     'provider': 'anthropic',
-                    'model': 'claude-sonnet-4-5',
+                    'model': 'claude-sonnet-5-5',
                     'usage': usage,
                     'stopReason': 'toolUse',
                 }
@@ -327,7 +327,7 @@ def run(
                 '--provider',
                 'anthropic',
                 '--model',
-                'anthropic/claude-sonnet-4-5',
+                'anthropic/claude-sonnet-5-5',
                 '--api-key',
                 'local-memory-test',
                 '--no-context-files',

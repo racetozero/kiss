@@ -951,14 +951,10 @@ impl AgentSession {
                 .map(Cow::into_owned)
                 .ok_or_else(|| anyhow::anyhow!("unknown tree entry {target_id}"))?;
             let old_leaf = manager.leaf_id().map(str::to_string);
-            if old_leaf.as_deref() == Some(target_id) {
-                return Ok(TreeNavigationOutcome {
-                    editor_text: None,
-                    summarized: false,
-                    cancelled: false,
-                });
-            }
 
+            // A user or custom message moves the leaf to its parent and goes
+            // back to the editor. It leaves the context, so a summary of the
+            // abandoned branch includes it.
             let (new_leaf, editor_text) = match &target {
                 crate::session::entry::SessionEntry::Message {
                     message: AgentMessage::User(user),
@@ -967,8 +963,24 @@ impl AgentSession {
                     target.parent_id().map(str::to_string),
                     Some(user.content.as_text()),
                 ),
+                crate::session::entry::SessionEntry::Message {
+                    message: AgentMessage::Custom(kiss_agent::CustomMessage { content, .. }),
+                    ..
+                }
+                | crate::session::entry::SessionEntry::CustomMessage { content, .. } => (
+                    target.parent_id().map(str::to_string),
+                    Some(content.as_text()),
+                ),
                 _ => (Some(target_id.to_string()), None),
             };
+            // Only an entry that is the leaf and stays the leaf is a no-op.
+            if old_leaf.as_deref() == Some(target_id) && new_leaf.as_deref() == Some(target_id) {
+                return Ok(TreeNavigationOutcome {
+                    editor_text: None,
+                    summarized: false,
+                    cancelled: false,
+                });
+            }
 
             let target_ancestors: std::collections::HashSet<String> = new_leaf
                 .as_deref()
@@ -1987,6 +1999,9 @@ impl AgentSession {
                 && retry.enabled
                 && attempt < retry.max_retries
                 && is_transient(&error)
+                // An overflow that compaction did not fix fails the same way
+                // on every retry, even when it also names a gateway failure.
+                && !is_context_overflow(&error)
                 && !cancel.is_cancelled()
             {
                 attempt += 1;
@@ -2686,8 +2701,14 @@ fn is_transient(error: &str) -> bool {
             // The Codex 60-minute WebSocket limit. A retry opens a new one.
             "websocket connection limit reached",
             "websocket_connection_limit_reached",
+            // Bedrock throttling, including its "Too many tokens".
+            "throttlingexception",
+            // Gemini's temporary stop on the native Google APIs.
+            "generation stopped: malformed_response",
             // OpenRouter and gateway failures relayed without a status.
             "returned an empty response",
+            "upstream sse stream failed",
+            "upstream_sse_stream_failed",
             "stopped before completing the response",
             "ended the response before it was complete",
             "connection to the provider was reset",
@@ -2765,6 +2786,7 @@ fn is_context_overflow(error: &str) -> bool {
             r"(?i)context[_ ]length[_ ]exceeded",
             r"(?i)too many tokens",
             r"(?i)token limit exceeded",
+            r"(?i)decoded body exceeds \d+ bytes",
         ])
         .expect("context overflow patterns are valid")
     });
@@ -2967,6 +2989,7 @@ mod ephemeral_tests {
             "The input token count (1196265) exceeds the maximum number of tokens allowed (1048575)",
             "HTTP 413: request entity too large",
             r#"{"type":"error","error":{"type":"request_too_large"}}"#,
+            r#"HTTP 400: {"error":{"message":"Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes"}}"#,
         ] {
             assert!(is_context_overflow(error), "{error}");
         }
@@ -3003,8 +3026,76 @@ mod ephemeral_tests {
     }
 
     #[tokio::test]
+    async fn tree_navigation_to_the_leaf_prompt_summarizes_it_and_returns_its_text() {
+        let custom = AgentMessage::Custom(kiss_agent::CustomMessage {
+            custom_type: "note".into(),
+            content: kiss_ai::UserContent::Text("abandoned prompt".into()),
+            display: true,
+            details: None,
+            timestamp: 0,
+        });
+        for leaf in [AgentMessage::user("abandoned prompt"), custom] {
+            tree_navigation_to_the_leaf_summarizes_it(leaf).await;
+        }
+    }
+
+    async fn tree_navigation_to_the_leaf_summarizes_it(leaf: AgentMessage) {
+        let (session, requests) = scripted_session(
+            openai_model(),
+            compaction_settings(),
+            vec![
+                AgentMessage::user("first"),
+                AgentMessage::Assistant(scripted_reply(StopReason::Stop, "answer", None)),
+                leaf,
+            ],
+            vec![scripted_reply(StopReason::Stop, "## Goal\nsummary", None)],
+        );
+        let (leaf, parent) = {
+            let manager = session.manager.lock().unwrap();
+            let leaf = manager.leaf_id().unwrap().to_string();
+            let parent = manager
+                .get_entry(&leaf)
+                .unwrap()
+                .unwrap()
+                .parent_id()
+                .map(str::to_string);
+            (leaf, parent)
+        };
+        let outcome = session
+            .navigate_tree(&leaf, true, None, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(outcome.editor_text.as_deref(), Some("abandoned prompt"));
+        assert!(outcome.summarized);
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(format!("{:?}", requests[0].messages).contains("abandoned prompt"));
+        let manager = session.manager.lock().unwrap();
+        let summary = manager
+            .get_entry(manager.leaf_id().unwrap())
+            .unwrap()
+            .unwrap()
+            .into_owned();
+        assert!(matches!(
+            summary,
+            crate::session::entry::SessionEntry::BranchSummary { .. }
+        ));
+        assert_eq!(summary.parent_id().map(str::to_string), parent);
+    }
+
+    #[tokio::test]
     async fn context_overflow_compacts_and_retries_once() {
-        let overflow = || scripted_reply(StopReason::Error, "", Some("prompt is too long: 9 > 8"));
+        // OpenCode Go's request size limit. It also names an upstream
+        // failure, which alone would be retried.
+        let overflow = || {
+            scripted_reply(
+                StopReason::Error,
+                "",
+                Some(
+                    "HTTP 400: Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes",
+                ),
+            )
+        };
         let summary = || scripted_reply(StopReason::Stop, "## Goal\nsummary", None);
         for second_attempt_fails in [false, true] {
             let retry = if second_attempt_fails {
@@ -4095,6 +4186,9 @@ mod ephemeral_tests {
             "Provider returned an empty response",
             "The provider is temporarily unavailable. Retry shortly.",
             "request rate increased too quickly",
+            "Bedrock stream failed: service error: ThrottlingException: Too many tokens, please wait before trying again.",
+            "generation stopped: MALFORMED_RESPONSE",
+            "upstream_error: upstream SSE stream failed",
         ] {
             assert!(is_transient(error), "{error}");
         }

@@ -1,57 +1,5 @@
 {
   "openai-completions": {
-    "chat:google/gemma-3-12b-it": {
-      "id": "google/gemma-3-12b-it",
-      "name": "Gemma 3 12B IT",
-      "api": "openai-completions",
-      "provider": "nvidia",
-      "baseUrl": "https://integrate.api.nvidia.com/v1",
-      "reasoning": false,
-      "input": ["text", "image"],
-      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-      "contextWindow": 131072,
-      "maxTokens": 16384,
-      "headers": { "NVCF-POLL-SECONDS": "3600" },
-      "compat": {
-        "supportsStore": false,
-        "supportsReasoningEffort": false,
-        "maxTokensField": "max_tokens",
-        "supportsLongCacheRetention": false,
-        "supportsStrictMode": false
-      },
-      "inputLimits": {
-        "images": {
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
-      },
-      "type": "chat"
-    },
-    "chat:google/gemma-3-4b-it": {
-      "id": "google/gemma-3-4b-it",
-      "name": "Gemma 3 4B IT",
-      "api": "openai-completions",
-      "provider": "nvidia",
-      "baseUrl": "https://integrate.api.nvidia.com/v1",
-      "reasoning": false,
-      "input": ["text", "image"],
-      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-      "contextWindow": 131072,
-      "maxTokens": 16384,
-      "headers": { "NVCF-POLL-SECONDS": "3600" },
-      "compat": {
-        "supportsStore": false,
-        "supportsReasoningEffort": false,
-        "maxTokensField": "max_tokens",
-        "supportsLongCacheRetention": false,
-        "supportsStrictMode": false
-      },
-      "inputLimits": {
-        "images": {
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
-      },
-      "type": "chat"
-    },
     "chat:minimaxai/minimax-m3.1-flash": {
       "id": "minimaxai/minimax-m3.1-flash",
       "name": "MiniMax-M3.1-Flash",
@@ -78,17 +26,43 @@
       },
       "type": "chat"
     },
-    "chat:nvidia/cosmos-reason2-8b": {
-      "id": "nvidia/cosmos-reason2-8b",
-      "name": "Cosmos Reason2 8B",
+    "chat:mistralai/mistral-large-4-1t-a52b": {
+      "id": "mistralai/mistral-large-4-1t-a52b",
+      "name": "Mistral Large 4",
       "api": "openai-completions",
       "provider": "nvidia",
       "baseUrl": "https://integrate.api.nvidia.com/v1",
       "reasoning": true,
       "input": ["text", "image"],
       "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-      "contextWindow": 131072,
-      "maxTokens": 16384,
+      "contextWindow": 262144,
+      "maxTokens": 262144,
+      "headers": { "NVCF-POLL-SECONDS": "3600" },
+      "compat": {
+        "supportsStore": false,
+        "supportsReasoningEffort": false,
+        "maxTokensField": "max_tokens",
+        "supportsLongCacheRetention": false,
+        "supportsStrictMode": false
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:moonshotai/kimi-k3.1-pro": {
+      "id": "moonshotai/kimi-k3.1-pro",
+      "name": "Kimi K3.1 Pro",
+      "api": "openai-completions",
+      "provider": "nvidia",
+      "baseUrl": "https://integrate.api.nvidia.com/v1",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
       "headers": { "NVCF-POLL-SECONDS": "3600" },
       "compat": {
         "supportsStore": false,
@@ -140,6 +114,27 @@
       "input": ["text"],
       "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
       "contextWindow": 1000000,
+      "maxTokens": 65536,
+      "headers": { "NVCF-POLL-SECONDS": "3600" },
+      "compat": {
+        "supportsStore": false,
+        "supportsReasoningEffort": false,
+        "maxTokensField": "max_tokens",
+        "supportsLongCacheRetention": false,
+        "supportsStrictMode": false
+      },
+      "type": "chat"
+    },
+    "chat:nvidia/nemotron-3.5-bolt-e4b": {
+      "id": "nvidia/nemotron-3.5-bolt-e4b",
+      "name": "Nemotron 3.5 Bolt E4B",
+      "api": "openai-completions",
+      "provider": "nvidia",
+      "baseUrl": "https://integrate.api.nvidia.com/v1",
+      "reasoning": true,
+      "input": ["text"],
+      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+      "contextWindow": 65536,
       "maxTokens": 65536,
       "headers": { "NVCF-POLL-SECONDS": "3600" },
       "compat": {

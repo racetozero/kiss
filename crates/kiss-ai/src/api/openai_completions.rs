@@ -188,21 +188,6 @@ struct DecodeState {
     native_finish_reason: Option<String>,
 }
 
-/// Native reasons that OpenRouter reports as a clean `stop`. Other native
-/// reasons on an empty `stop` are upstream failures, such as Gemini's
-/// `MALFORMED_RESPONSE`. Compared in lowercase.
-const CLEAN_NATIVE_STOPS: &[&str] = &[
-    "stop",
-    "end_turn",
-    "stop_sequence",
-    "eos",
-    "complete",
-    "completed",
-    "pause_turn",
-    "compaction",
-    "end_of_stream",
-];
-
 fn is_reasoning_detail(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return false;
@@ -229,14 +214,38 @@ fn fill_missing_reasoning_fields(
     }
 }
 
-fn append_reasoning_detail(details: &mut Vec<Value>, detail: &Value) {
-    if !is_reasoning_detail(detail) {
-        return;
+/// A streamed `reasoning_details` entry, or `None` when it is not one.
+/// OpenRouter and Bifrost send Claude's final signature as a `reasoning.text`
+/// delta without `text`; it becomes an entry with empty text.
+fn streamed_reasoning_detail(value: &Value) -> Option<Value> {
+    if is_reasoning_detail(value) {
+        return Some(value.clone());
     }
-    let detail_type = detail["type"].as_str().unwrap_or_default();
+    let object = value.as_object()?;
+    let signature_only = object.get("type").and_then(Value::as_str) == Some("reasoning.text")
+        && object.get("text").is_none_or(Value::is_null)
+        && object
+            .get("signature")
+            .and_then(Value::as_str)
+            .is_some_and(|signature| !signature.is_empty());
+    signature_only.then(|| {
+        let mut object = object.clone();
+        object.insert("text".into(), Value::String(String::new()));
+        Value::Object(object)
+    })
+}
+
+fn append_reasoning_detail(details: &mut Vec<Value>, detail: Value) {
+    let detail_type = detail["type"].as_str().unwrap_or_default().to_owned();
+    // Deltas of one entry share its `index`. Entries with different indexes
+    // carry their own signatures and stay apart.
     if let (Some(last), Some(source)) = (details.last_mut(), detail.as_object())
-        && last["type"].as_str() == Some(detail_type)
-        && matches!(detail_type, "reasoning.text" | "reasoning.summary")
+        && last["type"].as_str() == Some(detail_type.as_str())
+        && matches!(detail_type.as_str(), "reasoning.text" | "reasoning.summary")
+        && match (last.get("index"), source.get("index")) {
+            (Some(last_index), Some(index)) => last_index == index,
+            _ => true,
+        }
     {
         let field = if detail_type == "reasoning.text" {
             "text"
@@ -259,7 +268,9 @@ fn append_reasoning_detail(details: &mut Vec<Value>, detail: &Value) {
                 && target
                     .get("signature")
                     .is_none_or(|value| value.is_null() || value.as_str() == Some(""))
-                && let Some(signature) = source.get("signature")
+                && let Some(signature) = source
+                    .get("signature")
+                    .filter(|signature| signature.as_str().is_some_and(|s| !s.is_empty()))
             {
                 target.insert("signature".into(), signature.clone());
             }
@@ -267,7 +278,7 @@ fn append_reasoning_detail(details: &mut Vec<Value>, detail: &Value) {
             return;
         }
     }
-    details.push(detail.clone());
+    details.push(detail);
 }
 
 fn finish_thinking(builder: &mut PartialBuilder, state: &mut DecodeState) {
@@ -339,11 +350,12 @@ fn finish(
         );
         return;
     }
-    // OpenRouter reports an upstream failure that it has no case for as an
-    // empty `stop`. Only the native reason tells it from a real empty turn.
+    // OpenRouter reports Gemini's temporary `MALFORMED_RESPONSE` as an empty
+    // `stop` when reasoning has streamed. Other empty stops stay stops, with
+    // the native reason kept in `raw_stop_reason`.
     if state.finish_reason.as_deref() == Some("stop")
         && let Some(native) = &state.native_finish_reason
-        && !CLEAN_NATIVE_STOPS.contains(&native.to_lowercase().as_str())
+        && native.eq_ignore_ascii_case("malformed_response")
         && !builder.message.content.iter().any(|block| match block {
             ContentBlock::Text { text, .. } => !text.trim().is_empty(),
             ContentBlock::ToolCall(_) => true,
@@ -462,12 +474,10 @@ fn handle_chunk(
         state.reasoning_opaque = Some(opaque.to_string());
     }
     if let Some(details) = delta["reasoning_details"].as_array() {
-        if details.iter().any(is_reasoning_detail) {
+        for detail in details.iter().filter_map(streamed_reasoning_detail) {
             state
                 .thinking_idx
                 .get_or_insert_with(|| builder.begin_thinking());
-        }
-        for detail in details {
             append_reasoning_detail(&mut state.reasoning_details, detail);
         }
     }
@@ -1000,6 +1010,9 @@ mod tests {
             Some("stop.MALFORMED_RESPONSE")
         );
         assert_eq!(run(json!({}), "end_turn").stop_reason, StopReason::Stop);
+        // OpenRouter does not publish its clean native reasons, so an
+        // unknown one is not a failure.
+        assert_eq!(run(json!({}), "eos_token").stop_reason, StopReason::Stop);
         let answered = run(json!({"content": "Answer"}), "MALFORMED_RESPONSE");
         assert_eq!(answered.stop_reason, StopReason::Stop);
     }
@@ -1225,6 +1238,56 @@ mod tests {
             &detect_compat(&model),
         );
         assert_eq!(body["messages"][0]["reasoning_details"], details);
+    }
+
+    #[test]
+    fn reasoning_detail_signatures_survive_signature_only_and_indexed_deltas() {
+        let model = model_with_compat(OpenAICompat::default());
+        let details = |deltas: Vec<Value>| {
+            let (sink, _stream) = crate::EventStream::channel();
+            let mut builder = PartialBuilder::new(&model, sink);
+            let mut state = DecodeState::default();
+            for delta in deltas {
+                let chunk = json!({"choices":[{"delta":{"reasoning_details":[delta]}}]});
+                handle_chunk(&chunk.to_string(), &mut builder, &mut state).unwrap();
+            }
+            finish_thinking(&mut builder, &mut state);
+            let ContentBlock::Thinking {
+                thinking_signature: Some(signature),
+                ..
+            } = &builder.message.content[0]
+            else {
+                panic!("expected signed thinking block");
+            };
+            serde_json::from_str::<Value>(signature).unwrap()
+        };
+        // A late signature without text joins the entry it signs (#9534).
+        assert_eq!(
+            details(vec![
+                json!({"type":"reasoning.text","text":"Read it.","index":0}),
+                json!({"type":"reasoning.text","signature":"late","format":"anthropic-claude-v1","index":0}),
+            ]),
+            json!([{"type":"reasoning.text","text":"Read it.","index":0,"signature":"late","format":"anthropic-claude-v1"}])
+        );
+        // Alone, with null text, it is kept with empty text.
+        assert_eq!(
+            details(vec![
+                json!({"type":"reasoning.text","text":null,"signature":"alone","index":0})
+            ]),
+            json!([{"type":"reasoning.text","text":"","signature":"alone","index":0}])
+        );
+        // Entries with different indexes keep their own signatures (#12615).
+        assert_eq!(
+            details(vec![
+                json!({"type":"reasoning.text","index":0,"text":"","signature":"S0"}),
+                json!({"type":"reasoning.text","index":1,"text":"Checking."}),
+                json!({"type":"reasoning.text","index":1,"signature":"S1"}),
+            ]),
+            json!([
+                {"type":"reasoning.text","index":0,"text":"","signature":"S0"},
+                {"type":"reasoning.text","index":1,"text":"Checking.","signature":"S1"},
+            ])
+        );
     }
 
     #[test]

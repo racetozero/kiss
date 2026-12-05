@@ -56,7 +56,7 @@ def benchmark(baseline: Path, candidate: Path, duration: float) -> list[IdleResu
         '--provider',
         'anthropic',
         '--model',
-        'anthropic/claude-sonnet-4-5',
+        'anthropic/claude-sonnet-5-5',
         '--api-key',
         'local-idle-test',
     )

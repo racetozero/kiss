@@ -33,12 +33,12 @@ unimplemented = "warn"
 
 [workspace.metadata.pi]
 repository = "earendil-works/pi"
-release = "v1.7.0"
-release_commit = "fb0fe823539f6d04850f6e34748c01f01f212e1f"
-release_published_at = "2026-11-27T17:01:43Z"
-parity_commit = "fb0fe823539f6d04850f6e34748c01f01f212e1f"
-parity_checked_at = "2026-11-27T17:23:26Z"
-catalog_package = "@earendil-works/pi-ai@1.7.0"
+release = "v1.8.0"
+release_commit = "867444aa64f64a5dd69efe74a620530fa5fd37ea"
+release_published_at = "2026-12-03T12:41:14Z"
+parity_commit = "867444aa64f64a5dd69efe74a620530fa5fd37ea"
+parity_checked_at = "2026-12-05T14:45:43Z"
+catalog_package = "@earendil-works/pi-ai@1.8.0"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -99,7 +99,7 @@ reqwest-mcp = { package = "reqwest", version = "0.13.2", default-features = fals
   "rustls-no-provider",
   "system-proxy",
 ] }
-rmcp = { version = "3.1.4", default-features = false, features = [
+rmcp = { version = "3.12.1", default-features = false, features = [
   "client",
   "auth",
   "transport-child-process",

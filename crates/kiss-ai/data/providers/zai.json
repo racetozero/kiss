@@ -9,7 +9,7 @@
       "reasoning": true,
       "input": ["text"],
       "cost": { "input": 0.6, "output": 2.2, "cacheRead": 0.11, "cacheWrite": 0 },
-      "contextWindow": 204800,
+      "contextWindow": 202752,
       "maxTokens": 131072,
       "compat": {
         "supportsStore": false,
@@ -30,7 +30,7 @@
       "reasoning": true,
       "input": ["text"],
       "cost": { "input": 1.2, "output": 4, "cacheRead": 0.24, "cacheWrite": 0 },
-      "contextWindow": 200000,
+      "contextWindow": 202752,
       "maxTokens": 131072,
       "compat": {
         "supportsStore": false,
@@ -205,7 +205,7 @@
       "baseUrl": "https://api.z.ai/api/coding/paas/v4",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+      "cost": { "input": 1.4, "output": 4.4, "cacheRead": 0.26, "cacheWrite": 0 },
       "contextWindow": 1000000,
       "maxTokens": 131072,
       "thinkingLevelMap": {

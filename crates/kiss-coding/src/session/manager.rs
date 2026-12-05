@@ -346,6 +346,18 @@ impl SessionManager {
         manager
     }
 
+    /// Open the session at `path` and save the sessions made from it
+    /// (`/new`, `/fork`, `/clone`) in `session_dir`. The file can be
+    /// outside `session_dir`, as with `kiss --session <path>`.
+    pub fn open_in(path: &Path, session_dir: PathBuf) -> Result<Self> {
+        let mut manager = Self::open(path)?;
+        manager.session_dir = session_dir;
+        Ok(manager)
+    }
+
+    /// Open the session at `path`. Sessions made from it are saved in the
+    /// session folder two levels above the file. Use [`Self::open_in`] when
+    /// the configured session folder is known.
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("open session {}", path.display()))?;
         let mut reader = BufReader::with_capacity(64 * 1024, file);
@@ -449,7 +461,7 @@ impl SessionManager {
         let dir = session_dir.clone().unwrap_or_else(default_session_dir);
         let listings = Self::list(cwd, &dir)?;
         match listings.first() {
-            Some(listing) => Self::open(&listing.path),
+            Some(listing) => Self::open_in(&listing.path, dir),
             None => Self::create(cwd, session_dir),
         }
     }
@@ -2477,6 +2489,21 @@ mod tests {
             2
         );
         assert_eq!(m.context_message_count(), 2);
+    }
+
+    #[test]
+    fn a_session_opened_from_another_folder_saves_new_sessions_in_the_session_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        let sessions = dir.path().join("sessions");
+        let mut source = SessionManager::create(&cwd, Some(dir.path().join("elsewhere"))).unwrap();
+        source.append_message(AgentMessage::user("hello")).unwrap();
+        let path = source.session_file().unwrap().to_path_buf();
+
+        let opened = SessionManager::open_in(&path, sessions.clone()).unwrap();
+        let mut sibling = opened.create_sibling().unwrap();
+        sibling.append_message(AgentMessage::user("next")).unwrap();
+        assert!(sibling.session_file().unwrap().starts_with(&sessions));
     }
 
     #[test]

@@ -924,9 +924,18 @@ impl Session {
                 Ok(Some(json!({"path": path})))
             }
             Command::SwitchSession { session_path } => {
-                let mut manager =
-                    kiss_coding::SessionManager::open(std::path::Path::new(&session_path))
-                        .map_err(|error| SdkErrorText(format!("{error:#}")))?;
+                let session_dir = self
+                    .inner
+                    .manager
+                    .lock()
+                    .unwrap()
+                    .session_dir()
+                    .to_path_buf();
+                let mut manager = kiss_coding::SessionManager::open_in(
+                    std::path::Path::new(&session_path),
+                    session_dir,
+                )
+                .map_err(|error| SdkErrorText(format!("{error:#}")))?;
                 manager.release_history();
                 self.replace_manager(manager)?;
                 Ok(Some(json!({"cancelled": false})))

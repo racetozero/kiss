@@ -202,6 +202,10 @@ pub struct ServerEntry {
     pub oauth: Option<OAuthConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lifecycle: Option<String>,
+    /// `"auto"` (the default) or `"2026-07-28"` to speak only the stateless
+    /// MCP revision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub idle_timeout: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -252,6 +256,13 @@ impl ServerEntry {
         }
         if let Some(oauth) = &self.oauth {
             oauth.validate(name)?;
+        }
+        if let Some(protocol) = &self.protocol
+            && !matches!(protocol.as_str(), "auto" | "2026-07-28")
+        {
+            bail!(
+                "MCP server `{name}` has protocol \"{protocol}\". Use \"auto\" to start with `initialize`, or \"2026-07-28\" to speak only the stateless MCP revision"
+            )
         }
         if let Some(AuthSetting::Provider { provider }) = &self.auth {
             if provider.trim().is_empty() {
@@ -814,6 +825,36 @@ mod tests {
         let path = temp.path().join("mcp.json");
         std::fs::write(&path, "\u{feff}{\"mcpServers\":{}}").unwrap();
         assert!(read_json_value(&path).unwrap().is_some());
+    }
+
+    #[test]
+    fn a_schema_key_is_ignored() {
+        let temp = tempfile::tempdir().unwrap();
+        let paths = paths(&temp);
+        std::fs::create_dir_all(paths.kiss_global.parent().unwrap()).unwrap();
+        std::fs::write(
+            &paths.kiss_global,
+            r#"{"$schema":"https://pi.dev/schemas/mcp.schema.json","mcpServers":{"demo":{"command":"tool"}}}"#,
+        )
+        .unwrap();
+        let loaded = load_with_paths(paths, false).unwrap();
+        assert_eq!(
+            loaded.config.mcp_servers["demo"].command.as_deref(),
+            Some("tool")
+        );
+    }
+
+    #[test]
+    fn protocol_is_auto_or_2026_07_28() {
+        let server = |protocol: &str| ServerEntry {
+            command: Some("tool".into()),
+            protocol: Some(protocol.into()),
+            ..Default::default()
+        };
+        assert!(server("auto").validate("demo").is_ok());
+        assert!(server("2026-07-28").validate("demo").is_ok());
+        let error = server("2025-11-25").validate("demo").unwrap_err();
+        assert!(error.to_string().contains("\"2026-07-28\""), "{error}");
     }
 
     #[test]

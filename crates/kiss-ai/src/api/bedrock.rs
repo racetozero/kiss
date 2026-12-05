@@ -70,7 +70,13 @@ pub async fn stream(model: &Model, context: &Context, options: &StreamOptions, s
             Ok(Some(event)) => event,
             Ok(None) => break,
             Err(error) => {
-                builder.fail(format!("Bedrock stream failed: {error}"), false, model);
+                // The error's own text is only "service error". Its cause names
+                // the exception, such as a `ThrottlingException`.
+                builder.fail(
+                    format!("Bedrock stream failed: {}", super::with_causes(&error)),
+                    false,
+                    model,
+                );
                 return;
             }
         };

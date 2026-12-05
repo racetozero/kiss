@@ -372,7 +372,7 @@ impl SessionOptions {
             SessionSource::Create => SessionManager::create(cwd, Some(dir))?,
             SessionSource::ContinueRecent => SessionManager::continue_recent(cwd, Some(dir))?,
             SessionSource::Open(path) => {
-                let mut manager = SessionManager::open(path)?;
+                let mut manager = SessionManager::open_in(path, dir)?;
                 manager.release_history();
                 manager
             }

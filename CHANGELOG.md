@@ -4,6 +4,32 @@
 
 ### Changed
 
+- KISS tracks Pi v1.8.0. The model catalog is `@earendil-works/pi-ai@1.8.0`:
+  it adds Amazon Ergo 1.0, GLM-5.4 on more providers, Step 5, and Kimi K3.1
+  Pro on NVIDIA, and removes models that their providers shut down, such as
+  Claude Sonnet 4.5 on Anthropic and Gemini 2.5 on Vertex AI and OpenRouter.
+  The default model of `opencode` is `kimi-k3.1-pro`, because
+  `kimi-k2.7-code` is removed.
+- MCP servers can use MCP 2026-07-28, the stateless revision (#10416). As
+  in Pi, KISS still sends `initialize` first, at 2025-11-25, so existing
+  servers see no change. A server that answers `initialize` with an error
+  gets a new connection (a stdio server is started again) with
+  `server/discover` of 2026-07-28. Set `"protocol": "2026-07-28"` on a server
+  in `mcp.json` to skip `initialize`. `rmcp` is now 3.12.1, which sends
+  2026-07-28 in `initialize` by default, so KISS sets 2025-11-25 itself.
+  A tool call that asks for input (elicitation, sampling, or roots) fails
+  with an error that says so. Pi answers `roots/list`; KISS does not. KISS
+  does not follow tool list changes with `subscriptions/listen`, as it does
+  not follow `list_changed` on earlier revisions. `kiss mcp login` takes a
+  rejected `initialize` as no sign-in challenge, and starts the login without
+  one, instead of stopping with the error.
+- **Breaking (`kiss-agent-sdk`):** `SessionSource::Open` and the
+  `switch_session` command save new sessions in the session folder from the
+  options (or the current session) instead of the folder two levels above
+  the opened file. `kiss-coding` adds `SessionManager::open_in` for this.
+- An empty OpenRouter reply with `finish_reason: "stop"` is an error only
+  when its native reason is `MALFORMED_RESPONSE`. Other empty stops stay
+  stops, because OpenRouter does not publish which native reasons are clean.
 - A saved session keeps only its active context in memory: entries before
   the latest compaction and on other branches are read from the session file
   when needed. A 13 MB tool-heavy session uses 23.5 MiB instead of 32.1 MiB.
@@ -45,6 +71,42 @@
   the last 50 runs), with no model call, as in pi-autoresearch v2. After a turn
   that logged a run, the job also compacts when the context is 70% full;
   `compactAtPercent` in `.auto/config.json` changes or disables this.
+
+### Fixed
+
+- The `/`, `$`, and `@` completion menus no longer corrupt the screen when a
+  skill description has a line break, for example from a YAML `>` or `|`
+  block. The menu row printed the line break, so later frames wrote rows in
+  the wrong place: old menu rows stayed on screen, and the editor did not
+  come back after a selection. Control characters in menu rows now show as
+  spaces.
+- On Windows, Git Bash, MSYS2, and Cygwin Bash ran only part of a command
+  that was longer than about 8 KB or had newline-separated words without
+  spaces, and exited 0. These shells now get the command in the
+  `KISS_BASH_COMMAND` environment variable instead of after `-c`. WSL
+  launchers keep the argument.
+- KISS retries Amazon Bedrock throttling (`ThrottlingException`, including
+  "Too many tokens"), Gemini's `MALFORMED_RESPONSE` stop on the native Google
+  APIs, and `upstream SSE stream failed` gateway errors. Bedrock errors during
+  a stream name the exception instead of only "service error".
+- OpenCode Go's request size limit (`decoded body exceeds N bytes`) compacts
+  the session instead of retrying. A context overflow that compaction did not
+  fix is no longer retried, even when its message also names a gateway
+  failure.
+- OpenAI Codex WebSocket sessions no longer send the full history on every
+  turn once the output limit shrinks as the context grows.
+- Claude thinking signatures through OpenRouter or Bifrost are kept: a
+  signature sent without text is no longer dropped, and entries with
+  different indexes are no longer merged.
+- In `/tree`, selecting the prompt at the current leaf moves to its parent
+  and puts the prompt in the editor, as for any other prompt. Custom messages
+  that take part in the context work the same way.
+- A session opened with `kiss --session <path>` from outside the session
+  folder, or from the resume picker, saves `/new`, `/fork`, and `/clone`
+  sessions in the configured session folder instead of a folder derived from
+  the file's path.
+- Shift+Backspace in search boxes no longer types a control character in
+  terminals that use xterm `modifyOtherKeys`; it deletes as Backspace does.
 
 ## 0.0.45 - 2026-11-27
 

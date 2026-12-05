@@ -297,7 +297,7 @@ pub async fn build_startup(
         SessionManager::in_memory(&cwd)
     } else if let Some(reference) = &args.session {
         let path = SessionManager::resolve_reference(&dir, reference)?;
-        let manager = SessionManager::open(&path)?;
+        let manager = SessionManager::open_in(&path, dir.clone())?;
         // Interactive mode asks to continue or fork when the screen starts.
         if let Some(stored) = manager.missing_cwd().filter(|_| !interactive) {
             anyhow::bail!(

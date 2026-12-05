@@ -8,7 +8,7 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 
-/// Generated model data verified against `@earendil-works/pi-ai` 1.5.2.
+/// Generated model data verified against `@earendil-works/pi-ai` 1.8.0.
 const BUILTIN_PROVIDER_CATALOGS: &[&str] = &[
     include_str!("../data/providers/amazon-bedrock.json"),
     include_str!("../data/providers/ant-ling.json"),
@@ -118,7 +118,7 @@ pub const BUILTIN_PROVIDER_IDS: &[&str] = &[
 ];
 
 /// Pi's default chat model per provider, from `defaultModelPerProvider` in
-/// Pi's `packages/coding-agent/src/core/model-resolver.ts` (v1.7.0).
+/// Pi's `packages/coding-agent/src/core/model-resolver.ts` (v1.8.0).
 const PI_DEFAULT_MODELS: &[(&str, &str)] = &[
     ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
     ("ant-ling", "Ling-3.1-flash"),
@@ -148,7 +148,7 @@ const PI_DEFAULT_MODELS: &[(&str, &str)] = &[
     ("fireworks", "accounts/fireworks/models/kimi-k3"),
     ("together", "moonshotai/Kimi-K3"),
     ("baseten", "zai-org/GLM-5.3"),
-    ("opencode", "kimi-k2.7-code"),
+    ("opencode", "kimi-k3.1-pro"),
     ("opencode-go", "kimi-k3.1-pro"),
     ("kimi-coding", "kimi-for-coding"),
     ("meta", "muse-spark-1.3"),

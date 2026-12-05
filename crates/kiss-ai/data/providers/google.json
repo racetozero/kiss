@@ -116,21 +116,7 @@
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": {
-        "input": 1.25,
-        "output": 10,
-        "cacheRead": 0.125,
-        "cacheWrite": 0,
-        "tiers": [
-          {
-            "inputTokensAbove": 200000,
-            "input": 2.5,
-            "output": 15,
-            "cacheRead": 0.25,
-            "cacheWrite": 0
-          }
-        ]
-      },
+      "cost": { "input": 0.75, "output": 3.75, "cacheRead": 0.075, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 65536,
       "inputLimits": {
@@ -439,7 +425,7 @@
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 0 },
+      "cost": { "input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 32768,
       "thinkingLevelMap": {
@@ -468,7 +454,7 @@
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 2, "output": 10, "cacheRead": 0.1, "cacheWrite": 0 },
+      "cost": { "input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 32768,
       "thinkingLevelMap": {

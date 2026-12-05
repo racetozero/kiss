@@ -727,6 +727,10 @@ fn request_without_input(body: &Value) -> Value {
     if let Some(object) = body.as_object_mut() {
         object.remove("input");
         object.remove("previous_response_id");
+        // The limit applies only to the new response. It shrinks as the
+        // input grows to fit the context window, and OpenAI accepts a
+        // changed limit on a continued response.
+        object.remove("max_output_tokens");
     }
     body
 }
@@ -1389,6 +1393,40 @@ pub(crate) fn build_request(model: &Model, context: &Context, options: &StreamOp
 
 #[cfg(test)]
 mod request_tests {
+    #[test]
+    fn websocket_continuation_survives_a_changed_output_limit() {
+        let first = json!({
+            "model": "gpt-test",
+            "input": [{"role": "user", "content": "one"}],
+            "max_output_tokens": 1000,
+        });
+        let continuation = Continuation {
+            last_request: first,
+            last_response_id: "resp-1".into(),
+            last_response_items: vec![json!({"role": "assistant", "content": "reply"})],
+        };
+        let next = json!({
+            "model": "gpt-test",
+            "input": [
+                {"role": "user", "content": "one"},
+                {"role": "assistant", "content": "reply"},
+                {"role": "user", "content": "two"},
+            ],
+            "max_output_tokens": 900,
+        });
+        let request = cached_request_body(&next, &continuation).expect("continuation");
+        assert_eq!(request["previous_response_id"], "resp-1");
+        assert_eq!(
+            request["input"],
+            json!([{"role": "user", "content": "two"}])
+        );
+        assert_eq!(request["max_output_tokens"], 900);
+
+        let mut other_model = next.clone();
+        other_model["model"] = json!("gpt-other");
+        assert!(cached_request_body(&other_model, &continuation).is_none());
+    }
+
     #[test]
     fn azure_api_keys_use_the_api_key_header_on_every_transport() {
         assert_eq!(

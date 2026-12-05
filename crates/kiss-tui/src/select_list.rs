@@ -135,7 +135,11 @@ impl SelectList {
             } else {
                 "  "
             };
-            let primary = format!("{label_prefix}{}", item.label);
+            // A compact row is one terminal row. A newline from a skill
+            // description (YAML `>` or `|`) would move the cursor to another
+            // row, and the renderer would then write later rows in the wrong place.
+            let one_line = |text: &str| text.replace(|c: char| c.is_control(), " ");
+            let primary = one_line(&format!("{label_prefix}{}", item.label));
             let primary = truncate_to_width(&primary, primary_width.saturating_sub(2));
             let mut line = format!("{marker}{primary}");
             if width > 40
@@ -146,7 +150,9 @@ impl SelectList {
                 let remaining = width.saturating_sub(used + padding);
                 if remaining > 10 {
                     line.push_str(&" ".repeat(padding));
-                    line.push_str(&theme.fg("muted", &truncate_to_width(detail, remaining)));
+                    line.push_str(
+                        &theme.fg("muted", &truncate_to_width(&one_line(detail), remaining)),
+                    );
                 }
             }
             let line = if display_width(&line) > width {
@@ -350,6 +356,25 @@ mod tests {
         let rendered = list.render_compact(80, "");
         let plain = crate::text::strip_ansi(&rendered[0]);
         assert!(plain.contains(file_name));
+    }
+
+    #[test]
+    fn compact_rows_turn_control_characters_into_spaces() {
+        let mut list = SelectList::new(
+            "Skills",
+            vec![SelectItem {
+                label: "handoff".into(),
+                detail: Some("Compact the conversation.\nKeep\tdecisions.\n".into()),
+                value: 0,
+            }],
+            Theme::dark(),
+        );
+        let plain = crate::text::strip_ansi(&list.render_compact(80, "")[0]);
+        assert!(
+            plain
+                .trim_end()
+                .ends_with("Compact the conversation. Keep decisions.")
+        );
     }
 
     #[test]

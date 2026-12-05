@@ -53,28 +53,6 @@
       },
       "type": "chat"
     },
-    "chat:glm-5-2": {
-      "id": "glm-5-2",
-      "name": "GLM-5.2",
-      "api": "mistral-conversations",
-      "provider": "mistral",
-      "baseUrl": "https://api.mistral.ai",
-      "reasoning": true,
-      "input": ["text"],
-      "cost": { "input": 1.4, "output": 4.4, "cacheRead": 0.14, "cacheWrite": 0 },
-      "contextWindow": 1048576,
-      "maxTokens": 131072,
-      "thinkingLevelMap": {
-        "off": "none",
-        "minimal": null,
-        "low": null,
-        "medium": null,
-        "high": "high",
-        "xhigh": null,
-        "max": "max"
-      },
-      "type": "chat"
-    },
     "chat:magistral-medium-latest": {
       "id": "magistral-medium-latest",
       "name": "Magistral Medium (latest)",
@@ -398,7 +376,7 @@
       "baseUrl": "https://api.mistral.ai",
       "reasoning": false,
       "input": ["text"],
-      "cost": { "input": 0.1, "output": 0.4, "cacheRead": 0.01, "cacheWrite": 0 },
+      "cost": { "input": 0.1, "output": 0.3, "cacheRead": 0.01, "cacheWrite": 0 },
       "contextWindow": 32768,
       "maxTokens": 32000,
       "type": "chat"
@@ -411,31 +389,9 @@
       "baseUrl": "https://api.mistral.ai",
       "reasoning": false,
       "input": ["text"],
-      "cost": { "input": 0.1, "output": 0.4, "cacheRead": 0.01, "cacheWrite": 0 },
+      "cost": { "input": 0.1, "output": 0.3, "cacheRead": 0.01, "cacheWrite": 0 },
       "contextWindow": 32768,
       "maxTokens": 32000,
-      "type": "chat"
-    },
-    "chat:zai-glm-5-2": {
-      "id": "zai-glm-5-2",
-      "name": "GLM-5.2",
-      "api": "mistral-conversations",
-      "provider": "mistral",
-      "baseUrl": "https://api.mistral.ai",
-      "reasoning": true,
-      "input": ["text"],
-      "cost": { "input": 1.4, "output": 4.4, "cacheRead": 0.14, "cacheWrite": 0 },
-      "contextWindow": 1048576,
-      "maxTokens": 131072,
-      "thinkingLevelMap": {
-        "off": "none",
-        "minimal": null,
-        "low": null,
-        "medium": null,
-        "high": "high",
-        "xhigh": null,
-        "max": "max"
-      },
       "type": "chat"
     },
     "chat:zai-glm-5-3": {
@@ -484,6 +440,28 @@
         "images": {
           "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
         }
+      },
+      "type": "chat"
+    },
+    "chat:zai-glm-5-4": {
+      "id": "zai-glm-5-4",
+      "name": "GLM-5.4",
+      "api": "mistral-conversations",
+      "provider": "mistral",
+      "baseUrl": "https://api.mistral.ai",
+      "reasoning": true,
+      "input": ["text"],
+      "cost": { "input": 1.4, "output": 4.4, "cacheRead": 0.14, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 128000,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
       },
       "type": "chat"
     }
