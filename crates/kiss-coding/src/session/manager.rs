@@ -2248,7 +2248,10 @@ mod tests {
                     if user.content.as_text() == format!("first {index}")
             ));
         }
-        // A rewrite after a failed write copies the right lines.
+        // A rewrite after a failed write copies the right lines. Windows
+        // cannot replace a file that another process holds open, so the
+        // other process ends first.
+        drop(second);
         first.save_error = Some("injected".into());
         first.append_message(AgentMessage::user("after")).unwrap();
         assert!(first.save_error.is_none());
