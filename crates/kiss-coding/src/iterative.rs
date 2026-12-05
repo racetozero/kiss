@@ -881,6 +881,7 @@ mod tests {
     }
 
     /// A fake model that answers with `script` in order, then with `[continue]`.
+    #[cfg(unix)]
     fn scripted(parent: &AgentSession, script: Vec<AssistantMessage>) {
         let calls = Arc::new(AtomicUsize::new(0));
         parent.set_stream_fn(Some(Arc::new(move |_, _, _| {
@@ -904,6 +905,7 @@ mod tests {
         })));
     }
 
+    #[cfg(unix)]
     fn tool_call(name: &str, arguments: serde_json::Value) -> AssistantMessage {
         let mut message = AssistantMessage::empty("fake", "fake", "fake");
         message
@@ -920,6 +922,7 @@ mod tests {
     }
 
     /// Start autoresearch in `cwd` and wait until it pauses or finishes.
+    #[cfg(unix)]
     async fn settle_autoresearch(
         cwd: &std::path::Path,
         script: Vec<AssistantMessage>,

@@ -1618,6 +1618,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn git_out(cwd: &Path, args: &[&str]) -> String {
         String::from_utf8(
             std::process::Command::new("git")
@@ -1630,6 +1631,7 @@ mod tests {
         .unwrap()
     }
 
+    #[cfg(unix)]
     async fn call(tool: &DynTool, args: Value) -> anyhow::Result<String> {
         tool.execute("id", args, CancellationToken::new(), None)
             .await
