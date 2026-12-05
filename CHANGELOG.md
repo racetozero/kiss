@@ -80,6 +80,10 @@
   the wrong place: old menu rows stayed on screen, and the editor did not
   come back after a selection. Control characters in menu rows now show as
   spaces.
+- On Windows, a session could not save again after a failed write when
+  another program had also written to its file: the rewrite could not
+  replace the file, because the scan that found the moved lines still held
+  it open. The rewrite now closes that handle before it replaces the file.
 - On Windows, Git Bash, MSYS2, and Cygwin Bash ran only part of a command
   that was longer than about 8 KB or had newline-separated words without
   spaces, and exited 0. These shells now get the command in the

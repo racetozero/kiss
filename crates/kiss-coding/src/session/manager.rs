@@ -1332,8 +1332,14 @@ impl SessionManager {
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
         temporary.write_all(&out)?;
         temporary.as_file().sync_all()?;
-        // Windows cannot rename over a file that this process holds open.
+        // Windows cannot rename over a file that this process holds open,
+        // and a relocation holds a handle of its own. A later read scans
+        // the file again if the rename fails.
         self.reader = None;
+        *self
+            .relocation
+            .get_mut()
+            .unwrap_or_else(|error| error.into_inner()) = None;
         let persisted = temporary.persist(&path).map_err(|error| error.error);
         if let Err(error) = persisted {
             self.reader = File::open(&path).ok();
@@ -1344,10 +1350,6 @@ impl SessionManager {
         }
         self.file_end = out.len() as u64;
         self.revision = file_version(&path);
-        *self
-            .relocation
-            .get_mut()
-            .unwrap_or_else(|error| error.into_inner()) = None;
         *self
             .read_ahead
             .get_mut()
@@ -2262,7 +2264,9 @@ mod tests {
         }
         // A rewrite after a failed write copies the right lines. Windows
         // cannot replace a file that another process holds open, so the
-        // other process ends first.
+        // other process ends first. The scan after its appends holds a
+        // handle too, which the rewrite must close before it renames.
+        assert!(first.relocation.lock().unwrap().is_some());
         drop(second);
         first.save_error = Some("injected".into());
         first.append_message(AgentMessage::user("after")).unwrap();
