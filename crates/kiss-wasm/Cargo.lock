@@ -91,7 +91,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-agent-sdk"
-version = "0.0.45"
+version = "0.0.46"
 dependencies = [
  "anyhow",
  "serde",
@@ -101,7 +101,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-wasm"
-version = "0.0.45"
+version = "0.0.46"
 dependencies = [
  "js-sys",
  "kiss-agent-sdk",

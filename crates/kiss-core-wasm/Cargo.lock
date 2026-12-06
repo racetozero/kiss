@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-agent"
-version = "0.0.45"
+version = "0.0.46"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -186,7 +186,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-agent-ai"
-version = "0.0.45"
+version = "0.0.46"
 dependencies = [
  "js-sys",
  "serde",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-core-wasm"
-version = "0.0.45"
+version = "0.0.46"
 dependencies = [
  "anyhow",
  "async-trait",
