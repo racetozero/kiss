@@ -80,7 +80,9 @@
   `jiff` instead of `chrono`, and reads skill and prompt frontmatter with
   `serde-saphyr` instead of the deprecated `serde_yaml`. The lock file has
   473 crates instead of 512. `chrono` stays in it through `mermaid-text` and
-  `oauth2` (used by `rmcp`), and `bincode` through `syntect`.
+  `oauth2` (used by `rmcp`), and `bincode` through `syntect`. The browser
+  package keeps `wasm-bindgen` 0.2.127, because 0.2.130 adds about 2 KB to
+  the gzip WASM and puts it over its 230,000-byte budget.
 - Provider requests, MCP servers over HTTP, voice input, Bedrock, and
   Microsoft Entra ID sign-in trust the operating system's root certificates,
   or `SSL_CERT_FILE` and `SSL_CERT_DIR`. Only when the system has none, as in
