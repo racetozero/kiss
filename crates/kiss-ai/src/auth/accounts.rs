@@ -37,10 +37,11 @@ fn lock_add_at(auth_path: &Path, provider: &str, starting: bool) -> Result<File>
     }
     let parent = auth_path.parent().context("The credential path has no parent directory. Use a credential file inside an existing directory.")?;
     std::fs::create_dir_all(parent).with_context(|| format!("Could not create credential directory {}. Use a writable directory and retry the account login.", parent.display()))?;
-    let path = parent.join(format!(
-        ".account-add-{:x}.lock",
-        Sha256::digest(provider.as_bytes())
-    ));
+    let digest: String = Sha256::digest(provider.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let path = parent.join(format!(".account-add-{digest}.lock"));
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -161,7 +162,7 @@ pub struct AccountSwitch {
 }
 
 fn now_ms() -> i64 {
-    chrono::Utc::now().timestamp_millis()
+    jiff::Timestamp::now().as_millisecond()
 }
 
 fn accounts_path(auth_path: &Path) -> PathBuf {
@@ -738,7 +739,7 @@ fn retry_hint(text: &str, compact: &str) -> Option<Duration> {
         .or_else(|| number_after(text, "retry in "))
         .or_else(|| {
             number_after(compact, "\"resets_at\"")
-                .map(|at| at - chrono::Utc::now().timestamp() as f64)
+                .map(|at| at - jiff::Timestamp::now().as_second() as f64)
         })?;
     (seconds.is_finite() && seconds > 0.0).then(|| Duration::from_secs_f64(seconds.ceil()))
 }

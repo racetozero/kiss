@@ -26,14 +26,17 @@ native = [
   "dep:anyhow",
   "dep:azure_core",
   "dep:azure_identity",
+  "dep:async-trait",
   "dep:aws-config",
   "dep:aws-sdk-bedrockruntime",
+  "dep:aws-smithy-http-client",
   "dep:aws-smithy-types",
   "dep:base64",
   "dep:dirs",
   "dep:fs2",
   "dep:futures",
   "dep:http",
+  "dep:jiff",
   "dep:memchr",
   "dep:prost",
   "dep:prost-types",
@@ -41,6 +44,7 @@ native = [
   "dep:reqwest",
   "dep:rustls",
   "dep:rustls-native-certs",
+  "dep:webpki-root-certs",
   "dep:sha2",
   "dep:tokio-tungstenite",
   "dep:url",
@@ -53,7 +57,7 @@ native = [
 ]
 
 [dependencies]
-chrono.workspace = true
+jiff = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 # Do not inherit the workspace's native Tokio feature set: portable builds only
@@ -65,8 +69,10 @@ thiserror.workspace = true
 anyhow = { workspace = true, optional = true }
 azure_core = { workspace = true, optional = true }
 azure_identity = { workspace = true, optional = true }
+async-trait = { workspace = true, optional = true }
 aws-config = { workspace = true, optional = true }
 aws-sdk-bedrockruntime = { workspace = true, optional = true }
+aws-smithy-http-client = { workspace = true, optional = true }
 aws-smithy-types = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 dirs = { workspace = true, optional = true }
@@ -80,11 +86,17 @@ rand = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }
+webpki-root-certs = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 tokio-tungstenite = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 xxhash-rust = { workspace = true, optional = true }
+
+# The browser has no system clock call. `now_ms` reads JavaScript's `Date`
+# there, as chrono's `wasmbind` feature did.
+[target.'cfg(all(target_arch = "wasm32", not(any(target_os = "emscripten", target_os = "wasi"))))'.dependencies]
+js-sys = "0.3"
 
 [dev-dependencies]
 h2 = "0.4"

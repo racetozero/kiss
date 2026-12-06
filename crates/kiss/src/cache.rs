@@ -142,8 +142,10 @@ fn history(manager: &SessionManager) -> anyhow::Result<SessionHistory> {
                 ..
             } if cache_metrics_available(usage) => {
                 let provider = provider.clone().unwrap_or_else(|| "unknown".into());
-                let timestamp = chrono::DateTime::parse_from_rfc3339(&base.timestamp)
-                    .map(|time| time.timestamp_millis())
+                let timestamp = base
+                    .timestamp
+                    .parse::<jiff::Timestamp>()
+                    .map(|time| time.as_millisecond())
                     .unwrap_or_default();
                 samples.push(CacheSample {
                     identity: sample_identity(&base.id, timestamp, &provider, usage),

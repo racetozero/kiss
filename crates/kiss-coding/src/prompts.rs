@@ -1,7 +1,7 @@
 //! Prompt templates: Markdown files whose name becomes a `/command`, with
 //! positional-argument expansion.
 
-use crate::skills::split_frontmatter;
+use crate::skills::{parse_frontmatter, split_frontmatter};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,7 +27,7 @@ fn parse_template(path: &Path, problems: &mut Vec<String>) -> Option<PromptTempl
         return None;
     }
     if let Some(fm) = frontmatter {
-        let value = match serde_yaml::from_str::<serde_yaml::Value>(fm) {
+        let value = match parse_frontmatter(fm) {
             Ok(value) => value,
             Err(error) => {
                 problems.push(format!(
@@ -37,8 +37,8 @@ fn parse_template(path: &Path, problems: &mut Vec<String>) -> Option<PromptTempl
                 return None;
             }
         };
-        description = value["description"].as_str().map(String::from);
-        argument_hint = value["argument-hint"].as_str().map(String::from);
+        description = value.description;
+        argument_hint = value.argument_hint;
     }
     let description = description
         .or_else(|| {

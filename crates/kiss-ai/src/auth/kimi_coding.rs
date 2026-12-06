@@ -72,7 +72,7 @@ fn credential(body: &Value) -> Result<OAuthCredential> {
         kind: "oauth".into(),
         access: required(body, "access_token")?,
         refresh: required(body, "refresh_token")?,
-        expires: chrono::Utc::now().timestamp_millis() + expires.saturating_mul(1000),
+        expires: jiff::Timestamp::now().as_millisecond() + expires.saturating_mul(1000),
         account_id: String::new(),
         available_model_ids: None,
         client_id: None,

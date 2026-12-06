@@ -6,7 +6,6 @@
 //! not move with each key press.
 
 use crate::session_sources::SessionRecord;
-use chrono::Datelike;
 use kiss_tui::{CURSOR_MARKER, Key, KeyEvent, Theme, text};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -474,9 +473,13 @@ fn relative_time(then: SystemTime, now: SystemTime) -> String {
         172_800..604_800 => format!("{}d ago", age / 86_400),
         604_800..2_419_200 => format!("{}w ago", age / 604_800),
         _ => {
-            let then = chrono::DateTime::<chrono::Local>::from(then);
-            let now = chrono::DateTime::<chrono::Local>::from(now);
-            then.format(if then.year() == now.year() {
+            let (Ok(then), Ok(now)) = (
+                jiff::ZonedDateTime::try_from(then),
+                jiff::ZonedDateTime::try_from(now),
+            ) else {
+                return String::new();
+            };
+            then.strftime(if then.year() == now.year() {
                 "%b %-d"
             } else {
                 "%b %Y"

@@ -1,7 +1,7 @@
 //! Release updates and the non-blocking launch check.
 
 use anyhow::{Context as _, Result};
-use chrono::{DateTime, Duration, Utc};
+use jiff::{SignedDuration, Timestamp};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use std::io::Write as _;
@@ -24,7 +24,7 @@ struct GitHubRelease {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct VersionCache {
     latest_version: Version,
-    last_checked_at: DateTime<Utc>,
+    last_checked_at: Timestamp,
 }
 
 /// Where a custom update command writes and reads.
@@ -156,7 +156,7 @@ async fn run_release_update() -> Result<String> {
 pub fn check_on_launch() -> Option<Version> {
     let cache_path = version_cache_path()?;
     let cache = read_cache(&cache_path).ok();
-    if needs_refresh(cache.as_ref(), Utc::now()) {
+    if needs_refresh(cache.as_ref(), Timestamp::now()) {
         tokio::spawn(async move {
             let _ = refresh_cache(&cache_path).await;
         });
@@ -369,8 +369,10 @@ fn read_cache(path: &Path) -> Result<VersionCache> {
         .with_context(|| format!("parse version cache at {}", path.display()))
 }
 
-fn needs_refresh(cache: Option<&VersionCache>, now: DateTime<Utc>) -> bool {
-    cache.is_none_or(|cache| cache.last_checked_at < now - Duration::hours(CACHE_MAX_AGE_HOURS))
+fn needs_refresh(cache: Option<&VersionCache>, now: Timestamp) -> bool {
+    cache.is_none_or(|cache| {
+        cache.last_checked_at < now - SignedDuration::from_hours(CACHE_MAX_AGE_HOURS)
+    })
 }
 
 fn newer_cached_version(cache: Option<&VersionCache>, current: &Version) -> Option<Version> {
@@ -384,7 +386,7 @@ async fn refresh_cache(path: &Path) -> Result<()> {
     let latest_version = fetch_latest_version(&client).await?;
     let cache = VersionCache {
         latest_version,
-        last_checked_at: Utc::now(),
+        last_checked_at: Timestamp::now(),
     };
     let parent = path
         .parent()
@@ -401,7 +403,6 @@ async fn refresh_cache(path: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::TimeDelta;
 
     #[test]
     fn custom_update_command_gets_the_release_placeholders() {
@@ -442,13 +443,13 @@ mod tests {
 
     #[test]
     fn refreshes_only_missing_or_old_cache_data() {
-        let now = Utc::now();
+        let now = Timestamp::now();
         let current = VersionCache {
             latest_version: Version::new(1, 2, 3),
-            last_checked_at: now - TimeDelta::hours(19),
+            last_checked_at: now - SignedDuration::from_hours(19),
         };
         let old = VersionCache {
-            last_checked_at: now - TimeDelta::hours(21),
+            last_checked_at: now - SignedDuration::from_hours(21),
             ..current.clone()
         };
 
@@ -462,7 +463,7 @@ mod tests {
         let current = Version::new(1, 2, 3);
         let mut cache = VersionCache {
             latest_version: Version::new(1, 2, 4),
-            last_checked_at: Utc::now(),
+            last_checked_at: Timestamp::now(),
         };
         assert_eq!(
             newer_cached_version(Some(&cache), &current),

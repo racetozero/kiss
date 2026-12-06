@@ -10,7 +10,19 @@ use serde_json::Value;
 pub type TimestampMs = i64;
 
 pub fn now_ms() -> TimestampMs {
-    chrono::Utc::now().timestamp_millis()
+    // The browser has no system clock call, so read JavaScript's `Date`.
+    #[cfg(all(
+        target_arch = "wasm32",
+        not(any(target_os = "emscripten", target_os = "wasi"))
+    ))]
+    return js_sys::Date::now() as TimestampMs;
+    #[cfg(not(all(
+        target_arch = "wasm32",
+        not(any(target_os = "emscripten", target_os = "wasi"))
+    )))]
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as TimestampMs)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

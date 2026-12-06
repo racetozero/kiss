@@ -19,7 +19,12 @@ anyhow.workspace = true
 agent-client-protocol.workspace = true
 base64.workspace = true
 sha2.workspace = true
-chrono.workspace = true
+jiff = { workspace = true, features = [
+  "serde",
+  "tz-system",
+  "tzdb-bundle-platform",
+  "tzdb-zoneinfo",
+] }
 clap.workspace = true
 crossterm.workspace = true
 dirs.workspace = true

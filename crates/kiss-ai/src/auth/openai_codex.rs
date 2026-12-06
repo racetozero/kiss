@@ -178,8 +178,8 @@ fn credential_from_token(token: TokenResponse, client_id: Option<&str>) -> Resul
         kind: "oauth".into(),
         access: token.access_token,
         refresh: token.refresh_token,
-        expires: chrono::Utc::now()
-            .timestamp_millis()
+        expires: jiff::Timestamp::now()
+            .as_millisecond()
             .saturating_add(token.expires_in.saturating_mul(1000))
             .saturating_sub(if client_id.is_some() { 180_000 } else { 0 }),
         account_id,

@@ -133,7 +133,7 @@ fn replace(path: &Path, contents: &[u8], private: bool) -> Result<()> {
             .and_then(|name| name.to_str())
             .unwrap_or("file"),
         std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        jiff::Timestamp::now().as_nanosecond()
     ));
     let result = (|| -> Result<()> {
         let mut options = OpenOptions::new();

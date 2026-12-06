@@ -2,7 +2,7 @@
 
 use crate::args::Args;
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, CloseSessionRequest, CloseSessionResponse, ContentBlock,
     ContentChunk, DeleteSessionRequest, DeleteSessionResponse, Diff, EmbeddedResourceResource,
     Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
@@ -15,7 +15,8 @@ use agent_client_protocol::schema::v1::{
     SetSessionConfigOptionResponse, StopReason, TextContent, ToolCall, ToolCallContent,
     ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
-use agent_client_protocol::{Agent, Client, ConnectTo, ConnectionTo, Responder, Stdio};
+use agent_client_protocol::v1::{ConnectionTo, Responder};
+use agent_client_protocol::{Agent, Client, ConnectTo, Stdio};
 use anyhow::Result;
 use kiss_agent::{AgentEvent, AgentMessage, ToolResult};
 use kiss_ai::{
@@ -189,7 +190,7 @@ impl KissAcpAgent {
         // opened and appended to either.
         if self.options.session == SessionSource::InMemory {
             return Err(
-                agent_client_protocol::Error::resource_not_found(Some(id.to_string())).data(
+                agent_client_protocol::Error::from(agent_client_protocol::v1::schema::Error::resource_not_found(Some(id.to_string()))).data(
                     format!(
                         "session {id} cannot be loaded because kiss acp runs with --no-session, which saves and opens no session files. Restart kiss acp without --no-session to load saved sessions."
                     ),
@@ -204,7 +205,11 @@ impl KissAcpAgent {
             .find(|listing| listing.id == reference)
             .map(|listing| listing.path)
             .ok_or_else(|| {
-                agent_client_protocol::Error::resource_not_found(Some(reference.clone()))
+                agent_client_protocol::Error::from(
+                    agent_client_protocol::v1::schema::Error::resource_not_found(Some(
+                        reference.clone(),
+                    )),
+                )
             })?;
         let stored_cwd = SessionManager::open(&path)
             .map_err(internal_error)?
@@ -253,8 +258,9 @@ impl KissAcpAgent {
                     SessionInfo::new(listing.id, cwd)
                         .title(listing.name.or(listing.first_message))
                         .updated_at(
-                            chrono::DateTime::<chrono::Utc>::from(listing.modified)
-                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                            jiff::Timestamp::try_from(listing.modified)
+                                .ok()
+                                .map(|time| format!("{time:.0}")),
                         )
                 })
             })
@@ -436,11 +442,11 @@ impl KissAcpAgent {
             let _guard = session.prompt.lock().await;
             match session.take_cancel() {
                 AcpLifecycle::Closed => {
-                    return responder.respond_with_error(
-                        agent_client_protocol::Error::resource_not_found(Some(
+                    return responder.respond_with_error(agent_client_protocol::Error::from(
+                        agent_client_protocol::v1::schema::Error::resource_not_found(Some(
                             session_id.to_string(),
                         )),
-                    );
+                    ));
                 }
                 AcpLifecycle::CancelRequested => {
                     return responder.respond(PromptResponse::new(StopReason::Cancelled));
@@ -504,7 +510,7 @@ impl KissAcpAgent {
 impl ConnectTo<Client> for KissAcpAgent {
     async fn connect_to(self, client: impl ConnectTo<Agent>) -> agent_client_protocol::Result<()> {
         Agent
-            .builder()
+            .v1()
             .name("kiss")
             .on_receive_request(
                 {
@@ -1024,7 +1030,7 @@ fn output_content(block: &KissContentBlock) -> Option<ContentBlock> {
             Some(ContentBlock::Text(TextContent::new(text)))
         }
         KissContentBlock::Image { data, mime_type } => Some(ContentBlock::Image(
-            agent_client_protocol::schema::v1::ImageContent::new(data, mime_type),
+            agent_client_protocol::v1::schema::ImageContent::new(data, mime_type),
         )),
         KissContentBlock::ToolCall(_) => None,
     }
@@ -1093,12 +1099,13 @@ fn internal_error(error: impl std::fmt::Display) -> agent_client_protocol::Error
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{
+    use agent_client_protocol::Client;
+    use agent_client_protocol::v1::SessionMessage;
+    use agent_client_protocol::v1::schema::{
         BlobResourceContents, DeleteSessionRequest, EmbeddedResource, ImageContent,
         InitializeRequest, ListSessionsRequest, ResourceLink, SessionConfigKind,
         SetSessionConfigOptionRequest, TextResourceContents,
     };
-    use agent_client_protocol::{Client, SessionMessage};
     use kiss_sdk::mock::{MockProvider, MockScript, MockTurn};
     use serde_json::json;
 
@@ -1185,9 +1192,9 @@ mod tests {
     fn mcp_declarations_map_without_losing_environment_or_headers() {
         let command = std::env::current_exe().unwrap();
         let servers = acp_mcp_servers(vec![McpServer::Stdio(
-            agent_client_protocol::schema::v1::McpServerStdio::new("local", command.clone())
+            agent_client_protocol::v1::schema::McpServerStdio::new("local", command.clone())
                 .args(vec!["serve".into()])
-                .env(vec![agent_client_protocol::schema::v1::EnvVariable::new(
+                .env(vec![agent_client_protocol::v1::schema::EnvVariable::new(
                     "TOKEN", "value",
                 )]),
         )])
@@ -1200,7 +1207,7 @@ mod tests {
 
     #[test]
     fn mcp_declarations_reject_relative_commands_and_duplicate_names() {
-        let relative = McpServer::Stdio(agent_client_protocol::schema::v1::McpServerStdio::new(
+        let relative = McpServer::Stdio(agent_client_protocol::v1::schema::McpServerStdio::new(
             "local", "tool",
         ));
         assert_eq!(
@@ -1210,7 +1217,7 @@ mod tests {
 
         let command = std::env::current_exe().unwrap();
         let server = || {
-            McpServer::Stdio(agent_client_protocol::schema::v1::McpServerStdio::new(
+            McpServer::Stdio(agent_client_protocol::v1::schema::McpServerStdio::new(
                 "local",
                 command.clone(),
             ))
@@ -1237,39 +1244,38 @@ mod tests {
         });
         let cwd = directory.path().to_path_buf();
 
-        let run = Client
-            .builder()
-            .connect_with(agent, async move |connection| {
-                let initialized = connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+        let run = Client.v1().connect_with(agent, async move |connection| {
+            let initialized = connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            assert!(!initialized.agent_capabilities.load_session);
+            assert!(initialized.agent_capabilities.prompt_capabilities.image);
+            assert!(
+                initialized
+                    .agent_capabilities
+                    .session_capabilities
+                    .list
+                    .is_none()
+            );
+            assert!(
+                connection
+                    .send_request(ListSessionsRequest::new())
                     .block_task()
-                    .await?;
-                assert!(!initialized.agent_capabilities.load_session);
-                assert!(initialized.agent_capabilities.prompt_capabilities.image);
-                assert!(
-                    initialized
-                        .agent_capabilities
-                        .session_capabilities
-                        .list
-                        .is_none()
-                );
-                assert!(
-                    connection
-                        .send_request(ListSessionsRequest::new())
-                        .block_task()
-                        .await
-                        .is_err()
-                );
+                    .await
+                    .is_err()
+            );
 
-                let mut session = connection
-                    .build_session(cwd)
-                    .block_task()
-                    .start_session()
-                    .await?;
-                session.send_prompt("say hello")?;
-                assert_eq!(session.read_to_string().await?, "hello from ACP");
-                Ok(())
-            });
+            let mut session = connection
+                .build_session(cwd)
+                .block_task()
+                .start_session()
+                .await?
+                .session;
+            session.send_prompt("say hello")?;
+            assert_eq!(session.read_to_string().await?, "hello from ACP");
+            Ok(())
+        });
         run.await.unwrap();
     }
 
@@ -1290,31 +1296,41 @@ mod tests {
         let probe = agent.clone();
         let cwd = directory.path().to_path_buf();
 
-        let result = Client
-            .builder()
-            .connect_with(agent, async move |connection| {
-                connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let mut session = connection
-                    .build_session(cwd)
-                    .block_task()
-                    .start_session()
-                    .await?;
-                let active = probe.session(session.session_id())?;
-                let guard = active.prompt.lock().await;
-                session.send_prompt("do not start")?;
-                connection
-                    .send_request(CloseSessionRequest::new(session.session_id().clone()))
-                    .block_task()
-                    .await?;
-                drop(guard);
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                Ok(())
-            })
-            .await;
-        assert!(result.is_err());
+        let run = Client.v1().connect_with(agent, async move |connection| {
+            connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let mut session = connection
+                .build_session(cwd)
+                .block_task()
+                .start_session()
+                .await?
+                .session;
+            let active = probe.session(session.session_id())?;
+            let guard = active.prompt.lock().await;
+            session.send_prompt("do not start")?;
+            connection
+                .send_request(CloseSessionRequest::new(session.session_id().clone()))
+                .block_task()
+                .await?;
+            drop(guard);
+            loop {
+                if let SessionMessage::PromptResponse(response) = session.read_update().await? {
+                    let error = response.expect_err("a closed session ran its queued prompt");
+                    assert_eq!(
+                        error.code,
+                        agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
+                    );
+                    break;
+                }
+            }
+            Ok(())
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), run)
+            .await
+            .unwrap()
+            .unwrap();
         assert!(provider.requests().is_empty());
     }
 
@@ -1335,33 +1351,32 @@ mod tests {
         let probe = agent.clone();
         let cwd = directory.path().to_path_buf();
 
-        let run = Client
-            .builder()
-            .connect_with(agent, async move |connection| {
-                connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let mut session = connection
-                    .build_session(cwd)
-                    .block_task()
-                    .start_session()
-                    .await?;
-                let active = probe.session(session.session_id())?;
-                let guard = active.prompt.lock().await;
-                session.send_prompt("do not start")?;
-                session
-                    .connection()
-                    .send_notification(CancelNotification::new(session.session_id().clone()))?;
-                drop(guard);
-                loop {
-                    if let SessionMessage::StopReason(reason) = session.read_update().await? {
-                        assert_eq!(reason, StopReason::Cancelled);
-                        break;
-                    }
+        let run = Client.v1().connect_with(agent, async move |connection| {
+            connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let mut session = connection
+                .build_session(cwd)
+                .block_task()
+                .start_session()
+                .await?
+                .session;
+            let active = probe.session(session.session_id())?;
+            let guard = active.prompt.lock().await;
+            session.send_prompt("do not start")?;
+            session
+                .connection()
+                .send_notification(CancelNotification::new(session.session_id().clone()))?;
+            drop(guard);
+            loop {
+                if let SessionMessage::PromptResponse(response) = session.read_update().await? {
+                    assert_eq!(response?.stop_reason, StopReason::Cancelled);
+                    break;
                 }
-                Ok(())
-            });
+            }
+            Ok(())
+        });
         tokio::time::timeout(std::time::Duration::from_secs(10), run)
             .await
             .expect("queued ACP cancellation timed out")
@@ -1397,31 +1412,30 @@ mod tests {
         });
         let cwd = directory.path().to_path_buf();
 
-        let run = Client
-            .builder()
-            .connect_with(agent, async move |connection| {
-                connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let mut session = connection
-                    .build_session(cwd)
-                    .block_task()
-                    .start_session()
-                    .await?;
-                session.send_prompt("run slowly")?;
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                session
-                    .connection()
-                    .send_notification(CancelNotification::new(session.session_id().clone()))?;
-                loop {
-                    if let SessionMessage::StopReason(reason) = session.read_update().await? {
-                        assert_eq!(reason, StopReason::Cancelled);
-                        break;
-                    }
+        let run = Client.v1().connect_with(agent, async move |connection| {
+            connection
+                .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                .block_task()
+                .await?;
+            let mut session = connection
+                .build_session(cwd)
+                .block_task()
+                .start_session()
+                .await?
+                .session;
+            session.send_prompt("run slowly")?;
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            session
+                .connection()
+                .send_notification(CancelNotification::new(session.session_id().clone()))?;
+            loop {
+                if let SessionMessage::PromptResponse(response) = session.read_update().await? {
+                    assert_eq!(response?.stop_reason, StopReason::Cancelled);
+                    break;
                 }
-                Ok(())
-            });
+            }
+            Ok(())
+        });
         tokio::time::timeout(std::time::Duration::from_secs(10), run)
             .await
             .expect("ACP cancellation timed out")
@@ -1448,7 +1462,7 @@ mod tests {
         let sink = replayed.clone();
 
         Client
-            .builder()
+            .v1()
             .on_receive_notification(
                 async move |notification: SessionNotification, _connection| {
                     sink.lock().unwrap().push(notification.update);
@@ -1523,7 +1537,7 @@ mod tests {
         let cwd = directory.path().to_path_buf();
 
         Client
-            .builder()
+            .v1()
             .connect_with(agent, async move |connection| {
                 let initialized = connection
                     .send_request(InitializeRequest::new(ProtocolVersion::V1))
@@ -1629,7 +1643,7 @@ mod tests {
         let cwd = directory.path().to_path_buf();
 
         Client
-            .builder()
+            .v1()
             .connect_with(agent, async move |connection| {
                 connection
                     .send_request(InitializeRequest::new(ProtocolVersion::V1))
@@ -1724,7 +1738,7 @@ mod tests {
         let sink = updates.clone();
 
         Client
-            .builder()
+            .v1()
             .on_receive_notification(
                 async move |notification: SessionNotification, _connection| {
                     sink.lock().unwrap().push(notification.update);

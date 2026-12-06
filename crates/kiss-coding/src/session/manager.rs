@@ -1281,7 +1281,7 @@ impl SessionManager {
 
     fn assign_new_file(&mut self) -> Result<()> {
         let dir = self.session_dir.join(cwd_slug(&self.cwd));
-        let stamp = chrono::Utc::now().format("%Y-%m-%d-%H-%M-%S");
+        let stamp = jiff::Timestamp::now().strftime("%Y-%m-%d-%H-%M-%S");
         let path = dir.join(format!("{stamp}_{}.jsonl", self.header.id));
         self.file = Some(path);
         Ok(())
@@ -1567,8 +1567,10 @@ impl SessionManager {
                 } => messages.push(AgentMessage::CompactionSummary(CompactionSummaryMessage {
                     summary: summary.clone(),
                     tokens_before: *tokens_before,
-                    timestamp: chrono::DateTime::parse_from_rfc3339(&base.timestamp)
-                        .map(|time| time.timestamp_millis())
+                    timestamp: base
+                        .timestamp
+                        .parse::<jiff::Timestamp>()
+                        .map(|time| time.as_millisecond())
                         .unwrap_or_else(|_| kiss_ai::now_ms()),
                 })),
                 SessionEntry::BranchSummary {
@@ -1579,8 +1581,10 @@ impl SessionManager {
                 } => messages.push(AgentMessage::BranchSummary(BranchSummaryMessage {
                     summary: summary.clone(),
                     from_id: from_id.clone(),
-                    timestamp: chrono::DateTime::parse_from_rfc3339(&base.timestamp)
-                        .map(|time| time.timestamp_millis())
+                    timestamp: base
+                        .timestamp
+                        .parse::<jiff::Timestamp>()
+                        .map(|time| time.as_millisecond())
                         .unwrap_or_else(|_| kiss_ai::now_ms()),
                 })),
                 SessionEntry::CustomMessage {
@@ -1595,8 +1599,10 @@ impl SessionManager {
                     content: content.clone(),
                     display: *display,
                     details: details.clone(),
-                    timestamp: chrono::DateTime::parse_from_rfc3339(&base.timestamp)
-                        .map(|time| time.timestamp_millis())
+                    timestamp: base
+                        .timestamp
+                        .parse::<jiff::Timestamp>()
+                        .map(|time| time.as_millisecond())
                         .unwrap_or_else(|_| kiss_ai::now_ms()),
                 })),
                 _ => {}
@@ -1953,8 +1959,9 @@ fn context_message_from_entry(entry: &SessionEntry) -> Option<AgentMessage> {
 }
 
 fn entry_timestamp(base: &EntryBase) -> i64 {
-    chrono::DateTime::parse_from_rfc3339(&base.timestamp)
-        .map(|time| time.timestamp_millis())
+    base.timestamp
+        .parse::<jiff::Timestamp>()
+        .map(|time| time.as_millisecond())
         .unwrap_or_else(|_| kiss_ai::now_ms())
 }
 

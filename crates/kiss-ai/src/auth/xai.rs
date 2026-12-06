@@ -78,7 +78,7 @@ fn credential(body: &Value, old_refresh: Option<&str>) -> Result<OAuthCredential
             .map(str::to_string)
             .or_else(|| old_refresh.map(str::to_string))
             .context("xAI OAuth response has no refresh_token")?,
-        expires: chrono::Utc::now().timestamp_millis() + expires.saturating_mul(1000)
+        expires: jiff::Timestamp::now().as_millisecond() + expires.saturating_mul(1000)
             - 5 * 60 * 1000,
         account_id: String::new(),
         available_model_ids: None,

@@ -262,9 +262,9 @@ fn expiry_millis(value: Option<&Value>) -> i64 {
             .parse::<i64>()
             .ok()
             .or_else(|| {
-                chrono::DateTime::parse_from_rfc3339(text)
+                text.parse::<jiff::Timestamp>()
                     .ok()
-                    .map(|date| date.timestamp_millis())
+                    .map(|date| date.as_millisecond())
             })
             .unwrap_or_default(),
         _ => 0,

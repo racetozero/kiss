@@ -840,7 +840,7 @@ async fn open(
                 "MCP server `{server_name}` needs OAuth login. Run `kiss mcp login {server_name}`"
             )
         }
-        let client = AuthClient::new(reqwest_mcp::Client::default(), manager);
+        let client = AuthClient::new(kiss_ai::stream::http_client().clone(), manager);
         let transport = StreamableHttpClientTransport::with_client(client, transport_config);
         return Ok(config.serve_with_lifecycle(transport, lifecycle).await);
     }
@@ -852,7 +852,7 @@ async fn open(
     }
 
     let transport = StreamableHttpClientTransport::with_client(
-        reqwest_mcp::Client::default(),
+        kiss_ai::stream::http_client().clone(),
         transport_config,
     );
     Ok(config.serve_with_lifecycle(transport, lifecycle).await)
@@ -862,7 +862,7 @@ pub async fn probe_oauth_challenge(server: &ServerEntry) -> Result<Option<String
     crate::ensure_tls_crypto_provider();
     let url = expand_env(server.url.as_deref().context("MCP URL is missing")?);
     let transport = StreamableHttpClientTransport::with_client(
-        reqwest_mcp::Client::default(),
+        kiss_ai::stream::http_client().clone(),
         http_transport_config(server, &url)?,
     );
     let lifecycle = if server.protocol.as_deref() == Some(STATELESS_PROTOCOL) {
@@ -1000,7 +1000,10 @@ fn expand_env(value: &str) -> String {
 
 fn fingerprint(server: &ServerEntry) -> String {
     let encoded = serde_json::to_vec(server).unwrap_or_default();
-    format!("{:x}", Sha256::digest(encoded))
+    Sha256::digest(encoded)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 fn load_cache(path: &Path) -> Result<CacheFile> {

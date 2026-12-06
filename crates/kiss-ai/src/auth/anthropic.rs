@@ -144,7 +144,7 @@ fn credential_from_token(token: TokenResponse) -> OAuthCredential {
         access: token.access_token,
         refresh: token.refresh_token,
         // Match Pi and refresh five minutes before the server expiry.
-        expires: chrono::Utc::now().timestamp_millis() + token.expires_in.saturating_mul(1000)
+        expires: jiff::Timestamp::now().as_millisecond() + token.expires_in.saturating_mul(1000)
             - 5 * 60 * 1000,
         account_id: String::new(),
         available_model_ids: None,

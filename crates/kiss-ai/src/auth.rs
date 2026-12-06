@@ -45,7 +45,7 @@ pub struct OAuthCredential {
 impl OAuthCredential {
     pub fn is_expired(&self) -> bool {
         // Refresh one minute early so a token does not expire during a turn.
-        self.expires <= chrono::Utc::now().timestamp_millis() + 60_000
+        self.expires <= jiff::Timestamp::now().as_millisecond() + 60_000
     }
 }
 

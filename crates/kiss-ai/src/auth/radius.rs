@@ -129,7 +129,7 @@ async fn token_request(
         kind: "oauth".into(),
         access: access.into(),
         refresh: refresh.into(),
-        expires: chrono::Utc::now().timestamp_millis() + expires.saturating_mul(1000) - 60_000,
+        expires: jiff::Timestamp::now().as_millisecond() + expires.saturating_mul(1000) - 60_000,
         account_id: String::new(),
         available_model_ids: None,
         client_id: None,

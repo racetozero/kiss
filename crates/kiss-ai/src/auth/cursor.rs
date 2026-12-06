@@ -171,7 +171,8 @@ fn token_expiry(token: &str) -> i64 {
         .and_then(|payload| serde_json::from_slice::<Value>(&payload).ok())
         .and_then(|payload| payload["exp"].as_i64())
         .and_then(|seconds| seconds.checked_mul(1000));
-    expiry.unwrap_or_else(|| chrono::Utc::now().timestamp_millis() + 60 * 60 * 1000) - 5 * 60 * 1000
+    expiry.unwrap_or_else(|| jiff::Timestamp::now().as_millisecond() + 60 * 60 * 1000)
+        - 5 * 60 * 1000
 }
 
 #[cfg(test)]

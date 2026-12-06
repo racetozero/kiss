@@ -2690,7 +2690,7 @@ fn account_status(account: &kiss_ai::auth::accounts::AccountInfo) -> String {
     let state = if account.active { "active" } else { "ready" };
     match account.limited_until.filter(|_| account.is_limited()) {
         Some(until) => {
-            let seconds = (until - chrono::Utc::now().timestamp_millis()) as u64 / 1000;
+            let seconds = (until - jiff::Timestamp::now().as_millisecond()) as u64 / 1000;
             let limited = format!("rate limited · ready in {}", format_duration_secs(seconds));
             if account.active {
                 format!("active · {limited}")
@@ -8970,7 +8970,7 @@ fn start_share_session(
         let target = std::env::temp_dir().join(format!(
             "kiss-session-{}-{}.html",
             std::process::id(),
-            chrono::Utc::now().timestamp_millis()
+            jiff::Timestamp::now().as_millisecond()
         ));
         if let Err(error) = kiss_coding::export::export_html(&manager, &target, Some(&system)) {
             app.command = None;

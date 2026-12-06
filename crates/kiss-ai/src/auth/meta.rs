@@ -136,7 +136,7 @@ async fn mint(
         kind: "oauth".into(),
         access,
         refresh: identity_token.into(),
-        expires: chrono::Utc::now().timestamp_millis() + API_KEY_LIFETIME_MS,
+        expires: jiff::Timestamp::now().as_millisecond() + API_KEY_LIFETIME_MS,
         account_id: String::new(),
         available_model_ids: None,
         client_id: None,

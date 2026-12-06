@@ -27,7 +27,7 @@ fn validate_with_full_vocabulary(schema: &Value, args: &Value) -> Result<(), Str
     let errors: Vec<String> = validator
         .iter_errors(args)
         .map(|e| {
-            let path = e.instance_path.to_string();
+            let path = e.instance_path().to_string();
             if path.is_empty() {
                 e.to_string()
             } else {

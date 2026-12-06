@@ -234,6 +234,35 @@ async fn build_request(
     if let Some(profile) = crate::auth::provider_env("amazon-bedrock", "AWS_PROFILE") {
         loader = loader.profile_name(profile);
     }
+    // The AWS SDK reads the operating system's root certificates itself.
+    // When the system has none, give it the bundled roots that the other
+    // KISS requests use, with the SDK's default proxy settings.
+    let roots = crate::stream::root_certificates();
+    if roots.bundled {
+        use aws_smithy_http_client::{Builder, ConnectorBuilder, proxy::ProxyConfig, tls};
+        let trust = tls::TrustStore::empty()
+            .with_native_roots(false)
+            .with_pem_certificate(pem_bundle(&roots.certificates));
+        let context = tls::TlsContext::builder()
+            .with_trust_store(trust)
+            .build()
+            .context("build the Bedrock TLS settings with the bundled root certificates")?;
+        loader = loader.http_client(Builder::new().build_with_connector_fn(
+            move |settings, components| {
+                let mut connector = ConnectorBuilder::default()
+                    .tls_provider(tls::Provider::Rustls(
+                        tls::rustls_provider::CryptoMode::AwsLc,
+                    ))
+                    .tls_context(context.clone());
+                connector.set_connector_settings(settings.cloned());
+                if let Some(components) = components {
+                    connector.set_sleep_impl(components.sleep_impl());
+                }
+                connector.set_proxy_config(Some(ProxyConfig::from_env()));
+                connector.build()
+            },
+        ));
+    }
     let shared = loader.load().await;
     let mut config = aws_sdk_bedrockruntime::config::Builder::from(&shared);
     if should_use_catalog_endpoint(model) {
@@ -593,11 +622,36 @@ fn value_to_document(value: &Value) -> Document {
     }
 }
 
+/// Certificates as one PEM text, the form the AWS trust store takes.
+fn pem_bundle(certificates: &[rustls::pki_types::CertificateDer<'static>]) -> String {
+    let mut pem = String::new();
+    for certificate in certificates {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(certificate);
+        pem.push_str("-----BEGIN CERTIFICATE-----\n");
+        for line in encoded.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(line).expect("base64 is ASCII"));
+            pem.push('\n');
+        }
+        pem.push_str("-----END CERTIFICATE-----\n");
+    }
+    pem
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::types::{ToolDef, UserMessage};
     use serde_json::json;
+
+    #[test]
+    fn the_bundled_roots_reach_the_aws_trust_store_unchanged() {
+        use rustls::pki_types::{CertificateDer, pem::PemObject as _};
+        let bundled = webpki_root_certs::TLS_SERVER_ROOT_CERTS;
+        let parsed = CertificateDer::pem_slice_iter(pem_bundle(bundled).as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(parsed, bundled);
+    }
 
     fn model() -> Model {
         Model {

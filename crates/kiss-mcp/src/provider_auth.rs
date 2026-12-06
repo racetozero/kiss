@@ -13,18 +13,18 @@ use sse_stream::Sse;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-type Error = <reqwest_mcp::Client as StreamableHttpClient>::Error;
+type Error = <reqwest::Client as StreamableHttpClient>::Error;
 
 #[derive(Clone)]
 pub(crate) struct ProviderTokenClient {
-    inner: reqwest_mcp::Client,
+    inner: reqwest::Client,
     provider: Arc<str>,
 }
 
 impl ProviderTokenClient {
     pub(crate) fn new(provider: &str) -> Self {
         Self {
-            inner: reqwest_mcp::Client::default(),
+            inner: kiss_ai::stream::http_client().clone(),
             provider: provider.into(),
         }
     }

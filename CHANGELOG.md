@@ -71,6 +71,35 @@
   the last 50 runs), with no model call, as in pi-autoresearch v2. After a turn
   that logged a run, the job also compacts when the context is 70% full;
   `compactAtPercent` in `.auto/config.json` changes or disables this.
+- Dependencies are updated. This fixes advisories in `rustls`,
+  `rustls-webpki`, `webpki-roots`, `h2`, `quinn-proto`, `tokio`, `url`,
+  `pulldown-cmark`, and `rustix`. Bedrock no longer builds the legacy AWS
+  TLS client (`rustls` 0.21, `hyper` 0.14, `h2` 0.3). KISS and MCP share one
+  `reqwest` (0.13). `agent-client-protocol` is 5.6, `jsonschema` 0.64, `dirs`
+  7, `similar` 3, `lz4_flex` 0.14, and `sha2` 0.11. KISS's own code uses
+  `jiff` instead of `chrono`, and reads skill and prompt frontmatter with
+  `serde-saphyr` instead of the deprecated `serde_yaml`. The lock file has
+  473 crates instead of 512. `chrono` stays in it through `mermaid-text` and
+  `oauth2` (used by `rmcp`), and `bincode` through `syntect`.
+- Provider requests, MCP servers over HTTP, voice input, Bedrock, and
+  Microsoft Entra ID sign-in trust the operating system's root certificates,
+  or `SSL_CERT_FILE` and `SSL_CERT_DIR`. Only when the system has none, as in
+  a container image without a CA bundle, do they use the bundled Mozilla
+  roots. Before, the Azure crates added the bundled roots to the system roots
+  for each KISS HTTP client, and voice input and Bedrock had no bundled roots.
+  MCP servers used the system certificate check, which ignores
+  `SSL_CERT_FILE` on macOS and Windows. A corporate TLS inspection root that
+  the system trusts works as before. MCP servers over HTTP can now use
+  HTTP/2, as provider requests do.
+- Microsoft Entra ID sign-in for Azure OpenAI uses `azure_identity` 1.0 and
+  tries the same sources as before, in the same order: workload identity
+  (`AZURE_FEDERATED_TOKEN` or `AZURE_FEDERATED_TOKEN_FILE`), a client secret
+  (`AZURE_CLIENT_SECRET`), a managed identity (the instance metadata service
+  gets 1 second), and the Azure CLI. KISS keeps the token until 5 minutes before it expires, so it
+  does not start `az` for each request. When all sources fail, the error
+  names each failure.
+- Text values in skill and prompt frontmatter lose trailing line breaks, so
+  a `description: |` block no longer ends in a line break.
 
 ### Fixed
 

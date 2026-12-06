@@ -202,15 +202,26 @@ pub fn http_client() -> &'static reqwest::Client {
     })
 }
 
-/// The operating system's trusted root certificates, read once for the
-/// process. On macOS the read takes about 100 ms and starts Security
-/// framework work on other threads, and reqwest repeats it for each client.
+/// The root certificates that KISS trusts.
 #[cfg(feature = "native")]
-fn native_root_certificates() -> &'static [reqwest::Certificate] {
-    static CERTIFICATES: std::sync::OnceLock<Vec<reqwest::Certificate>> =
-        std::sync::OnceLock::new();
-    CERTIFICATES.get_or_init(|| {
-        rustls_native_certs::load_native_certs()
+pub struct RootCertificates {
+    pub certificates: Vec<rustls::pki_types::CertificateDer<'static>>,
+    /// True when the operating system gave no root certificate, so
+    /// `certificates` holds the bundled Mozilla roots.
+    pub bundled: bool,
+}
+
+/// The operating system's trusted root certificates, or the ones in
+/// `SSL_CERT_FILE` and `SSL_CERT_DIR`. They always take precedence, so a
+/// corporate TLS inspection root that the system trusts works. Only when the
+/// system has none, as in a container image without a CA bundle, are these
+/// the bundled Mozilla roots. The read happens once for the process: on macOS
+/// it takes about 100 ms and starts Security framework work on other threads.
+#[cfg(feature = "native")]
+pub fn root_certificates() -> &'static RootCertificates {
+    static ROOTS: std::sync::OnceLock<RootCertificates> = std::sync::OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let certificates: Vec<_> = rustls_native_certs::load_native_certs()
             .certs
             .into_iter()
             // reqwest skips a native certificate that rustls cannot parse,
@@ -220,20 +231,31 @@ fn native_root_certificates() -> &'static [reqwest::Certificate] {
                     .add(certificate.clone())
                     .is_ok()
             })
-            .filter_map(|certificate| reqwest::Certificate::from_der(&certificate).ok())
-            .collect()
+            .collect();
+        if certificates.is_empty() {
+            RootCertificates {
+                certificates: webpki_root_certs::TLS_SERVER_ROOT_CERTS.to_vec(),
+                bundled: true,
+            }
+        } else {
+            RootCertificates {
+                certificates,
+                bundled: false,
+            }
+        }
     })
 }
 
-/// Start every reqwest client from this builder. It trusts the same root
-/// certificates as `reqwest::Client::builder()`, but all clients share one
-/// read of the operating system's store.
+/// Start every reqwest client from this builder. It trusts only
+/// [`root_certificates`], and all clients share one read of them.
 #[cfg(feature = "native")]
 pub fn http_client_builder() -> reqwest::ClientBuilder {
     ensure_tls_crypto_provider();
-    native_root_certificates().iter().cloned().fold(
-        reqwest::Client::builder().tls_built_in_native_certs(false),
-        reqwest::ClientBuilder::add_root_certificate,
+    reqwest::Client::builder().tls_certs_only(
+        root_certificates()
+            .certificates
+            .iter()
+            .filter_map(|certificate| reqwest::Certificate::from_der(certificate).ok()),
     )
 }
 
@@ -246,7 +268,7 @@ pub fn preload_root_certificates() {
     STARTED.call_once(|| {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn_blocking(|| {
-                native_root_certificates();
+                root_certificates();
             });
         }
     });
@@ -276,11 +298,37 @@ mod tests {
     }
 
     #[test]
-    fn clients_share_one_read_of_the_native_root_certificates() {
-        let first = super::native_root_certificates().as_ptr();
+    fn clients_share_one_read_of_the_root_certificates() {
+        let first: *const super::RootCertificates = super::root_certificates();
         super::http_client_builder().build().unwrap();
         super::http_client_builder().http1_only().build().unwrap();
-        assert_eq!(super::native_root_certificates().as_ptr(), first);
+        assert!(std::ptr::eq(super::root_certificates(), first));
+    }
+
+    #[test]
+    fn bundled_roots_are_used_only_when_the_system_has_none() {
+        if std::env::var_os("KISS_EMPTY_ROOTS_PROBE").is_some() {
+            let roots = super::root_certificates();
+            assert!(roots.bundled);
+            assert!(roots.certificates.len() > 100);
+            super::http_client_builder().build().unwrap();
+            return;
+        }
+        assert!(!super::root_certificates().bundled);
+        let directory = tempfile::tempdir().unwrap();
+        let empty = directory.path().join("empty.pem");
+        std::fs::write(&empty, "").unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "stream::tests::bundled_roots_are_used_only_when_the_system_has_none",
+            ])
+            .env("KISS_EMPTY_ROOTS_PROBE", "1")
+            .env("SSL_CERT_FILE", &empty)
+            .env("SSL_CERT_DIR", directory.path())
+            .status()
+            .unwrap();
+        assert!(status.success());
     }
 
     #[test]

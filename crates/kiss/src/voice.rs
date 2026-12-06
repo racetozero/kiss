@@ -412,9 +412,31 @@ async fn connect(
     request
         .headers_mut()
         .insert(header, HeaderValue::from_str(&value)?);
+    // Trust the same root certificates as provider requests: the operating
+    // system's, or the bundled ones when the system has none.
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(
+        kiss_ai::stream::root_certificates()
+            .certificates
+            .iter()
+            .cloned(),
+    );
+    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     let (socket, _) = tokio::time::timeout(
         Duration::from_secs(10),
-        tokio_tungstenite::connect_async(request),
+        tokio_tungstenite::connect_async_tls_with_config(
+            request,
+            None,
+            false,
+            Some(tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(
+                tls,
+            ))),
+        ),
     )
     .await
     .context("speech service connection timed out")??;

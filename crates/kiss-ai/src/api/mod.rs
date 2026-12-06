@@ -89,7 +89,7 @@ fn retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<u64> {
         .or_else(|| {
             // Claude subscription limits report the reset as Unix seconds.
             header("anthropic-ratelimit-unified-reset")
-                .map(|reset| reset - chrono::Utc::now().timestamp() as f64)
+                .map(|reset| reset - jiff::Timestamp::now().as_second() as f64)
         })
         .filter(|seconds| *seconds > 0.0)
         .map(|seconds| seconds.ceil() as u64)
@@ -689,7 +689,7 @@ mod provider_header_tests {
         headers.insert("retry-after", "42".parse().unwrap());
         assert_eq!(retry_after_seconds(&headers), Some(42));
         headers.clear();
-        let reset = chrono::Utc::now().timestamp() + 600;
+        let reset = jiff::Timestamp::now().as_second() + 600;
         headers.insert(
             "anthropic-ratelimit-unified-reset",
             reset.to_string().parse().unwrap(),

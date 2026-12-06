@@ -18,7 +18,7 @@ futures.workspace = true
 http.workspace = true
 kiss-agent.workspace = true
 kiss-ai = { workspace = true, features = ["native"] }
-reqwest-mcp.workspace = true
+reqwest.workspace = true
 rmcp.workspace = true
 rustls.workspace = true
 serde.workspace = true
