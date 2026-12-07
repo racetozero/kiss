@@ -21,6 +21,9 @@ const MAX_TABLE_ROW_LINES: usize = 4;
 /// `(layer_gap, node_gap)` for flowchart and state diagrams. The crate default
 /// layer gap of six rows leaves long empty edges in top-down flowcharts.
 const MERMAID_COMPACT_GAPS: (usize, usize) = (2, 2);
+/// A flowchart that is too wide renders again with a smaller width hint, down
+/// to this many columns. The crate wraps node labels to fit the hint.
+const MERMAID_MIN_WIDTH_HINT: usize = 24;
 
 fn syntax_set() -> &'static SyntaxSet {
     static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
@@ -51,6 +54,89 @@ pub enum MermaidMode {
     Final,
     #[default]
     Streaming,
+}
+
+/// `mermaid-text` parses only `->`, `-->`, `->>` and `-->>` in a sequence
+/// diagram, and rejects the whole diagram at the first other arrow. Mermaid
+/// also has cross (`-x`), async (`-)`) and two-way (`<<->>`) arrows. Draw them
+/// as arrows with a head, solid or dashed as written. Only the first arrow
+/// before the `:` changes, so message text stays as written.
+fn sequence_arrows_mermaid_text_parses(source: &str) -> String {
+    // At one position, a longer arrow wins over its prefix.
+    const ARROWS: [(&str, &str); 10] = [
+        ("<<-->>", "-->>"),
+        ("<<->>", "->>"),
+        ("-->>", "-->>"),
+        ("--x", "-->>"),
+        ("--)", "-->>"),
+        ("-->", "-->"),
+        ("->>", "->>"),
+        ("-x", "->>"),
+        ("-)", "->>"),
+        ("->", "->"),
+    ];
+    // Lines that start with these words are not messages.
+    const KEYWORDS: [&str; 24] = [
+        "participant",
+        "actor",
+        "create",
+        "destroy",
+        "note",
+        "loop",
+        "alt",
+        "else",
+        "opt",
+        "par",
+        "par_over",
+        "and",
+        "critical",
+        "option",
+        "break",
+        "rect",
+        "box",
+        "end",
+        "autonumber",
+        "activate",
+        "deactivate",
+        "title",
+        "link",
+        "links",
+    ];
+    let mut out = String::with_capacity(source.len());
+    for (index, line) in source.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        let head = &line[..line.find(':').unwrap_or(line.len())];
+        let first_word = head.split_whitespace().next().unwrap_or_default();
+        let arrow = if KEYWORDS
+            .iter()
+            .any(|keyword| first_word.eq_ignore_ascii_case(keyword))
+        {
+            None
+        } else {
+            head.char_indices().find_map(|(start, _)| {
+                ARROWS
+                    .iter()
+                    .find(|(token, _)| head[start..].starts_with(token))
+                    .map(|&(token, replacement)| (start, token, replacement))
+            })
+        };
+        // In `web-xhr->>api` the `-x` is part of a name: the crate already
+        // finds the `->>` after it, so leave the line as written.
+        match arrow {
+            Some((start, token, replacement))
+                if token != replacement
+                    && (token.starts_with('<') || !head[start + token.len()..].contains("->")) =>
+            {
+                out.push_str(&line[..start]);
+                out.push_str(replacement);
+                out.push_str(&line[start + token.len()..]);
+            }
+            _ => out.push_str(line),
+        }
+    }
+    out
 }
 
 fn latex_relational_joins(source: &str) -> String {
@@ -640,6 +726,13 @@ impl MarkdownRenderer {
         }
 
         let inner_width = width.saturating_sub(self.code_indent.len()).max(10);
+        let kind = mermaid_text::detect::detect(source.trim()).ok();
+        let diagram_source = match kind {
+            Some(mermaid_text::detect::DiagramKind::Sequence) => {
+                Cow::Owned(sequence_arrows_mermaid_text_parses(source.trim()))
+            }
+            _ => Cow::Borrowed(source.trim()),
+        };
         // Compact gaps keep top-down flowcharts short. When they are too wide,
         // the crate's own compaction may still fit the diagram by wrapping labels.
         let mut options = mermaid_text::RenderOptions {
@@ -648,10 +741,45 @@ impl MarkdownRenderer {
             gaps_override: Some(MERMAID_COMPACT_GAPS),
             ..Default::default()
         };
-        let mut result = mermaid_text::render_with_options(source.trim(), &options);
+        let mut result = mermaid_text::render_with_options(&diagram_source, &options);
         if matches!(result, Err(mermaid_text::Error::TooWide { .. })) {
             options.gaps_override = None;
-            result = mermaid_text::render_with_options(source.trim(), &options);
+            result = mermaid_text::render_with_options(&diagram_source, &options);
+        }
+        // The crate wraps node labels in one try only. A smaller width hint
+        // wraps them more, so try smaller hints until the diagram fits. An
+        // unfinished diagram shows its source, so it does not pay for this.
+        if complete_fence
+            && matches!(
+                kind,
+                Some(
+                    mermaid_text::detect::DiagramKind::Flowchart
+                        | mermaid_text::detect::DiagramKind::State
+                )
+            )
+        {
+            let mut hint = inner_width;
+            while let Err(mermaid_text::Error::TooWide { requested, actual }) = result
+                && hint * 3 / 4 >= MERMAID_MIN_WIDTH_HINT
+            {
+                hint = hint * 3 / 4;
+                options.max_width = Some(hint);
+                options.max_width_strict = false;
+                result = mermaid_text::render_with_options(&diagram_source, &options).and_then(
+                    |diagram| {
+                        let diagram_width =
+                            diagram.lines().map(display_width).max().unwrap_or_default();
+                        if diagram_width <= inner_width {
+                            Ok(diagram)
+                        } else {
+                            Err(mermaid_text::Error::TooWide {
+                                requested,
+                                actual: actual.min(diagram_width),
+                            })
+                        }
+                    },
+                );
+            }
         }
         let notice = match result {
             Ok(diagram) if !diagram.trim().is_empty() => {
@@ -1536,6 +1664,40 @@ mod tests {
         );
         let streaming = render_mermaid_plain(source, true, MermaidMode::Streaming);
         assert!(!streaming.join("\n").contains("Mermaid diagram needs"));
+    }
+
+    #[test]
+    fn mermaid_flowchart_wraps_labels_harder_to_fit_the_terminal() {
+        // The crate's own label wrap leaves this 84 columns wide at 78.
+        let source = "flowchart LR\n  A[First step with a long label] --> B[Second step with a long label] --> C[Third step with a long label] --> D[Fourth step with a long label]";
+        let lines = render_mermaid_plain(
+            &format!("```mermaid\n{source}\n```"),
+            false,
+            MermaidMode::Final,
+        );
+        let text = lines.join("\n");
+        assert!(!text.contains("Mermaid diagram"), "{text}");
+        assert!(!text.contains("flowchart LR"), "{text}");
+        assert!(lines.iter().all(|line| display_width(line) <= 80), "{text}");
+        let words = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("Fourth"), "{text}");
+    }
+
+    #[test]
+    fn mermaid_sequence_arrows_the_crate_lacks_become_arrows_it_draws() {
+        let source = "sequenceDiagram\n  A-)B: async -) stays\n  B--)A: dashed async\n  A-xB: cross\n  B--xA: dashed cross\n  A<<->>B: both ways\n  Note over A: -x stays\n  A->>B: plain\n  web-xhr->>A: name with -x";
+        assert_eq!(
+            sequence_arrows_mermaid_text_parses(source),
+            "sequenceDiagram\n  A->>B: async -) stays\n  B-->>A: dashed async\n  A->>B: cross\n  B-->>A: dashed cross\n  A->>B: both ways\n  Note over A: -x stays\n  A->>B: plain\n  web-xhr->>A: name with -x"
+        );
+        let text = render_mermaid_plain(
+            &format!("```mermaid\n{source}\n```"),
+            false,
+            MermaidMode::Final,
+        )
+        .join("\n");
+        assert!(!text.contains("Mermaid diagram"), "{text}");
+        assert!(text.contains("async -) stays"), "{text}");
     }
 
     #[test]

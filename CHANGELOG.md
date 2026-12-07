@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed
+
+- A Mermaid flowchart or state diagram that is too wide for the terminal now
+  renders again with narrower node labels until it fits. `mermaid-text` wraps
+  labels in one try only, so large diagrams used to show their source and say
+  "Mermaid diagram needs N columns". A diagram that still does not fit says
+  how many columns its narrowest render needs.
+- A Mermaid sequence diagram with an async (`-)`, `--)`), cross (`-x`,
+  `--x`), or two-way (`<<->>`, `<<-->>`) arrow now renders. `mermaid-text`
+  does not know these arrows and rejected the whole diagram, so KISS draws
+  them as arrows with a head, solid or dashed as written.
+
 ## 0.0.46 - 2026-12-05
 
 ### Changed
