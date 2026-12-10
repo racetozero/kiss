@@ -172,7 +172,7 @@
       "input": ["text", "image"],
       "cost": { "input": 0.15, "output": 0.6, "cacheRead": 0.015, "cacheWrite": 0 },
       "contextWindow": 1048576,
-      "maxTokens": 512000,
+      "maxTokens": 524288,
       "compat": {
         "supportsStore": false,
         "supportsReasoningEffort": false,
@@ -417,28 +417,6 @@
       },
       "type": "chat"
     },
-    "chat:reflection/Beam-1.0-501B-A23B": {
-      "id": "reflection/Beam-1.0-501B-A23B",
-      "name": "Beam 1.0 501B A23B",
-      "api": "openai-completions",
-      "provider": "together",
-      "baseUrl": "https://api.together.ai/v1",
-      "reasoning": true,
-      "input": ["text"],
-      "cost": { "input": 0.4, "output": 1.2, "cacheRead": 0.04, "cacheWrite": 0 },
-      "contextWindow": 1048576,
-      "maxTokens": 131072,
-      "compat": {
-        "supportsStore": false,
-        "supportsReasoningEffort": false,
-        "maxTokensField": "max_tokens",
-        "thinkingFormat": "together",
-        "supportsLongCacheRetention": false,
-        "supportsStrictMode": false
-      },
-      "thinkingLevelMap": { "minimal": null, "low": null, "medium": null },
-      "type": "chat"
-    },
     "chat:ricursive-ai/Ripple-65B-Preview": {
       "id": "ricursive-ai/Ripple-65B-Preview",
       "name": "Ripple 65B Preview",
@@ -459,6 +437,33 @@
         "supportsStrictMode": false
       },
       "thinkingLevelMap": { "minimal": null, "low": null, "medium": null },
+      "type": "chat"
+    },
+    "chat:stepfun-ai/Step-5": {
+      "id": "stepfun-ai/Step-5",
+      "name": "Step 5",
+      "api": "openai-completions",
+      "provider": "together",
+      "baseUrl": "https://api.together.ai/v1",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 1, "output": 2.7, "cacheRead": 0.1, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "compat": {
+        "supportsStore": false,
+        "supportsReasoningEffort": false,
+        "maxTokensField": "max_tokens",
+        "thinkingFormat": "together",
+        "supportsLongCacheRetention": false,
+        "supportsStrictMode": false
+      },
+      "thinkingLevelMap": { "minimal": null, "low": null, "medium": null },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
       "type": "chat"
     },
     "chat:tencent/Hy4": {

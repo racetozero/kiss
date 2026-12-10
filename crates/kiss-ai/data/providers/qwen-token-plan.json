@@ -150,33 +150,6 @@
       },
       "type": "chat"
     },
-    "chat:glm-5": {
-      "id": "glm-5",
-      "name": "GLM-5",
-      "api": "openai-completions",
-      "provider": "qwen-token-plan",
-      "baseUrl": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
-      "reasoning": true,
-      "input": ["text"],
-      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-      "contextWindow": 202752,
-      "maxTokens": 16384,
-      "compat": {
-        "supportsStrictMode": true,
-        "thinkingFormat": "qwen",
-        "supportsStore": false,
-        "supportsReasoningEffort": true
-      },
-      "thinkingLevelMap": {
-        "minimal": null,
-        "low": null,
-        "medium": null,
-        "high": "high",
-        "xhigh": null,
-        "max": "max"
-      },
-      "type": "chat"
-    },
     "chat:glm-5.1": {
       "id": "glm-5.1",
       "name": "GLM-5.1",
@@ -260,22 +233,31 @@
       },
       "type": "chat"
     },
-    "chat:kimi-k2.5": {
-      "id": "kimi-k2.5",
-      "name": "Kimi K2.5",
+    "chat:glm-5.4": {
+      "id": "glm-5.4",
+      "name": "GLM-5.4",
       "api": "openai-completions",
       "provider": "qwen-token-plan",
       "baseUrl": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
       "reasoning": true,
       "input": ["text", "image"],
       "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-      "contextWindow": 262144,
-      "maxTokens": 98304,
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
       "compat": {
         "supportsStrictMode": true,
         "thinkingFormat": "qwen",
         "supportsStore": false,
-        "supportsReasoningEffort": false
+        "supportsReasoningEffort": true
+      },
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
       },
       "inputLimits": {
         "images": {
@@ -332,22 +314,36 @@
       },
       "type": "chat"
     },
-    "chat:MiniMax-M2.5": {
-      "id": "MiniMax-M2.5",
-      "name": "MiniMax-M2.5",
+    "chat:kimi-k3.1-pro": {
+      "id": "kimi-k3.1-pro",
+      "name": "Kimi K3.1 Pro",
       "api": "openai-completions",
       "provider": "qwen-token-plan",
       "baseUrl": "https://token-plan.maas.qwencloudapi.com/compatible-mode/v1",
       "reasoning": true,
-      "input": ["text"],
+      "input": ["text", "image"],
       "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-      "contextWindow": 196608,
-      "maxTokens": 32768,
+      "contextWindow": 1048576,
+      "maxTokens": 1048576,
       "compat": {
         "supportsStrictMode": true,
         "thinkingFormat": "qwen",
         "supportsStore": false,
-        "supportsReasoningEffort": false
+        "supportsReasoningEffort": true
+      },
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
       },
       "type": "chat"
     },

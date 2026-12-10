@@ -530,6 +530,7 @@ enum SecretPromptKind {
     Llama,
     AnthropicManual(kiss_ai::auth::anthropic::PendingAuthorization),
     OpenRouterManual(kiss_ai::auth::openrouter::PendingAuthorization),
+    GoogleAiUltraManual(kiss_ai::auth::google_ai_ultra::PendingAuthorization),
     GitHubEnterpriseDomain,
     GoogleApplicationDefault,
     AwsProfile,
@@ -553,6 +554,7 @@ impl SecretPromptKind {
             | SecretPromptKind::Llama
             | SecretPromptKind::AnthropicManual(_)
             | SecretPromptKind::OpenRouterManual(_)
+            | SecretPromptKind::GoogleAiUltraManual(_)
             | SecretPromptKind::GitHubEnterpriseDomain
             | SecretPromptKind::GoogleApplicationDefault
             | SecretPromptKind::AwsProfile => true,
@@ -1051,6 +1053,9 @@ impl App {
                 SecretPromptKind::OpenRouterManual(_) => {
                     "Paste the OpenRouter callback URL or authorization code".into()
                 }
+                SecretPromptKind::GoogleAiUltraManual(_) => {
+                    "Paste the final URL from the browser's address bar".into()
+                }
                 SecretPromptKind::GitHubEnterpriseDomain => {
                     "GitHub Enterprise domain (blank for github.com)".into()
                 }
@@ -1073,6 +1078,7 @@ impl App {
                     | SecretPromptKind::Llama
                     | SecretPromptKind::AnthropicManual(_)
                     | SecretPromptKind::OpenRouterManual(_)
+                    | SecretPromptKind::GoogleAiUltraManual(_)
             ) {
                 lines.push("•".repeat(prompt.value.chars().count()));
             } else {
@@ -1949,10 +1955,13 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
             });
         }
     }
-    let keybindings = load_keybindings();
+    let (keybindings, keybindings_warning) = load_keybindings();
 
     let latest_update = crate::update::check_on_launch();
     let mut startup_lines: Vec<String> = Vec::new();
+    if let Some(warning) = keybindings_warning {
+        startup_lines.push(theme.fg("warning", &warning));
+    }
     if !settings.quiet_startup {
         startup_lines.push(theme.fg(
             "accent",
@@ -4584,6 +4593,33 @@ fn handle_secret_prompt(
                                 .map_err(|error| format!("{error:#}"));
                                 let _ = tx.send(CommandEvent::BrowserLoginFinished {
                                     provider: "openrouter".into(),
+                                    result,
+                                });
+                            });
+                        }
+                        SecretPromptKind::GoogleAiUltraManual(pending) => {
+                            let input = key.to_string();
+                            let Some(cancel) =
+                                begin_login(app, "finishing Google AI Ultra login".into())
+                            else {
+                                return Flow::Continue;
+                            };
+                            let tx = CommandTask::new(app, command_tx);
+                            tokio::spawn(async move {
+                                let provider = kiss_ai::auth::google_ai_ultra::PROVIDER;
+                                let result = kiss_ai::auth::google_ai_ultra::finish_authorization(
+                                    &Default::default(),
+                                    &pending,
+                                    &input,
+                                    &cancel,
+                                )
+                                .await
+                                .and_then(|credential| {
+                                    kiss_ai::auth::store_oauth(provider, credential)
+                                })
+                                .map_err(|error| format!("{error:#}"));
+                                let _ = tx.send(CommandEvent::BrowserLoginFinished {
+                                    provider: provider.into(),
                                     result,
                                 });
                             });
@@ -7772,6 +7808,38 @@ fn start_login_method(
                 }
             }
         }
+        LoginMethod::ManualOAuth if provider == kiss_ai::auth::google_ai_ultra::PROVIDER => {
+            // A Desktop app client accepts any loopback port. Nothing listens
+            // here: the browser shows an error page whose URL the user pastes.
+            let redirect = "http://127.0.0.1:8085/oauth2callback";
+            match kiss_ai::auth::google_ai_ultra::start_authorization(&Default::default(), redirect)
+            {
+                Ok(pending) => {
+                    let opened = crate::auth_flow::open_browser(&pending.authorization_url);
+                    app.cells.push(Cell::Notice(if opened {
+                        "continue with Google in the browser, then paste the final URL from its address bar here".into()
+                    } else {
+                        format!(
+                            "open this URL, continue with Google, then paste the final URL from the address bar here: {}",
+                            pending.authorization_url
+                        )
+                    }));
+                    app.cells.push(Cell::Notice(
+                        kiss_ai::auth::google_ai_ultra::UNPAID_SERVICES_NOTICE.into(),
+                    ));
+                    app.secret_prompt = Some(SecretPrompt {
+                        kind: SecretPromptKind::GoogleAiUltraManual(pending),
+                        value: String::new(),
+                    });
+                }
+                Err(error) => {
+                    cancel_account_add(app);
+                    app.cells.push(Cell::Error(format!(
+                        "could not start Google AI Ultra login: {error:#}"
+                    )));
+                }
+            }
+        }
         LoginMethod::ManualOAuth if provider == "openrouter" => {
             let callback = "http://127.0.0.1/oauth/callback";
             match kiss_ai::auth::openrouter::start_authorization(&Default::default(), callback) {
@@ -7842,6 +7910,11 @@ fn start_provider_browser_login(
         cancel_account_add(app);
         return;
     };
+    if provider == kiss_ai::auth::google_ai_ultra::PROVIDER {
+        app.cells.push(Cell::Notice(
+            kiss_ai::auth::google_ai_ultra::UNPAID_SERVICES_NOTICE.into(),
+        ));
+    }
     let tx = CommandTask::new(app, command_tx);
     tokio::spawn(async move {
         let url_tx = tx.clone();
@@ -8891,13 +8964,13 @@ fn normalize_recap(text: &str) -> String {
     recap
 }
 
-/// Default keybindings with the user's `keybindings.json` overrides.
-fn load_keybindings() -> Keybindings {
+/// Default keybindings with the user's `keybindings.json` overrides, and a
+/// warning when that file cannot be used.
+fn load_keybindings() -> (Keybindings, Option<String>) {
     let mut keybindings = Keybindings::default();
-    if let Some(dir) = kiss_ai::paths::agent_dir() {
-        keybindings.load_overrides(&dir.join("keybindings.json"));
-    }
-    keybindings
+    let warning = kiss_ai::paths::agent_dir()
+        .and_then(|dir| keybindings.load_overrides(&dir.join("keybindings.json")));
+    (keybindings, warning)
 }
 
 /// The first path in a command argument, quoted or not, with `~` expanded.
@@ -9147,7 +9220,11 @@ fn reload_interactive(
     app.idle_recap_armed = resources.settings.auto_recap_enabled();
     app.status_line = status_line_state(&resources.settings);
     app.last_user_activity = Instant::now();
-    app.keybindings = load_keybindings();
+    let (keybindings, keybindings_warning) = load_keybindings();
+    app.keybindings = keybindings;
+    if let Some(warning) = keybindings_warning {
+        app.cells.push(Cell::Notice(warning));
+    }
     update_thinking_border(app, session.thinking_level());
     refresh_git_branch(app, session);
     app.cells.push(Cell::Notice(format!(

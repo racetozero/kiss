@@ -38,12 +38,15 @@ impl AgentTool for McpTool {
         // Configuration is fixed for the session, so the description stays
         // stable for the prompt cache.
         for (name, server) in &self.manager.config().config.mcp_servers {
-            if let Some(text) = server
-                .description
-                .as_deref()
-                .and_then(|text| text.lines().next())
-                .map(str::trim)
-                && !server.disabled
+            // The first line, skipping a heading line that ends in `:`
+            // ("Azure MCP server usage rules:") when a line follows, as Pi.
+            if let Some(text) = server.description.as_deref().and_then(|text| {
+                let mut lines = text.lines().map(str::trim);
+                lines
+                    .clone()
+                    .find(|line| !line.is_empty() && !line.ends_with(':'))
+                    .or_else(|| lines.next())
+            }) && !server.disabled
                 && !text.is_empty()
             {
                 description.push_str(&format!("\nServer `{name}`: {text}"));

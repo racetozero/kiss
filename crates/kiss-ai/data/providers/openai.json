@@ -956,7 +956,7 @@
             "input": 40,
             "output": 150,
             "cacheRead": 4,
-            "cacheWrite": 25
+            "cacheWrite": 50
           }
         ]
       },

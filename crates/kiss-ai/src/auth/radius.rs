@@ -133,6 +133,8 @@ async fn token_request(
         account_id: String::new(),
         available_model_ids: None,
         client_id: None,
+        dpop_key: None,
+        dpop_nonce: None,
     })
 }
 

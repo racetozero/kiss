@@ -120,12 +120,20 @@ impl Default for Keybindings {
 
 impl Keybindings {
     /// Apply user overrides from `path`: {"cycleModel": "ctrl+m", ...}.
-    pub fn load_overrides(&mut self, path: &std::path::Path) {
-        let Ok(text) = std::fs::read_to_string(path) else {
-            return;
-        };
-        let Ok(overrides) = serde_json::from_str::<HashMap<String, String>>(&text) else {
-            return;
+    /// Returns a warning when the file exists but is not a JSON object of
+    /// action names to key strings; the defaults then stay in effect.
+    pub fn load_overrides(&mut self, path: &std::path::Path) -> Option<String> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let overrides = match serde_json::from_str::<HashMap<String, String>>(
+            text.trim_start_matches('\u{feff}'),
+        ) {
+            Ok(overrides) => overrides,
+            Err(error) => {
+                return Some(format!(
+                    "invalid keybindings file {}: {error}. It must be a JSON object of action names to keys, such as {{\"cycleModel\": \"ctrl+m\"}}. KISS uses the default keybindings until you fix the file and run /reload",
+                    path.display()
+                ));
+            }
         };
         for (action_name, spec) in overrides {
             let Some(action) = Action::all()
@@ -141,6 +149,7 @@ impl Keybindings {
             self.map.retain(|_, a| *a != action);
             self.map.insert(key, action);
         }
+        None
     }
 
     pub fn action_for(&self, key: &KeyEvent) -> Option<Action> {
@@ -157,6 +166,31 @@ impl Keybindings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_invalid_file_warns_and_keeps_the_defaults() {
+        let path = std::env::temp_dir().join(format!(
+            "kiss-keybindings-{}-{:?}.json",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let mut kb = Keybindings::default();
+        assert_eq!(kb.load_overrides(&path), None, "a missing file is fine");
+        std::fs::write(&path, r#"{"cycleModel": "ctrl+m",}"#).unwrap();
+        let warning = kb.load_overrides(&path).unwrap();
+        assert!(warning.contains("invalid keybindings file"), "{warning}");
+        assert_eq!(
+            kb.action_for(&KeyEvent::parse("ctrl+p").unwrap()),
+            Some(Action::CycleModel)
+        );
+        std::fs::write(&path, "\u{feff}{\"cycleModel\": \"ctrl+m\"}").unwrap();
+        assert_eq!(kb.load_overrides(&path), None);
+        assert_eq!(
+            kb.action_for(&KeyEvent::parse("ctrl+m").unwrap()),
+            Some(Action::CycleModel)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn defaults_resolve() {

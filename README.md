@@ -11,10 +11,10 @@
 A [ridiculously fast](#performance) terminal coding agent that keeps the interface simple and gives you
 control of the model, tools, sessions, and automation.
 
-KISS has 44 built-in providers. These include OpenAI Codex (ChatGPT
+KISS has 45 built-in providers. These include OpenAI Codex (ChatGPT
 subscription), OpenAI API, Anthropic OAuth (Claude subscription), Anthropic
-API, Meta Muse, Cursor, Google, OpenRouter, Bedrock, Databricks, Snowflake,
-and GitHub Copilot.
+API, Google AI Ultra plan, Meta Muse, Cursor, Google, OpenRouter, Bedrock,
+Databricks, Snowflake, and GitHub Copilot.
 
 You can also add OpenAI-compatible providers.
 
@@ -453,6 +453,26 @@ set `KISS_CURSOR_TRANSPORT=http1` (`$env:KISS_CURSOR_TRANSPORT = "http1"`
 in PowerShell). KISS keeps the Cursor connection and pending tools alive
 while a tool runs or waits for approval; resuming uses the original run, not
 a replayed prompt.
+
+#### Google AI Ultra plan
+
+Use Gemini 4 Hydrogen, Neon, Carbon, and Gemini 3.5 Flash-Lite on your Google
+AI Ultra plan:
+
+```bash
+kiss login google-ai-ultra
+kiss --model google-ai-ultra/gemini-4-hydrogen
+```
+
+Continue with the Google account that has the plan and allow access. On a
+server or SSH session, add `--device-auth`: open the printed URL anywhere,
+then paste the final URL from the browser's address bar. The plan's monthly
+allowance is shared by all four models; when it is used up, KISS stops and
+shows Google's message with the reset time. Google ends the sign-in after 7
+days, and KISS then asks you to sign in again. Requests on the plan follow
+Google's [Unpaid Services terms](https://ai.google.dev/gemini-api/terms#unpaid-services):
+Google may log and review prompts and responses. KISS signs in with Pi's
+Google client. To bill a Gemini API key instead, use `kiss login google`.
 
 #### Databricks
 

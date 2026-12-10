@@ -85,6 +85,34 @@
         }
       },
       "type": "chat"
+    },
+    "chat:MiniMax-M4": {
+      "id": "MiniMax-M4",
+      "name": "MiniMax-M4",
+      "api": "anthropic-messages",
+      "provider": "minimax",
+      "baseUrl": "https://api.minimax.io/anthropic",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0.8, "output": 3.1, "cacheRead": 0.05, "cacheWrite": 0 },
+      "contextWindow": 1000000,
+      "maxTokens": 262144,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "compat": { "forceAdaptiveThinking": true },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
     }
   }
 }

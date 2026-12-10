@@ -33,12 +33,12 @@ unimplemented = "warn"
 
 [workspace.metadata.pi]
 repository = "earendil-works/pi"
-release = "v1.8.0"
-release_commit = "867444aa64f64a5dd69efe74a620530fa5fd37ea"
-release_published_at = "2026-12-03T12:41:14Z"
-parity_commit = "867444aa64f64a5dd69efe74a620530fa5fd37ea"
-parity_checked_at = "2026-12-05T14:45:43Z"
-catalog_package = "@earendil-works/pi-ai@1.8.0"
+release = "v1.9.0"
+release_commit = "1a6ac0bd5f435e21e35f1f9314ac24765664820d"
+release_published_at = "2026-12-09T21:11:14Z"
+parity_commit = "1a6ac0bd5f435e21e35f1f9314ac24765664820d"
+parity_checked_at = "2026-12-10T15:18:14Z"
+catalog_package = "@earendil-works/pi-ai@1.9.0"
 
 [workspace.dependencies]
 anyhow = "1"
@@ -47,6 +47,7 @@ async-trait = "0.1"
 azure_core = { version = "1.1", default-features = false, features = ["reqwest", "tokio"] }
 azure_identity = { version = "1.0", default-features = false, features = ["tokio"] }
 aws-config = { version = "1.10", features = ["behavior-version-latest"] }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 aws-sdk-bedrockruntime = { version = "1.139", default-features = false, features = [
   "behavior-version-latest",
   "default-https-client",

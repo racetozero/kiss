@@ -114,6 +114,44 @@
     }
   },
   "pi-image": {
+    "image:flux-3-1-image": {
+      "id": "flux-3-1-image",
+      "name": "FLUX 3.1 Image",
+      "type": "image",
+      "input": ["text", "image"],
+      "output": ["image"],
+      "cost": {
+        "input": 0,
+        "output": 0,
+        "imageOutput": 1.8,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "perImage": {
+          "default": 0.03,
+          "bySize": {
+            "1k": 0.03,
+            "1.5k": 0.042,
+            "2k": 0.06,
+            "2.5k": 0.13,
+            "3.5k": 0.203,
+            "4k": 0.28
+          }
+        }
+      },
+      "lab": "Black Forest Labs",
+      "enabled": true,
+      "providers": [
+        { "id": "openrouter", "name": "OpenRouter", "credential": "radius", "source": "radius" }
+      ],
+      "api": "pi-image",
+      "provider": "radius",
+      "baseUrl": "https://radius.pi.dev/v1",
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      }
+    },
     "image:flux-3-image": {
       "id": "flux-3-image",
       "name": "FLUX 3 Image",
@@ -766,7 +804,7 @@
       "maxTokens": 65536,
       "type": "chat",
       "lab": "Google",
-      "cost": { "input": 0.75, "output": 3.75, "cacheRead": 0.075, "cacheWrite": 0 },
+      "cost": { "input": 1.5, "output": 7.5, "cacheRead": 0.15, "cacheWrite": 0 },
       "enabled": true,
       "providers": [
         { "id": "openrouter", "name": "OpenRouter", "credential": "radius", "source": "radius" }

@@ -17,6 +17,7 @@ pub mod cursor;
 mod device_code;
 pub mod external;
 pub mod github_copilot;
+pub mod google_ai_ultra;
 pub mod kimi_coding;
 pub mod meta;
 pub mod openai_codex;
@@ -40,6 +41,12 @@ pub struct OAuthCredential {
     pub client_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_model_ids: Option<Vec<String>>,
+    /// Google AI Ultra: the key that Google binds the refresh token to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpop_key: Option<Box<google_ai_ultra::DpopKey>>,
+    /// Google AI Ultra: the latest `DPoP-Nonce` from a refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dpop_nonce: Option<String>,
 }
 
 impl OAuthCredential {
@@ -156,6 +163,7 @@ pub fn login_methods(provider: &str) -> Vec<LoginMethod> {
         "cursor" => vec![BrowserOAuth, ApiKey],
         "github-copilot" | "kimi-coding" | "meta" | "xai" => vec![DeviceOAuth, ApiKey],
         "openrouter" => vec![BrowserOAuth, ManualOAuth, ApiKey],
+        google_ai_ultra::PROVIDER => vec![BrowserOAuth, ManualOAuth],
         "radius" => vec![BrowserOAuth, DeviceOAuth, ApiKey],
         azure::PROVIDER => vec![ApiKey, AzureEntraId],
         "google-vertex" => vec![ApiKey, GoogleApplicationDefault],
@@ -485,6 +493,7 @@ async fn resolve_api_key_async_generic(
                         | "xai"
                         | "radius"
                         | "cursor"
+                        | google_ai_ultra::PROVIDER
                 ) && credential.is_expired() =>
             {
                 // One refresh at a time for each provider, so a stalled
@@ -533,6 +542,9 @@ async fn resolve_api_key_async_generic(
                         "xai" => xai::refresh(&current, &Default::default()).await?,
                         "radius" => radius::refresh(&current, &Default::default()).await?,
                         "cursor" => cursor::refresh(&current, &Default::default()).await?,
+                        google_ai_ultra::PROVIDER => {
+                            google_ai_ultra::refresh(&current, &Default::default()).await?
+                        }
                         _ => unreachable!(),
                     })
                 };
@@ -853,6 +865,54 @@ mod tests {
     }
 
     #[test]
+    fn a_refreshed_google_ai_ultra_login_keeps_its_dpop_key_and_nonce() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("agent/auth.json");
+        let key: google_ai_ultra::DpopKey = serde_json::from_value(
+            serde_json::json!({"kty":"EC","crv":"P-256","x":"eA","y":"eQ","d":"ZA"}),
+        )
+        .unwrap();
+        let login = OAuthCredential {
+            kind: "oauth".into(),
+            access: "old".into(),
+            refresh: "refresh".into(),
+            expires: 0,
+            account_id: String::new(),
+            client_id: None,
+            available_model_ids: None,
+            dpop_key: Some(Box::new(key)),
+            dpop_nonce: None,
+        };
+        let mut auth = AuthFile::default();
+        auth.entries.insert(
+            google_ai_ultra::PROVIDER.into(),
+            AuthEntry::OAuth(login.clone()),
+        );
+        write_auth_file_at(&path, &auth).unwrap();
+        let refreshed = OAuthCredential {
+            access: "new".into(),
+            dpop_nonce: Some("nonce-1".into()),
+            ..login.clone()
+        };
+        accounts::save_refreshed_at(
+            &path,
+            google_ai_ultra::PROVIDER,
+            &AuthEntry::OAuth(login.clone()),
+            AuthEntry::OAuth(refreshed.clone()),
+        )
+        .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("\"dpopKey\"") && text.contains("\"dpopNonce\""),
+            "{text}"
+        );
+        match &read_auth_file_at(&path).unwrap().entries[google_ai_ultra::PROVIDER] {
+            AuthEntry::OAuth(saved) => assert_eq!(saved, &refreshed),
+            other => panic!("expected an OAuth entry, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn atomic_write_replaces_file_and_keeps_valid_json() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("agent/auth.json");
@@ -1065,6 +1125,8 @@ mod tests {
                     account_id: format!("account-{index}"),
                     available_model_ids: None,
                     client_id: None,
+                    dpop_key: None,
+                    dpop_nonce: None,
                 }),
             );
         }

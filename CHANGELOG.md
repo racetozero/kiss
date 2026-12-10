@@ -2,7 +2,43 @@
 
 ## Unreleased
 
+### Added
+
+- Google AI Ultra plan sign-in, from Pi v1.9.0 (#12614): `kiss login
+  google-ai-ultra` or `/login google-ai-ultra` gives Gemini 4 Hydrogen, Neon,
+  Carbon, and Gemini 3.5 Flash-Lite on the plan's monthly allowance. The
+  sign-in is Google OAuth with a loopback redirect, PKCE, and DPoP: Google
+  binds the refresh token to a P-256 key made on this machine, and KISS signs
+  every token request with it. `--device-auth` and "Sign in and paste
+  callback" take the final URL from the browser instead. The requests use
+  Google's Interactions API (`google-interactions`). A per-minute limit is
+  retried; the used-up monthly allowance and a model outside the plan stop at
+  once with Google's message and, when Google sends one, the reset time. KISS
+  uses Pi's Google client.
+
+### Changed
+
+- KISS tracks Pi v1.9.0. The model catalog is `@earendil-works/pi-ai@1.9.0`:
+  it adds the Google AI Ultra plan, MiniMax M4, Muse Ember 1.1, GPT-5.4 and
+  GPT-5.5 and GLM-5.4 on Bedrock, Kimi K3.1 Pro and GLM-5.4 on the Qwen Token
+  Plan, and MiMo V2.6 Pro UltraSpeed on the Xiaomi Token Plan, and removes
+  models that their providers shut down, such as Claude Sonnet 4.5 on OpenCode
+  and GPT-4 on OpenRouter.
+- An MCP stdio server runs in its own process group (a job object on
+  Windows). When the server ends, also on its own, KISS signals the group, so
+  helper processes and wrapped servers do not keep running.
+- The `mcp` tool description skips a heading line that ends in `:` in a
+  server's description, such as "Azure MCP server usage rules:".
+
 ### Fixed
+
+- An invalid `keybindings.json`, such as one with a trailing comma, now shows
+  a warning at startup and after `/reload`. KISS used to ignore it without a
+  message (Pi #12735). The default keybindings stay in effect until the file
+  is fixed.
+- The MCP OAuth callback answers 400 to a request that is not a callback URL
+  and keeps waiting for the real one. Before, such a request from any local
+  process ended the sign-in.
 
 - A Mermaid flowchart or state diagram that is too wide for the terminal now
   renders again with narrower node labels until it fits. `mermaid-text` wraps

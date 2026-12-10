@@ -450,7 +450,7 @@
       "provider": "mistral",
       "baseUrl": "https://api.mistral.ai",
       "reasoning": true,
-      "input": ["text"],
+      "input": ["text", "image"],
       "cost": { "input": 1.4, "output": 4.4, "cacheRead": 0.14, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 128000,
@@ -462,6 +462,11 @@
         "high": "high",
         "xhigh": null,
         "max": "max"
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
       },
       "type": "chat"
     }

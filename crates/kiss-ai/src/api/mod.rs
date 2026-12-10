@@ -9,6 +9,7 @@ pub(crate) mod claude_code;
 pub mod cursor;
 mod cursor_protocol;
 pub mod google;
+pub mod google_interactions;
 pub mod openai_compaction;
 pub mod openai_completions;
 pub mod openai_responses;

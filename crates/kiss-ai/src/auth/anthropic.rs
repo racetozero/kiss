@@ -149,6 +149,8 @@ fn credential_from_token(token: TokenResponse) -> OAuthCredential {
         account_id: String::new(),
         available_model_ids: None,
         client_id: None,
+        dpop_key: None,
+        dpop_nonce: None,
     }
 }
 
@@ -493,6 +495,8 @@ mod tests {
             account_id: String::new(),
             available_model_ids: None,
             client_id: None,
+            dpop_key: None,
+            dpop_nonce: None,
         };
         let error = refresh(
             &credential,

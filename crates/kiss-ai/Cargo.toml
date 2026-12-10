@@ -28,6 +28,7 @@ native = [
   "dep:azure_identity",
   "dep:async-trait",
   "dep:aws-config",
+  "dep:aws-lc-rs",
   "dep:aws-sdk-bedrockruntime",
   "dep:aws-smithy-http-client",
   "dep:aws-smithy-types",
@@ -41,6 +42,7 @@ native = [
   "dep:prost",
   "dep:prost-types",
   "dep:rand",
+  "dep:regex",
   "dep:reqwest",
   "dep:rustls",
   "dep:rustls-native-certs",
@@ -71,6 +73,7 @@ azure_core = { workspace = true, optional = true }
 azure_identity = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
 aws-config = { workspace = true, optional = true }
+aws-lc-rs = { workspace = true, optional = true }
 aws-sdk-bedrockruntime = { workspace = true, optional = true }
 aws-smithy-http-client = { workspace = true, optional = true }
 aws-smithy-types = { workspace = true, optional = true }
@@ -83,6 +86,7 @@ memchr = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 prost-types = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
+regex = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-native-certs = { workspace = true, optional = true }

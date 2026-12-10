@@ -185,6 +185,8 @@ fn credential_from_token(token: TokenResponse, client_id: Option<&str>) -> Resul
         account_id,
         available_model_ids: None,
         client_id: client_id.map(str::to_string),
+        dpop_key: None,
+        dpop_nonce: None,
     })
 }
 
@@ -776,6 +778,8 @@ mod tests {
                 account_id: String::new(),
                 available_model_ids: None,
                 client_id: Some("issued-client".into()),
+                dpop_key: None,
+                dpop_nonce: None,
             };
             let config = OAuthConfig {
                 auth_base_url: base,
@@ -852,6 +856,8 @@ mod tests {
             account_id: "acct-old".into(),
             available_model_ids: None,
             client_id: None,
+            dpop_key: None,
+            dpop_nonce: None,
         };
         let error = refresh(&credential, &test_config(base))
             .await

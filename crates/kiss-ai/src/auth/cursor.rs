@@ -120,6 +120,8 @@ pub async fn login_browser(
             account_id: String::new(),
             available_model_ids: None,
             client_id: None,
+            dpop_key: None,
+            dpop_nonce: None,
         });
     }
 }
@@ -156,6 +158,8 @@ pub async fn refresh(
         account_id: credential.account_id.clone(),
         available_model_ids: credential.available_model_ids.clone(),
         client_id: None,
+        dpop_key: None,
+        dpop_nonce: None,
     })
 }
 

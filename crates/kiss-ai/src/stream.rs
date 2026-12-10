@@ -163,6 +163,9 @@ async fn dispatch(model: Model, mut context: Context, mut options: StreamOptions
         "google-generative-ai" | "google-vertex" => {
             api::google::stream(&model, &context, &options, sink).await
         }
+        "google-interactions" => {
+            api::google_interactions::stream(&model, &context, &options, sink).await
+        }
         "pi-messages" => api::pi_messages::stream(&model, &context, &options, sink).await,
         other => {
             let builder = api::PartialBuilder::new(&model, sink);

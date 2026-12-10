@@ -250,7 +250,7 @@
       "input": ["text", "image"],
       "cost": { "input": 0.15, "output": 0.6, "cacheRead": 0.015, "cacheWrite": 0 },
       "contextWindow": 1048576,
-      "maxTokens": 512000,
+      "maxTokens": 524288,
       "compat": {
         "allowEmptySignature": true,
         "sendSessionAffinityHeaders": true,
@@ -573,7 +573,7 @@
       "baseUrl": "https://api.fireworks.ai/inference",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 0.15, "output": 0.6, "cacheRead": 0.003, "cacheWrite": 0 },
+      "cost": { "input": 0.075, "output": 0.3, "cacheRead": 0.0015, "cacheWrite": 0 },
       "contextWindow": 1000000,
       "maxTokens": 384000,
       "compat": {
@@ -1073,6 +1073,39 @@
       },
       "type": "chat"
     },
+    "chat:accounts/fireworks/routers/glm-5p3-flash-us": {
+      "id": "accounts/fireworks/routers/glm-5p3-flash-us",
+      "name": "GLM 5.3 Flash (US)",
+      "api": "openai-completions",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference/v1",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0.225, "output": 0.75, "cacheRead": 0.045, "cacheWrite": 0 },
+      "contextWindow": 1048573,
+      "maxTokens": 131072,
+      "compat": {
+        "supportsStrictMode": true,
+        "supportsStore": false,
+        "sendSessionAffinityHeaders": true,
+        "supportsLongCacheRetention": false
+      },
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
     "chat:accounts/fireworks/routers/glm-5p3-flex": {
       "id": "accounts/fireworks/routers/glm-5p3-flex",
       "name": "GLM 5.3 Flex",
@@ -1101,6 +1134,34 @@
       },
       "type": "chat"
     },
+    "chat:accounts/fireworks/routers/glm-5p3-flex-spot": {
+      "id": "accounts/fireworks/routers/glm-5p3-flex-spot",
+      "name": "GLM 5.3 Flex Spot",
+      "api": "openai-completions",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference/v1",
+      "reasoning": true,
+      "input": ["text"],
+      "cost": { "input": 0.35, "output": 1.1, "cacheRead": 0.065, "cacheWrite": 0 },
+      "contextWindow": 1048573,
+      "maxTokens": 262144,
+      "compat": {
+        "supportsStrictMode": true,
+        "supportsStore": false,
+        "sendSessionAffinityHeaders": true,
+        "supportsLongCacheRetention": false
+      },
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "type": "chat"
+    },
     "chat:accounts/fireworks/routers/glm-5p3-spot": {
       "id": "accounts/fireworks/routers/glm-5p3-spot",
       "name": "GLM 5.3 Spot",
@@ -1109,7 +1170,7 @@
       "baseUrl": "https://api.fireworks.ai/inference/v1",
       "reasoning": true,
       "input": ["text"],
-      "cost": { "input": 0.7, "output": 2.2, "cacheRead": 0.13, "cacheWrite": 0 },
+      "cost": { "input": 0.35, "output": 1.1, "cacheRead": 0.065, "cacheWrite": 0 },
       "contextWindow": 1048573,
       "maxTokens": 262144,
       "compat": {

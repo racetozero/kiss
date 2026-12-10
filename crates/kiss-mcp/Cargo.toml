@@ -32,5 +32,12 @@ url.workspace = true
 [target.'cfg(windows)'.dependencies]
 which = "8"
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(any(unix, windows))'.dependencies]
+# rmcp's own version; a server's helpers are signalled with it as a group.
+process-wrap = { version = "11", default-features = false, features = ["tokio1", "process-group", "job-object", "kill-on-drop"] }
+
 [dev-dependencies]
 tempfile.workspace = true

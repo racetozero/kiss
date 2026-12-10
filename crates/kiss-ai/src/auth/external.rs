@@ -252,6 +252,8 @@ fn read_codex(path: &Path) -> Result<OAuthCredential> {
         account_id,
         available_model_ids: None,
         client_id: None,
+        dpop_key: None,
+        dpop_nonce: None,
     })
 }
 
@@ -290,6 +292,8 @@ fn parse_claude_value(value: &Value) -> Result<OAuthCredential> {
         account_id: String::new(),
         available_model_ids: None,
         client_id: None,
+        dpop_key: None,
+        dpop_nonce: None,
     })
 }
 
@@ -464,6 +468,15 @@ fn shared_oauth(format: SourceFormat, entry: &Value) -> Option<OAuthCredential> 
             })
         }),
         client_id: None,
+        // Pi's Google AI Ultra login: the refresh token works only with the
+        // key it is bound to.
+        dpop_key: object
+            .get("dpopKey")
+            .and_then(|key| serde_json::from_value(key.clone()).ok()),
+        dpop_nonce: object
+            .get("dpopNonce")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
 }
 
@@ -737,6 +750,25 @@ mod tests {
             credential.available_model_ids,
             Some(vec!["gpt-5.6-sol".into()])
         );
+    }
+
+    #[test]
+    fn pi_google_ai_ultra_import_keeps_the_dpop_key_and_nonce() {
+        let credential = shared_oauth(
+            SourceFormat::Pi,
+            &json!({
+                "type":"oauth",
+                "access":"ya29.access",
+                "refresh":"1//refresh",
+                "expires":2_000_000_000_000_i64,
+                "dpopKey":{"kty":"EC","crv":"P-256","x":"eA","y":"eQ","d":"ZA"},
+                "dpopNonce":"nonce-1"
+            }),
+        )
+        .unwrap();
+        let key = credential.dpop_key.unwrap();
+        assert_eq!((key.x.as_str(), key.d.as_str()), ("eA", "ZA"));
+        assert_eq!(credential.dpop_nonce.as_deref(), Some("nonce-1"));
     }
 
     #[test]

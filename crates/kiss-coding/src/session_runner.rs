@@ -2644,6 +2644,21 @@ fn is_transient(error: &str) -> bool {
     {
         return false;
     }
+    // The Google AI Ultra plan's monthly allowance, shared by all plan
+    // models, and a model the plan does not include. Google's own allowance
+    // text may read "429 ... rate limit exceeded".
+    static GOOGLE_AI_ULTRA_FINAL: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| {
+            regex::Regex::new(&format!(
+                "(?i)reached (?:your monthly|today's) .*?(?:allowance|limit)|{}|{}",
+                regex::escape(kiss_ai::api::google_interactions::ALLOWANCE_MARKER),
+                regex::escape(kiss_ai::api::google_interactions::NOT_ON_PLAN_MARKER),
+            ))
+            .unwrap()
+        });
+    if GOOGLE_AI_ULTRA_FINAL.is_match(error) {
+        return false;
+    }
     let transient_status = [429, 500, 502, 503, 504, 520, 524, 525, 529]
         .into_iter()
         .any(|status| kiss_ai::api::mentions_status(error, status));
@@ -4204,6 +4219,18 @@ mod ephemeral_tests {
         assert!(!is_transient(
             "HTTP 429: subscription_sharing_usage_limit_exceeded"
         ));
+        // Google AI Ultra: a per-minute limit retries; the monthly
+        // allowance and a model outside the plan do not.
+        assert!(is_transient(
+            "HTTP 429: Resource exhausted. Please retry in 30s. (retry-after: 30s)"
+        ));
+        for error in [
+            "HTTP 429: You've reached your monthly Google AI Ultra allowance in third-party apps. Learn more: https://ai.dev/connect",
+            "HTTP 429: rate limit exceeded (tokens per month) Monthly Google AI Ultra allowance reached. Use a Gemini API key",
+            "HTTP 429: Quota exceeded gemini-3.5-flash-lite is not available on the Google AI Ultra plan. Choose another model with /model.",
+        ] {
+            assert!(!is_transient(error), "{error}");
+        }
         assert!(is_transient(
             "Selected model is at capacity. Please try again"
         ));

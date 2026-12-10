@@ -23,6 +23,7 @@ const BUILTIN_PROVIDER_CATALOGS: &[&str] = &[
     include_str!("../data/providers/deepseek.json"),
     include_str!("../data/providers/fireworks.json"),
     include_str!("../data/providers/github-copilot.json"),
+    include_str!("../data/providers/google-ai-ultra.json"),
     include_str!("../data/providers/google-vertex.json"),
     include_str!("../data/providers/google.json"),
     include_str!("../data/providers/groq.json"),
@@ -84,6 +85,7 @@ pub const BUILTIN_PROVIDER_IDS: &[&str] = &[
     "fireworks",
     "github-copilot",
     "google",
+    "google-ai-ultra",
     "google-vertex",
     "groq",
     "huggingface",
@@ -118,7 +120,7 @@ pub const BUILTIN_PROVIDER_IDS: &[&str] = &[
 ];
 
 /// Pi's default chat model per provider, from `defaultModelPerProvider` in
-/// Pi's `packages/coding-agent/src/core/model-resolver.ts` (v1.8.0).
+/// Pi's `packages/coding-agent/src/core/model-resolver.ts` (v1.9.0).
 const PI_DEFAULT_MODELS: &[(&str, &str)] = &[
     ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
     ("ant-ling", "Ling-3.1-flash"),
@@ -130,6 +132,7 @@ const PI_DEFAULT_MODELS: &[(&str, &str)] = &[
     ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
     ("deepseek", "deepseek-v4-pro"),
     ("google", "gemini-4-argon"),
+    ("google-ai-ultra", "gemini-4-hydrogen"),
     ("google-vertex", "gemini-4-argon"),
     ("github-copilot", "gpt-6.1-sol"),
     ("openrouter", "moonshotai/kimi-k2.7-code"),
@@ -1158,6 +1161,7 @@ mod tests {
                         | "bedrock-converse-stream"
                         | "cursor-agent"
                         | "google-generative-ai"
+                        | "google-interactions"
                         | "google-vertex"
                         | "openai-completions"
                         | "openai-responses"

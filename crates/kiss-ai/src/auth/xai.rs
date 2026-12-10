@@ -83,6 +83,8 @@ fn credential(body: &Value, old_refresh: Option<&str>) -> Result<OAuthCredential
         account_id: String::new(),
         available_model_ids: None,
         client_id: None,
+        dpop_key: None,
+        dpop_nonce: None,
     })
 }
 

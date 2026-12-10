@@ -444,6 +444,11 @@ fn add_login_targets(targets: &mut BTreeMap<(String, Connection, String), Target
         "https://api.github.com/copilot_internal/v2/token".into(),
     );
 
+    let google = kiss_ai::auth::google_ai_ultra::OAuthConfig::default();
+    let ultra = kiss_ai::auth::google_ai_ultra::PROVIDER;
+    insert_url(targets, ultra, Connection::Login, google.authorize_url);
+    insert_url(targets, ultra, Connection::Login, google.token_url);
+
     let kimi = kiss_ai::auth::kimi_coding::OAuthConfig::default();
     insert_url(targets, "kimi-coding", Connection::Login, kimi.oauth_host);
 

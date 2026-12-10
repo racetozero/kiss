@@ -326,6 +326,9 @@ async fn run_oauth_login(provider: &str, headless: bool) -> anyhow::Result<()> {
     {
         let result = auth_flow::login_browser(provider, &cancel, |url| {
             println!("Open this URL to sign in:\n{url}");
+            if provider == kiss_ai::auth::google_ai_ultra::PROVIDER {
+                println!("{}", kiss_ai::auth::google_ai_ultra::UNPAID_SERVICES_NOTICE);
+            }
             if !headless && !auth_flow::open_browser(url) {
                 eprintln!("The browser did not open. Open the URL manually.");
             }
@@ -354,6 +357,24 @@ async fn run_oauth_login(provider: &str, headless: bool) -> anyhow::Result<()> {
                 )?;
                 kiss_ai::auth::anthropic::finish_authorization(&config, &pending, &input, &cancel)
                     .await
+            }
+            kiss_ai::auth::google_ai_ultra::PROVIDER if headless => {
+                let config = kiss_ai::auth::google_ai_ultra::OAuthConfig::default();
+                // A Desktop app client accepts any loopback port. Nothing
+                // listens here: the user pastes the URL the browser shows.
+                let pending = kiss_ai::auth::google_ai_ultra::start_authorization(
+                    &config,
+                    "http://127.0.0.1:8085/oauth2callback",
+                )?;
+                println!("Open this URL to sign in:\n{}", pending.authorization_url);
+                println!("{}", kiss_ai::auth::google_ai_ultra::UNPAID_SERVICES_NOTICE);
+                let input = prompt_line(
+                    "Paste the final URL from the browser's address bar after you allow access: ",
+                )?;
+                kiss_ai::auth::google_ai_ultra::finish_authorization(
+                    &config, &pending, &input, &cancel,
+                )
+                .await
             }
             "openrouter" if headless => {
                 let config = kiss_ai::auth::openrouter::OAuthConfig::default();

@@ -36,6 +36,10 @@ pub async fn login_browser(
         "radius" => {
             kiss_ai::auth::radius::login_browser(&Default::default(), cancel, show_url).await?
         }
+        kiss_ai::auth::google_ai_ultra::PROVIDER => {
+            kiss_ai::auth::google_ai_ultra::login_browser(&Default::default(), cancel, show_url)
+                .await?
+        }
         _ => anyhow::bail!("{provider} does not provide browser authentication"),
     };
     kiss_ai::auth::store_oauth(provider, credential)
@@ -137,30 +141,71 @@ pub async fn receive_callback(
     listener: tokio::net::TcpListener,
     redirect_uri: &str,
 ) -> Result<String> {
-    let (mut socket, _) = tokio::time::timeout(Duration::from_secs(600), listener.accept())
-        .await
-        .context("MCP OAuth callback timed out")??;
-    let mut buffer = vec![0_u8; 16 * 1024];
-    let length = socket.read(&mut buffer).await?;
-    let request =
-        std::str::from_utf8(&buffer[..length]).context("invalid OAuth callback request")?;
-    let target = request
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .context("invalid OAuth callback request line")?;
     let base = url::Url::parse(redirect_uri)?;
-    let callback = base.join(target)?.to_string();
-    socket
-        .write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><title>KISS MCP login</title><p>Login is complete. You can close this page.</p>",
-        )
-        .await?;
-    Ok(callback)
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
+    loop {
+        let (mut socket, _) = tokio::time::timeout_at(deadline, listener.accept())
+            .await
+            .context("MCP OAuth callback timed out after 10 minutes. Run the login again and finish it in the browser")??;
+        let mut buffer = vec![0_u8; 16 * 1024];
+        let length = socket.read(&mut buffer).await.unwrap_or(0);
+        // Any local process can connect. A request that is not a callback
+        // gets 400 and does not end the login.
+        let callback = std::str::from_utf8(&buffer[..length])
+            .ok()
+            .and_then(|request| request.lines().next())
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|target| base.join(target).ok());
+        let Some(callback) = callback else {
+            let _ = socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nBad request")
+                .await;
+            continue;
+        };
+        socket
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><title>KISS MCP login</title><p>Login is complete. You can close this page.</p>",
+            )
+            .await?;
+        return Ok(callback.to_string());
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn a_request_that_is_not_a_url_gets_400_and_the_login_keeps_waiting() {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let redirect = format!("http://{address}/callback");
+        let waiting = tokio::spawn({
+            let redirect = redirect.clone();
+            async move { super::receive_callback(listener, &redirect).await }
+        });
+        let send = |request: &'static str| async move {
+            let mut socket = tokio::net::TcpStream::connect(address).await.unwrap();
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).await.unwrap();
+            response
+        };
+        assert!(
+            send("GET http://[::1 HTTP/1.1\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 400")
+        );
+        assert!(
+            send("GET /callback?code=c&state=s HTTP/1.1\r\n\r\n")
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+        assert_eq!(
+            waiting.await.unwrap().unwrap(),
+            format!("http://{address}/callback?code=c&state=s")
+        );
+    }
+
     #[test]
     fn browser_opens_only_web_urls() {
         for url in [

@@ -782,6 +782,58 @@ fn stateless_lifecycle() -> ClientLifecycleMode {
     }
 }
 
+/// Sends SIGTERM to a stdio server's process group once the server exited.
+/// rmcp only waits for a server that is gone, and helpers it started (a
+/// wrapper's server, a helper with pipes of its own) would keep running.
+#[cfg(unix)]
+#[derive(Debug)]
+struct EndGroupOnExit;
+
+#[cfg(unix)]
+impl process_wrap::tokio::CommandWrapper for EndGroupOnExit {
+    fn wrap_child(
+        &mut self,
+        child: Box<dyn process_wrap::tokio::ChildWrapper>,
+        _core: &process_wrap::tokio::CommandWrap,
+    ) -> std::io::Result<Box<dyn process_wrap::tokio::ChildWrapper>> {
+        Ok(Box::new(EndGroupOnExitChild(child)))
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct EndGroupOnExitChild(Box<dyn process_wrap::tokio::ChildWrapper>);
+
+#[cfg(unix)]
+impl process_wrap::tokio::ChildWrapper for EndGroupOnExitChild {
+    fn inner(&self) -> &dyn process_wrap::tokio::ChildWrapper {
+        self.0.as_ref()
+    }
+
+    fn inner_mut(&mut self) -> &mut dyn process_wrap::tokio::ChildWrapper {
+        self.0.as_mut()
+    }
+
+    fn into_inner(self: Box<Self>) -> Box<dyn process_wrap::tokio::ChildWrapper> {
+        self.0
+    }
+
+    fn wait(
+        &mut self,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Send + '_,
+        >,
+    > {
+        Box::pin(async {
+            let status = self.0.wait().await?;
+            // ESRCH when no helper is left.
+            let _ = self.0.signal(libc::SIGTERM);
+            Ok(status)
+        })
+    }
+}
+
 /// Start the server's transport and run `lifecycle` on it. The outer error is
 /// a transport that did not start; the inner one is a failed handshake.
 async fn open(
@@ -823,6 +875,18 @@ async fn open(
         if let Some(cwd) = cwd {
             process.current_dir(cwd);
         }
+        // Its own process group (a job object on Windows), so the end of the
+        // server also ends its helpers and wrapped servers, even when it
+        // exited on its own.
+        let mut process = process_wrap::tokio::CommandWrap::from(process);
+        #[cfg(unix)]
+        process
+            .wrap(process_wrap::tokio::ProcessGroup::leader())
+            .wrap(EndGroupOnExit);
+        #[cfg(windows)]
+        process
+            .wrap(process_wrap::tokio::KillOnDrop)
+            .wrap(process_wrap::tokio::JobObject);
         let transport = TokioChildProcess::new(process)
             .with_context(|| format!("start MCP server `{server_name}`"))?;
         return Ok(config.serve_with_lifecycle(transport, lifecycle).await);
@@ -1227,6 +1291,21 @@ mod tests {
         assert!(description.ends_with("\nServer `demo`: Team tickets and incidents"));
     }
 
+    #[test]
+    fn a_heading_line_is_skipped_in_the_server_summary() {
+        use kiss_agent::tool::AgentTool as _;
+        let temp = tempfile::tempdir().unwrap();
+        let server = ServerEntry {
+            description: Some("Azure MCP server usage rules:\nUse it for Azure resources".into()),
+            command: Some("true".to_string()),
+            ..Default::default()
+        };
+        let manager =
+            McpManager::with_paths(loaded(&temp, server), temp.path().join("cache.json"), None);
+        let description = crate::McpTool::new(manager).description();
+        assert!(description.ends_with("\nServer `demo`: Use it for Azure resources"));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_server_whose_process_exited_is_started_again() {
@@ -1285,6 +1364,58 @@ done
                 .tools
                 .len(),
             1
+        );
+        manager.disconnect_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_helper_does_not_outlive_a_stdio_server_that_exited_on_its_own() {
+        let temp = tempfile::tempdir().unwrap();
+        let pid_file = temp.path().join("helper.pid");
+        // The fixture starts a helper with its own stdio, answers one tool
+        // list, and then exits.
+        let script = r#"
+sleep 300 </dev/null >/dev/null 2>&1 &
+echo $! > "$1"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"stdio-test","version":"1.0.0"}}}\n' "$id"
+      ;;
+    *'"method":"tools/list"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}\n' "$id"
+      exit 0
+      ;;
+  esac
+done
+"#;
+        let server = stdio_server(&temp, script, &[pid_file.to_str().unwrap()]);
+        let manager =
+            McpManager::with_paths(loaded(&temp, server), temp.path().join("cache.json"), None);
+        let cancel = CancellationToken::new();
+        manager.list_tools(Some("demo"), &cancel).await.unwrap();
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let alive = || unsafe { libc::kill(pid, 0) } == 0;
+        let mut gone = false;
+        for _ in 0..250 {
+            if !alive() {
+                gone = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if !gone {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(
+            gone,
+            "the helper of an exited stdio server is still running"
         );
         manager.disconnect_all().await;
     }
