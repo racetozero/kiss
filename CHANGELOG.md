@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.0.47 - 2026-12-10
+
 ### Added
 
 - Google AI Ultra plan sign-in, from Pi v1.9.0 (#12614): `kiss login
@@ -29,6 +31,13 @@
   helper processes and wrapped servers do not keep running.
 - The `mcp` tool description skips a heading line that ends in `:` in a
   server's description, such as "Azure MCP server usage rules:".
+- The `cursor` provider answers Cursor's own Read, Write, Grep, Glob, Ls, and
+  MCP-state requests instead of rejecting them, over HTTP/2 and HTTP/1. They
+  run as KISS `read`, `write`, `grep`, `find`, and `ls` calls, so they show in
+  the session and permissions apply. When `grep`, `find`, or `ls` is off and
+  `bash` is on, they run as `rg` or `ls` through `bash` (not on Windows). Each
+  rejection cost the model a step: tasks in a test repository take about a
+  third less time.
 
 ### Fixed
 

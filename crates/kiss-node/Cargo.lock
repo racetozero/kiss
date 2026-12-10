@@ -1834,7 +1834,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-agent"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1853,11 +1853,12 @@ dependencies = [
 
 [[package]]
 name = "kiss-agent-ai"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "async-trait",
  "aws-config",
+ "aws-lc-rs",
  "aws-sdk-bedrockruntime",
  "aws-smithy-http-client",
  "aws-smithy-types",
@@ -1874,6 +1875,7 @@ dependencies = [
  "prost",
  "prost-types",
  "rand 0.9.5",
+ "regex",
  "reqwest",
  "rustls",
  "rustls-native-certs",
@@ -1892,7 +1894,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-agent-sdk"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "dirs",
@@ -1912,7 +1914,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-coding"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1943,7 +1945,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-mcp"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1952,6 +1954,8 @@ dependencies = [
  "http",
  "kiss-agent",
  "kiss-agent-ai",
+ "libc",
+ "process-wrap",
  "reqwest",
  "rmcp",
  "rustls",
@@ -1967,7 +1971,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-node"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "kiss-agent-sdk",
  "mimalloc",
@@ -1980,7 +1984,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-workflow"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "async-trait",
  "futures",

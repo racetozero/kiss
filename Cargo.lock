@@ -2327,7 +2327,7 @@ dependencies = [
 
 [[package]]
 name = "kiss"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -2367,7 +2367,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-agent"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2387,7 +2387,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-agent-ai"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2433,7 +2433,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-agent-sdk"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "dirs",
@@ -2455,11 +2455,11 @@ dependencies = [
 
 [[package]]
 name = "kiss-bench"
-version = "0.0.46"
+version = "0.0.47"
 
 [[package]]
 name = "kiss-coding"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2491,7 +2491,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-mcp"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2518,7 +2518,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-tui"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2539,7 +2539,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-webmcp"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2557,7 +2557,7 @@ dependencies = [
 
 [[package]]
 name = "kiss-workflow"
-version = "0.0.46"
+version = "0.0.47"
 dependencies = [
  "anyhow",
  "async-trait",
