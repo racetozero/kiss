@@ -419,21 +419,102 @@ async fn run(
                         send_exec_close(&request_tx, exec.id)?;
                         continue;
                     }
-                    let streamed_shell = matches!(&exec.message, Some(wire::exec_server_message::Message::ShellStream(_)));
-                    let (tool_name, mut call_id, arguments, shell) = match exec.message {
+                    if matches!(exec.message, Some(wire::exec_server_message::Message::McpState(_))) {
+                        // The model looks up the KISS server before it calls its tools.
+                        // Without an answer it spends a step on the error.
+                        send(&request_tx, wire::AgentClientMessage {
+                            message: Some(wire::agent_client_message::Message::ExecClientMessage(wire::ExecClientMessage {
+                                id: exec.id,
+                                exec_id: exec.exec_id,
+                                message: Some(wire::exec_client_message::Message::McpStateResult(wire::McpStateExecResult {
+                                    success: Some(wire::McpStateSuccess {
+                                        servers: vec![wire::McpStateServer {
+                                            server_name: "kiss".into(),
+                                            server_identifier: "kiss".into(),
+                                            tools: context.tools.iter().map(mcp_tool).collect::<Result<Vec<_>>>()?,
+                                        }],
+                                    }),
+                                })),
+                            })),
+                        })?;
+                        send_exec_close(&request_tx, exec.id)?;
+                        continue;
+                    }
+                    let has_tool = |name: &str| context.tools.iter().any(|tool| tool.name == name);
+                    // Native Grep and Ls use the KISS tool when it is enabled. The default
+                    // tool set has only bash, so they fall back to rg and ls, which print
+                    // the same line formats.
+                    let shell_fallback = |name: &str| !has_tool(name) && has_tool("bash") && !cfg!(windows);
+                    let quote = |value: &str| format!("'{}'", value.replace('\'', "'\\''"));
+                    let (tool_name, mut call_id, arguments, reply) = match exec.message {
                         Some(wire::exec_server_message::Message::McpArgs(args)) => {
                             let name = strip_tool_prefix(if args.tool_name.is_empty() { &args.name } else { &args.tool_name }).to_owned();
-                            (name, args.tool_call_id, decode_arguments(args.args)?, None)
+                            (name, args.tool_call_id, decode_arguments(args.args)?, NativeReply::Mcp)
                         }
-                        Some(wire::exec_server_message::Message::Shell(args) | wire::exec_server_message::Message::ShellStream(args)) => {
-                            let mut arguments = serde_json::json!({"command": args.command});
-                            if !args.working_directory.is_empty() {
-                                arguments["cwd"] = args.working_directory.clone().into();
+                        Some(wire::exec_server_message::Message::Shell(args)) => {
+                            let call_id = args.tool_call_id.clone();
+                            ("bash".into(), call_id, shell_arguments(&args), NativeReply::Shell { args, streamed: false })
+                        }
+                        Some(wire::exec_server_message::Message::ShellStream(args)) => {
+                            let call_id = args.tool_call_id.clone();
+                            ("bash".into(), call_id, shell_arguments(&args), NativeReply::Shell { args, streamed: true })
+                        }
+                        Some(wire::exec_server_message::Message::Read(args)) => read_call(args),
+                        Some(wire::exec_server_message::Message::Write(args)) => {
+                            let content = if args.file_bytes.is_empty() {
+                                args.file_text
+                            } else if let Ok(text) = String::from_utf8(args.file_bytes) {
+                                text
+                            } else {
+                                send_exec_throw(&request_tx, exec.id, "Cursor asked KISS to write binary data, but the KISS write tool writes text only. Write the file with a shell command instead")?;
+                                continue;
+                            };
+                            let reply = NativeReply::Write { path: args.path.clone(), lines: content.lines().count() as i32, size: content.len() as i32 };
+                            ("write".into(), args.tool_call_id, serde_json::json!({"path": args.path, "content": content}), reply)
+                        }
+                        Some(wire::exec_server_message::Message::Grep(args)) => {
+                            let context_lines = [args.context, args.context_before, args.context_after].into_iter().flatten().filter(|value| *value > 0).max();
+                            let limit = args.head_limit.filter(|value| *value > 0);
+                            let mode = args.output_mode.as_deref().unwrap_or("content");
+                            // Cursor's Glob tool arrives as a Grep with no pattern: list files.
+                            if args.pattern.is_empty() && has_tool("find") {
+                                let mut arguments = serde_json::json!({"pattern": args.glob.as_deref().unwrap_or("*")});
+                                if let Some(path) = &args.path { arguments["path"] = path.clone().into(); }
+                                if let Some(limit) = limit { arguments["limit"] = limit.into(); }
+                                ("find".into(), args.tool_call_id.clone(), arguments, NativeReply::Grep(args))
+                            } else if args.pattern.is_empty() && shell_fallback("find") {
+                                // An explicit glob such as `**/*` makes rg include hidden paths; keep `.git` out.
+                                let glob = args.glob.as_ref().map(|glob| format!(" --glob {} --glob '!.git'", quote(glob))).unwrap_or_default();
+                                let command = format!("rg --files --color=never{glob} -- {} | head -n {}", quote(args.path.as_deref().unwrap_or(".")), limit.unwrap_or(1000));
+                                ("bash".into(), args.tool_call_id.clone(), serde_json::json!({"command": command}), NativeReply::Grep(args))
+                            } else if shell_fallback("grep") {
+                                let mut command = String::from(match mode {
+                                    "files_with_matches" => "rg --files-with-matches --color=never",
+                                    "count" => "rg --count --with-filename --color=never",
+                                    _ => "rg --line-number --no-heading --with-filename --color=never",
+                                });
+                                if args.case_insensitive == Some(true) { command.push_str(" --ignore-case"); }
+                                if let Some(lines) = context_lines { command.push_str(&format!(" --context {lines}")); }
+                                if let Some(glob) = &args.glob { command.push_str(&format!(" --glob {} --glob '!.git'", quote(glob))); }
+                                command.push_str(&format!(" -- {} {} | head -n {}", quote(&args.pattern), quote(args.path.as_deref().unwrap_or(".")), limit.unwrap_or(1000)));
+                                ("bash".into(), args.tool_call_id.clone(), serde_json::json!({"command": command}), NativeReply::Grep(args))
+                            } else {
+                                let mut arguments = serde_json::json!({"pattern": args.pattern});
+                                if let Some(path) = &args.path { arguments["path"] = path.clone().into(); }
+                                if let Some(glob) = &args.glob { arguments["glob"] = glob.clone().into(); }
+                                if args.case_insensitive == Some(true) { arguments["ignoreCase"] = true.into(); }
+                                if let Some(lines) = context_lines { arguments["context"] = lines.into(); }
+                                if let Some(limit) = limit { arguments["limit"] = limit.into(); }
+                                ("grep".into(), args.tool_call_id.clone(), arguments, NativeReply::Grep(args))
                             }
-                            if let Some(timeout) = [Some(args.timeout), args.hard_timeout].into_iter().flatten().filter(|value| *value > 0).min() {
-                                arguments["timeout"] = (f64::from(timeout) / 1000.0).into();
+                        }
+                        Some(wire::exec_server_message::Message::Ls(args)) => {
+                            let path = if args.path.is_empty() { ".".to_string() } else { args.path };
+                            if shell_fallback("ls") {
+                                ("bash".into(), args.tool_call_id, serde_json::json!({"command": format!("ls -1Ap -- {}", quote(&path))}), NativeReply::Ls(path))
+                            } else {
+                                ("ls".into(), args.tool_call_id, serde_json::json!({"path": path}), NativeReply::Ls(path))
                             }
-                            ("bash".into(), args.tool_call_id.clone(), arguments, Some(args))
                         }
                         _ => {
                             send_exec_throw(&request_tx, exec.id, "This Cursor-native tool is not supported by KISS. Use the registered mcp_kiss tools instead")?;
@@ -451,7 +532,7 @@ async fn run(
                     let current = builder.as_mut().expect("active Cursor event stream");
                     close_blocks(current, &mut text_index, &mut thinking_index);
                     if call_id.is_empty() { call_id = Uuid::new_v4().to_string(); }
-                    if streamed_shell {
+                    if matches!(reply, NativeReply::Shell { streamed: true, .. }) {
                         send(&request_tx, wire::AgentClientMessage {
                             message: Some(wire::agent_client_message::Message::ExecClientMessage(wire::ExecClientMessage {
                                 id: exec.id, exec_id: exec.exec_id.clone(),
@@ -504,10 +585,30 @@ async fn run(
                         find_tool_result(&resumed.context, &call_id).with_context(|| {
                             format!("KISS returned no result for Cursor tool call {call_id}")
                         })?;
-                    if let Some(args) = shell {
-                        send_shell_result(&request_tx, exec.id, exec.exec_id, args, streamed_shell, result)?;
-                    } else {
-                        send_tool_result(&request_tx, exec.id, exec.exec_id, result)?;
+                    let native = |message| send(&request_tx, wire::AgentClientMessage {
+                        message: Some(wire::agent_client_message::Message::ExecClientMessage(wire::ExecClientMessage {
+                            id: exec.id, exec_id: exec.exec_id.clone(), message: Some(message),
+                        })),
+                    });
+                    match reply {
+                        NativeReply::Mcp => send_tool_result(&request_tx, exec.id, exec.exec_id.clone(), result)?,
+                        NativeReply::Shell { args, streamed } => send_shell_result(&request_tx, exec.id, exec.exec_id.clone(), args, streamed, result)?,
+                        NativeReply::Read { path, max_chars, range_applied } => native(wire::exec_client_message::Message::ReadResult(read_result(
+                            path,
+                            max_chars,
+                            range_applied,
+                            result,
+                            &std::env::current_dir().unwrap_or_default(),
+                        )))?,
+                        NativeReply::Write { path, lines, size } => native(wire::exec_client_message::Message::WriteResult(wire::WriteResult {
+                            result: Some(if result.is_error {
+                                wire::write_result::Result::Error(wire::WriteError { path, error: tool_result_text(result) })
+                            } else {
+                                wire::write_result::Result::Success(wire::WriteSuccess { path, lines_created: lines, file_size: size })
+                            }),
+                        }))?,
+                        NativeReply::Grep(args) => native(wire::exec_client_message::Message::GrepResult(grep_result(&args, result, &std::env::current_dir().unwrap_or_default())))?,
+                        NativeReply::Ls(path) => native(wire::exec_client_message::Message::LsResult(ls_result(&path, result, &std::env::current_dir().unwrap_or_default())))?,
                     }
                     send_exec_close(&request_tx, exec.id)?;
                     text_index = None;
@@ -846,6 +947,349 @@ fn send_shell_result(
         },
     )?;
     Ok(())
+}
+
+/// The result format a parked Cursor request expects once KISS returns the tool result.
+enum NativeReply {
+    Mcp,
+    Shell {
+        args: wire::ShellArgs,
+        streamed: bool,
+    },
+    Read {
+        path: String,
+        max_chars: Option<u32>,
+        range_applied: bool,
+    },
+    Write {
+        path: String,
+        lines: i32,
+        size: i32,
+    },
+    Grep(wire::GrepArgs),
+    Ls(String),
+}
+
+fn shell_arguments(args: &wire::ShellArgs) -> serde_json::Value {
+    let mut arguments = serde_json::json!({"command": args.command});
+    if !args.working_directory.is_empty() {
+        arguments["cwd"] = args.working_directory.clone().into();
+    }
+    if let Some(timeout) = [Some(args.timeout), args.hard_timeout]
+        .into_iter()
+        .flatten()
+        .filter(|value| *value > 0)
+        .min()
+    {
+        arguments["timeout"] = (f64::from(timeout) / 1000.0).into();
+    }
+    arguments
+}
+
+fn read_call(args: wire::ReadArgs) -> (String, String, serde_json::Value, NativeReply) {
+    let mut arguments = serde_json::json!({"path": args.path});
+    if let Some(offset) = args.offset.filter(|value| *value > 0) {
+        arguments["offset"] = offset.into();
+    }
+    if let Some(limit) = args.limit.filter(|value| *value > 0) {
+        arguments["limit"] = limit.into();
+    }
+    let range_applied = arguments.get("offset").is_some() || arguments.get("limit").is_some();
+    (
+        "read".into(),
+        args.tool_call_id,
+        arguments,
+        NativeReply::Read {
+            path: args.path,
+            max_chars: args.max_chars.filter(|value| *value > 0),
+            range_applied,
+        },
+    )
+}
+
+fn read_result(
+    path: String,
+    max_chars: Option<u32>,
+    range_applied: bool,
+    result: &ToolResultMessage,
+    cwd: &std::path::Path,
+) -> wire::ReadResult {
+    use wire::read_result::Result as Reply;
+    use wire::read_success::Output;
+    if result.is_error {
+        return wire::ReadResult {
+            result: Some(Reply::Error(wire::ReadError {
+                path,
+                error: tool_result_text(result),
+            })),
+        };
+    }
+    let image = result.content.iter().find_map(|block| match block {
+        ContentBlock::Image { data, .. } => {
+            base64::engine::general_purpose::STANDARD.decode(data).ok()
+        }
+        _ => None,
+    });
+    let mut truncated = false;
+    let output = match image {
+        Some(data) => Output::Data(data),
+        None => {
+            let mut text = tool_result_text(result);
+            // Cursor's Read returns bare file text and reports a cut in
+            // `truncated`. KISS's "Use offset=N to continue" notice reads as
+            // an instruction, and the model then pages through the whole file.
+            if let Some((content, notice)) = text.rsplit_once("\n\n[")
+                && notice.ends_with("to continue.]")
+                && (notice.starts_with("Showing lines ")
+                    || notice.starts_with("More lines remain."))
+            {
+                text.truncate(content.len());
+                truncated = true;
+            }
+            if let Some((end, _)) =
+                max_chars.and_then(|limit| text.char_indices().nth(limit as usize))
+            {
+                text.truncate(end);
+                truncated = true;
+            }
+            Output::Content(text)
+        }
+    };
+    let file = std::fs::read(cwd.join(&path)).unwrap_or_default();
+    let total_lines = match &output {
+        Output::Content(_) => {
+            file.iter().filter(|byte| **byte == b'\n').count()
+                + usize::from(!file.is_empty() && !file.ends_with(b"\n"))
+        }
+        Output::Data(_) => 0,
+    } as i32;
+    wire::ReadResult {
+        result: Some(Reply::Success(wire::ReadSuccess {
+            file_size: file.len() as i64,
+            path,
+            output: Some(output),
+            total_lines,
+            truncated,
+            range_applied,
+        })),
+    }
+}
+
+/// Splits KISS grep or rg output into match and context lines. A line is
+/// `path:line:text` for a match and `path-line-text` for context; KISS adds
+/// notices after a blank line. A candidate path counts only when it names a
+/// file, so `-` or `:` inside a file name or a line does not split it wrongly.
+fn grep_lines(
+    output: &str,
+    cwd: &std::path::Path,
+) -> (Vec<(String, wire::GrepContentMatch)>, bool) {
+    let (body, notices) = output.split_once("\n\n").unwrap_or((output, ""));
+    let mut is_file = HashMap::<&str, bool>::new();
+    let mut lines = Vec::new();
+    for line in body.lines() {
+        let parsed =
+            [(':', false), ('-', true)]
+                .into_iter()
+                .find_map(|(separator, is_context_line)| {
+                    line.match_indices(separator).find_map(|(index, _)| {
+                        let path = &line[..index];
+                        let rest = &line[index + 1..];
+                        let digits = rest.find(|c: char| !c.is_ascii_digit())?;
+                        let line_number = rest[..digits].parse().ok()?;
+                        let content = rest[digits..].strip_prefix(separator)?;
+                        let exists = *is_file
+                            .entry(path)
+                            .or_insert_with(|| cwd.join(path).is_file());
+                        exists.then(|| {
+                            (
+                                path.to_string(),
+                                wire::GrepContentMatch {
+                                    line_number,
+                                    content: content.into(),
+                                    is_context_line,
+                                },
+                            )
+                        })
+                    })
+                });
+        lines.extend(parsed);
+    }
+    (lines, !notices.trim().is_empty())
+}
+
+fn grep_result(
+    args: &wire::GrepArgs,
+    result: &ToolResultMessage,
+    cwd: &std::path::Path,
+) -> wire::GrepResult {
+    use wire::grep_union_result::Result as Union;
+    let text = tool_result_text(result);
+    if result.is_error {
+        return wire::GrepResult {
+            result: Some(wire::grep_result::Result::Error(wire::GrepError {
+                error: text,
+            })),
+        };
+    }
+    let (lines, client_truncated) = grep_lines(&text, cwd);
+    // `rg --files`, `rg -l` and the find tool print bare paths; `rg --count`
+    // prints `path:N`. The find tool's paths are relative to the search path.
+    let base = std::path::Path::new(args.path.as_deref().unwrap_or(""));
+    let mut paths: Vec<String> = Vec::new();
+    let mut path_counts: Vec<wire::GrepFileCount> = Vec::new();
+    for line in text
+        .split_once("\n\n")
+        .map_or(text.as_str(), |(body, _)| body)
+        .lines()
+    {
+        if let Some((file, count)) = line.rsplit_once(':')
+            && let Ok(count) = count.parse()
+            && cwd.join(file).is_file()
+        {
+            path_counts.push(wire::GrepFileCount {
+                file: file.trim_start_matches("./").into(),
+                count,
+            });
+        } else if let Some(file) = [std::path::PathBuf::from(line), base.join(line)]
+            .into_iter()
+            .find(|file| !line.is_empty() && cwd.join(file).is_file())
+        {
+            paths.push(file.to_string_lossy().trim_start_matches("./").into());
+        }
+    }
+    // A missing rg or a bad pattern prints text that holds no match lines.
+    // Report it as an error instead of an empty success.
+    if lines.is_empty()
+        && paths.is_empty()
+        && path_counts.is_empty()
+        && !matches!(
+            text.trim(),
+            "" | "No matches found" | "No files found" | "(no output)"
+        )
+    {
+        return wire::GrepResult {
+            result: Some(wire::grep_result::Result::Error(wire::GrepError {
+                error: text,
+            })),
+        };
+    }
+    let total_matches = lines
+        .iter()
+        .filter(|(_, line)| !line.is_context_line)
+        .count() as i32;
+    let mut files: Vec<wire::GrepFileMatch> = Vec::new();
+    for (file, line) in lines {
+        match files.last_mut() {
+            Some(last) if last.file == file => last.matches.push(line),
+            _ => files.push(wire::GrepFileMatch {
+                file,
+                matches: vec![line],
+            }),
+        }
+    }
+    let output_mode = args.output_mode.clone().unwrap_or_else(|| "content".into());
+    let union = match output_mode.as_str() {
+        "files_with_matches" => {
+            let mut names: Vec<String> = Vec::new();
+            for file in &files {
+                if !names.contains(&file.file)
+                    && file.matches.iter().any(|line| !line.is_context_line)
+                {
+                    names.push(file.file.clone());
+                }
+            }
+            names.extend(paths);
+            Union::Files(wire::GrepFilesResult {
+                total_files: names.len() as i32,
+                files: names,
+                client_truncated,
+            })
+        }
+        "count" => {
+            let mut counts = path_counts;
+            for file in &files {
+                let count = file
+                    .matches
+                    .iter()
+                    .filter(|line| !line.is_context_line)
+                    .count() as i32;
+                match counts.iter_mut().find(|entry| entry.file == file.file) {
+                    Some(entry) => entry.count += count,
+                    None => counts.push(wire::GrepFileCount {
+                        file: file.file.clone(),
+                        count,
+                    }),
+                }
+            }
+            Union::Count(wire::GrepCountResult {
+                total_files: counts.len() as i32,
+                total_matches: counts.iter().map(|entry| entry.count).sum(),
+                counts,
+                client_truncated,
+            })
+        }
+        _ => Union::Content(wire::GrepContentResult {
+            total_lines: files.iter().map(|file| file.matches.len() as i32).sum(),
+            total_matched_lines: total_matches,
+            matches: files,
+            client_truncated,
+        }),
+    };
+    let workspace = cwd.to_string_lossy().into_owned();
+    wire::GrepResult {
+        result: Some(wire::grep_result::Result::Success(wire::GrepSuccess {
+            pattern: args.pattern.clone(),
+            path: args.path.clone().unwrap_or_else(|| workspace.clone()),
+            output_mode,
+            workspace_results: HashMap::from([(
+                workspace,
+                wire::GrepUnionResult {
+                    result: Some(union),
+                },
+            )]),
+        })),
+    }
+}
+
+fn ls_result(path: &str, result: &ToolResultMessage, cwd: &std::path::Path) -> wire::LsResult {
+    let text = tool_result_text(result);
+    if result.is_error {
+        return wire::LsResult {
+            result: Some(wire::ls_result::Result::Error(wire::LsError {
+                path: path.into(),
+                error: text,
+            })),
+        };
+    }
+    let root = cwd.join(path);
+    let body = text
+        .split_once("\n\n")
+        .map_or(text.as_str(), |(body, _)| body);
+    let mut node = wire::LsDirectoryTreeNode {
+        abs_path: root.to_string_lossy().into_owned(),
+        children_were_processed: true,
+        ..Default::default()
+    };
+    for entry in body
+        .lines()
+        .filter(|line| !line.is_empty() && *line != "(empty directory)")
+    {
+        match entry.strip_suffix('/') {
+            Some(directory) => node.children_dirs.push(wire::LsDirectoryTreeNode {
+                abs_path: root.join(directory).to_string_lossy().into_owned(),
+                ..Default::default()
+            }),
+            None => node
+                .children_files
+                .push(wire::LsFile { name: entry.into() }),
+        }
+    }
+    node.num_files = node.children_files.len() as i32;
+    wire::LsResult {
+        result: Some(wire::ls_result::Result::Success(wire::LsSuccess {
+            directory_tree_root: Some(node),
+        })),
+    }
 }
 
 fn send_exec_close(sender: &RequestSender, id: u32) -> Result<()> {
@@ -1449,6 +1893,214 @@ mod tests {
         assert_eq!(text.text, "file data");
     }
 
+    #[test]
+    fn native_file_results_follow_cursor_shapes() {
+        use wire::grep_union_result::Result as Union;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a-1-b.rs"), "x").unwrap();
+        std::fs::write(dir.path().join("lib.rs"), "x").unwrap();
+        let output = |text: &str, is_error: bool| ToolResultMessage {
+            tool_call_id: "call".into(),
+            tool_name: "grep".into(),
+            content: vec![ContentBlock::text(text)],
+            details: None,
+            usage: None,
+            is_error,
+            timestamp: 0,
+        };
+        // A context line whose file name holds `-1-`, a match whose text holds
+        // `:2:`, and a KISS notice after the blank line.
+        let text = "src/a-1-b.rs-4-before\nsrc/a-1-b.rs:5:let x = y:2:z\nlib.rs:9:fn main()\nmissing.rs:1:gone\n\n[Match limit of 2 reached. Narrow the pattern or raise limit.]";
+        let union = |mode: Option<&str>| {
+            let args = wire::GrepArgs {
+                pattern: "x".into(),
+                output_mode: mode.map(Into::into),
+                ..Default::default()
+            };
+            let Some(wire::grep_result::Result::Success(success)) =
+                grep_result(&args, &output(text, false), dir.path()).result
+            else {
+                panic!("grep success")
+            };
+            assert_eq!(success.output_mode, mode.unwrap_or("content"));
+            assert_eq!(success.workspace_results.len(), 1);
+            success
+                .workspace_results
+                .into_values()
+                .next()
+                .unwrap()
+                .result
+                .unwrap()
+        };
+        let Union::Content(content) = union(None) else {
+            panic!("content result")
+        };
+        assert!(content.client_truncated);
+        assert_eq!((content.total_lines, content.total_matched_lines), (3, 2));
+        assert_eq!(content.matches[0].file, "src/a-1-b.rs");
+        assert_eq!(
+            content.matches[0].matches,
+            [
+                wire::GrepContentMatch {
+                    line_number: 4,
+                    content: "before".into(),
+                    is_context_line: true
+                },
+                wire::GrepContentMatch {
+                    line_number: 5,
+                    content: "let x = y:2:z".into(),
+                    is_context_line: false
+                },
+            ]
+        );
+        assert_eq!(content.matches[1].file, "lib.rs");
+        assert_eq!(content.matches.len(), 2);
+        let Union::Files(files) = union(Some("files_with_matches")) else {
+            panic!("files result")
+        };
+        assert_eq!(files.files, ["src/a-1-b.rs", "lib.rs"]);
+        let Union::Count(count) = union(Some("count")) else {
+            panic!("count result")
+        };
+        assert_eq!((count.total_files, count.total_matches), (2, 2));
+        // Cursor's Glob is a Grep with no pattern. `rg --files` prints paths
+        // from the workspace, the find tool prints them from the search path,
+        // and `rg --count` prints `path:N`.
+        let listed = |path: Option<&str>, mode: &str, text: &str| {
+            let args = wire::GrepArgs {
+                path: path.map(Into::into),
+                output_mode: Some(mode.into()),
+                ..Default::default()
+            };
+            let Some(wire::grep_result::Result::Success(success)) =
+                grep_result(&args, &output(text, false), dir.path()).result
+            else {
+                panic!("grep success for {text:?}")
+            };
+            success
+                .workspace_results
+                .into_values()
+                .next()
+                .unwrap()
+                .result
+                .unwrap()
+        };
+        let mode = "files_with_matches";
+        for (path, text, expected) in [
+            (
+                None,
+                "./lib.rs\nsrc/a-1-b.rs",
+                &["lib.rs", "src/a-1-b.rs"][..],
+            ),
+            (
+                Some("src"),
+                "a-1-b.rs\n\n[Result limit of 1 reached.]",
+                &["src/a-1-b.rs"][..],
+            ),
+            (None, "No files found", &[][..]),
+        ] {
+            let Union::Files(files) = listed(path, mode, text) else {
+                panic!("files result")
+            };
+            assert_eq!(files.files, expected, "{text:?}");
+        }
+        let Union::Count(count) = listed(None, "count", "src/a-1-b.rs:3\nlib.rs:1") else {
+            panic!("count result")
+        };
+        assert_eq!((count.total_files, count.total_matches), (2, 4));
+        assert!(matches!(
+            grep_result(&wire::GrepArgs::default(), &output("Invalid pattern: x", true), dir.path()).result,
+            Some(wire::grep_result::Result::Error(error)) if error.error == "Invalid pattern: x"
+        ));
+
+        let Some(wire::ls_result::Result::Success(ls)) = ls_result(
+            "src",
+            &output("nested/\nfile.rs\n\n[1 entries limit reached]", false),
+            dir.path(),
+        )
+        .result
+        else {
+            panic!("ls success")
+        };
+        let root = ls.directory_tree_root.unwrap();
+        assert_eq!(root.abs_path, dir.path().join("src").to_string_lossy());
+        assert_eq!(
+            root.children_dirs[0].abs_path,
+            dir.path().join("src/nested").to_string_lossy()
+        );
+        assert_eq!(
+            root.children_files,
+            [wire::LsFile {
+                name: "file.rs".into()
+            }]
+        );
+        assert_eq!(root.num_files, 1);
+        assert!(matches!(
+            ls_result("gone", &output("Path not found: gone", true), dir.path()).result,
+            Some(wire::ls_result::Result::Error(error)) if error.path == "gone"
+        ));
+
+        std::fs::write(dir.path().join("three.rs"), "a\nb\nc\n").unwrap();
+        let read = |text: &str, max_chars, is_error| {
+            read_result(
+                "three.rs".into(),
+                max_chars,
+                true,
+                &output(text, is_error),
+                dir.path(),
+            )
+            .result
+        };
+        // The KISS paging notice is removed and reported as `truncated`.
+        let Some(wire::read_result::Result::Success(paged)) = read(
+            "a\nb\n\n[Showing lines 1-2. Use offset=3 to continue.]",
+            None,
+            false,
+        ) else {
+            panic!("read success")
+        };
+        assert_eq!(
+            paged.output,
+            Some(wire::read_success::Output::Content("a\nb".into()))
+        );
+        assert_eq!(
+            (
+                paged.total_lines,
+                paged.file_size,
+                paged.truncated,
+                paged.range_applied
+            ),
+            (3, 6, true, true)
+        );
+        let Some(wire::read_result::Result::Success(cut)) = read("abcdefgh", Some(4), false) else {
+            panic!("read success")
+        };
+        assert_eq!(
+            cut.output,
+            Some(wire::read_success::Output::Content("abcd".into()))
+        );
+        assert!(cut.truncated);
+        assert!(matches!(
+            read("File not found", None, true),
+            Some(wire::read_result::Result::Error(error)) if error.path == "three.rs" && error.error == "File not found"
+        ));
+        // A missing rg or a bad pattern prints text with no match lines: an error, not zero matches.
+        assert!(matches!(
+            grep_result(&wire::GrepArgs::default(), &output("zsh: command not found: rg", false), dir.path()).result,
+            Some(wire::grep_result::Result::Error(error)) if error.error.contains("not found: rg")
+        ));
+        assert!(matches!(
+            grep_result(
+                &wire::GrepArgs::default(),
+                &output("(no output)", false),
+                dir.path()
+            )
+            .result,
+            Some(wire::grep_result::Result::Success(_))
+        ));
+    }
+
     #[tokio::test]
     async fn response_id_resumes_a_parked_tool_stream_without_a_new_request() {
         let response_id = format!("cursor:test-{}", Uuid::new_v4());
@@ -1653,6 +2305,106 @@ mod tests {
         stderr: String,
     }
 
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FixtureReadReply {
+        #[prost(message, optional, tag = "2")]
+        exec: Option<FixtureReadExec>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FixtureReadExec {
+        #[prost(uint32, tag = "1")]
+        id: u32,
+        #[prost(string, tag = "15")]
+        exec_id: String,
+        #[prost(message, optional, tag = "7")]
+        result: Option<FixtureReadResult>,
+        #[prost(message, optional, tag = "36")]
+        mcp_state: Option<FixtureMcpState>,
+        #[prost(message, optional, tag = "3")]
+        write: Option<FixtureWriteResult>,
+        #[prost(message, optional, tag = "5")]
+        grep: Option<FixtureGrepResult>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FixtureGrepResult {
+        #[prost(message, optional, tag = "1")]
+        success: Option<FixtureGrepSuccess>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FixtureGrepSuccess {
+        #[prost(string, tag = "3")]
+        output_mode: String,
+        #[prost(map = "string, message", tag = "4")]
+        workspace_results: HashMap<String, FixtureGrepUnion>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FixtureGrepUnion {
+        #[prost(message, optional, tag = "2")]
+        files: Option<FixtureGrepFiles>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FixtureGrepFiles {
+        #[prost(string, repeated, tag = "1")]
+        files: Vec<String>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FixtureWriteResult {
+        #[prost(message, optional, tag = "1")]
+        success: Option<FixtureWriteSuccess>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FixtureWriteSuccess {
+        #[prost(string, tag = "1")]
+        path: String,
+        #[prost(int32, tag = "2")]
+        lines: i32,
+        #[prost(int32, tag = "3")]
+        size: i32,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FixtureReadResult {
+        #[prost(message, optional, tag = "1")]
+        success: Option<FixtureReadSuccess>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FixtureReadSuccess {
+        #[prost(string, tag = "1")]
+        path: String,
+        #[prost(string, tag = "2")]
+        content: String,
+        #[prost(bool, tag = "8")]
+        range_applied: bool,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FixtureMcpState {
+        #[prost(message, optional, tag = "1")]
+        success: Option<FixtureMcpServers>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FixtureMcpServers {
+        #[prost(message, repeated, tag = "1")]
+        servers: Vec<FixtureMcpServer>,
+    }
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct FixtureMcpServer {
+        #[prost(string, tag = "2")]
+        identifier: String,
+        #[prost(message, repeated, tag = "5")]
+        tools: Vec<wire::McpToolDefinition>,
+    }
+
     #[tokio::test]
     async fn http1_runs_preserve_tools_append_errors_and_cancellation() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1667,6 +2419,10 @@ mod tests {
             "shell-stream",
             "shell-error",
             "shell-disabled",
+            "read-native",
+            "write-native",
+            "mcp-state",
+            "glob-native",
             "append-error",
             "cancel",
             "missing-default",
@@ -1682,6 +2438,19 @@ mod tests {
             "interaction-unknown",
         ] {
             let shell_mode = mode.starts_with("shell");
+            let native_mode = matches!(
+                mode,
+                "read-native" | "write-native" | "mcp-state" | "glob-native"
+            );
+            let tool = if shell_mode && mode != "shell-disabled" {
+                "bash"
+            } else if mode == "write-native" {
+                "write"
+            } else if mode == "glob-native" {
+                "find"
+            } else {
+                "read"
+            };
             let interaction_field = match mode {
                 "interaction-web-search" => Some(2u8),
                 "interaction-question" => Some(3),
@@ -1775,14 +2544,27 @@ mod tests {
                                 assert_eq!(reply.id, 8);
                                 assert_eq!(reply.exec_id, "context-8");
                                 let context = result.success.unwrap().context.unwrap();
-                                assert_eq!(context.tools[0].tool_name, if shell_mode && mode != "shell-disabled" { "bash" } else { "read" });
+                                assert_eq!(context.tools[0].tool_name, tool);
                                 assert_eq!(context.rules[0].content, "Follow KISS instructions");
                                 // Cursor reports the workspace as `none` when this is empty.
                                 assert_eq!(context.env.unwrap().workspace_paths, [std::env::current_dir().unwrap().to_string_lossy()]);
                                 assert_eq!(context.rules[0].source, 2);
                                 assert_eq!(context.rules[0].rule_type.as_ref().unwrap().global, Some(Vec::new()));
                                 socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
-                                let frame = if shell_mode {
+                                let frame = if mode == "write-native" {
+                                    // Independent upstream WriteArgs tag 3: path 1, fileText 2, toolCallId 3.
+                                    wire::frame_bytes(b"\x12\x25\x08\x09\x7a\x06exec-9\x1a\x19\x0a\x07out.txt\x12\x06hello\n\x1a\x06call-1")
+                                } else if mode == "read-native" {
+                                    // Independent upstream ReadArgs tag 7: path 1, toolCallId 2, offset 4, limit 5.
+                                    wire::frame_bytes(b"\x12\x21\x08\x09\x7a\x06exec-9\x3a\x15\x0a\x07file.rs\x12\x06call-1\x20\x02\x28\x03")
+                                } else if mode == "glob-native" {
+                                    // Independent upstream GrepArgs tag 5 as Cursor's Glob sends it:
+                                    // no pattern, glob 3, outputMode 4, toolCallId 14.
+                                    wire::frame_bytes(b"\x12\x2e\x08\x09\x7a\x06exec-9\x2a\x22\x1a\x04*.rs\x22\x12files_with_matches\x72\x06call-1")
+                                } else if mode == "mcp-state" {
+                                    // Independent upstream McpStateExecArgs tag 36: serverIdentifiers 1.
+                                    wire::frame_bytes(b"\x12\x13\x08\x09\x7a\x06exec-9\xa2\x02\x06\x0a\x04kiss")
+                                } else if shell_mode {
                                     // Independent upstream ShellArgs tag 2 / ShellStreamArgs tag 14.
                                     let payload = if mode == "shell-stream" {
                                         b"\x12\x28\x08\x09\x7a\x06exec-9\x72\x1c\x0a\x04date\x12\x09workspace\x18\xdc\x0b\x22\x06call-1".as_slice()
@@ -1892,6 +2674,40 @@ mod tests {
                                             exec_result_seen = true;
                                             continue;
                                         }
+                                        wire::exec_client_message::Message::WriteResult(_) => {
+                                            let reply = FixtureReadReply::decode(append.data.as_slice()).unwrap().exec.unwrap();
+                                            assert_eq!((reply.id, reply.exec_id.as_str()), (9, "exec-9"));
+                                            let success = reply.write.unwrap().success.unwrap();
+                                            assert_eq!((success.path.as_str(), success.lines, success.size), ("out.txt", 1, 6));
+                                            exec_result_seen = true;
+                                            continue;
+                                        }
+                                        wire::exec_client_message::Message::ReadResult(_) => {
+                                            let reply = FixtureReadReply::decode(append.data.as_slice()).unwrap().exec.unwrap();
+                                            assert_eq!((reply.id, reply.exec_id.as_str()), (9, "exec-9"));
+                                            let success = reply.result.unwrap().success.unwrap();
+                                            assert_eq!((success.path.as_str(), success.content.as_str(), success.range_applied), ("file.rs", "file data", true));
+                                            exec_result_seen = true;
+                                            continue;
+                                        }
+                                        wire::exec_client_message::Message::GrepResult(_) => {
+                                            let reply = FixtureReadReply::decode(append.data.as_slice()).unwrap().exec.unwrap();
+                                            assert_eq!((reply.id, reply.exec_id.as_str()), (9, "exec-9"));
+                                            let success = reply.grep.unwrap().success.unwrap();
+                                            assert_eq!(success.output_mode, "files_with_matches");
+                                            let files = success.workspace_results.into_values().next().unwrap().files.unwrap().files;
+                                            assert_eq!(files, ["src/lib.rs"]);
+                                            exec_result_seen = true;
+                                            continue;
+                                        }
+                                        wire::exec_client_message::Message::McpStateResult(_) => {
+                                            let reply = FixtureReadReply::decode(append.data.as_slice()).unwrap().exec.unwrap();
+                                            let servers = reply.mcp_state.unwrap().success.unwrap().servers;
+                                            assert_eq!(servers[0].identifier, "kiss");
+                                            assert_eq!(servers[0].tools[0].tool_name, "read");
+                                            exec_result_seen = true;
+                                            continue;
+                                        }
                                         wire::exec_client_message::Message::McpResult(result) => {
                                             let Some(wire::mcp_result::Result::Success(success)) = result.result else { panic!("MCP success") };
                                             assert_eq!(success.content[0].content, Some(wire::mcp_tool_result_content_item::Content::Text(wire::McpTextContent { text: "file data".into() })));
@@ -1963,7 +2779,7 @@ mod tests {
                                 run.write_all(&frame).await.unwrap();
                                 run.write_all(b"\r\n").await.unwrap();
                             }
-                            if mode == "tools" || mode == "tool-heartbeats" || mode == "context-only" || shell_mode {
+                            if mode == "tools" || mode == "tool-heartbeats" || mode == "context-only" || shell_mode || native_mode {
                                 // Upstream ExecServerMessage tag 10 is a context request,
                                 // not a model-requested native tool. id=8, execId=context-8.
                                 let payload = b"\x12\x0f\x08\x08\x7a\x09context-8\x52\x00";
@@ -1985,7 +2801,7 @@ mod tests {
                 let mut context = Context {
                     system_prompt: Some("Follow KISS instructions".into()),
                     messages: vec![Message::User(UserMessage { content: UserContent::Text("hi".into()), timestamp: 0 })],
-                    tools: vec![ToolDef { name: if shell_mode && mode != "shell-disabled" { "bash".into() } else { "read".into() }, description: "Test tool".into(), parameters: serde_json::json!({"type":"object","properties":{}}) }],
+                    tools: vec![ToolDef { name: tool.into(), description: "Test tool".into(), parameters: serde_json::json!({"type":"object","properties":{}}) }],
                     ..Default::default()
                 };
                 let output = crate::stream_simple(&model, &context, &options);
@@ -1994,9 +2810,21 @@ mod tests {
                     options.cancel.cancel();
                 }
                 let result = output.result().await;
-                if mode == "tools" || mode == "tool-heartbeats" || mode == "context-only" || (shell_mode && mode != "shell-disabled") {
+                if mode == "tools" || mode == "tool-heartbeats" || mode == "context-only" || mode == "read-native" || mode == "write-native" || mode == "glob-native" || (shell_mode && mode != "shell-disabled") {
                     assert_eq!(result.stop_reason, StopReason::ToolUse);
-                    if shell_mode {
+                    if mode == "write-native" {
+                        let call = result.tool_calls().next().unwrap();
+                        assert_eq!((call.name.as_str(), call.id.as_str()), ("write", "call-1"));
+                        assert_eq!(call.arguments, serde_json::json!({"path":"out.txt", "content":"hello\n"}));
+                    } else if mode == "glob-native" {
+                        let call = result.tool_calls().next().unwrap();
+                        assert_eq!((call.name.as_str(), call.id.as_str()), ("find", "call-1"));
+                        assert_eq!(call.arguments, serde_json::json!({"pattern":"*.rs"}));
+                    } else if mode == "read-native" {
+                        let call = result.tool_calls().next().unwrap();
+                        assert_eq!((call.name.as_str(), call.id.as_str()), ("read", "call-1"));
+                        assert_eq!(call.arguments, serde_json::json!({"path":"file.rs", "offset":2, "limit":3}));
+                    } else if shell_mode {
                         let call = result.tool_calls().next().unwrap();
                         assert_eq!(call.name, "bash");
                         assert_eq!(call.arguments, serde_json::json!({"command":"date", "cwd":"workspace", "timeout":1.5}));
@@ -2013,7 +2841,7 @@ mod tests {
                     }
                     context.messages.push(Message::Assistant(result));
                     context.messages.push(Message::ToolResult(ToolResultMessage {
-                        tool_call_id: "call-1".into(), tool_name: if shell_mode { "bash".into() } else { "read".into() }, content: vec![ContentBlock::text("file data")], details: None, usage: None, is_error: mode == "shell-error", timestamp: 0,
+                        tool_call_id: "call-1".into(), tool_name: tool.into(), content: vec![ContentBlock::text(if mode == "glob-native" { "src/lib.rs" } else { "file data" })], details: None, usage: None, is_error: mode == "shell-error", timestamp: 0,
                     }));
                     let continued = crate::stream_simple(&model, &context, &options).result().await;
                     assert_eq!(continued.stop_reason, StopReason::Stop);
@@ -2034,7 +2862,7 @@ mod tests {
                     let error = result.error_message.unwrap();
                     assert!(error.contains(if mode == "interaction-vm" { "VM setup" } else { "unknown interaction type" }));
                     assert!(error.contains("mcp_kiss tools"));
-                } else if interaction_field.is_some() {
+                } else if interaction_field.is_some() || mode == "mcp-state" {
                     assert_eq!(result.stop_reason, StopReason::Stop, "{result:?}");
                     assert_eq!(result.text(), "http1 ok");
                     (&mut server).await.unwrap();

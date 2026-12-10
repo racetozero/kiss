@@ -427,7 +427,10 @@ pub struct ExecServerMessage {
     pub id: u32,
     #[prost(string, tag = "15")]
     pub exec_id: String,
-    #[prost(oneof = "exec_server_message::Message", tags = "2, 10, 11, 14")]
+    #[prost(
+        oneof = "exec_server_message::Message",
+        tags = "2, 3, 5, 7, 8, 10, 11, 14, 36"
+    )]
     pub message: Option<exec_server_message::Message>,
 }
 
@@ -438,12 +441,22 @@ pub mod exec_server_message {
     pub enum Message {
         #[prost(message, tag = "2")]
         Shell(ShellArgs),
+        #[prost(message, tag = "3")]
+        Write(WriteArgs),
+        #[prost(message, tag = "5")]
+        Grep(GrepArgs),
+        #[prost(message, tag = "7")]
+        Read(ReadArgs),
+        #[prost(message, tag = "8")]
+        Ls(LsArgs),
         #[prost(message, tag = "10")]
         RequestContextArgs(RequestContextArgs),
         #[prost(message, tag = "11")]
         McpArgs(McpArgs),
         #[prost(message, tag = "14")]
         ShellStream(ShellArgs),
+        #[prost(message, tag = "36")]
+        McpState(McpStateExecArgs),
     }
 }
 
@@ -475,13 +488,364 @@ pub struct McpArgs {
     pub tool_name: String,
 }
 
+// Native file tools. Cursor sends these instead of MCP calls when the model
+// picks its own Read, Grep or Ls tool.
+#[derive(Clone, PartialEq, Message)]
+pub struct ReadArgs {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(string, tag = "2")]
+    pub tool_call_id: String,
+    #[prost(int32, optional, tag = "4")]
+    pub offset: Option<i32>,
+    #[prost(uint32, optional, tag = "5")]
+    pub limit: Option<u32>,
+    #[prost(uint32, optional, tag = "8")]
+    pub max_chars: Option<u32>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ReadResult {
+    #[prost(oneof = "read_result::Result", tags = "1, 2")]
+    pub result: Option<read_result::Result>,
+}
+
+pub mod read_result {
+    use super::*;
+
+    #[derive(Clone, PartialEq, Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Success(ReadSuccess),
+        #[prost(message, tag = "2")]
+        Error(ReadError),
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ReadSuccess {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(oneof = "read_success::Output", tags = "2, 5")]
+    pub output: Option<read_success::Output>,
+    #[prost(int32, tag = "3")]
+    pub total_lines: i32,
+    #[prost(int64, tag = "4")]
+    pub file_size: i64,
+    #[prost(bool, tag = "6")]
+    pub truncated: bool,
+    #[prost(bool, tag = "8")]
+    pub range_applied: bool,
+}
+
+pub mod read_success {
+    use super::*;
+
+    #[derive(Clone, PartialEq, Oneof)]
+    pub enum Output {
+        #[prost(string, tag = "2")]
+        Content(String),
+        #[prost(bytes = "vec", tag = "5")]
+        Data(Vec<u8>),
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct ReadError {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(string, tag = "2")]
+    pub error: String,
+}
+
+// Cursor's own edit tools send the whole new file as a Write.
+#[derive(Clone, PartialEq, Message)]
+pub struct WriteArgs {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(string, tag = "2")]
+    pub file_text: String,
+    #[prost(string, tag = "3")]
+    pub tool_call_id: String,
+    #[prost(bytes = "vec", tag = "5")]
+    pub file_bytes: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct WriteResult {
+    #[prost(oneof = "write_result::Result", tags = "1, 5")]
+    pub result: Option<write_result::Result>,
+}
+
+pub mod write_result {
+    use super::*;
+
+    #[derive(Clone, PartialEq, Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Success(WriteSuccess),
+        #[prost(message, tag = "5")]
+        Error(WriteError),
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct WriteSuccess {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(int32, tag = "2")]
+    pub lines_created: i32,
+    #[prost(int32, tag = "3")]
+    pub file_size: i32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct WriteError {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(string, tag = "2")]
+    pub error: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GrepArgs {
+    #[prost(string, tag = "1")]
+    pub pattern: String,
+    #[prost(string, optional, tag = "2")]
+    pub path: Option<String>,
+    #[prost(string, optional, tag = "3")]
+    pub glob: Option<String>,
+    #[prost(string, optional, tag = "4")]
+    pub output_mode: Option<String>,
+    #[prost(int32, optional, tag = "5")]
+    pub context_before: Option<i32>,
+    #[prost(int32, optional, tag = "6")]
+    pub context_after: Option<i32>,
+    #[prost(int32, optional, tag = "7")]
+    pub context: Option<i32>,
+    #[prost(bool, optional, tag = "8")]
+    pub case_insensitive: Option<bool>,
+    #[prost(int32, optional, tag = "10")]
+    pub head_limit: Option<i32>,
+    #[prost(string, tag = "14")]
+    pub tool_call_id: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GrepResult {
+    #[prost(oneof = "grep_result::Result", tags = "1, 2")]
+    pub result: Option<grep_result::Result>,
+}
+
+pub mod grep_result {
+    use super::*;
+
+    #[derive(Clone, PartialEq, Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Success(GrepSuccess),
+        #[prost(message, tag = "2")]
+        Error(GrepError),
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GrepError {
+    #[prost(string, tag = "1")]
+    pub error: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GrepSuccess {
+    #[prost(string, tag = "1")]
+    pub pattern: String,
+    #[prost(string, tag = "2")]
+    pub path: String,
+    #[prost(string, tag = "3")]
+    pub output_mode: String,
+    #[prost(map = "string, message", tag = "4")]
+    pub workspace_results: HashMap<String, GrepUnionResult>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GrepUnionResult {
+    #[prost(oneof = "grep_union_result::Result", tags = "1, 2, 3")]
+    pub result: Option<grep_union_result::Result>,
+}
+
+pub mod grep_union_result {
+    use super::*;
+
+    #[derive(Clone, PartialEq, Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Count(GrepCountResult),
+        #[prost(message, tag = "2")]
+        Files(GrepFilesResult),
+        #[prost(message, tag = "3")]
+        Content(GrepContentResult),
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GrepCountResult {
+    #[prost(message, repeated, tag = "1")]
+    pub counts: Vec<GrepFileCount>,
+    #[prost(int32, tag = "2")]
+    pub total_files: i32,
+    #[prost(int32, tag = "3")]
+    pub total_matches: i32,
+    #[prost(bool, tag = "4")]
+    pub client_truncated: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GrepFileCount {
+    #[prost(string, tag = "1")]
+    pub file: String,
+    #[prost(int32, tag = "2")]
+    pub count: i32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GrepFilesResult {
+    #[prost(string, repeated, tag = "1")]
+    pub files: Vec<String>,
+    #[prost(int32, tag = "2")]
+    pub total_files: i32,
+    #[prost(bool, tag = "3")]
+    pub client_truncated: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GrepContentResult {
+    #[prost(message, repeated, tag = "1")]
+    pub matches: Vec<GrepFileMatch>,
+    #[prost(int32, tag = "2")]
+    pub total_lines: i32,
+    #[prost(int32, tag = "3")]
+    pub total_matched_lines: i32,
+    #[prost(bool, tag = "4")]
+    pub client_truncated: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GrepFileMatch {
+    #[prost(string, tag = "1")]
+    pub file: String,
+    #[prost(message, repeated, tag = "2")]
+    pub matches: Vec<GrepContentMatch>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct GrepContentMatch {
+    #[prost(int32, tag = "1")]
+    pub line_number: i32,
+    #[prost(string, tag = "2")]
+    pub content: String,
+    #[prost(bool, tag = "4")]
+    pub is_context_line: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LsArgs {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(string, tag = "3")]
+    pub tool_call_id: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LsResult {
+    #[prost(oneof = "ls_result::Result", tags = "1, 2")]
+    pub result: Option<ls_result::Result>,
+}
+
+pub mod ls_result {
+    use super::*;
+
+    #[derive(Clone, PartialEq, Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Success(LsSuccess),
+        #[prost(message, tag = "2")]
+        Error(LsError),
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LsSuccess {
+    #[prost(message, optional, tag = "1")]
+    pub directory_tree_root: Option<LsDirectoryTreeNode>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LsDirectoryTreeNode {
+    #[prost(string, tag = "1")]
+    pub abs_path: String,
+    #[prost(message, repeated, tag = "2")]
+    pub children_dirs: Vec<LsDirectoryTreeNode>,
+    #[prost(message, repeated, tag = "3")]
+    pub children_files: Vec<LsFile>,
+    #[prost(bool, tag = "4")]
+    pub children_were_processed: bool,
+    #[prost(int32, tag = "6")]
+    pub num_files: i32,
+}
+
+// Upstream LsDirectoryTreeNode.File.
+#[derive(Clone, PartialEq, Message)]
+pub struct LsFile {
+    #[prost(string, tag = "1")]
+    pub name: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct LsError {
+    #[prost(string, tag = "1")]
+    pub path: String,
+    #[prost(string, tag = "2")]
+    pub error: String,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct McpStateExecArgs {
+    #[prost(string, repeated, tag = "1")]
+    pub server_identifiers: Vec<String>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct McpStateExecResult {
+    #[prost(message, optional, tag = "1")]
+    pub success: Option<McpStateSuccess>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct McpStateSuccess {
+    #[prost(message, repeated, tag = "1")]
+    pub servers: Vec<McpStateServer>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub struct McpStateServer {
+    #[prost(string, tag = "1")]
+    pub server_name: String,
+    #[prost(string, tag = "2")]
+    pub server_identifier: String,
+    #[prost(message, repeated, tag = "5")]
+    pub tools: Vec<McpToolDefinition>,
+}
+
 #[derive(Clone, PartialEq, Message)]
 pub struct ExecClientMessage {
     #[prost(uint32, tag = "1")]
     pub id: u32,
     #[prost(string, tag = "15")]
     pub exec_id: String,
-    #[prost(oneof = "exec_client_message::Message", tags = "2, 10, 11, 14")]
+    #[prost(
+        oneof = "exec_client_message::Message",
+        tags = "2, 3, 5, 7, 8, 10, 11, 14, 36"
+    )]
     pub message: Option<exec_client_message::Message>,
 }
 
@@ -492,12 +856,22 @@ pub mod exec_client_message {
     pub enum Message {
         #[prost(message, tag = "2")]
         ShellResult(ShellResult),
+        #[prost(message, tag = "3")]
+        WriteResult(WriteResult),
+        #[prost(message, tag = "5")]
+        GrepResult(GrepResult),
+        #[prost(message, tag = "7")]
+        ReadResult(ReadResult),
+        #[prost(message, tag = "8")]
+        LsResult(LsResult),
         #[prost(message, tag = "10")]
         RequestContextResult(RequestContextResult),
         #[prost(message, tag = "11")]
         McpResult(McpResult),
         #[prost(message, tag = "14")]
         ShellStream(ShellStream),
+        #[prost(message, tag = "36")]
+        McpStateResult(McpStateExecResult),
     }
 }
 
