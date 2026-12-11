@@ -1134,7 +1134,9 @@ fn grep_result(
     let (lines, client_truncated) = grep_lines(&text, cwd);
     // `rg --files`, `rg -l` and the find tool print bare paths; `rg --count`
     // prints `path:N`. The find tool's paths are relative to the search path.
-    let base = std::path::Path::new(args.path.as_deref().unwrap_or(""));
+    // Joined with `/`, not Path::join, so Windows sends the same paths as the
+    // find tool and Cursor.
+    let base = args.path.as_deref().unwrap_or("").trim_end_matches('/');
     let mut paths: Vec<String> = Vec::new();
     let mut path_counts: Vec<wire::GrepFileCount> = Vec::new();
     for line in text
@@ -1150,11 +1152,11 @@ fn grep_result(
                 file: file.trim_start_matches("./").into(),
                 count,
             });
-        } else if let Some(file) = [std::path::PathBuf::from(line), base.join(line)]
-            .into_iter()
+        } else if let Some(file) = std::iter::once(line.to_string())
+            .chain((!base.is_empty()).then(|| format!("{base}/{line}")))
             .find(|file| !line.is_empty() && cwd.join(file).is_file())
         {
-            paths.push(file.to_string_lossy().trim_start_matches("./").into());
+            paths.push(file.trim_start_matches("./").into());
         }
     }
     // A missing rg or a bad pattern prints text that holds no match lines.
