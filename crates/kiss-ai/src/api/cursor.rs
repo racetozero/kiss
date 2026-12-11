@@ -2029,7 +2029,7 @@ mod tests {
         assert_eq!(root.abs_path, dir.path().join("src").to_string_lossy());
         assert_eq!(
             root.children_dirs[0].abs_path,
-            dir.path().join("src/nested").to_string_lossy()
+            dir.path().join("src").join("nested").to_string_lossy()
         );
         assert_eq!(
             root.children_files,
