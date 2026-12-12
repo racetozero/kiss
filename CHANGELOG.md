@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- Files dragged onto the terminal become attachments, as in Codex and Claude
+  Code. A dropped image (PNG, JPEG, GIF, or WebP, found from its bytes) shows
+  as `[Image #N]` in the prompt, and its bytes go to the model as an image
+  block next to the text. KISS reads the bytes at drop time, so a dragged
+  screenshot thumbnail still works after macOS deletes its temporary file.
+  Delete the placeholder to remove the image. A dropped file of another kind,
+  or an image when the model has no image input, becomes the `@path` mention
+  that the `@` menu inserts. An image larger than 3.75 MB (5 MB as base64,
+  Anthropic's limit) also becomes a mention, with a message that tells you to
+  make it smaller. KISS reads `file://` URLs, quoted paths, and
+  backslash-escaped spaces. A paste changes only when every part of it is an
+  absolute path to a file or directory that exists, and never in a `!` or `/`
+  draft.
+
 ## 0.0.47 - 2026-12-10
 
 ### Added

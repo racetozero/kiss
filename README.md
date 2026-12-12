@@ -127,6 +127,9 @@ cat error.log | kiss -p "find the cause"
 
 - Type `/` to find commands.
 - Type `@` to find and attach files.
+- Drag files onto the terminal to attach them. An image (PNG, JPEG, GIF, or
+  WebP) becomes `[Image #N]` and goes to the model with the prompt. Any other
+  file becomes an `@path` mention.
 - Type `!command` to run a shell command.
 - Press `Shift+Tab` to change reasoning effort.
 - Press `Esc` or `Ctrl+C` to stop active work.

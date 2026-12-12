@@ -17,7 +17,7 @@ pub mod theme;
 #[cfg(windows)]
 mod windows_console;
 
-pub use editor::{Editor, EditorSubmission, edit_single_line};
+pub use editor::{Editor, EditorImage, EditorSubmission, edit_single_line};
 pub use keybindings::{Action, Keybindings};
 pub use keys::{InputDecoder, InputEvent, Key, KeyEvent};
 pub use markdown::{MarkdownRenderer, MermaidMode, StreamingMarkdownCache};

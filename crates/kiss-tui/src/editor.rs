@@ -4,15 +4,34 @@
 use crate::keys::{InputEvent, Key, KeyEvent};
 use crate::text::display_width;
 use crate::theme::Theme;
+use std::sync::Arc;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 const LARGE_PASTE_CHAR_THRESHOLD: usize = 1000;
 
+/// An image attached to the draft, shown as an `[Image #N]` placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorImage {
+    /// Base64-encoded image bytes. Shared, because undo and history clone
+    /// the draft.
+    pub data: Arc<str>,
+    pub mime_type: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum PasteBody {
+    /// Pasted text that replaces the placeholder on submit.
+    Text(String),
+    /// An image whose placeholder stays in the text and whose bytes are
+    /// submitted next to it.
+    Image(EditorImage),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct PendingPaste {
     placeholder: String,
-    text: String,
+    body: PasteBody,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -22,12 +41,15 @@ pub struct EditorState {
     pub cursor: (usize, usize),
     pending_pastes: Vec<PendingPaste>,
     next_paste_id: usize,
+    next_image_id: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditorSubmission {
     pub display_text: String,
     pub text: String,
+    /// Images whose placeholders are still in the text, in text order.
+    pub images: Vec<EditorImage>,
 }
 
 pub struct Editor {
@@ -53,6 +75,7 @@ impl Editor {
                 cursor: (0, 0),
                 pending_pastes: Vec::new(),
                 next_paste_id: 1,
+                next_image_id: 1,
             },
             undo_stack: Vec::new(),
             kill_ring: Vec::new(),
@@ -87,6 +110,7 @@ impl Editor {
         self.push_undo();
         self.state.pending_pastes.clear();
         self.state.next_paste_id = 1;
+        self.state.next_image_id = 1;
         self.set_text_state(text);
     }
 
@@ -118,6 +142,19 @@ impl Editor {
     pub fn take_submission(&mut self) -> EditorSubmission {
         let display_text = self.text();
         let text = expand_pending_pastes(&display_text, &self.state.pending_pastes);
+        let mut images = self
+            .state
+            .pending_pastes
+            .iter()
+            .filter_map(|paste| match &paste.body {
+                PasteBody::Image(image) => display_text
+                    .find(&paste.placeholder)
+                    .map(|position| (position, image.clone())),
+                PasteBody::Text(_) => None,
+            })
+            .collect::<Vec<_>>();
+        images.sort_by_key(|(position, _)| *position);
+        let images = images.into_iter().map(|(_, image)| image).collect();
         if !display_text.trim().is_empty()
             && self.history.last().is_none_or(|last| {
                 last.lines != self.state.lines || last.pending_pastes != self.state.pending_pastes
@@ -132,7 +169,11 @@ impl Editor {
         self.history_draft = None;
         self.state = empty_state();
         self.undo_stack.clear();
-        EditorSubmission { display_text, text }
+        EditorSubmission {
+            display_text,
+            text,
+            images,
+        }
     }
 
     /// Take only the expanded text and reset the editor.
@@ -188,11 +229,23 @@ impl Editor {
             self.state.next_paste_id += 1;
             self.state.pending_pastes.push(PendingPaste {
                 placeholder,
-                text: normalized,
+                body: PasteBody::Text(normalized),
             });
         } else {
             self.insert(&normalized);
         }
+    }
+
+    /// Insert an `[Image #N]` placeholder at the cursor and attach the image
+    /// to it. Deleting the placeholder detaches the image.
+    pub fn insert_image(&mut self, image: EditorImage) {
+        let placeholder = format!("[Image #{}]", self.state.next_image_id);
+        self.insert(&placeholder);
+        self.state.next_image_id += 1;
+        self.state.pending_pastes.push(PendingPaste {
+            placeholder,
+            body: PasteBody::Image(image),
+        });
     }
 
     fn split_line(&mut self) {
@@ -661,14 +714,16 @@ fn empty_state() -> EditorState {
         cursor: (0, 0),
         pending_pastes: Vec::new(),
         next_paste_id: 1,
+        next_image_id: 1,
     }
 }
 
 fn expand_pending_pastes(display_text: &str, pending_pastes: &[PendingPaste]) -> String {
     pending_pastes
         .iter()
-        .fold(display_text.to_string(), |text, paste| {
-            text.replacen(&paste.placeholder, &paste.text, 1)
+        .fold(display_text.to_string(), |text, paste| match &paste.body {
+            PasteBody::Text(pasted) => text.replacen(&paste.placeholder, pasted, 1),
+            PasteBody::Image(_) => text,
         })
 }
 
@@ -759,6 +814,7 @@ mod tests {
             Some(EditorSubmission {
                 display_text: "hello".into(),
                 text: "hello".into(),
+                images: Vec::new(),
             })
         );
         assert!(e.is_empty());
@@ -1023,6 +1079,7 @@ mod tests {
             EditorSubmission {
                 display_text: "[Pasted text #1 5 chars]".into(),
                 text: "a\nb\nc".into(),
+                images: Vec::new(),
             }
         );
     }
@@ -1094,6 +1151,37 @@ mod tests {
         let expected = e.take_submission();
         e.history_prev();
         assert_eq!(e.take_submission(), expected);
+    }
+
+    fn image(data: &str) -> EditorImage {
+        EditorImage {
+            data: data.into(),
+            mime_type: "image/png".into(),
+        }
+    }
+
+    #[test]
+    fn images_keep_their_placeholders_and_submit_in_text_order() {
+        let mut e = editor();
+        e.insert("see ");
+        e.insert_image(image("first"));
+        e.insert(" and ");
+        e.insert_image(image("second"));
+        assert_eq!(e.text(), "see [Image #1] and [Image #2]");
+        let color = e.theme.color("accent").fg_code();
+        assert_eq!(e.render(80).join("\n").matches(&color).count(), 2);
+        let submission = e.take_submission();
+        assert_eq!(submission.text, "see [Image #1] and [Image #2]");
+        assert_eq!(submission.images, vec![image("first"), image("second")]);
+    }
+
+    #[test]
+    fn deleting_an_image_placeholder_detaches_the_image() {
+        let mut e = editor();
+        e.insert_image(image("gone"));
+        e.undo();
+        e.insert("[Image #1]");
+        assert!(e.take_submission().images.is_empty());
     }
 
     #[test]

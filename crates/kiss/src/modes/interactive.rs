@@ -17,8 +17,8 @@ use kiss_coding::session_runner::{PromptMode, QueueKind, RunPhase, SessionEvent}
 use kiss_coding::settings::{DecisionMode as _, MermaidRendering, QueueMode};
 use kiss_coding::workflows::workflow_trigger;
 use kiss_tui::{
-    Action, DiffRenderer, Editor, EditorSubmission, InputDecoder, InputEvent, Key, KeyEvent,
-    Keybindings, MarkdownRenderer, MermaidMode, ProgramStatus, SelectItem, SelectList,
+    Action, DiffRenderer, Editor, EditorImage, EditorSubmission, InputDecoder, InputEvent, Key,
+    KeyEvent, Keybindings, MarkdownRenderer, MermaidMode, ProgramStatus, SelectItem, SelectList,
     StreamingMarkdownCache, Terminal, Theme,
 };
 use std::collections::HashSet;
@@ -2118,6 +2118,7 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
             &session,
             message.clone(),
             message,
+            Vec::new(),
             prompt_mode,
             QueueKind::Steering,
             &command_tx,
@@ -3815,6 +3816,164 @@ fn handle_file_menu_key(
     }
 }
 
+/// Read the paths a terminal pastes when files are dragged onto it:
+/// `file://` URLs, quoted paths, and backslash-escaped spaces, one per line
+/// or separated by spaces. A paste that is one unescaped path also counts.
+/// Returns `None` unless every path is absolute and exists, so ordinary
+/// pasted text stays text.
+fn dropped_paths(pasted: &str, home: Option<&Path>) -> Option<Vec<PathBuf>> {
+    let pasted = pasted.trim();
+    let whole = Path::new(pasted);
+    if whole.is_absolute() && whole.exists() {
+        return Some(vec![whole.to_path_buf()]);
+    }
+    let mut tokens = Vec::new();
+    let mut token: Option<String> = None;
+    let mut quote = None;
+    let mut chars = pasted.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(open), c) if c == open => quote = None,
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                token.get_or_insert_default();
+            }
+            // On Windows a backslash separates path parts; elsewhere the
+            // terminal uses it to escape spaces and other shell characters.
+            (None, '\\') if !cfg!(windows) => {
+                token.get_or_insert_default().extend(chars.next());
+            }
+            (None, c) if c.is_whitespace() => tokens.extend(token.take()),
+            (_, c) => token.get_or_insert_default().push(c),
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    tokens.extend(token);
+    if tokens.is_empty() {
+        return None;
+    }
+    tokens
+        .into_iter()
+        .map(|token| {
+            let path = if let Some(rest) = token.strip_prefix("~/") {
+                home?.join(rest)
+            } else if token.starts_with("file://") {
+                url::Url::parse(&token).ok()?.to_file_path().ok()?
+            } else {
+                PathBuf::from(token)
+            };
+            (path.is_absolute() && path.exists()).then_some(path)
+        })
+        .collect()
+}
+
+/// The largest image a drop attaches. Its base64 form is 5 MiB, the
+/// smallest per-image limit of the supported providers (Anthropic).
+const MAX_DROPPED_IMAGE_BYTES: u64 = 5 * 1024 * 1024 / 4 * 3;
+
+/// Read a dropped file as an image when its first bytes are PNG, JPEG, GIF
+/// or WebP. The bytes are read now, because a dragged screenshot thumbnail
+/// points at a temporary file that is soon deleted.
+fn read_dropped_image(path: &Path) -> std::io::Result<Option<EditorImage>> {
+    use base64::Engine as _;
+    use std::io::Read as _;
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    (&mut file).take(16).read_to_end(&mut bytes)?;
+    let Some(mime_type) = kiss_agent::tools::read::detect_image_mime(&bytes) else {
+        return Ok(None);
+    };
+    let size = file.metadata()?.len();
+    if size > MAX_DROPPED_IMAGE_BYTES {
+        return Err(std::io::Error::other(format!(
+            "the image is {:.1} MB, and images larger than {:.2} MB are refused by some providers. Make it smaller, for example by exporting it as a JPEG or cropping it, then drop it again",
+            size as f64 / 1_048_576.0,
+            MAX_DROPPED_IMAGE_BYTES as f64 / 1_048_576.0
+        )));
+    }
+    file.read_to_end(&mut bytes)?;
+    Ok(Some(EditorImage {
+        data: base64::engine::general_purpose::STANDARD
+            .encode(&bytes)
+            .into(),
+        mime_type: mime_type.to_string(),
+    }))
+}
+
+/// The `@` mention the file menu would insert for a dropped path: relative
+/// to the session directory when inside it, quoted when it has spaces.
+fn dropped_file_mention(cwd: &Path, path: &Path) -> String {
+    let shown = path
+        .strip_prefix(cwd)
+        .ok()
+        .filter(|relative| !relative.as_os_str().is_empty())
+        .unwrap_or(path);
+    let mut shown = shown.to_string_lossy().into_owned();
+    // The `@` menu writes `/` on Windows too.
+    if cfg!(windows) {
+        shown = shown.replace('\\', "/");
+    }
+    if path.is_dir() && !shown.ends_with('/') {
+        shown.push('/');
+    }
+    if shown.contains(' ') {
+        format!("@\"{shown}\"")
+    } else {
+        format!("@{shown}")
+    }
+}
+
+/// Attach files dropped onto the terminal. An image becomes an `[Image #N]`
+/// placeholder whose bytes go to the model with the prompt; any other file
+/// becomes an `@path` mention. Returns false, leaving the paste to the
+/// editor, when the paste is not only paths to existing files.
+fn attach_dropped_files(
+    app: &mut App,
+    session: &Arc<kiss_coding::AgentSession>,
+    pasted: &str,
+) -> bool {
+    // A `!` shell command or a `/` command takes the path as text: neither
+    // sends images, and a shell does not know `@` mentions.
+    if app.editor.text().starts_with(['!', '/']) {
+        return false;
+    }
+    let Some(paths) = dropped_paths(pasted, dirs::home_dir().as_deref()) else {
+        return false;
+    };
+    let cwd = session.manager.lock().unwrap().cwd().to_path_buf();
+    let model = session.model();
+    let accepts_images = model.input.iter().any(|input| input == "image");
+    for path in paths {
+        let image = read_dropped_image(&path).unwrap_or_else(|error| {
+            app.cells.push(Cell::Error(format!(
+                "could not attach the dropped file {} as an image: {error}. It was added as an @ mention instead. To attach the image, fix this and drop the file again",
+                path.display()
+            )));
+            None
+        });
+        match image {
+            Some(image) if accepts_images => app.editor.insert_image(image),
+            image => {
+                if image.is_some() {
+                    app.cells.push(Cell::Notice(format!(
+                        "{} does not accept images, so {} was added as an @ mention. To attach it as an image, choose a model with image input in /model and drop it again",
+                        model.id,
+                        path.display()
+                    )));
+                }
+                app.editor.insert(&dropped_file_mention(&cwd, &path));
+            }
+        }
+        app.editor.insert(" ");
+    }
+    true
+}
+
 fn handle_command_menu_key(app: &mut App, key: &KeyEvent) -> Option<CommandMenuAction> {
     let menu = app.command_menu.as_mut()?;
     match key.key {
@@ -4328,6 +4487,7 @@ fn handle_input(
                         session,
                         display_text,
                         model_text,
+                        submission.images,
                         PromptMode::Ordinary,
                         QueueKind::FollowUp,
                         command_tx,
@@ -4347,6 +4507,20 @@ fn handle_input(
         }
     }
 
+    if let InputEvent::Paste(text) = event
+        && attach_dropped_files(app, session, text)
+    {
+        sync_command_menu(
+            app,
+            session,
+            &resources.prompt_templates,
+            &resources.skills,
+            &resources.saved_workflows,
+        );
+        sync_file_menu(app, session, file_search);
+        return Flow::Continue;
+    }
+
     // Enter -> submit or queue steering.
     if let Some(submission) = app.editor.handle_event(event) {
         app.command_menu = None;
@@ -4363,6 +4537,7 @@ fn handle_input(
                     session,
                     display_text,
                     model_text,
+                    submission.images,
                     PromptMode::Ordinary,
                     QueueKind::Steering,
                     command_tx,
@@ -4386,6 +4561,7 @@ fn handle_input(
                     session,
                     display_text,
                     text,
+                    Vec::new(),
                     PromptMode::Ordinary,
                     QueueKind::Steering,
                     command_tx,
@@ -4401,6 +4577,7 @@ fn handle_input(
             session,
             display_text,
             text,
+            submission.images,
             prompt_mode,
             QueueKind::Steering,
             command_tx,
@@ -4738,15 +4915,29 @@ fn abort_active(app: &mut App, session: &Arc<kiss_coding::AgentSession>) {
 }
 
 fn restore_queued_to_editor(app: &mut App, session: &Arc<kiss_coding::AgentSession>) {
+    let mut images = 0;
     let text = session
         .reclaim_queued()
         .into_iter()
         .filter_map(|message| match message {
-            AgentMessage::User(user) => Some(visible_user_text(&user.content.as_text())),
+            AgentMessage::User(user) => {
+                if let kiss_ai::UserContent::Blocks(blocks) = &user.content {
+                    images += blocks
+                        .iter()
+                        .filter(|block| matches!(block, ContentBlock::Image { .. }))
+                        .count();
+                }
+                Some(visible_user_text(&user.content.as_text()))
+            }
             _ => None,
         })
         .collect::<Vec<_>>()
         .join("\n\n");
+    if images > 0 {
+        app.cells.push(Cell::Notice(format!(
+            "{images} queued image(s) did not return to the editor. Drop the image files again before you send, or the prompt goes without them"
+        )));
+    }
     if !text.is_empty() {
         let draft = app.editor.text();
         if draft.is_empty() {
@@ -5017,11 +5208,13 @@ fn cancel_command(app: &mut App) -> bool {
 
 /// Start a prompt, or queue it when the session is busy. A queued prompt gets
 /// its transcript cell when the run delivers it.
+#[allow(clippy::too_many_arguments)]
 fn deliver_prompt(
     app: &mut App,
     session: &Arc<kiss_coding::AgentSession>,
     display_text: String,
     model_text: String,
+    images: Vec<EditorImage>,
     prompt_mode: PromptMode,
     kind: QueueKind,
     command_tx: &mpsc::UnboundedSender<CommandEvent>,
@@ -5034,7 +5227,22 @@ fn deliver_prompt(
         )));
     }
     let stored_text = stored_user_text(&display_text, &model_text);
-    if let Some(run) = session.submit(vec![AgentMessage::user(stored_text)], prompt_mode, kind) {
+    // The text block comes first, so the display header still leads the
+    // text that `UserContent::as_text` joins.
+    let message = if images.is_empty() {
+        AgentMessage::user(stored_text)
+    } else {
+        let mut blocks = vec![ContentBlock::text(stored_text)];
+        blocks.extend(images.into_iter().map(|image| ContentBlock::Image {
+            data: image.data.to_string(),
+            mime_type: image.mime_type,
+        }));
+        AgentMessage::User(kiss_ai::UserMessage {
+            content: kiss_ai::UserContent::Blocks(blocks),
+            timestamp: kiss_ai::now_ms(),
+        })
+    };
+    if let Some(run) = session.submit(vec![message], prompt_mode, kind) {
         maybe_generate_session_title(app, session, &display_text, command_tx);
         app.cells.push(Cell::User(display_text));
         tokio::spawn(run);
@@ -8613,6 +8821,7 @@ fn run_slash_command(
                     session,
                     rest.clone(),
                     rest,
+                    Vec::new(),
                     PromptMode::Workflow,
                     QueueKind::Steering,
                     command_tx,
@@ -8829,6 +9038,7 @@ fn run_slash_command(
                     session,
                     expanded.clone(),
                     expanded,
+                    Vec::new(),
                     PromptMode::Ordinary,
                     QueueKind::Steering,
                     command_tx,
@@ -8852,6 +9062,7 @@ fn run_slash_command(
                 let submission = EditorSubmission {
                     display_text: display_text.clone(),
                     text: display_text.clone(),
+                    images: Vec::new(),
                 };
                 match prepare_skill_input(&submission, resources) {
                     Ok(Some(model_text)) => deliver_prompt(
@@ -8859,6 +9070,7 @@ fn run_slash_command(
                         session,
                         display_text,
                         model_text,
+                        Vec::new(),
                         PromptMode::Ordinary,
                         QueueKind::Steering,
                         command_tx,
@@ -9251,6 +9463,112 @@ mod tests {
             "Ctrl+Shift+P"
         );
         assert_eq!(key_label(&keybindings, Action::OpenTree), "unbound");
+    }
+
+    #[test]
+    fn dropped_paths_read_terminal_drops_and_leave_other_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let spaced = dir.path().join("My Shot (1).png");
+        let plain = dir.path().join("notes.txt");
+        std::fs::write(&spaced, b"x").unwrap();
+        std::fs::write(&plain, b"x").unwrap();
+        let spaced_text = spaced.to_str().unwrap();
+        let plain_text = plain.to_str().unwrap();
+        let both = vec![spaced.clone(), plain.clone()];
+        #[cfg(not(windows))]
+        {
+            let escaped = spaced_text
+                .replace(' ', "\\ ")
+                .replace('(', "\\(")
+                .replace(')', "\\)");
+            assert_eq!(
+                dropped_paths(&format!("{escaped} {plain_text} "), None),
+                Some(both.clone())
+            );
+        }
+        assert_eq!(
+            dropped_paths(&format!("'{spaced_text}'\n\"{plain_text}\""), None),
+            Some(both)
+        );
+        assert_eq!(dropped_paths(spaced_text, None), Some(vec![spaced.clone()]));
+        let url = url::Url::from_file_path(&spaced).unwrap();
+        assert_eq!(dropped_paths(url.as_str(), None), Some(vec![spaced]));
+        assert_eq!(
+            dropped_paths("~/notes.txt", Some(dir.path())),
+            Some(vec![plain.clone()])
+        );
+        let missing = dir.path().join("missing.txt");
+        for text in [
+            format!("look at {plain_text}"),
+            format!("{plain_text} {}", missing.display()),
+            format!("'{plain_text}"),
+            "notes.txt".to_string(),
+            "  ".to_string(),
+        ] {
+            assert_eq!(dropped_paths(&text, None), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn dropped_file_mentions_match_the_file_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::create_dir(cwd.join("src")).unwrap();
+        assert_eq!(dropped_file_mention(cwd, &cwd.join("src")), "@src/");
+        assert_eq!(
+            dropped_file_mention(cwd, &cwd.join("a b.rs")),
+            "@\"a b.rs\""
+        );
+        assert_eq!(
+            dropped_file_mention(&cwd.join("src"), &cwd.join("x.rs")),
+            format!("@{}", cwd.join("x.rs").display())
+        );
+    }
+
+    #[test]
+    fn only_image_bytes_become_image_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("shot.dat");
+        std::fs::write(&png, [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+        let text = dir.path().join("fake.png");
+        std::fs::write(&text, "not an image").unwrap();
+        assert_eq!(
+            read_dropped_image(&png).unwrap(),
+            Some(EditorImage {
+                data: "iVBORwECAw==".into(),
+                mime_type: "image/png".into(),
+            })
+        );
+        assert_eq!(read_dropped_image(&text).unwrap(), None);
+        assert_eq!(read_dropped_image(dir.path()).unwrap(), None);
+
+        let big = dir.path().join("big.png");
+        std::fs::write(&big, [0x89, b'P', b'N', b'G']).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&big)
+            .unwrap()
+            .set_len(MAX_DROPPED_IMAGE_BYTES + 1)
+            .unwrap();
+        let error = read_dropped_image(&big).unwrap_err().to_string();
+        assert!(error.contains("Make it smaller"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn dropped_files_become_mentions_unless_the_draft_is_a_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("notes.txt");
+        std::fs::write(&file, "x").unwrap();
+        let session = test_session(kiss_coding::SessionManager::in_memory(temp.path()));
+        let mut app = test_app();
+        let pasted = file.to_str().unwrap();
+        assert!(attach_dropped_files(&mut app, &session, pasted));
+        assert_eq!(app.editor.text(), "@notes.txt ");
+        for draft in ["!cat ", "/review "] {
+            app.editor.set_text(draft);
+            assert!(!attach_dropped_files(&mut app, &session, pasted), "{draft}");
+            assert_eq!(app.editor.text(), draft);
+        }
     }
 
     #[test]
@@ -10089,6 +10407,7 @@ mod tests {
             Some(CommandMenuAction::Submit(EditorSubmission {
                 display_text: "/model ".to_string(),
                 text: "/model ".to_string(),
+                images: Vec::new(),
             }))
         );
         assert!(app.editor.is_empty());
@@ -10158,6 +10477,7 @@ mod tests {
             Some(CommandMenuAction::Submit(EditorSubmission {
                 display_text: "/login anthropic".into(),
                 text: "/login anthropic".into(),
+                images: Vec::new(),
             }))
         );
     }
@@ -11654,6 +11974,7 @@ mod tests {
         let inline = EditorSubmission {
             display_text: "please inspect this $review".into(),
             text: "please inspect this $review".into(),
+            images: Vec::new(),
         };
         let inline_model_text = prepare_skill_input(&inline, &resources)
             .unwrap()
