@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.0.48 - 2026-12-12
+
 ### Added
 
 - Files dragged onto the terminal become attachments, as in Codex and Claude
