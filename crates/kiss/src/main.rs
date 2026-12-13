@@ -1,4 +1,5 @@
 mod args;
+mod attachments;
 mod auth_flow;
 mod cache;
 mod doctor;

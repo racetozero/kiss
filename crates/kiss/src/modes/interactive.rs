@@ -2,6 +2,7 @@
 //! renderer, with slash commands, queueing, and pickers.
 
 use crate::args::Args;
+use crate::attachments;
 use crate::file_search::{FileSearchMatch, FileSearchQuery, FileSearchResult, FileSearchService};
 use crate::job_ui::{self, JobView, JobViewAction};
 use crate::session_picker::{SessionPicker, SessionPickerAction};
@@ -206,6 +207,9 @@ struct App {
     command: Option<BackgroundCommand>,
     next_command_id: u64,
     ctrl_c_armed: bool,
+    /// Clipboard reads that have not returned. Enter waits for them, so a
+    /// prompt is not sent before its pasted image arrives.
+    clipboard_reads: usize,
     escape_armed: bool,
     hide_thinking: bool,
     expand_tools: bool,
@@ -599,6 +603,7 @@ enum CommandEvent {
     /// A task with no result event of its own to end the command.
     CommandFinished,
     DesktopNotificationFinished(std::result::Result<(), String>),
+    ClipboardRead(std::result::Result<crate::attachments::ClipboardContent, String>),
     BrowserLoginUrl {
         url: String,
         opened: bool,
@@ -2053,6 +2058,7 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
         command: None,
         next_command_id: 0,
         ctrl_c_armed: false,
+        clipboard_reads: 0,
         escape_armed: false,
         hide_thinking: settings.hide_thinking_block,
         expand_tools: false,
@@ -3010,6 +3016,13 @@ fn handle_command_event(
             }
         }
         CommandEvent::CommandFinished => app.command = None,
+        CommandEvent::ClipboardRead(result) => {
+            app.clipboard_reads = app.clipboard_reads.saturating_sub(1);
+            match result {
+                Ok(content) => attach_clipboard(app, session, content),
+                Err(error) => app.cells.push(Cell::Error(error)),
+            }
+        }
         CommandEvent::StatusLineFinished { generation, lines } => {
             if let Some(status_line) = app.status_line.as_mut()
                 && status_line.generation == generation
@@ -3820,142 +3833,17 @@ fn handle_file_menu_key(
     }
 }
 
-/// Read the paths a terminal pastes when files are dragged onto it:
-/// `file://` URLs, quoted paths, and backslash-escaped spaces, one per line
-/// or separated by spaces. A paste that is one unescaped path also counts.
-/// Returns `None` unless every path is absolute and exists, so ordinary
-/// pasted text stays text.
-fn dropped_paths(pasted: &str, home: Option<&Path>) -> Option<Vec<PathBuf>> {
-    let pasted = pasted.trim();
-    let whole = Path::new(pasted);
-    if whole.is_absolute() && whole.exists() {
-        return Some(vec![whole.to_path_buf()]);
-    }
-    let mut tokens = Vec::new();
-    let mut token: Option<String> = None;
-    let mut quote = None;
-    let mut chars = pasted.chars();
-    while let Some(c) = chars.next() {
-        match (quote, c) {
-            (Some(open), c) if c == open => quote = None,
-            (None, '\'' | '"') => {
-                quote = Some(c);
-                token.get_or_insert_default();
-            }
-            // On Windows a backslash separates path parts; elsewhere the
-            // terminal uses it to escape spaces and other shell characters.
-            (None, '\\') if !cfg!(windows) => {
-                token.get_or_insert_default().extend(chars.next());
-            }
-            (None, c) if c.is_whitespace() => tokens.extend(token.take()),
-            (_, c) => token.get_or_insert_default().push(c),
-        }
-    }
-    if quote.is_some() {
-        return None;
-    }
-    tokens.extend(token);
-    if tokens.is_empty() {
-        return None;
-    }
-    tokens
-        .into_iter()
-        .map(|token| {
-            let path = if let Some(rest) = token.strip_prefix("~/") {
-                home?.join(rest)
-            } else if token.starts_with("file://") {
-                url::Url::parse(&token).ok()?.to_file_path().ok()?
-            } else {
-                PathBuf::from(token)
-            };
-            (path.is_absolute() && path.exists()).then_some(path)
-        })
-        .collect()
-}
-
-/// The largest image a drop attaches. Its base64 form is 5 MiB, the
-/// smallest per-image limit of the supported providers (Anthropic).
-const MAX_DROPPED_IMAGE_BYTES: u64 = 5 * 1024 * 1024 / 4 * 3;
-
-/// Read a dropped file as an image when its first bytes are PNG, JPEG, GIF
-/// or WebP. The bytes are read now, because a dragged screenshot thumbnail
-/// points at a temporary file that is soon deleted.
-fn read_dropped_image(path: &Path) -> std::io::Result<Option<EditorImage>> {
-    use base64::Engine as _;
-    use std::io::Read as _;
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let mut file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    (&mut file).take(16).read_to_end(&mut bytes)?;
-    let Some(mime_type) = kiss_agent::tools::read::detect_image_mime(&bytes) else {
-        return Ok(None);
-    };
-    let size = file.metadata()?.len();
-    if size > MAX_DROPPED_IMAGE_BYTES {
-        return Err(std::io::Error::other(format!(
-            "the image is {:.1} MB, and images larger than {:.2} MB are refused by some providers. Make it smaller, for example by exporting it as a JPEG or cropping it, then drop it again",
-            size as f64 / 1_048_576.0,
-            MAX_DROPPED_IMAGE_BYTES as f64 / 1_048_576.0
-        )));
-    }
-    file.read_to_end(&mut bytes)?;
-    Ok(Some(EditorImage {
-        data: base64::engine::general_purpose::STANDARD
-            .encode(&bytes)
-            .into(),
-        mime_type: mime_type.to_string(),
-    }))
-}
-
-/// The `@` mention the file menu would insert for a dropped path: relative
-/// to the session directory when inside it, quoted when it has spaces.
-fn dropped_file_mention(cwd: &Path, path: &Path) -> String {
-    let shown = path
-        .strip_prefix(cwd)
-        .ok()
-        .filter(|relative| !relative.as_os_str().is_empty())
-        .unwrap_or(path);
-    let mut shown = shown.to_string_lossy().into_owned();
-    // The `@` menu writes `/` on Windows too.
-    if cfg!(windows) {
-        shown = shown.replace('\\', "/");
-    }
-    if path.is_dir() && !shown.ends_with('/') {
-        shown.push('/');
-    }
-    if shown.contains(' ') {
-        format!("@\"{shown}\"")
-    } else {
-        format!("@{shown}")
-    }
-}
-
-/// Attach files dropped onto the terminal. An image becomes an `[Image #N]`
-/// placeholder whose bytes go to the model with the prompt; any other file
-/// becomes an `@path` mention. Returns false, leaving the paste to the
-/// editor, when the paste is not only paths to existing files.
-fn attach_dropped_files(
-    app: &mut App,
-    session: &Arc<kiss_coding::AgentSession>,
-    pasted: &str,
-) -> bool {
-    // A `!` shell command or a `/` command takes the path as text: neither
-    // sends images, and a shell does not know `@` mentions.
-    if app.editor.text().starts_with(['!', '/']) {
-        return false;
-    }
-    let Some(paths) = dropped_paths(pasted, dirs::home_dir().as_deref()) else {
-        return false;
-    };
+/// Attach files from a drop or a clipboard paste. An image becomes an
+/// `[Image #N]` placeholder whose bytes go to the model with the prompt; any
+/// other file becomes an `@path` mention.
+fn attach_files(app: &mut App, session: &Arc<kiss_coding::AgentSession>, paths: Vec<PathBuf>) {
     let cwd = session.manager.lock().unwrap().cwd().to_path_buf();
     let model = session.model();
     let accepts_images = model.input.iter().any(|input| input == "image");
     for path in paths {
-        let image = read_dropped_image(&path).unwrap_or_else(|error| {
+        let image = attachments::read_image_file(&path).unwrap_or_else(|error| {
             app.cells.push(Cell::Error(format!(
-                "could not attach the dropped file {} as an image: {error}. It was added as an @ mention instead. To attach the image, fix this and drop the file again",
+                "could not attach {} as an image: {error}. It was added as an @ mention instead. To attach the image, fix this and drop or paste the file again",
                 path.display()
             )));
             None
@@ -3965,17 +3853,49 @@ fn attach_dropped_files(
             image => {
                 if image.is_some() {
                     app.cells.push(Cell::Notice(format!(
-                        "{} does not accept images, so {} was added as an @ mention. To attach it as an image, choose a model with image input in /model and drop it again",
+                        "{} does not accept images, so {} was added as an @ mention. To attach it as an image, choose a model with image input in /model and drop or paste it again",
                         model.id,
                         path.display()
                     )));
                 }
-                app.editor.insert(&dropped_file_mention(&cwd, &path));
+                app.editor.insert(&attachments::file_mention(&cwd, &path));
             }
         }
         app.editor.insert(" ");
     }
-    true
+}
+
+/// Read the clipboard off the input thread; the result arrives as
+/// `CommandEvent::ClipboardRead`.
+fn paste_from_clipboard(app: &mut App, command_tx: &mpsc::UnboundedSender<CommandEvent>) {
+    app.clipboard_reads += 1;
+    let tx = command_tx.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ = tx.send(CommandEvent::ClipboardRead(attachments::read_clipboard()));
+    });
+}
+
+fn attach_clipboard(
+    app: &mut App,
+    session: &Arc<kiss_coding::AgentSession>,
+    content: attachments::ClipboardContent,
+) {
+    match content {
+        attachments::ClipboardContent::Files(paths) => attach_files(app, session, paths),
+        attachments::ClipboardContent::Image(image) => {
+            let model = session.model();
+            if model.input.iter().any(|input| input == "image") {
+                app.editor.insert_image(image);
+                app.editor.insert(" ");
+            } else {
+                app.cells.push(Cell::Notice(format!(
+                    "{} does not accept images, so the clipboard image was not attached. To attach it, choose a model with image input in /model and paste again",
+                    model.id
+                )));
+            }
+        }
+        attachments::ClipboardContent::Nothing => {}
+    }
 }
 
 fn handle_command_menu_key(app: &mut App, key: &KeyEvent) -> Option<CommandMenuAction> {
@@ -4383,6 +4303,18 @@ fn handle_input(
         }
         app.ctrl_c_armed = false;
 
+        if app.clipboard_reads > 0
+            && matches!(
+                app.keybindings.action_for(key),
+                Some(Action::Submit | Action::QueueFollowUp)
+            )
+        {
+            app.cells.push(Cell::Notice(
+                "still reading the pasted image from the clipboard. Press Enter again when it appears in the prompt".into(),
+            ));
+            return Flow::Continue;
+        }
+
         if matches!(app.keybindings.action_for(key), Some(Action::Quit)) {
             if app.editor.is_empty() {
                 return Flow::Quit;
@@ -4511,9 +4443,24 @@ fn handle_input(
         }
     }
 
-    if let InputEvent::Paste(text) = event
-        && attach_dropped_files(app, session, text)
+    // A `!` shell command or a `/` command takes a paste as text: neither
+    // sends images, and a shell does not know `@` mentions.
+    let attachable = !app.editor.text().starts_with(['!', '/']);
+    // Terminals paste only text. An image paste arrives as an empty paste,
+    // or as Ctrl+V where the terminal sends nothing, so kiss reads the
+    // clipboard itself.
+    if attachable
+        && (matches!(event, InputEvent::Paste(text) if text.is_empty())
+            || matches!(event, InputEvent::Key(key) if *key == KeyEvent::ctrl('v')))
     {
+        paste_from_clipboard(app, command_tx);
+        return Flow::Continue;
+    }
+    if attachable
+        && let InputEvent::Paste(text) = event
+        && let Some(paths) = attachments::dropped_paths(text, dirs::home_dir().as_deref())
+    {
+        attach_files(app, session, paths);
         sync_command_menu(
             app,
             session,
@@ -9470,112 +9417,6 @@ mod tests {
     }
 
     #[test]
-    fn dropped_paths_read_terminal_drops_and_leave_other_text() {
-        let dir = tempfile::tempdir().unwrap();
-        let spaced = dir.path().join("My Shot (1).png");
-        let plain = dir.path().join("notes.txt");
-        std::fs::write(&spaced, b"x").unwrap();
-        std::fs::write(&plain, b"x").unwrap();
-        let spaced_text = spaced.to_str().unwrap();
-        let plain_text = plain.to_str().unwrap();
-        let both = vec![spaced.clone(), plain.clone()];
-        #[cfg(not(windows))]
-        {
-            let escaped = spaced_text
-                .replace(' ', "\\ ")
-                .replace('(', "\\(")
-                .replace(')', "\\)");
-            assert_eq!(
-                dropped_paths(&format!("{escaped} {plain_text} "), None),
-                Some(both.clone())
-            );
-        }
-        assert_eq!(
-            dropped_paths(&format!("'{spaced_text}'\n\"{plain_text}\""), None),
-            Some(both)
-        );
-        assert_eq!(dropped_paths(spaced_text, None), Some(vec![spaced.clone()]));
-        let url = url::Url::from_file_path(&spaced).unwrap();
-        assert_eq!(dropped_paths(url.as_str(), None), Some(vec![spaced]));
-        assert_eq!(
-            dropped_paths("~/notes.txt", Some(dir.path())),
-            Some(vec![plain.clone()])
-        );
-        let missing = dir.path().join("missing.txt");
-        for text in [
-            format!("look at {plain_text}"),
-            format!("{plain_text} {}", missing.display()),
-            format!("'{plain_text}"),
-            "notes.txt".to_string(),
-            "  ".to_string(),
-        ] {
-            assert_eq!(dropped_paths(&text, None), None, "{text}");
-        }
-    }
-
-    #[test]
-    fn dropped_file_mentions_match_the_file_menu() {
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path();
-        std::fs::create_dir(cwd.join("src")).unwrap();
-        assert_eq!(dropped_file_mention(cwd, &cwd.join("src")), "@src/");
-        assert_eq!(
-            dropped_file_mention(cwd, &cwd.join("a b.rs")),
-            "@\"a b.rs\""
-        );
-        assert_eq!(
-            dropped_file_mention(&cwd.join("src"), &cwd.join("x.rs")),
-            format!("@{}", cwd.join("x.rs").display())
-        );
-    }
-
-    #[test]
-    fn only_image_bytes_become_image_attachments() {
-        let dir = tempfile::tempdir().unwrap();
-        let png = dir.path().join("shot.dat");
-        std::fs::write(&png, [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
-        let text = dir.path().join("fake.png");
-        std::fs::write(&text, "not an image").unwrap();
-        assert_eq!(
-            read_dropped_image(&png).unwrap(),
-            Some(EditorImage {
-                data: "iVBORwECAw==".into(),
-                mime_type: "image/png".into(),
-            })
-        );
-        assert_eq!(read_dropped_image(&text).unwrap(), None);
-        assert_eq!(read_dropped_image(dir.path()).unwrap(), None);
-
-        let big = dir.path().join("big.png");
-        std::fs::write(&big, [0x89, b'P', b'N', b'G']).unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&big)
-            .unwrap()
-            .set_len(MAX_DROPPED_IMAGE_BYTES + 1)
-            .unwrap();
-        let error = read_dropped_image(&big).unwrap_err().to_string();
-        assert!(error.contains("Make it smaller"), "{error}");
-    }
-
-    #[tokio::test]
-    async fn dropped_files_become_mentions_unless_the_draft_is_a_command() {
-        let temp = tempfile::tempdir().unwrap();
-        let file = temp.path().join("notes.txt");
-        std::fs::write(&file, "x").unwrap();
-        let session = test_session(kiss_coding::SessionManager::in_memory(temp.path()));
-        let mut app = test_app();
-        let pasted = file.to_str().unwrap();
-        assert!(attach_dropped_files(&mut app, &session, pasted));
-        assert_eq!(app.editor.text(), "@notes.txt ");
-        for draft in ["!cat ", "/review "] {
-            app.editor.set_text(draft);
-            assert!(!attach_dropped_files(&mut app, &session, pasted), "{draft}");
-            assert_eq!(app.editor.text(), draft);
-        }
-    }
-
-    #[test]
     fn skill_token_after_a_multibyte_space_does_not_panic() {
         let mut app = test_app();
         app.editor.set_text("3.56.17\u{202f}PM.png $rev");
@@ -9585,6 +9426,70 @@ mod tests {
         );
         app.editor.set_text("3.56.17\u{202f}PM.png");
         assert_eq!(skill_token_query(&app.editor, &[]), None);
+    }
+
+    #[tokio::test]
+    async fn dropped_files_become_mentions_unless_the_draft_is_a_command() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("notes.txt");
+        std::fs::write(&file, "x").unwrap();
+        let session = test_session(kiss_coding::SessionManager::in_memory(temp.path()));
+        let mut resources = test_resources();
+        let mut app = test_app();
+        let pasted = InputEvent::Paste(file.to_str().unwrap().into());
+        press(&mut app, &session, &mut resources, pasted.clone());
+        assert_eq!(app.editor.text(), "@notes.txt ");
+        for draft in ["!cat ", "/review "] {
+            app.editor.set_text(draft);
+            press(&mut app, &session, &mut resources, pasted.clone());
+            assert_eq!(app.editor.text(), format!("{draft}{}", file.display()));
+        }
+    }
+
+    #[tokio::test]
+    async fn enter_waits_for_a_pending_clipboard_read() {
+        let session = synthetic_session();
+        let mut resources = test_resources();
+        let mut app = test_app();
+        app.editor.set_text("describe");
+        app.clipboard_reads = 1;
+        press(
+            &mut app,
+            &session,
+            &mut resources,
+            InputEvent::Key(key(Key::Enter)),
+        );
+        assert_eq!(app.editor.text(), "describe");
+        assert!(
+            matches!(app.cells.last(), Some(Cell::Notice(notice)) if notice.starts_with("still reading"))
+        );
+        apply_command_event(
+            &mut app,
+            &session,
+            CommandEvent::ClipboardRead(Ok(attachments::ClipboardContent::Nothing)),
+        );
+        assert_eq!(app.clipboard_reads, 0);
+    }
+
+    #[tokio::test]
+    async fn clipboard_files_attach_and_clipboard_errors_are_shown() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("notes.txt");
+        std::fs::write(&file, "x").unwrap();
+        let session = test_session(kiss_coding::SessionManager::in_memory(temp.path()));
+        let mut app = test_app();
+        apply_command_event(
+            &mut app,
+            &session,
+            CommandEvent::ClipboardRead(Ok(attachments::ClipboardContent::Files(vec![file]))),
+        );
+        assert_eq!(app.editor.text(), "@notes.txt ");
+        apply_command_event(
+            &mut app,
+            &session,
+            CommandEvent::ClipboardRead(Err("no clipboard".into())),
+        );
+        assert!(matches!(app.cells.last(), Some(Cell::Error(error)) if error == "no clipboard"));
     }
 
     #[test]
@@ -9624,6 +9529,7 @@ mod tests {
             command: None,
             next_command_id: 0,
             ctrl_c_armed: false,
+            clipboard_reads: 0,
             escape_armed: false,
             hide_thinking: false,
             expand_tools: false,

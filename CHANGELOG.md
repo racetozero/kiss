@@ -11,12 +11,23 @@
   screenshot thumbnail still works after macOS deletes its temporary file.
   Delete the placeholder to remove the image. A dropped file of another kind,
   or an image when the model has no image input, becomes the `@path` mention
-  that the `@` menu inserts. An image larger than 3.75 MB (5 MB as base64,
-  Anthropic's limit) also becomes a mention, with a message that tells you to
-  make it smaller. KISS reads `file://` URLs, quoted paths, and
+  that the `@` menu inserts. A PNG larger than 3.75 MB (5 MB as base64, the
+  Amazon Bedrock limit per image) is scaled down until it fits; a larger
+  image in another format becomes a mention, with a message that tells you
+  to make it smaller. KISS reads `file://` URLs, quoted paths, and
   backslash-escaped spaces. A paste changes only when every part of it is an
   absolute path to a file or directory that exists, and never in a `!` or `/`
   draft.
+- Images paste from the clipboard. Terminals paste only text, so an image
+  paste reaches KISS as an empty paste (for example Cmd+V in the VS Code
+  terminal, whose xterm.js sends an empty bracketed paste) or as `Ctrl+V`,
+  and KISS then reads the clipboard itself with
+  `arboard`, as Claude Code and Codex do. On Wayland compositors that
+  `arboard` cannot read, KISS runs `wl-paste`. The image becomes
+  `[Image #N]`. An image longer than 2000 px on a side is scaled down, and a
+  PNG over the size limit is scaled down until it fits. Files copied in a
+  file manager become `@path` mentions. Over SSH the clipboard is on another
+  computer, and KISS says so.
 
 ### Fixed
 

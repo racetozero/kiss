@@ -130,6 +130,9 @@ cat error.log | kiss -p "find the cause"
 - Drag files onto the terminal to attach them. An image (PNG, JPEG, GIF, or
   WebP) becomes `[Image #N]` and goes to the model with the prompt. Any other
   file becomes an `@path` mention.
+- Paste an image from the clipboard with your terminal's paste key or
+  `Ctrl+V`. It becomes `[Image #N]`, scaled to at most 2000 px on the long
+  side. Files copied in a file manager become `@path` mentions.
 - Type `!command` to run a shell command.
 - Press `Shift+Tab` to change reasoning effort.
 - Press `Esc` or `Ctrl+C` to stop active work.
