@@ -291,7 +291,8 @@ mod tests {
         assert_eq!(file_mention(cwd, &cwd.join("a b.rs")), "@\"a b.rs\"");
         assert_eq!(
             file_mention(&cwd.join("src"), &cwd.join("x.rs")),
-            format!("@{}", cwd.join("x.rs").display())
+            // On Windows the mention uses `/`, as the `@` menu does.
+            format!("@{}", cwd.join("x.rs").to_string_lossy().replace('\\', "/"))
         );
     }
 
