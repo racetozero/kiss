@@ -3559,7 +3559,11 @@ fn skill_token_query(
     let token_start = before
         .char_indices()
         .rev()
-        .find_map(|(index, character)| character.is_whitespace().then_some(index + 1))
+        .find_map(|(index, character)| {
+            character
+                .is_whitespace()
+                .then_some(index + character.len_utf8())
+        })
         .unwrap_or(0);
     let token = &before[token_start..];
     let sigil = match token.chars().next()? {
@@ -9569,6 +9573,18 @@ mod tests {
             assert!(!attach_dropped_files(&mut app, &session, pasted), "{draft}");
             assert_eq!(app.editor.text(), draft);
         }
+    }
+
+    #[test]
+    fn skill_token_after_a_multibyte_space_does_not_panic() {
+        let mut app = test_app();
+        app.editor.set_text("3.56.17\u{202f}PM.png $rev");
+        assert_eq!(
+            skill_token_query(&app.editor, &[]),
+            Some(("$rev".into(), '$', "rev".into()))
+        );
+        app.editor.set_text("3.56.17\u{202f}PM.png");
+        assert_eq!(skill_token_query(&app.editor, &[]), None);
     }
 
     #[test]

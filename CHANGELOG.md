@@ -18,6 +18,11 @@
   absolute path to a file or directory that exists, and never in a `!` or `/`
   draft.
 
+### Fixed
+
+- The prompt no longer crashes when the text before the cursor has a
+  multi-byte space, such as the U+202F before "PM" in a macOS screenshot name.
+
 ## 0.0.47 - 2026-12-10
 
 ### Added
