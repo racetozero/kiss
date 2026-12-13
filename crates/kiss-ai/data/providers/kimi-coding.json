@@ -150,7 +150,7 @@
     },
     "chat:kimi-for-coding": {
       "id": "kimi-for-coding",
-      "name": "kimi-for-coding",
+      "name": "Kimi K2.8 Preview",
       "api": "openai-completions",
       "provider": "kimi-coding",
       "baseUrl": "https://api.kimi.com/coding/v1",

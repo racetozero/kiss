@@ -1036,6 +1036,48 @@
       },
       "type": "chat"
     },
+    "chat:gpt-6.3-astra": {
+      "id": "gpt-6.3-astra",
+      "name": "GPT-6.3 Astra",
+      "api": "azure-openai-responses",
+      "provider": "azure",
+      "baseUrl": "",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": {
+        "input": 8,
+        "output": 40,
+        "cacheRead": 0.4,
+        "cacheWrite": 10,
+        "tiers": [
+          {
+            "inputTokensAbove": 272000,
+            "input": 16,
+            "output": 60,
+            "cacheRead": 0.8,
+            "cacheWrite": 20
+          }
+        ]
+      },
+      "contextWindow": 272000,
+      "maxTokens": 128000,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "compat": { "supportsOpenAIGrammarTools": true },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
     "chat:gpt-daybreak-blue-latest": {
       "id": "gpt-daybreak-blue-latest",
       "name": "Daybreak Blue",

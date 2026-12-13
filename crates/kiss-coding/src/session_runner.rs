@@ -1477,6 +1477,19 @@ impl AgentSession {
             messages.pop();
         }
         let mut system_prompt = self.system_prompt.lock().unwrap().clone();
+        // Name the model this request goes to, as Pi v1.9.1 does: some
+        // models (Qwen4) reason far less on agent turns when the prompt
+        // does not name them. Built per request, so it follows model
+        // switches.
+        system_prompt.push_str(&format!(
+            "\nYou are powered by the model {} ({}).",
+            model.name,
+            if model.name == model.id {
+                format!("provider: {}", model.provider)
+            } else {
+                format!("id: {}, provider: {}", model.id, model.provider)
+            }
+        ));
         let tools = self.tools_for(prompt_mode);
         // Cursor also advertises its native Shell tool; it must use the registered shell's syntax.
         if model.provider == "cursor"
@@ -4032,6 +4045,30 @@ mod ephemeral_tests {
     }
 
     #[test]
+    fn the_system_prompt_names_the_model_after_a_switch() {
+        let session = AgentSession::new(
+            SessionManager::in_memory(Path::new("/test")),
+            Vec::new(),
+            Registry::load(None),
+            Settings::default(),
+            "test".into(),
+            openai_model(),
+            ThinkingLevel::Off,
+            Some((openai_model().provider.clone(), "test-key".into())),
+            Arc::new(|_| {}),
+        );
+        let mut other = openai_model();
+        other.id = "same-name".into();
+        other.name = "same-name".into();
+        other.provider = "azure".into();
+        session.set_model(other);
+        assert_eq!(
+            session.build_context().system_prompt,
+            "test\nYou are powered by the model same-name (provider: azure)."
+        );
+    }
+
+    #[test]
     fn context_file_lifecycle_is_opt_in_and_session_local() {
         let session = AgentSession::new(
             SessionManager::in_memory(Path::new("/test")),
@@ -4047,7 +4084,10 @@ mod ephemeral_tests {
         );
         assert!(!session.sync_context_file());
         assert!(session.context_file.lock().unwrap().is_none());
-        assert_eq!(session.build_context().system_prompt, "test");
+        assert_eq!(
+            session.build_context().system_prompt,
+            "test\nYou are powered by the model GPT test (id: gpt-test, provider: openai)."
+        );
         let mut settings = session.settings();
         settings.experimental_context_file = true;
         session.update_settings(settings);
@@ -4094,7 +4134,10 @@ mod ephemeral_tests {
         session.update_settings(settings);
         assert!(session.sync_context_file());
         assert!(!new_path.exists());
-        assert_eq!(session.build_context().system_prompt, "test");
+        assert_eq!(
+            session.build_context().system_prompt,
+            "test\nYou are powered by the model GPT test (id: gpt-test, provider: openai)."
+        );
     }
 
     #[test]
@@ -4368,7 +4411,10 @@ mod ephemeral_tests {
             assert!(context.tools[0].to_def().description.contains(syntax));
         }
         assert!(session.remove_session_tool("bash"));
-        assert_eq!(session.build_context().system_prompt, "root prompt");
+        assert_eq!(
+            session.build_context().system_prompt,
+            "root prompt\nYou are powered by the model Nova 2 Lite (id: amazon.nova-2-lite-v1:0, provider: cursor)."
+        );
     }
 
     fn benchmark_tools() -> Vec<DynTool> {

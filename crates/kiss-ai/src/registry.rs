@@ -128,7 +128,7 @@ const PI_DEFAULT_MODELS: &[(&str, &str)] = &[
     ("openai", "gpt-6.2-sol"),
     ("azure", "gpt-6.2-sol"),
     ("openai-codex", "gpt-6.2-sol"),
-    ("radius", "balanced"),
+    ("radius", "deepseek-v4.1-flash"),
     ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
     ("deepseek", "deepseek-v4-pro"),
     ("google", "gemini-4-argon"),
@@ -1307,7 +1307,26 @@ mod tests {
             .resolve("anthropic/claude-opus-4-8", None)
             .expect("Anthropic Claude Opus 4.8");
         assert_eq!(cached.prompt_cache.and_then(|cache| cache.short), Some(300));
-        assert!(registry.resolve("radius/balanced", None).is_some());
+        // Pi v1.9.1 retired Radius's `balanced` virtual model.
+        assert!(registry.resolve("radius/balanced", None).is_none());
+        assert!(
+            registry
+                .resolve("radius/deepseek-v4.1-flash", None)
+                .is_some()
+        );
+        // Pi v1.10.0: GPT-6.3 Astra rejects reasoning effort none and minimal.
+        let (astra, _) = registry
+            .resolve("openai/gpt-6.3-astra", None)
+            .expect("GPT-6.3 Astra");
+        assert!(
+            !astra
+                .supported_thinking_levels()
+                .contains(&ThinkingLevel::Off)
+        );
+        assert_eq!(
+            astra.clamp_thinking_level(ThinkingLevel::Off),
+            ThinkingLevel::Low
+        );
         assert!(registry.resolve("openai-codex/gpt-5.4", None).is_none());
 
         // Pi v1.4.0 catalog changes.

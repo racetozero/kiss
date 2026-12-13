@@ -50,6 +50,9 @@ pub struct OpenAICompat {
     pub supports_finish_reason: Option<bool>,
     pub requires_reasoning_content_on_assistant_messages: Option<bool>,
     pub thinking_format: Option<String>,
+    /// A top-level request field, such as `thinking_budget`, that caps the
+    /// thinking tokens of an OpenAI Chat Completions request.
+    pub thinking_token_budget_field: Option<String>,
     pub max_tokens_field: Option<String>,
     pub vllm_priority: Option<i64>,
     pub supports_max_output_tokens: Option<bool>,
@@ -104,6 +107,9 @@ impl OpenAICompat {
                 .requires_reasoning_content_on_assistant_messages
                 .or(self.requires_reasoning_content_on_assistant_messages),
             thinking_format: override_values.thinking_format.or(self.thinking_format),
+            thinking_token_budget_field: override_values
+                .thinking_token_budget_field
+                .or(self.thinking_token_budget_field),
             max_tokens_field: override_values.max_tokens_field.or(self.max_tokens_field),
             vllm_priority: override_values.vllm_priority.or(self.vllm_priority),
             supports_max_output_tokens: override_values

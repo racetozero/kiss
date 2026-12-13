@@ -1,37 +1,5 @@
 {
   "anthropic-messages": {
-    "chat:claude-fable-5": {
-      "id": "claude-fable-5",
-      "name": "Claude Fable 5",
-      "api": "anthropic-messages",
-      "provider": "github-copilot",
-      "baseUrl": "https://api.individual.githubcopilot.com",
-      "reasoning": true,
-      "input": ["text", "image"],
-      "cost": { "input": 10, "output": 50, "cacheRead": 1, "cacheWrite": 12.5 },
-      "contextWindow": 1000000,
-      "maxTokens": 128000,
-      "headers": {
-        "User-Agent": "GitHubCopilotChat/0.35.0",
-        "Editor-Version": "vscode/1.107.0",
-        "Editor-Plugin-Version": "copilot-chat/0.35.0",
-        "Copilot-Integration-Id": "vscode-chat"
-      },
-      "compat": {
-        "supportsStrictTools": true,
-        "forceAdaptiveThinking": true,
-        "supportsMidConvoSystemMessages": true,
-        "supportsMidConvoToolChanges": true
-      },
-      "thinkingLevelMap": { "xhigh": "xhigh", "max": "max", "off": null },
-      "promptCache": { "short": 300, "long": 3600 },
-      "inputLimits": {
-        "images": {
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
-      },
-      "type": "chat"
-    },
     "chat:claude-fable-5.1": {
       "id": "claude-fable-5.1",
       "name": "Claude Fable 5.1",
@@ -341,82 +309,6 @@
     }
   },
   "openai-completions": {
-    "chat:gemini-3.8-flash": {
-      "id": "gemini-3.8-flash",
-      "name": "Gemini 3.8 Flash",
-      "api": "openai-completions",
-      "provider": "github-copilot",
-      "baseUrl": "https://api.individual.githubcopilot.com",
-      "reasoning": true,
-      "input": ["text", "image"],
-      "cost": { "input": 0.75, "output": 3.75, "cacheRead": 0.075, "cacheWrite": 0 },
-      "contextWindow": 1000000,
-      "maxTokens": 64000,
-      "headers": {
-        "User-Agent": "GitHubCopilotChat/0.35.0",
-        "Editor-Version": "vscode/1.107.0",
-        "Editor-Plugin-Version": "copilot-chat/0.35.0",
-        "Copilot-Integration-Id": "vscode-chat"
-      },
-      "compat": {
-        "supportsStrictMode": true,
-        "supportsStore": false,
-        "supportsReasoningEffort": true
-      },
-      "thinkingLevelMap": {
-        "off": null,
-        "minimal": null,
-        "low": "low",
-        "medium": "medium",
-        "high": "high",
-        "xhigh": null,
-        "max": null
-      },
-      "inputLimits": {
-        "images": {
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
-      },
-      "type": "chat"
-    },
-    "chat:gemini-4-argon": {
-      "id": "gemini-4-argon",
-      "name": "Gemini 4 Argon",
-      "api": "openai-completions",
-      "provider": "github-copilot",
-      "baseUrl": "https://api.individual.githubcopilot.com",
-      "reasoning": true,
-      "input": ["text", "image"],
-      "cost": { "input": 4, "output": 20, "cacheRead": 0.2, "cacheWrite": 0 },
-      "contextWindow": 1048576,
-      "maxTokens": 65536,
-      "headers": {
-        "User-Agent": "GitHubCopilotChat/0.35.0",
-        "Editor-Version": "vscode/1.107.0",
-        "Editor-Plugin-Version": "copilot-chat/0.35.0",
-        "Copilot-Integration-Id": "vscode-chat"
-      },
-      "compat": {
-        "supportsStrictMode": true,
-        "supportsStore": false,
-        "supportsReasoningEffort": true
-      },
-      "thinkingLevelMap": {
-        "off": null,
-        "minimal": null,
-        "low": "low",
-        "medium": "medium",
-        "high": "high",
-        "xhigh": null,
-        "max": null
-      },
-      "inputLimits": {
-        "images": {
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
-      },
-      "type": "chat"
-    },
     "chat:gemini-4-carbon": {
       "id": "gemini-4-carbon",
       "name": "Gemini 4 Carbon",
@@ -523,45 +415,6 @@
         "high": "high",
         "xhigh": "xhigh",
         "max": null
-      },
-      "inputLimits": {
-        "images": {
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
-      },
-      "type": "chat"
-    },
-    "chat:kimi-k3": {
-      "id": "kimi-k3",
-      "name": "Kimi K3",
-      "api": "openai-completions",
-      "provider": "github-copilot",
-      "baseUrl": "https://api.individual.githubcopilot.com",
-      "reasoning": true,
-      "input": ["text", "image"],
-      "cost": { "input": 3, "output": 15, "cacheRead": 0.3, "cacheWrite": 0 },
-      "contextWindow": 1048576,
-      "maxTokens": 1048576,
-      "headers": {
-        "User-Agent": "GitHubCopilotChat/0.35.0",
-        "Editor-Version": "vscode/1.107.0",
-        "Editor-Plugin-Version": "copilot-chat/0.35.0",
-        "Copilot-Integration-Id": "vscode-chat"
-      },
-      "compat": {
-        "supportsStrictMode": true,
-        "supportsStore": false,
-        "supportsReasoningEffort": true,
-        "supportsMidConvoSystemMessages": true
-      },
-      "thinkingLevelMap": {
-        "off": null,
-        "minimal": null,
-        "low": "low",
-        "medium": null,
-        "high": "high",
-        "xhigh": null,
-        "max": "max"
       },
       "inputLimits": {
         "images": {
@@ -1194,48 +1047,6 @@
         "medium": "medium",
         "high": "high",
         "xhigh": null,
-        "max": null
-      },
-      "inputLimits": {
-        "images": {
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
-      },
-      "type": "chat"
-    },
-    "chat:grok-4.6": {
-      "id": "grok-4.6",
-      "name": "Grok 4.6",
-      "api": "openai-responses",
-      "provider": "github-copilot",
-      "baseUrl": "https://api.individual.githubcopilot.com",
-      "reasoning": true,
-      "input": ["text", "image"],
-      "cost": {
-        "input": 2,
-        "output": 6,
-        "cacheRead": 0.5,
-        "cacheWrite": 0,
-        "tiers": [
-          { "inputTokensAbove": 200000, "input": 4, "output": 12, "cacheRead": 1, "cacheWrite": 0 }
-        ]
-      },
-      "contextWindow": 500000,
-      "maxTokens": 128000,
-      "headers": {
-        "User-Agent": "GitHubCopilotChat/0.35.0",
-        "Editor-Version": "vscode/1.107.0",
-        "Editor-Plugin-Version": "copilot-chat/0.35.0",
-        "Copilot-Integration-Id": "vscode-chat"
-      },
-      "compat": { "supportsStrictMode": true },
-      "thinkingLevelMap": {
-        "off": null,
-        "minimal": null,
-        "low": "low",
-        "medium": "medium",
-        "high": "high",
-        "xhigh": "xhigh",
         "max": null
       },
       "inputLimits": {

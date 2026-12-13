@@ -19,6 +19,7 @@ struct Compat {
     finish_reason: bool,
     reasoning_content_on_assistant: bool,
     thinking_format: Option<String>,
+    thinking_token_budget_field: Option<String>,
     max_tokens_field: &'static str,
     vllm_priority: Option<i64>,
     prompt_cache_key: bool,
@@ -52,6 +53,7 @@ fn detect_compat(model: &Model) -> Compat {
                 format
             }
         }),
+        thinking_token_budget_field: c.thinking_token_budget_field,
         max_tokens_field: match c.max_tokens_field.as_deref() {
             Some("max_tokens") => "max_tokens",
             Some("max_completion_tokens") => "max_completion_tokens",
@@ -67,6 +69,21 @@ fn detect_compat(model: &Model) -> Compat {
         non_null_assistant_content: c.requires_non_null_assistant_content.unwrap_or(false),
         tools_with_tool_history: c.requires_tools_with_tool_history.unwrap_or(false),
     }
+}
+
+/// Pi's thinking budgets for `thinkingTokenBudgetField` (`xhigh` and `max`
+/// at `high`), capped so 1024 tokens of `max_tokens` stay for the answer.
+fn thinking_token_budget(level: crate::ThinkingLevel, max_tokens: u64) -> Option<u64> {
+    use crate::ThinkingLevel::*;
+    let budget: u64 = match level {
+        Off => return None,
+        Minimal => 1024,
+        Low => 2048,
+        Medium => 8192,
+        High | Xhigh | Max => 16_384,
+    };
+    let budget = budget.min(max_tokens.saturating_sub(1024));
+    (budget > 0).then_some(budget)
 }
 
 pub async fn stream(model: &Model, context: &Context, options: &StreamOptions, sink: EventSink) {
@@ -670,7 +687,8 @@ fn build_request(
     if compat.usage_in_streaming {
         body["stream_options"] = json!({"include_usage": true});
     }
-    body[compat.max_tokens_field] = json!(super::request_max_tokens(model, context, options));
+    let max_tokens = super::request_max_tokens(model, context, options);
+    body[compat.max_tokens_field] = json!(max_tokens);
     if let Some(priority) = compat.vllm_priority {
         body["priority"] = json!(priority);
     }
@@ -691,6 +709,17 @@ fn build_request(
                     body["reasoning"] = json!({"effort": effort});
                 }
             }
+            // Qwen's toggle, with the effort where the model takes one.
+            Some("qwen") => {
+                let thinking = options.reasoning != crate::ThinkingLevel::Off;
+                body["enable_thinking"] = json!(thinking);
+                if thinking
+                    && compat.reasoning_effort
+                    && let Some(effort) = mapped_effort
+                {
+                    body["reasoning_effort"] = json!(effort);
+                }
+            }
             Some("deepseek") => {
                 if options.reasoning != crate::ThinkingLevel::Off {
                     body["thinking"] = json!({"type": "enabled"});
@@ -709,6 +738,13 @@ fn build_request(
                 }
             }
             _ => {}
+        }
+        // Reasoning and the answer share max_tokens, so an uncapped
+        // reasoning phase can use all of it and leave no answer.
+        if let Some(field) = &compat.thinking_token_budget_field
+            && let Some(budget) = thinking_token_budget(options.reasoning, max_tokens)
+        {
+            body[field.as_str()] = json!(budget);
         }
     }
     if !context.tools.is_empty() {
@@ -1365,5 +1401,51 @@ mod tests {
             &detect_compat(&model),
         );
         assert!(mandatory.get("reasoning").is_none());
+    }
+
+    #[test]
+    fn qwen_toggles_thinking_and_caps_toggle_only_models() {
+        let registry = crate::Registry::from_builtin();
+        let context = Context {
+            system_prompt: None,
+            openai_responses_input: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+        };
+        let request = |id: &str, reasoning| {
+            let (model, _) = registry.resolve(id, None).expect(id);
+            build_request(
+                &model,
+                &context,
+                &StreamOptions {
+                    reasoning,
+                    ..Default::default()
+                },
+                &detect_compat(&model),
+            )
+        };
+        use crate::ThinkingLevel::{High, Medium, Off};
+
+        // Pi v1.10.0: thinking off is off, not low.
+        let off = request("qwen-token-plan/kimi-k3.1-pro", Off);
+        assert_eq!(off["enable_thinking"], false);
+        assert!(off.get("reasoning_effort").is_none());
+        let high = request("qwen-token-plan/kimi-k3.1-pro", High);
+        assert_eq!(high["enable_thinking"], true);
+        assert_eq!(high["reasoning_effort"], "high");
+        assert!(high.get("thinking_budget").is_none());
+
+        // A toggle-only model takes no effort; its thinking is capped instead.
+        let capped = request("qwen-token-plan/qwen3.7-max", Medium);
+        assert_eq!(capped["enable_thinking"], true);
+        assert!(capped.get("reasoning_effort").is_none());
+        assert_eq!(capped["thinking_budget"], 8192);
+        assert_eq!(thinking_token_budget(High, 5000), Some(3976));
+        assert_eq!(thinking_token_budget(High, 1024), None);
+        assert!(
+            request("qwen-token-plan/qwen3.7-max", Off)
+                .get("thinking_budget")
+                .is_none()
+        );
     }
 }

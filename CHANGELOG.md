@@ -29,8 +29,28 @@
   file manager become `@path` mentions. Over SSH the clipboard is on another
   computer, and KISS says so.
 
+### Changed
+
+- KISS tracks Pi v1.10.0. The model catalog is `@earendil-works/pi-ai@1.10.0`:
+  it adds GPT-6.3 Astra on OpenAI, OpenAI Codex, Azure, OpenRouter, Vercel AI
+  Gateway, and OpenCode (it has no thinking level `off`), Inkling 2 Mini on
+  NVIDIA, and more Fireworks spot routers, and removes models that their
+  providers shut down, such as Radius `balanced`, `cheap`, and `precise`, and
+  OpenAI o3 on OpenRouter.
+- The system prompt names the model it is sent to, from Pi v1.9.1: "You are
+  powered by the model ... (provider: ...)". KISS adds it to each request, so
+  it follows a model switch. Without it, Qwen4 35B A3B skipped reasoning on
+  about half of its agent turns.
+- The default Radius model is `deepseek-v4.1-flash`, as in Pi v1.9.1.
+
 ### Fixed
 
+- Qwen Token Plan models now turn thinking off at thinking level `off`, from
+  Pi v1.10.0 (#12996). KISS did not send Qwen's `enable_thinking` toggle, so
+  it could not turn their thinking off. Toggle-only qwen3.6 and qwen3.7 models
+  also get a `thinking_budget`, so thinking cannot use the whole answer.
+- An `edit` and a `write` of the same file through a symlink, or in other
+  casing on Windows, now wait for each other, from Pi v1.10.0 (#13027).
 - The prompt no longer crashes when the text before the cursor has a
   multi-byte space, such as the U+202F before "PM" in a macOS screenshot name.
 

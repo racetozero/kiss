@@ -240,6 +240,27 @@
       },
       "type": "chat"
     },
+    "chat:thinkingmachines/inkling-2-mini": {
+      "id": "thinkingmachines/inkling-2-mini",
+      "name": "Inkling 2 Mini",
+      "api": "openai-completions",
+      "provider": "nvidia",
+      "baseUrl": "https://integrate.api.nvidia.com/v1",
+      "reasoning": true,
+      "input": ["text"],
+      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "headers": { "NVCF-POLL-SECONDS": "3600" },
+      "compat": {
+        "supportsStore": false,
+        "supportsReasoningEffort": false,
+        "maxTokensField": "max_tokens",
+        "supportsLongCacheRetention": false,
+        "supportsStrictMode": false
+      },
+      "type": "chat"
+    },
     "chat:thinkingmachines/inkling-2-small": {
       "id": "thinkingmachines/inkling-2-small",
       "name": "Inkling 2 Small",

@@ -565,6 +565,41 @@
       },
       "type": "chat"
     },
+    "chat:accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex-spot": {
+      "id": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex-spot",
+      "name": "DeepSeek V4.1 Flash 1017 Flex Spot",
+      "api": "anthropic-messages",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0.075, "output": 0.3, "cacheRead": 0.0015, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 384000,
+      "compat": {
+        "allowEmptySignature": true,
+        "sendSessionAffinityHeaders": true,
+        "supportsEagerToolInputStreaming": false,
+        "supportsCacheControlOnTools": false,
+        "supportsLongCacheRetention": false,
+        "forceAdaptiveThinking": true
+      },
+      "thinkingLevelMap": {
+        "off": "none",
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
     "chat:accounts/fireworks/routers/deepseek-v4p1-flash-1017-spot": {
       "id": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-spot",
       "name": "DeepSeek V4.1 Flash 1017 Spot",
@@ -573,7 +608,7 @@
       "baseUrl": "https://api.fireworks.ai/inference",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 0.075, "output": 0.3, "cacheRead": 0.0015, "cacheWrite": 0 },
+      "cost": { "input": 0.15, "output": 0.6, "cacheRead": 0.003, "cacheWrite": 0 },
       "contextWindow": 1000000,
       "maxTokens": 384000,
       "compat": {
@@ -670,6 +705,41 @@
       },
       "type": "chat"
     },
+    "chat:accounts/fireworks/routers/deepseek-v4p1-flash-1017-us-spot": {
+      "id": "accounts/fireworks/routers/deepseek-v4p1-flash-1017-us-spot",
+      "name": "DeepSeek V4.1 Flash 1017 Spot (US)",
+      "api": "anthropic-messages",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0.225, "output": 0.9, "cacheRead": 0.0045, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 384000,
+      "compat": {
+        "allowEmptySignature": true,
+        "sendSessionAffinityHeaders": true,
+        "supportsEagerToolInputStreaming": false,
+        "supportsCacheControlOnTools": false,
+        "supportsLongCacheRetention": false,
+        "forceAdaptiveThinking": true
+      },
+      "thinkingLevelMap": {
+        "off": "none",
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
     "chat:accounts/fireworks/routers/deepseek-v4p1-flash-spot": {
       "id": "accounts/fireworks/routers/deepseek-v4p1-flash-spot",
       "name": "DeepSeek V4.1 Flash Spot",
@@ -731,6 +801,146 @@
         "medium": null,
         "high": "high",
         "xhigh": null,
+        "max": "max"
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:accounts/fireworks/routers/deepseek-v4p1-flash-us-spot": {
+      "id": "accounts/fireworks/routers/deepseek-v4p1-flash-us-spot",
+      "name": "DeepSeek V4.1 Flash Spot (US)",
+      "api": "anthropic-messages",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0.225, "output": 0.9, "cacheRead": 0.0045, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 384000,
+      "compat": {
+        "allowEmptySignature": true,
+        "sendSessionAffinityHeaders": true,
+        "supportsEagerToolInputStreaming": false,
+        "supportsCacheControlOnTools": false,
+        "supportsLongCacheRetention": false,
+        "forceAdaptiveThinking": true
+      },
+      "thinkingLevelMap": {
+        "off": "none",
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:accounts/fireworks/routers/ember-1-spot": {
+      "id": "accounts/fireworks/routers/ember-1-spot",
+      "name": "Ember-1 Spot",
+      "api": "anthropic-messages",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 1.5, "output": 7.5, "cacheRead": 0.15, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "compat": {
+        "allowEmptySignature": true,
+        "sendSessionAffinityHeaders": true,
+        "supportsEagerToolInputStreaming": false,
+        "supportsCacheControlOnTools": false,
+        "supportsLongCacheRetention": false,
+        "forceAdaptiveThinking": true
+      },
+      "thinkingLevelMap": {
+        "off": "none",
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:accounts/fireworks/routers/hy4-flash-spot": {
+      "id": "accounts/fireworks/routers/hy4-flash-spot",
+      "name": "Hy4 flash Spot",
+      "api": "anthropic-messages",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0.035, "output": 0.1405, "cacheRead": 0.0015, "cacheWrite": 0 },
+      "contextWindow": 524288,
+      "maxTokens": 65536,
+      "compat": {
+        "allowEmptySignature": true,
+        "sendSessionAffinityHeaders": true,
+        "supportsEagerToolInputStreaming": false,
+        "supportsCacheControlOnTools": false,
+        "supportsLongCacheRetention": false,
+        "forceAdaptiveThinking": true
+      },
+      "thinkingLevelMap": {
+        "off": "none",
+        "minimal": null,
+        "low": null,
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": null
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:accounts/fireworks/routers/inkling-2-mini-spot": {
+      "id": "accounts/fireworks/routers/inkling-2-mini-spot",
+      "name": "Inkling 2 Mini Spot",
+      "api": "anthropic-messages",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0.075, "output": 0.25, "cacheRead": 0.0075, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "compat": {
+        "allowEmptySignature": true,
+        "sendSessionAffinityHeaders": true,
+        "supportsEagerToolInputStreaming": false,
+        "supportsCacheControlOnTools": false,
+        "supportsLongCacheRetention": false,
+        "forceAdaptiveThinking": true
+      },
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
         "max": "max"
       },
       "inputLimits": {
@@ -840,6 +1050,91 @@
       },
       "type": "chat"
     },
+    "chat:accounts/fireworks/routers/muse-spark-open-spot": {
+      "id": "accounts/fireworks/routers/muse-spark-open-spot",
+      "name": "Muse Spark Open Spot",
+      "api": "anthropic-messages",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0.625, "output": 2.125, "cacheRead": 0.075, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 131072,
+      "compat": {
+        "allowEmptySignature": true,
+        "sendSessionAffinityHeaders": true,
+        "supportsEagerToolInputStreaming": false,
+        "supportsCacheControlOnTools": false,
+        "supportsLongCacheRetention": false,
+        "forceAdaptiveThinking": true
+      },
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": null
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:accounts/fireworks/routers/nemotron-3-ultra-nvfp4-spot": {
+      "id": "accounts/fireworks/routers/nemotron-3-ultra-nvfp4-spot",
+      "name": "Nemotron 3 Ultra 550B A55B Spot",
+      "api": "anthropic-messages",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference",
+      "reasoning": true,
+      "input": ["text"],
+      "cost": { "input": 0.3, "output": 1.2, "cacheRead": 0.06, "cacheWrite": 0 },
+      "contextWindow": 262144,
+      "maxTokens": 128000,
+      "compat": {
+        "allowEmptySignature": true,
+        "sendSessionAffinityHeaders": true,
+        "supportsEagerToolInputStreaming": false,
+        "supportsCacheControlOnTools": false,
+        "supportsLongCacheRetention": false,
+        "forceAdaptiveThinking": true
+      },
+      "thinkingLevelMap": {
+        "off": "none",
+        "minimal": null,
+        "low": null,
+        "medium": "medium",
+        "high": "high",
+        "xhigh": null,
+        "max": null
+      },
+      "type": "chat"
+    },
+    "chat:accounts/fireworks/routers/nemotron-lightning-3p5-30b-a3b-spot": {
+      "id": "accounts/fireworks/routers/nemotron-lightning-3p5-30b-a3b-spot",
+      "name": "Nemotron 3.5 Lightning 30B A3B Spot",
+      "api": "anthropic-messages",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference",
+      "reasoning": true,
+      "input": ["text"],
+      "cost": { "input": 0.025, "output": 0.1, "cacheRead": 0.005, "cacheWrite": 0 },
+      "contextWindow": 262144,
+      "maxTokens": 262144,
+      "compat": {
+        "allowEmptySignature": true,
+        "sendSessionAffinityHeaders": true,
+        "supportsEagerToolInputStreaming": false,
+        "supportsCacheControlOnTools": false,
+        "supportsLongCacheRetention": false
+      },
+      "type": "chat"
+    },
     "chat:accounts/fireworks/routers/qwen-max-latest": {
       "id": "accounts/fireworks/routers/qwen-max-latest",
       "name": "Qwen Max Latest (Qwen3.8 Max)",
@@ -865,6 +1160,41 @@
         "low": "low",
         "medium": "medium",
         "high": null,
+        "xhigh": "xhigh",
+        "max": null
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:accounts/fireworks/routers/qwen4-max-spot": {
+      "id": "accounts/fireworks/routers/qwen4-max-spot",
+      "name": "Qwen4 Max Spot",
+      "api": "anthropic-messages",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0.75, "output": 2.25, "cacheRead": 0.0375, "cacheWrite": 0 },
+      "contextWindow": 262144,
+      "maxTokens": 262144,
+      "compat": {
+        "allowEmptySignature": true,
+        "sendSessionAffinityHeaders": true,
+        "supportsEagerToolInputStreaming": false,
+        "supportsCacheControlOnTools": false,
+        "supportsLongCacheRetention": false,
+        "forceAdaptiveThinking": true
+      },
+      "thinkingLevelMap": {
+        "off": "none",
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
         "xhigh": "xhigh",
         "max": null
       },
@@ -1073,6 +1403,72 @@
       },
       "type": "chat"
     },
+    "chat:accounts/fireworks/routers/glm-5p3-flash-flex-spot": {
+      "id": "accounts/fireworks/routers/glm-5p3-flash-flex-spot",
+      "name": "GLM 5.3 Flash Flex Spot",
+      "api": "openai-completions",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference/v1",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0.0375, "output": 0.125, "cacheRead": 0.0075, "cacheWrite": 0 },
+      "contextWindow": 1048573,
+      "maxTokens": 131072,
+      "compat": {
+        "supportsStrictMode": true,
+        "supportsStore": false,
+        "sendSessionAffinityHeaders": true,
+        "supportsLongCacheRetention": false
+      },
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:accounts/fireworks/routers/glm-5p3-flash-spot": {
+      "id": "accounts/fireworks/routers/glm-5p3-flash-spot",
+      "name": "GLM 5.3 Flash Spot",
+      "api": "openai-completions",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference/v1",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0.075, "output": 0.25, "cacheRead": 0.015, "cacheWrite": 0 },
+      "contextWindow": 1048573,
+      "maxTokens": 131072,
+      "compat": {
+        "supportsStrictMode": true,
+        "supportsStore": false,
+        "sendSessionAffinityHeaders": true,
+        "supportsLongCacheRetention": false
+      },
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
     "chat:accounts/fireworks/routers/glm-5p3-flash-us": {
       "id": "accounts/fireworks/routers/glm-5p3-flash-us",
       "name": "GLM 5.3 Flash (US)",
@@ -1082,6 +1478,39 @@
       "reasoning": true,
       "input": ["text", "image"],
       "cost": { "input": 0.225, "output": 0.75, "cacheRead": 0.045, "cacheWrite": 0 },
+      "contextWindow": 1048573,
+      "maxTokens": 131072,
+      "compat": {
+        "supportsStrictMode": true,
+        "supportsStore": false,
+        "sendSessionAffinityHeaders": true,
+        "supportsLongCacheRetention": false
+      },
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:accounts/fireworks/routers/glm-5p3-flash-us-spot": {
+      "id": "accounts/fireworks/routers/glm-5p3-flash-us-spot",
+      "name": "GLM 5.3 Flash Spot (US)",
+      "api": "openai-completions",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference/v1",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0.1125, "output": 0.375, "cacheRead": 0.0225, "cacheWrite": 0 },
       "contextWindow": 1048573,
       "maxTokens": 131072,
       "compat": {
@@ -1170,7 +1599,7 @@
       "baseUrl": "https://api.fireworks.ai/inference/v1",
       "reasoning": true,
       "input": ["text"],
-      "cost": { "input": 0.35, "output": 1.1, "cacheRead": 0.065, "cacheWrite": 0 },
+      "cost": { "input": 0.7, "output": 2.2, "cacheRead": 0.13, "cacheWrite": 0 },
       "contextWindow": 1048573,
       "maxTokens": 262144,
       "compat": {
@@ -1199,6 +1628,34 @@
       "reasoning": true,
       "input": ["text"],
       "cost": { "input": 2.1, "output": 6.6, "cacheRead": 0.39, "cacheWrite": 0 },
+      "contextWindow": 1048573,
+      "maxTokens": 262144,
+      "compat": {
+        "supportsStrictMode": true,
+        "supportsStore": false,
+        "sendSessionAffinityHeaders": true,
+        "supportsLongCacheRetention": false
+      },
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "type": "chat"
+    },
+    "chat:accounts/fireworks/routers/glm-5p3-us-spot": {
+      "id": "accounts/fireworks/routers/glm-5p3-us-spot",
+      "name": "GLM 5.3 Spot (US)",
+      "api": "openai-completions",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference/v1",
+      "reasoning": true,
+      "input": ["text"],
+      "cost": { "input": 1.05, "output": 3.3, "cacheRead": 0.195, "cacheWrite": 0 },
       "contextWindow": 1048573,
       "maxTokens": 262144,
       "compat": {
@@ -1352,7 +1809,7 @@
       "baseUrl": "https://api.fireworks.ai/inference/v1",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 2.1, "output": 10.5, "cacheRead": 0.21, "cacheWrite": 0 },
+      "cost": { "input": 1.5, "output": 7.5, "cacheRead": 0.15, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 1048576,
       "compat": {
@@ -1390,6 +1847,80 @@
       "reasoning": true,
       "input": ["text", "image"],
       "cost": { "input": 4.5, "output": 22.5, "cacheRead": 0.45, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 1048576,
+      "compat": {
+        "supportsStrictMode": true,
+        "supportsStore": false,
+        "sendSessionAffinityHeaders": true,
+        "supportsLongCacheRetention": false,
+        "requiresReasoningContentOnAssistantMessages": true,
+        "thinkingFormat": "openai",
+        "supportsMidConvoSystemMessages": true,
+        "supportsMidConvoToolAdditions": true
+      },
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:accounts/fireworks/routers/kimi-k3-us-spot": {
+      "id": "accounts/fireworks/routers/kimi-k3-us-spot",
+      "name": "Kimi K3 Spot (US)",
+      "api": "openai-completions",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference/v1",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 2.25, "output": 11.25, "cacheRead": 0.225, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 1048576,
+      "compat": {
+        "supportsStrictMode": true,
+        "supportsStore": false,
+        "sendSessionAffinityHeaders": true,
+        "supportsLongCacheRetention": false,
+        "requiresReasoningContentOnAssistantMessages": true,
+        "thinkingFormat": "openai",
+        "supportsMidConvoSystemMessages": true,
+        "supportsMidConvoToolAdditions": true
+      },
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:accounts/fireworks/routers/kimi-k3p1-pro-spot": {
+      "id": "accounts/fireworks/routers/kimi-k3p1-pro-spot",
+      "name": "Kimi K3.1 Pro Spot",
+      "api": "openai-completions",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference/v1",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 1, "output": 5, "cacheRead": 0.1, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 1048576,
       "compat": {
@@ -1464,6 +1995,43 @@
       "reasoning": true,
       "input": ["text", "image"],
       "cost": { "input": 2.5, "output": 12.5, "cacheRead": 0.25, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 1048576,
+      "compat": {
+        "supportsStrictMode": true,
+        "supportsStore": false,
+        "sendSessionAffinityHeaders": true,
+        "supportsLongCacheRetention": false,
+        "requiresReasoningContentOnAssistantMessages": true,
+        "thinkingFormat": "openai",
+        "supportsMidConvoSystemMessages": true,
+        "supportsMidConvoToolAdditions": true
+      },
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:accounts/fireworks/routers/kimi-k3p1-pro-us-spot": {
+      "id": "accounts/fireworks/routers/kimi-k3p1-pro-us-spot",
+      "name": "Kimi K3.1 Pro Spot (US)",
+      "api": "openai-completions",
+      "provider": "fireworks",
+      "baseUrl": "https://api.fireworks.ai/inference/v1",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 1.25, "output": 6.25, "cacheRead": 0.125, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 1048576,
       "compat": {
