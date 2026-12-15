@@ -4,6 +4,14 @@
 
 ### Fixed
 
+- Ctrl+Space, Ctrl+\\, Ctrl+], Ctrl+^, and Ctrl+_ no longer type invisible
+  characters into the prompt in terminals without the Kitty keyboard
+  protocol, such as inside tmux or herdr. C1 control codes are dropped too.
+- Two Escape presses that arrive together count as two presses instead of
+  being lost.
+- The numpad types digits and symbols when another program left the
+  terminal in application keypad mode, and SS3 keys with a modifier digit,
+  such as `ESC O 5 P`, no longer type a letter.
 - Numpad keys type their digits and symbols again in terminals that use
   the Kitty keyboard protocol, such as Kitty, Ghostty, and WezTerm. With
   Num Lock off, the keypad arrows, Home, End, Page Up, Page Down, and

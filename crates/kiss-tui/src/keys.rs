@@ -219,7 +219,24 @@ impl InputDecoder {
                 if buf.len() < 3 {
                     return None;
                 }
-                let key = match buf[2] {
+                // Some terminals put a modifier digit before the final
+                // byte, such as ESC O 5 P for Ctrl+F1.
+                let digits = buf[2..].iter().take_while(|b| b.is_ascii_digit()).count();
+                let Some(&final_byte) = buf.get(2 + digits) else {
+                    return None;
+                };
+                let consumed = 3 + digits;
+                let mut event = KeyEvent::default();
+                if let Some(m) = std::str::from_utf8(&buf[2..2 + digits])
+                    .ok()
+                    .and_then(|digits| digits.parse::<u8>().ok())
+                {
+                    let m = m.saturating_sub(1);
+                    event.shift = m & 1 != 0;
+                    event.alt = m & 2 != 0;
+                    event.ctrl = m & 4 != 0;
+                }
+                event.key = match final_byte {
                     b'A' => Key::Up,
                     b'B' => Key::Down,
                     b'C' => Key::Right,
@@ -231,15 +248,19 @@ impl InputDecoder {
                     b'R' => Key::F(3),
                     b'S' => Key::F(4),
                     b'M' => Key::Enter,
-                    _ => return Some((None, 3)),
+                    // The keypad in application keypad mode, which another
+                    // program can leave on.
+                    b'p'..=b'y' => Key::Char(char::from(b'0' + final_byte - b'p')),
+                    b'j' => Key::Char('*'),
+                    b'k' => Key::Char('+'),
+                    b'l' => Key::Char(','),
+                    b'm' => Key::Char('-'),
+                    b'n' => Key::Char('.'),
+                    b'o' => Key::Char('/'),
+                    b'X' => Key::Char('='),
+                    _ => return Some((None, consumed)),
                 };
-                Some((
-                    Some(InputEvent::Key(KeyEvent {
-                        key,
-                        ..Default::default()
-                    })),
-                    3,
-                ))
+                Some((Some(InputEvent::Key(event)), consumed))
             }
             // Alt+arrow from terminals that prefix the whole sequence with ESC,
             // for example ESC ESC [D for Option+Left. Without this, `[D` would
@@ -259,6 +280,15 @@ impl InputDecoder {
                 });
                 Some((event, consumed + 1))
             }
+            // Two Escape presses in one read. The first is Escape, and the
+            // second waits in case a sequence follows it.
+            0x1b => Some((
+                Some(InputEvent::Key(KeyEvent {
+                    key: Key::Escape,
+                    ..Default::default()
+                })),
+                1,
+            )),
             // Alt+key: ESC then a normal byte.
             _ => {
                 let (event, consumed) = self.decode_plain_at(1)?;
@@ -310,6 +340,16 @@ impl InputDecoder {
                     ..Default::default()
                 }))
             }
+            // Ctrl+Space, Ctrl+\, Ctrl+], Ctrl+^, and Ctrl+_ without the
+            // Kitty keyboard protocol.
+            0x00 | 0x1c..=0x1f => Some(InputEvent::Key(KeyEvent {
+                key: Key::Char(match byte {
+                    0x00 => ' ',
+                    _ => (byte - 0x1c + b'\\') as char,
+                }),
+                ctrl: true,
+                ..Default::default()
+            })),
             _ => {
                 // UTF-8 char. A byte that cannot start one, or a sequence that
                 // is not valid UTF-8, is dropped so later input still decodes.
@@ -333,6 +373,10 @@ impl InputDecoder {
                 else {
                     return Some((None, 1));
                 };
+                // C1 control codes, such as U+0085, are not text.
+                if c.is_control() {
+                    return Some((None, len));
+                }
                 return Some((Some(InputEvent::Key(KeyEvent::char(c))), len));
             }
         };
@@ -495,6 +539,8 @@ impl InputDecoder {
                     // Other functional keys, such as modifier keys, Insert,
                     // and Begin, are private-use code points and not text.
                     Some('\u{e000}'..='\u{f8ff}') => return Some((None, consumed)),
+                    // Other control codes (C0 and C1) are not text.
+                    Some(c) if c.is_control() => return Some((None, consumed)),
                     Some(c) => Key::Char(c),
                     None => return Some((None, consumed)),
                 }
@@ -645,6 +691,64 @@ mod tests {
             decode(b"\x1b[57400;1:3u")[..],
             [InputEvent::KeyRelease(_)]
         ));
+    }
+
+    #[test]
+    fn control_bytes_are_shortcuts_and_never_text() {
+        let ctrl = |c: char| [InputEvent::Key(KeyEvent::ctrl(c))];
+        assert_eq!(decode(b"\x00"), ctrl(' '));
+        assert_eq!(decode(b"\x1c"), ctrl('\\'));
+        assert_eq!(decode(b"\x1d"), ctrl(']'));
+        assert_eq!(decode(b"\x1e"), ctrl('^'));
+        assert_eq!(decode(b"\x1f"), ctrl('_'));
+        // C1 control codes typed as UTF-8 or reported by Kitty.
+        assert!(decode("\u{85}".as_bytes()).is_empty());
+        assert!(decode(b"\x1b[133u").is_empty());
+    }
+
+    #[test]
+    fn two_escapes_in_one_read_are_two_presses() {
+        let mut decoder = InputDecoder::default();
+        let mut out = Vec::new();
+        decoder.feed(b"\x1b\x1b", &mut out);
+        decoder.flush_escape(&mut out);
+        let escape = InputEvent::Key(KeyEvent {
+            key: Key::Escape,
+            ..Default::default()
+        });
+        assert_eq!(out, [escape.clone(), escape]);
+        // Alt+Left from terminals that prefix the sequence with ESC.
+        assert_eq!(
+            decode(b"\x1b\x1b[D"),
+            [InputEvent::Key(KeyEvent {
+                key: Key::Left,
+                alt: true,
+                ..Default::default()
+            })]
+        );
+    }
+
+    #[test]
+    fn application_keypad_and_modified_ss3_keys_decode() {
+        let typed: String = b"pqrstuvwxyjklmnoX"
+            .iter()
+            .flat_map(|code| decode(&[0x1b, b'O', *code]))
+            .map(|event| match event {
+                InputEvent::Key(KeyEvent {
+                    key: Key::Char(c), ..
+                }) => c,
+                other => panic!("expected a character: {other:?}"),
+            })
+            .collect();
+        assert_eq!(typed, "0123456789*+,-./=");
+        assert_eq!(
+            decode(b"\x1bO5P"),
+            [InputEvent::Key(KeyEvent {
+                key: Key::F(1),
+                ctrl: true,
+                ..Default::default()
+            })]
+        );
     }
 
     #[test]
