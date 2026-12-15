@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.0.50 - 2026-12-15
+
+### Fixed
+
+- The release builds from a commit that passes CI. v0.0.49 had a Clippy
+  error in the key decoder; the behavior is the same.
+
 ## 0.0.49 - 2026-12-15
 
 ### Fixed
