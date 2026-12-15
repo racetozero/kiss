@@ -471,8 +471,29 @@ impl InputDecoder {
                     Some('\x7f') => Key::Backspace,
                     // Kitty reports F13-F35 as private-use code points.
                     Some(c @ '\u{e020}'..='\u{e036}') => Key::F((c as u32 - 0xe020 + 13) as u8),
-                    // Other functional keys, such as keypad and modifier
-                    // keys, are private-use code points and not text.
+                    // Kitty reports keypad keys as private-use code points
+                    // from KP_0 (57399) to KP_BEGIN (57427).
+                    Some(c @ '\u{e037}'..='\u{e040}') => {
+                        Key::Char(char::from(b'0' + (c as u32 - 0xe037) as u8))
+                    }
+                    Some('\u{e041}') => Key::Char('.'),
+                    Some('\u{e042}') => Key::Char('/'),
+                    Some('\u{e043}') => Key::Char('*'),
+                    Some('\u{e044}') => Key::Char('-'),
+                    Some('\u{e045}') => Key::Char('+'),
+                    Some('\u{e047}') => Key::Char('='),
+                    Some('\u{e048}') => Key::Char(','),
+                    Some('\u{e049}') => Key::Left,
+                    Some('\u{e04a}') => Key::Right,
+                    Some('\u{e04b}') => Key::Up,
+                    Some('\u{e04c}') => Key::Down,
+                    Some('\u{e04d}') => Key::PageUp,
+                    Some('\u{e04e}') => Key::PageDown,
+                    Some('\u{e04f}') => Key::Home,
+                    Some('\u{e050}') => Key::End,
+                    Some('\u{e052}') => Key::Delete,
+                    // Other functional keys, such as modifier keys, Insert,
+                    // and Begin, are private-use code points and not text.
                     Some('\u{e000}'..='\u{f8ff}') => return Some((None, consumed)),
                     Some(c) => Key::Char(c),
                     None => return Some((None, consumed)),
@@ -571,9 +592,9 @@ mod tests {
         assert_eq!(decode(b"\x1b[24~"), [f(12, false)]);
         assert_eq!(decode(b"\x1b[57376u"), [f(13, false)]);
         assert_eq!(decode(b"\x1b[57398;2u"), [f(35, true)]);
-        // Keypad 0 and Left Shift are private-use code points.
-        assert!(decode(b"\x1b[57399u").is_empty());
+        // Left Shift and keypad Insert are private-use code points.
         assert!(decode(b"\x1b[57441u").is_empty());
+        assert!(decode(b"\x1b[57425u").is_empty());
         assert_eq!(
             decode(b"\x1b[57414u"),
             [InputEvent::Key(KeyEvent {
@@ -581,6 +602,49 @@ mod tests {
                 ..Default::default()
             })]
         );
+    }
+
+    #[test]
+    fn kitty_keypad_keys_type_their_characters_and_move() {
+        let key = |code: u32| decode(format!("\x1b[{code}u").as_bytes());
+        let typed: String = (57399..=57416)
+            .filter(|code| *code != 57414)
+            .flat_map(key)
+            .map(|event| match event {
+                InputEvent::Key(KeyEvent {
+                    key: Key::Char(c), ..
+                }) => c,
+                other => panic!("expected a character: {other:?}"),
+            })
+            .collect();
+        assert_eq!(typed, "0123456789./*-+=,");
+        let moved: Vec<Key> = (57417..=57426)
+            .filter(|code| *code != 57425)
+            .flat_map(key)
+            .map(|event| match event {
+                InputEvent::Key(event) => event.key,
+                other => panic!("expected a key: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            moved,
+            [
+                Key::Left,
+                Key::Right,
+                Key::Up,
+                Key::Down,
+                Key::PageUp,
+                Key::PageDown,
+                Key::Home,
+                Key::End,
+                Key::Delete
+            ]
+        );
+        // A key release is not typed again.
+        assert!(matches!(
+            decode(b"\x1b[57400;1:3u")[..],
+            [InputEvent::KeyRelease(_)]
+        ));
     }
 
     #[test]

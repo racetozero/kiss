@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- Numpad keys type their digits and symbols again in terminals that use
+  the Kitty keyboard protocol, such as Kitty, Ghostty, and WezTerm. With
+  Num Lock off, the keypad arrows, Home, End, Page Up, Page Down, and
+  Delete move and delete as the main keys do.
 - Images no longer make Anthropic requests fail with
   `image_dimensions_too_large`. The Claude API refuses an image with a side
   over 3000 px when a request holds more than 20 images, counting earlier
