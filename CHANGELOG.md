@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+### Fixed
+
+- Images no longer make Anthropic requests fail with
+  `image_dimensions_too_large`. The Claude API refuses an image with a side
+  over 3000 px when a request holds more than 20 images, counting earlier
+  turns. The read tool, dropped files, and clipboard pastes now scale every
+  PNG, JPEG, GIF, and WebP image to 2000 px on its longest side and 3.75 MB,
+  and photos keep JPEG and their EXIF rotation. Anthropic and Bedrock
+  requests also scale oversized images that older sessions saved, so those
+  sessions work again when resumed.
+
 ## 0.0.48 - 2026-12-12
 
 ### Added
@@ -61,7 +72,7 @@
 ### Added
 
 - Google AI Ultra plan sign-in, from Pi v1.9.0 (#12614): `kiss login
-  google-ai-ultra` or `/login google-ai-ultra` gives Gemini 4 Hydrogen, Neon,
+google-ai-ultra` or `/login google-ai-ultra` gives Gemini 4 Hydrogen, Neon,
   Carbon, and Gemini 3.5 Flash-Lite on the plan's monthly allowance. The
   sign-in is Google OAuth with a loopback redirect, PKCE, and DPoP: Google
   binds the refresh token to a P-256 key made on this machine, and KISS signs

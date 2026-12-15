@@ -761,10 +761,20 @@ fn append_error_images(messages: &mut [Value], error_images: &mut Vec<Value>) {
 fn user_block(block: &ContentBlock) -> Option<Value> {
     match block {
         ContentBlock::Text { text, .. } => Some(json!({"type": "text", "text": text})),
-        ContentBlock::Image { data, mime_type } => Some(json!({
-            "type": "image",
-            "source": {"type": "base64", "media_type": mime_type, "data": data},
-        })),
+        ContentBlock::Image { data, mime_type } => {
+            // Sessions saved before images were scaled on entry can hold
+            // images that the API now refuses.
+            let fitted = crate::images::fit_base64_image(data);
+            let (data, mime_type) = fitted
+                .as_deref()
+                .map_or((data.as_str(), mime_type.as_str()), |(data, mime_type)| {
+                    (data.as_str(), *mime_type)
+                });
+            Some(json!({
+                "type": "image",
+                "source": {"type": "base64", "media_type": mime_type, "data": data},
+            }))
+        }
         _ => None,
     }
 }
@@ -1021,6 +1031,41 @@ mod tests {
         assert!(bodies[1].get("system").is_none());
         assert_eq!(bodies[2]["thread"], json!({"type": "create"}));
         assert_eq!(bodies[2]["messages"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn oversized_history_images_are_scaled_before_sending() {
+        use base64::Engine as _;
+        let engine = &base64::engine::general_purpose::STANDARD;
+        let mut png = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(4032, 3024))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let context = Context {
+            messages: vec![Message::ToolResult(crate::types::ToolResultMessage {
+                tool_call_id: "a".into(),
+                tool_name: "read".into(),
+                content: vec![ContentBlock::Image {
+                    data: engine.encode(&png),
+                    mime_type: "image/png".into(),
+                }],
+                details: None,
+                usage: None,
+                is_error: false,
+                timestamp: 0,
+            })],
+            ..Default::default()
+        };
+        let body = build_request(
+            &model(OpenAICompat::default()),
+            &context,
+            &StreamOptions::default(),
+        );
+        let data = body["messages"][0]["content"][0]["content"][0]["source"]["data"]
+            .as_str()
+            .unwrap();
+        let sent = image::load_from_memory(&engine.decode(data).unwrap()).unwrap();
+        assert_eq!((sent.width(), sent.height()), (2000, 1500));
     }
 
     #[test]

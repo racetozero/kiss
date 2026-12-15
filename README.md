@@ -131,8 +131,11 @@ cat error.log | kiss -p "find the cause"
   WebP) becomes `[Image #N]` and goes to the model with the prompt. Any other
   file becomes an `@path` mention.
 - Paste an image from the clipboard with your terminal's paste key or
-  `Ctrl+V`. It becomes `[Image #N]`, scaled to at most 2000 px on the long
-  side. Files copied in a file manager become `@path` mentions.
+  `Ctrl+V`. It becomes `[Image #N]`. Files copied in a file manager become
+  `@path` mentions.
+- KISS scales every image to at most 2000 px on the long side: attached
+  images, images the read tool opens, and MCP tool images. The Claude API
+  refuses larger images when a request holds more than 20.
 - Type `!command` to run a shell command.
 - Press `Shift+Tab` to change reasoning effort.
 - Press `Esc` or `Ctrl+C` to stop active work.

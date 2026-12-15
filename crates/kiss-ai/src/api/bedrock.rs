@@ -542,15 +542,23 @@ fn convert_user_blocks(blocks: &[ContentBlock]) -> Result<Vec<BedrockContent>> {
                 output.push(BedrockContent::Text(text.clone()));
             }
             ContentBlock::Image { data, mime_type } => {
-                let format = match mime_type.as_str() {
+                // Sessions saved before images were scaled on entry can hold
+                // images that Bedrock refuses.
+                let fitted = crate::images::fit_base64_image(data);
+                let (data, mime_type) = fitted
+                    .as_deref()
+                    .map_or((data.as_str(), mime_type.as_str()), |(data, mime_type)| {
+                        (data.as_str(), *mime_type)
+                    });
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .context("decode Bedrock image")?;
+                let format = match mime_type {
                     "image/jpeg" => ImageFormat::Jpeg,
                     "image/gif" => ImageFormat::Gif,
                     "image/webp" => ImageFormat::Webp,
                     _ => ImageFormat::Png,
                 };
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(data)
-                    .context("decode Bedrock image")?;
                 output.push(BedrockContent::Image(
                     ImageBlock::builder()
                         .format(format)
@@ -642,6 +650,31 @@ mod tests {
     use super::*;
     use crate::types::{ToolDef, UserMessage};
     use serde_json::json;
+
+    #[test]
+    fn oversized_images_are_scaled_before_sending() {
+        let mut jpeg = Vec::new();
+        image::DynamicImage::ImageRgb8(image::RgbImage::new(4000, 1000))
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let blocks = convert_user_blocks(&[ContentBlock::Image {
+            data: base64::engine::general_purpose::STANDARD.encode(&jpeg),
+            mime_type: "image/jpeg".into(),
+        }])
+        .unwrap();
+        let BedrockContent::Image(block) = &blocks[0] else {
+            panic!("expected an image: {blocks:?}");
+        };
+        assert_eq!(block.format(), &ImageFormat::Jpeg);
+        let Some(ImageSource::Bytes(bytes)) = block.source() else {
+            panic!("expected image bytes: {block:?}");
+        };
+        let sent = image::load_from_memory(bytes.as_ref()).unwrap();
+        assert_eq!((sent.width(), sent.height()), (2000, 500));
+    }
 
     #[test]
     fn the_bundled_roots_reach_the_aws_trust_store_unchanged() {

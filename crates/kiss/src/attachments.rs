@@ -60,14 +60,10 @@ pub(crate) fn dropped_paths(pasted: &str, home: Option<&Path>) -> Option<Vec<Pat
         .collect()
 }
 
-/// The largest image kiss attaches. Its base64 form is 5 MB, the smallest
-/// per-image limit of the supported providers: Amazon Bedrock counts 5 MB
-/// of base64 per image, and the Claude API counts 10 MB.
-pub(crate) const MAX_IMAGE_BYTES: u64 = 5_000_000 / 4 * 3;
-
 /// Read a file as an image when its first bytes are PNG, JPEG, GIF
 /// or WebP. The bytes are read now, because a dragged screenshot thumbnail
-/// points at a temporary file that is soon deleted.
+/// points at a temporary file that is soon deleted. A large image, such as
+/// a phone photo or a full-screen screenshot, is scaled down to fit.
 pub(crate) fn read_image_file(path: &Path) -> std::io::Result<Option<EditorImage>> {
     use std::io::Read as _;
     if !path.is_file() {
@@ -79,27 +75,16 @@ pub(crate) fn read_image_file(path: &Path) -> std::io::Result<Option<EditorImage
     let Some(mime_type) = kiss_agent::tools::read::detect_image_mime(&bytes) else {
         return Ok(None);
     };
-    let size = file.metadata()?.len();
-    // A large PNG, such as a full-screen screenshot, is scaled down to fit.
-    // Other formats are sent as they are, so they must already fit.
-    if size > MAX_IMAGE_BYTES && mime_type != "image/png" {
-        return Err(std::io::Error::other(format!(
-            "the image is {:.1} MB, and images larger than {:.2} MB are refused by some providers. Make it smaller, for example by cropping it or saving it as a PNG, then attach it again",
-            size as f64 / 1_000_000.0,
-            MAX_IMAGE_BYTES as f64 / 1_000_000.0
-        )));
-    }
     file.read_to_end(&mut bytes)?;
-    if size > MAX_IMAGE_BYTES {
-        let pixels = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
-            .map_err(|error| {
-                std::io::Error::other(format!(
-                    "the file starts like a PNG but is not a valid PNG ({error})"
-                ))
-            })?
-            .to_rgba8();
-        return fit_png(pixels).map(Some).map_err(std::io::Error::other);
-    }
+    let (bytes, mime_type) = match kiss_ai::images::fit_image(&bytes) {
+        Ok(Some(fitted)) => (fitted.bytes, fitted.mime_type),
+        Ok(None) => (bytes, mime_type),
+        Err(error) => {
+            return Err(std::io::Error::other(format!(
+                "the file starts like {mime_type} but could not be decoded ({error}). Save it again as a PNG or JPEG, then attach it again"
+            )));
+        }
+    };
     Ok(Some(EditorImage {
         data: base64::engine::general_purpose::STANDARD
             .encode(&bytes)
@@ -130,11 +115,6 @@ pub(crate) fn file_mention(cwd: &Path, path: &Path) -> String {
         format!("@{shown}")
     }
 }
-
-/// The longest side of a clipboard image or a scaled-down PNG. Larger
-/// images are scaled down, as Claude Code does, because full-screen
-/// screenshots are often too large to send.
-const MAX_CLIPBOARD_IMAGE_SIDE: u32 = 2000;
 
 /// What a clipboard paste attaches.
 #[derive(Debug)]
@@ -198,45 +178,22 @@ fn read_clipboard_with_arboard() -> Result<ClipboardContent, String> {
     }
 }
 
-/// Encode pixels as a PNG no longer than `MAX_CLIPBOARD_IMAGE_SIDE` on a
-/// side that fits the size limit, scaling the image down as needed.
+/// Encode clipboard pixels as a PNG that fits the provider limits.
 fn fit_png(pixels: image::RgbaImage) -> Result<EditorImage, String> {
-    use image::imageops::FilterType;
-    // Screenshots are opaque; three channels make a smaller PNG than four.
-    let mut image = if pixels.pixels().all(|pixel| pixel[3] == u8::MAX) {
-        image::DynamicImage::ImageRgb8(image::DynamicImage::ImageRgba8(pixels).to_rgb8())
-    } else {
-        image::DynamicImage::ImageRgba8(pixels)
-    };
-    if image.width().max(image.height()) > MAX_CLIPBOARD_IMAGE_SIDE {
-        image = image.resize(
-            MAX_CLIPBOARD_IMAGE_SIDE,
-            MAX_CLIPBOARD_IMAGE_SIDE,
-            FilterType::Triangle,
-        );
-    }
-    loop {
-        let mut png = Vec::new();
-        image
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .map_err(|error| format!("could not encode the clipboard image as PNG: {error}"))?;
-        if png.len() as u64 <= MAX_IMAGE_BYTES {
-            return Ok(EditorImage {
-                data: base64::engine::general_purpose::STANDARD
-                    .encode(&png)
-                    .into(),
-                mime_type: "image/png".into(),
-            });
-        }
-        // Each step keeps three quarters of each side, about half the pixels.
-        let (width, height) = (image.width() * 3 / 4, image.height() * 3 / 4);
-        image = image.resize(width.max(1), height.max(1), FilterType::Triangle);
-    }
+    let fitted = kiss_ai::images::encode_fitted(image::DynamicImage::ImageRgba8(pixels), false)
+        .map_err(|error| format!("could not encode the clipboard image as PNG: {error}"))?;
+    Ok(EditorImage {
+        data: base64::engine::general_purpose::STANDARD
+            .encode(&fitted.bytes)
+            .into(),
+        mime_type: fitted.mime_type.into(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kiss_ai::images::MAX_IMAGE_BYTES;
 
     #[test]
     fn dropped_paths_read_terminal_drops_and_leave_other_text() {
@@ -319,10 +276,10 @@ mod tests {
             .write(true)
             .open(&big)
             .unwrap()
-            .set_len(MAX_IMAGE_BYTES + 1)
+            .set_len(MAX_IMAGE_BYTES as u64 + 1)
             .unwrap();
         let error = read_image_file(&big).unwrap_err().to_string();
-        assert!(error.contains("Make it smaller"), "{error}");
+        assert!(error.contains("could not be decoded"), "{error}");
     }
 
     #[test]
@@ -350,7 +307,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("screenshot.png");
         pixels.save(&file).unwrap();
-        assert!(std::fs::metadata(&file).unwrap().len() > MAX_IMAGE_BYTES);
+        assert!(std::fs::metadata(&file).unwrap().len() > MAX_IMAGE_BYTES as u64);
         for encoded in [
             fit_png(pixels).unwrap(),
             read_image_file(&file).unwrap().unwrap(),
@@ -358,7 +315,7 @@ mod tests {
             let png = base64::engine::general_purpose::STANDARD
                 .decode(&*encoded.data)
                 .unwrap();
-            assert!(png.len() as u64 <= MAX_IMAGE_BYTES);
+            assert!(png.len() <= MAX_IMAGE_BYTES);
             assert!(image::load_from_memory(&png).unwrap().width() < 2000);
         }
     }

@@ -37,6 +37,7 @@ native = [
   "dep:fs2",
   "dep:futures",
   "dep:http",
+  "dep:image",
   "dep:jiff",
   "dep:memchr",
   "dep:prost",
@@ -82,6 +83,7 @@ dirs = { workspace = true, optional = true }
 fs2 = { workspace = true, optional = true }
 futures = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
 memchr = { workspace = true, optional = true }
 prost = { workspace = true, optional = true }
 prost-types = { workspace = true, optional = true }

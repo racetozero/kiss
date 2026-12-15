@@ -203,10 +203,20 @@ fn convert_content(content: Vec<McpContent>) -> Result<Vec<KissContent>> {
     for block in content {
         match block {
             McpContent::Text(text) => converted.push(KissContent::text(limit_text(text.text))),
-            McpContent::Image(image) => converted.push(KissContent::Image {
-                data: image.data,
-                mime_type: image.mime_type,
-            }),
+            // Screenshots from large displays are often over the size
+            // that providers accept.
+            McpContent::Image(image) => {
+                converted.push(match kiss_ai::images::fit_base64_image(&image.data) {
+                    Some(fitted) => KissContent::Image {
+                        data: fitted.0.clone(),
+                        mime_type: fitted.1.into(),
+                    },
+                    None => KissContent::Image {
+                        data: image.data,
+                        mime_type: image.mime_type,
+                    },
+                })
+            }
             McpContent::Audio(audio) => converted.push(KissContent::text(format!(
                 "[MCP audio content: {}; {} base64 bytes]",
                 audio.mime_type,

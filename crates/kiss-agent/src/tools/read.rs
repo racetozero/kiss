@@ -103,6 +103,20 @@ impl AgentTool for ReadTool {
             );
             bytes.extend_from_slice(&header[..header_len]);
             file.read_to_end(&mut bytes).await?;
+            // Photos and full-screen screenshots are often over the size
+            // that providers accept, so they are scaled down here.
+            let (bytes, fitted) = tokio::task::spawn_blocking(move || {
+                let fitted = kiss_ai::images::fit_image(&bytes);
+                (bytes, fitted)
+            })
+            .await?;
+            let (bytes, mime) = match fitted {
+                Ok(Some(fitted)) => (fitted.bytes, fitted.mime_type),
+                Ok(None) => (bytes, mime),
+                Err(e) => anyhow::bail!(
+                    "Could not read image file: {path}. It starts like {mime} but could not be decoded ({e}). Convert it to a valid PNG or JPEG, or read a different file"
+                ),
+            };
             let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
             return Ok(ToolResult {
                 content: vec![
@@ -321,6 +335,32 @@ mod tests {
         assert!(
             matches!(&r.content[1], ContentBlock::Image { mime_type, .. } if mime_type == "image/png")
         );
+    }
+
+    #[tokio::test]
+    async fn oversized_photos_are_scaled_down() {
+        let dir = tempfile::tempdir().unwrap();
+        image::RgbImage::new(3024, 4032)
+            .save(dir.path().join("photo.jpg"))
+            .unwrap();
+        let r = tool(dir.path())
+            .execute(
+                "1",
+                json!({"path": "photo.jpg"}),
+                CancellationToken::new(),
+                None,
+            )
+            .await
+            .unwrap();
+        let ContentBlock::Image { data, mime_type } = &r.content[1] else {
+            panic!("expected an image: {:?}", r.content);
+        };
+        assert_eq!(mime_type, "image/jpeg");
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(data)
+            .unwrap();
+        let sent = image::load_from_memory(&bytes).unwrap();
+        assert_eq!((sent.width(), sent.height()), (1500, 2000));
     }
 
     #[tokio::test]
