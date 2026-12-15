@@ -222,9 +222,7 @@ impl InputDecoder {
                 // Some terminals put a modifier digit before the final
                 // byte, such as ESC O 5 P for Ctrl+F1.
                 let digits = buf[2..].iter().take_while(|b| b.is_ascii_digit()).count();
-                let Some(&final_byte) = buf.get(2 + digits) else {
-                    return None;
-                };
+                let &final_byte = buf.get(2 + digits)?;
                 let consumed = 3 + digits;
                 let mut event = KeyEvent::default();
                 if let Some(m) = std::str::from_utf8(&buf[2..2 + digits])
