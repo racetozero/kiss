@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.0.49 - 2026-12-15
+
 ### Fixed
 
 - Ctrl+Space, Ctrl+\\, Ctrl+], Ctrl+^, and Ctrl+_ no longer type invisible

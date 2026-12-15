@@ -20,7 +20,7 @@ members = [
 exclude = ["crates/kiss-py", "crates/kiss-node", "crates/kiss-wasm", "crates/kiss-core-wasm"]
 
 [workspace.package]
-version = "0.0.48"
+version = "0.0.49"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -71,14 +71,14 @@ ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
 jsonschema = { version = "0.64", default-features = false }
-kiss-agent = { path = "crates/kiss-agent", version = "0.0.48" }
-kiss-ai = { package = "kiss-agent-ai", path = "crates/kiss-ai", version = "0.0.48", default-features = false }
-kiss-bench = { path = "crates/kiss-bench", version = "0.0.48" }
-kiss-coding = { path = "crates/kiss-coding", version = "0.0.48" }
-kiss-mcp = { path = "crates/kiss-mcp", version = "0.0.48" }
-kiss-sdk = { package = "kiss-agent-sdk", path = "crates/kiss-sdk", version = "0.0.48" }
+kiss-agent = { path = "crates/kiss-agent", version = "0.0.49" }
+kiss-ai = { package = "kiss-agent-ai", path = "crates/kiss-ai", version = "0.0.49", default-features = false }
+kiss-bench = { path = "crates/kiss-bench", version = "0.0.49" }
+kiss-coding = { path = "crates/kiss-coding", version = "0.0.49" }
+kiss-mcp = { path = "crates/kiss-mcp", version = "0.0.49" }
+kiss-sdk = { package = "kiss-agent-sdk", path = "crates/kiss-sdk", version = "0.0.49" }
 kiss-tui = { path = "crates/kiss-tui" }
-kiss-workflow = { path = "crates/kiss-workflow", version = "0.0.48" }
+kiss-workflow = { path = "crates/kiss-workflow", version = "0.0.49" }
 kiss-webmcp = { path = "crates/kiss-webmcp" }
 libc = "0.2"
 mdwright-latex = "0.1.3"
