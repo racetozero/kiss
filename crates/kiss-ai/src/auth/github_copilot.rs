@@ -160,6 +160,7 @@ async fn copilot_token(
         client_id: None,
         dpop_key: None,
         dpop_nonce: None,
+        gateway: None,
     };
     credential.available_model_ids = Some(sync_account_models(&credential, cancel).await?);
     Ok(credential)

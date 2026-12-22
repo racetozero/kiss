@@ -381,21 +381,31 @@ fn build_request(model: &Model, context: &Context, options: &StreamOptions) -> V
     if model.reasoning {
         let level = model.map_thinking_level(options.reasoning);
         let id = model.id.to_ascii_lowercase();
-        // Gemini 3, and Gemini 4 and later such as gemini-4-argon, take a level, not a budget.
+        // The catalog's `compat.thinkingConfig` decides first. Without it,
+        // Gemini 3, and Gemini 4 and later such as gemini-4-argon, take a
+        // level, not a budget.
         let gemini_major = id
             .split("gemini-")
             .nth(1)
             .and_then(|rest| rest.split(|c: char| !c.is_ascii_digit()).next())
             .and_then(|major| major.parse::<u32>().ok());
-        if (gemini_major.is_some_and(|major| major >= 3)
-            || matches!(
-                id.as_str(),
-                "gemini-flash-latest" | "gemini-flash-lite-latest"
-            )
-            || id.contains("gemma-4")
-            || id.contains("gemma4"))
-            && level != crate::ThinkingLevel::Off
+        let takes_level = match model
+            .compat
+            .as_ref()
+            .and_then(|compat| compat.thinking_config.as_deref())
         {
+            Some(format) => format == "level",
+            None => {
+                gemini_major.is_some_and(|major| major >= 3)
+                    || matches!(
+                        id.as_str(),
+                        "gemini-flash-latest" | "gemini-flash-lite-latest"
+                    )
+                    || id.contains("gemma-4")
+                    || id.contains("gemma4")
+            }
+        };
+        if takes_level && level != crate::ThinkingLevel::Off {
             generation_config["thinkingConfig"] = json!({
                 "thinkingLevel": level.as_str().to_ascii_uppercase(),
                 "includeThoughts": true,
@@ -651,6 +661,43 @@ mod vertex_tests {
         assert_eq!(
             body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
             "MEDIUM"
+        );
+    }
+
+    #[test]
+    fn catalog_thinking_config_decides_for_ids_without_a_version() {
+        let helium = crate::registry::Registry::from_builtin()
+            .resolve("google/gemini-helium", None)
+            .expect("catalog has gemini-helium on google")
+            .0;
+        let body = build_request(
+            &helium,
+            &Context::default(),
+            &StreamOptions {
+                reasoning: crate::ThinkingLevel::High,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            "HIGH"
+        );
+
+        let mut budget = helium.clone();
+        budget.id = "gemini-4-argon".into();
+        budget.compat.as_mut().unwrap().thinking_config = Some("budget".into());
+        let body = build_request(
+            &budget,
+            &Context::default(),
+            &StreamOptions {
+                reasoning: crate::ThinkingLevel::High,
+                ..Default::default()
+            },
+        );
+        assert!(
+            body["generationConfig"]["thinkingConfig"]
+                .get("thinkingLevel")
+                .is_none()
         );
     }
 }

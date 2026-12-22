@@ -151,6 +151,7 @@ fn credential_from_token(token: TokenResponse) -> OAuthCredential {
         client_id: None,
         dpop_key: None,
         dpop_nonce: None,
+        gateway: None,
     }
 }
 
@@ -497,6 +498,7 @@ mod tests {
             client_id: None,
             dpop_key: None,
             dpop_nonce: None,
+            gateway: None,
         };
         let error = refresh(
             &credential,

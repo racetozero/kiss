@@ -254,6 +254,7 @@ fn read_codex(path: &Path) -> Result<OAuthCredential> {
         client_id: None,
         dpop_key: None,
         dpop_nonce: None,
+        gateway: None,
     })
 }
 
@@ -294,6 +295,7 @@ fn parse_claude_value(value: &Value) -> Result<OAuthCredential> {
         client_id: None,
         dpop_key: None,
         dpop_nonce: None,
+        gateway: None,
     })
 }
 
@@ -475,6 +477,11 @@ fn shared_oauth(format: SourceFormat, entry: &Value) -> Option<OAuthCredential> 
             .and_then(|key| serde_json::from_value(key.clone()).ok()),
         dpop_nonce: object
             .get("dpopNonce")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        // Pi's Radius login: the gateway that issued the tokens.
+        gateway: object
+            .get("gateway")
             .and_then(Value::as_str)
             .map(str::to_string),
     })

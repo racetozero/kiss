@@ -10,7 +10,21 @@
       "input": ["text", "image"],
       "cost": { "input": 0.24, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
       "contextWindow": 65536,
-      "compat": { "imageInput": "images" }
+      "compat": { "imageInput": "images" },
+      "inputLimits": { "images": { "maxPerRequest": 4 } }
+    },
+    "classifier:@cf/cloudflare/clef-2": {
+      "type": "classifier",
+      "id": "@cf/cloudflare/clef-2",
+      "name": "Clef 2",
+      "api": "cloudflare-workers-ai-system-one",
+      "provider": "cloudflare-workers-ai",
+      "baseUrl": "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai",
+      "input": ["text", "image"],
+      "cost": { "input": 0.24, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+      "contextWindow": 65536,
+      "compat": { "imageInput": "images" },
+      "inputLimits": { "images": { "maxPerRequest": 32 } }
     },
     "classifier:@cf/cloudflare/clef-flash": {
       "type": "classifier",
@@ -22,7 +36,8 @@
       "input": ["text", "image"],
       "cost": { "input": 0.038, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
       "contextWindow": 24576,
-      "compat": { "imageInput": "images" }
+      "compat": { "imageInput": "images" },
+      "inputLimits": { "images": { "maxPerRequest": 4 } }
     },
     "classifier:@cf/cloudflare/clef-omni": {
       "type": "classifier",
@@ -34,7 +49,8 @@
       "input": ["text", "image"],
       "cost": { "input": 0.15, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
       "contextWindow": 64000,
-      "compat": { "imageInput": "images" }
+      "compat": { "imageInput": "images" },
+      "inputLimits": { "images": { "maxPerRequest": 4 } }
     },
     "classifier:typesafe/jev": {
       "type": "classifier",
@@ -91,7 +107,40 @@
       "input": ["text", "image"],
       "cost": { "input": 0.3, "output": 1.2, "cacheRead": 0.006, "cacheWrite": 0 },
       "contextWindow": 1048576,
-      "maxTokens": 1048576,
+      "maxTokens": 384000,
+      "compat": {
+        "supportsStore": false,
+        "supportsStrictMode": true,
+        "supportsLongCacheRetention": false,
+        "sendSessionAffinityHeaders": true,
+        "requiresReasoningContentOnAssistantMessages": true,
+        "thinkingFormat": "deepseek"
+      },
+      "thinkingLevelMap": {
+        "minimal": null,
+        "low": null,
+        "medium": null,
+        "high": "high",
+        "max": "max"
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:@cf/deepseek-ai/deepseek-v4.1-flash-1214": {
+      "id": "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+      "name": "DeepSeek V4.1 Flash 1214",
+      "api": "openai-completions",
+      "provider": "cloudflare-workers-ai",
+      "baseUrl": "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai/v1",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0.3, "output": 1.2, "cacheRead": 0.006, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 384000,
       "compat": {
         "supportsStore": false,
         "supportsStrictMode": true,

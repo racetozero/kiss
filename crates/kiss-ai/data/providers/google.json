@@ -25,6 +25,11 @@
       },
       "contextWindow": 1048576,
       "maxTokens": 65536,
+      "compat": {
+        "thinkingConfig": "budget",
+        "requiresToolCallId": false,
+        "supportsStrictMode": false
+      },
       "inputLimits": {
         "maxRequestBytes": 20971520,
         "images": {
@@ -59,6 +64,11 @@
       },
       "contextWindow": 1048576,
       "maxTokens": 65536,
+      "compat": {
+        "thinkingConfig": "budget",
+        "requiresToolCallId": false,
+        "supportsStrictMode": false
+      },
       "inputLimits": {
         "maxRequestBytes": 20971520,
         "images": {
@@ -79,6 +89,11 @@
       "cost": { "input": 0.3, "output": 2.5, "cacheRead": 0.03, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 65536,
+      "compat": {
+        "thinkingConfig": "budget",
+        "requiresToolCallId": false,
+        "supportsStrictMode": false
+      },
       "inputLimits": {
         "maxRequestBytes": 20971520,
         "images": {
@@ -99,6 +114,11 @@
       "cost": { "input": 0.1, "output": 0.4, "cacheRead": 0.01, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 65536,
+      "compat": {
+        "thinkingConfig": "budget",
+        "requiresToolCallId": false,
+        "supportsStrictMode": false
+      },
       "inputLimits": {
         "maxRequestBytes": 20971520,
         "images": {
@@ -116,9 +136,14 @@
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 0.75, "output": 3.75, "cacheRead": 0.075, "cacheWrite": 0 },
+      "cost": { "input": 1.5, "output": 7.5, "cacheRead": 0.15, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 65536,
+      "compat": {
+        "thinkingConfig": "budget",
+        "requiresToolCallId": false,
+        "supportsStrictMode": false
+      },
       "inputLimits": {
         "maxRequestBytes": 20971520,
         "images": {
@@ -148,6 +173,11 @@
         "xhigh": null,
         "max": null
       },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
+      },
       "inputLimits": {
         "maxRequestBytes": 20971520,
         "images": {
@@ -176,6 +206,11 @@
         "high": "high",
         "xhigh": null,
         "max": null
+      },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
       },
       "inputLimits": {
         "maxRequestBytes": 20971520,
@@ -220,6 +255,11 @@
         "xhigh": null,
         "max": null
       },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
+      },
       "inputLimits": {
         "maxRequestBytes": 20971520,
         "images": {
@@ -263,6 +303,11 @@
         "xhigh": null,
         "max": null
       },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
+      },
       "inputLimits": {
         "maxRequestBytes": 20971520,
         "images": {
@@ -291,6 +336,11 @@
         "high": "high",
         "xhigh": null,
         "max": null
+      },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
       },
       "inputLimits": {
         "maxRequestBytes": 20971520,
@@ -321,6 +371,11 @@
         "xhigh": null,
         "max": null
       },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
+      },
       "inputLimits": {
         "maxRequestBytes": 20971520,
         "images": {
@@ -338,7 +393,7 @@
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 0.75, "output": 3.75, "cacheRead": 0.075, "cacheWrite": 0 },
+      "cost": { "input": 1.5, "output": 7.5, "cacheRead": 0.15, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 65536,
       "thinkingLevelMap": {
@@ -349,6 +404,11 @@
         "high": "high",
         "xhigh": null,
         "max": null
+      },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
       },
       "inputLimits": {
         "maxRequestBytes": 20971520,
@@ -367,7 +427,7 @@
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 0.75, "output": 3.75, "cacheRead": 0.075, "cacheWrite": 0 },
+      "cost": { "input": 1.5, "output": 7.5, "cacheRead": 0.15, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 65536,
       "thinkingLevelMap": {
@@ -378,6 +438,11 @@
         "high": "high",
         "xhigh": null,
         "max": null
+      },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
       },
       "inputLimits": {
         "maxRequestBytes": 20971520,
@@ -396,7 +461,7 @@
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 0.75, "output": 3.75, "cacheRead": 0.075, "cacheWrite": 0 },
+      "cost": { "input": 1.5, "output": 7.5, "cacheRead": 0.15, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 65536,
       "thinkingLevelMap": {
@@ -407,6 +472,11 @@
         "high": "high",
         "xhigh": null,
         "max": null
+      },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
       },
       "inputLimits": {
         "maxRequestBytes": 20971520,
@@ -437,6 +507,11 @@
         "xhigh": null,
         "max": null
       },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
+      },
       "inputLimits": {
         "maxRequestBytes": 20971520,
         "images": {
@@ -465,6 +540,11 @@
         "high": "high",
         "xhigh": null,
         "max": null
+      },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
       },
       "inputLimits": {
         "maxRequestBytes": 20971520,
@@ -495,6 +575,11 @@
         "xhigh": "xhigh",
         "max": null
       },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
+      },
       "inputLimits": {
         "maxRequestBytes": 20971520,
         "images": {
@@ -524,6 +609,11 @@
         "xhigh": "xhigh",
         "max": null
       },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
+      },
       "inputLimits": {
         "maxRequestBytes": 20971520,
         "images": {
@@ -541,17 +631,22 @@
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 1.5, "output": 9, "cacheRead": 0.15, "cacheWrite": 0 },
+      "cost": { "input": 1.5, "output": 7.5, "cacheRead": 0.15, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 65536,
       "thinkingLevelMap": {
         "off": null,
-        "minimal": "minimal",
+        "minimal": null,
         "low": "low",
         "medium": "medium",
         "high": "high",
         "xhigh": null,
         "max": null
+      },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
       },
       "inputLimits": {
         "maxRequestBytes": 20971520,
@@ -570,7 +665,7 @@
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 0.25, "output": 1.5, "cacheRead": 0.025, "cacheWrite": 0 },
+      "cost": { "input": 0.3, "output": 2.5, "cacheRead": 0.03, "cacheWrite": 0 },
       "contextWindow": 1048576,
       "maxTokens": 65536,
       "thinkingLevelMap": {
@@ -581,6 +676,45 @@
         "high": "high",
         "xhigh": null,
         "max": null
+      },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
+      },
+      "inputLimits": {
+        "maxRequestBytes": 20971520,
+        "images": {
+          "maxPerRequest": 3600,
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:gemini-helium": {
+      "id": "gemini-helium",
+      "name": "Gemini Helium",
+      "api": "google-generative-ai",
+      "provider": "google",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 1.5, "output": 7.5, "cacheRead": 0.075, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": "minimal",
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": null
+      },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
       },
       "inputLimits": {
         "maxRequestBytes": 20971520,
@@ -625,6 +759,11 @@
         "xhigh": null,
         "max": null
       },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
+      },
       "inputLimits": {
         "maxRequestBytes": 20971520,
         "images": {
@@ -642,7 +781,7 @@
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
       "reasoning": true,
       "input": ["text", "image"],
-      "cost": { "input": 1, "output": 5, "cacheRead": 0.1, "cacheWrite": 0 },
+      "cost": { "input": 2, "output": 10, "cacheRead": 0.2, "cacheWrite": 0 },
       "contextWindow": 131072,
       "maxTokens": 65536,
       "thinkingLevelMap": {
@@ -653,6 +792,11 @@
         "high": "high",
         "xhigh": null,
         "max": null
+      },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": true,
+        "supportsStrictMode": true
       },
       "inputLimits": {
         "maxRequestBytes": 20971520,
@@ -681,6 +825,11 @@
         "medium": null,
         "high": "HIGH"
       },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": false,
+        "supportsStrictMode": false
+      },
       "inputLimits": {
         "maxRequestBytes": 20971520,
         "images": {
@@ -707,6 +856,11 @@
         "low": null,
         "medium": null,
         "high": "HIGH"
+      },
+      "compat": {
+        "thinkingConfig": "level",
+        "requiresToolCallId": false,
+        "supportsStrictMode": false
       },
       "inputLimits": {
         "maxRequestBytes": 20971520,

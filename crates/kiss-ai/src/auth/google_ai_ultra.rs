@@ -359,6 +359,7 @@ async fn exchange(
         available_model_ids: None,
         dpop_key: Some(Box::new(pending.dpop_key.clone())),
         dpop_nonce: None,
+        gateway: None,
     })
 }
 
@@ -508,6 +509,7 @@ pub async fn refresh(
         expires: expiry(&response.body),
         // Keep Google's newest nonce, else the one this request just used.
         dpop_nonce: response.nonce.or(nonce),
+        gateway: None,
         ..credential.clone()
     })
 }
@@ -697,6 +699,7 @@ mod tests {
             available_model_ids: None,
             dpop_key: Some(Box::new(key)),
             dpop_nonce: None,
+            gateway: None,
         }
     }
 

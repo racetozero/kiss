@@ -33,12 +33,12 @@ unimplemented = "warn"
 
 [workspace.metadata.pi]
 repository = "earendil-works/pi"
-release = "v1.10.0"
-release_commit = "23b38e60d3506a7fefc2b31db65e680f4d7a8350"
-release_published_at = "2026-12-11T22:48:19Z"
-parity_commit = "23b38e60d3506a7fefc2b31db65e680f4d7a8350"
-parity_checked_at = "2026-12-13T03:35:51Z"
-catalog_package = "@earendil-works/pi-ai@1.10.0"
+release = "v1.11.0"
+release_commit = "968e93846beaa5c881d32ed95dd8b7be072e323f"
+release_published_at = "2026-12-21T22:24:09Z"
+parity_commit = "968e93846beaa5c881d32ed95dd8b7be072e323f"
+parity_checked_at = "2026-12-22T00:00:54Z"
+catalog_package = "@earendil-works/pi-ai@1.11.0"
 
 [workspace.dependencies]
 anyhow = "1"

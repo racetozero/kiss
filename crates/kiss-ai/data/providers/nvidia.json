@@ -26,32 +26,6 @@
       },
       "type": "chat"
     },
-    "chat:mistralai/mistral-large-4-1t-a52b": {
-      "id": "mistralai/mistral-large-4-1t-a52b",
-      "name": "Mistral Large 4",
-      "api": "openai-completions",
-      "provider": "nvidia",
-      "baseUrl": "https://integrate.api.nvidia.com/v1",
-      "reasoning": true,
-      "input": ["text", "image"],
-      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-      "contextWindow": 262144,
-      "maxTokens": 262144,
-      "headers": { "NVCF-POLL-SECONDS": "3600" },
-      "compat": {
-        "supportsStore": false,
-        "supportsReasoningEffort": false,
-        "maxTokensField": "max_tokens",
-        "supportsLongCacheRetention": false,
-        "supportsStrictMode": false
-      },
-      "inputLimits": {
-        "images": {
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
-      },
-      "type": "chat"
-    },
     "chat:moonshotai/kimi-k3.1-pro": {
       "id": "moonshotai/kimi-k3.1-pro",
       "name": "Kimi K3.1 Pro",
@@ -155,8 +129,8 @@
       "reasoning": true,
       "input": ["text"],
       "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
-      "contextWindow": 262144,
-      "maxTokens": 262144,
+      "contextWindow": 1048576,
+      "maxTokens": 1048576,
       "headers": { "NVCF-POLL-SECONDS": "3600" },
       "compat": {
         "supportsStore": false,
@@ -177,7 +151,7 @@
       "input": ["text", "image"],
       "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
       "contextWindow": 1048576,
-      "maxTokens": 8192,
+      "maxTokens": 131072,
       "headers": { "NVCF-POLL-SECONDS": "3600" },
       "compat": {
         "supportsStore": false,
@@ -211,6 +185,32 @@
         "maxTokensField": "max_tokens",
         "supportsLongCacheRetention": false,
         "supportsStrictMode": false
+      },
+      "type": "chat"
+    },
+    "chat:qwen/qwen4-35b-a3b": {
+      "id": "qwen/qwen4-35b-a3b",
+      "name": "Qwen4 35B-A3B",
+      "api": "openai-completions",
+      "provider": "nvidia",
+      "baseUrl": "https://integrate.api.nvidia.com/v1",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 1048576,
+      "headers": { "NVCF-POLL-SECONDS": "3600" },
+      "compat": {
+        "supportsStore": false,
+        "supportsReasoningEffort": false,
+        "maxTokensField": "max_tokens",
+        "supportsLongCacheRetention": false,
+        "supportsStrictMode": false
+      },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
       },
       "type": "chat"
     },

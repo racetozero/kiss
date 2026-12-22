@@ -38,6 +38,25 @@ impl Default for OAuthConfig {
 }
 
 impl OAuthConfig {
+    /// The gateway's origin, as stored in the credentials it issues.
+    fn origin(&self) -> String {
+        Url::parse(&self.gateway)
+            .map(|url| url.origin().ascii_serialization())
+            .unwrap_or_else(|_| self.gateway.trim_end_matches('/').to_string())
+    }
+
+    /// Refuse a sign-in that another gateway issued, so its tokens are
+    /// never sent to this one. Sign-ins without a gateway pass.
+    pub fn check_issuer(&self, credential: &OAuthCredential) -> Result<()> {
+        let origin = self.origin();
+        match &credential.gateway {
+            Some(issuer) if *issuer != origin => anyhow::bail!(
+                "This Radius sign-in is from {issuer}, but RADIUS_GATEWAY is {origin}. Run `kiss login radius` to sign in to {origin}, or set RADIUS_GATEWAY={issuer}"
+            ),
+            _ => Ok(()),
+        }
+    }
+
     fn endpoint(&self, path: &str) -> String {
         format!("{}{}", self.gateway.trim_end_matches('/'), path)
     }
@@ -135,6 +154,7 @@ async fn token_request(
         client_id: None,
         dpop_key: None,
         dpop_nonce: None,
+        gateway: Some(config.origin()),
     })
 }
 
@@ -326,6 +346,7 @@ pub async fn refresh(
     credential: &OAuthCredential,
     config: &OAuthConfig,
 ) -> Result<OAuthCredential> {
+    config.check_issuer(credential)?;
     token_request(
         config,
         &[
@@ -337,4 +358,49 @@ pub async fn refresh(
     )
     .await
     .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sign_in_is_refused_by_a_gateway_that_did_not_issue_it() {
+        let config = |gateway: &str| OAuthConfig {
+            gateway: gateway.into(),
+            ..Default::default()
+        };
+        let credential = |gateway: Option<&str>| -> OAuthCredential {
+            serde_json::from_value(serde_json::json!({
+                "type": "oauth",
+                "access": "a",
+                "refresh": "r",
+                "expires": 0,
+                "gateway": gateway,
+            }))
+            .unwrap()
+        };
+        let issued = credential(Some("https://radius.pi.dev"));
+        assert!(
+            config("https://radius.pi.dev/")
+                .check_issuer(&issued)
+                .is_ok()
+        );
+        assert!(
+            config("https://radius.pi.dev:443")
+                .check_issuer(&issued)
+                .is_ok()
+        );
+        let error = config("https://gateway.example")
+            .check_issuer(&issued)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("kiss login radius"), "{error}");
+        // Sign-ins from before KISS stored the gateway still work.
+        assert!(
+            config("https://gateway.example")
+                .check_issuer(&credential(None))
+                .is_ok()
+        );
+    }
 }

@@ -31,7 +31,7 @@
     },
     "chat:gemini-4-carbon": {
       "id": "gemini-4-carbon",
-      "name": "Gemini 4 Carbon",
+      "name": "Gemini Carbon",
       "api": "google-interactions",
       "provider": "google-ai-ultra",
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
@@ -60,7 +60,7 @@
     },
     "chat:gemini-4-hydrogen": {
       "id": "gemini-4-hydrogen",
-      "name": "Gemini 4 Hydrogen",
+      "name": "Gemini Hydrogen",
       "api": "google-interactions",
       "provider": "google-ai-ultra",
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
@@ -89,7 +89,7 @@
     },
     "chat:gemini-4-neon": {
       "id": "gemini-4-neon",
-      "name": "Gemini 4 Neon",
+      "name": "Gemini Neon",
       "api": "google-interactions",
       "provider": "google-ai-ultra",
       "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
@@ -97,6 +97,35 @@
       "thinkingLevelMap": {
         "off": null,
         "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": null
+      },
+      "input": ["text", "image"],
+      "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 },
+      "contextWindow": 1048576,
+      "maxTokens": 65536,
+      "inputLimits": {
+        "maxRequestBytes": 104857600,
+        "images": {
+          "maxPerRequest": 3600,
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:gemini-helium": {
+      "id": "gemini-helium",
+      "name": "Gemini Helium",
+      "api": "google-interactions",
+      "provider": "google-ai-ultra",
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+      "reasoning": true,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": "minimal",
         "low": "low",
         "medium": "medium",
         "high": "high",

@@ -1,5 +1,33 @@
 {
   "anthropic-messages": {
+    "chat:DeepSeek-Flash": {
+      "id": "DeepSeek-Flash",
+      "name": "DeepSeek V4.1 Flash 1214",
+      "api": "anthropic-messages",
+      "provider": "minimax",
+      "baseUrl": "https://api.minimax.io/anthropic",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 0.15, "output": 0.6, "cacheRead": 0.003, "cacheWrite": 0 },
+      "contextWindow": 1000000,
+      "maxTokens": 393216,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": null,
+        "high": "high",
+        "xhigh": null,
+        "max": "max"
+      },
+      "compat": { "forceAdaptiveThinking": true },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
     "chat:MiniMax-M2.7": {
       "id": "MiniMax-M2.7",
       "name": "MiniMax-M2.7",
@@ -95,6 +123,34 @@
       "reasoning": true,
       "input": ["text", "image"],
       "cost": { "input": 0.8, "output": 3.1, "cacheRead": 0.05, "cacheWrite": 0 },
+      "contextWindow": 1000000,
+      "maxTokens": 262144,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "compat": { "forceAdaptiveThinking": true },
+      "inputLimits": {
+        "images": {
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:MiniMax-M4-Highspeed": {
+      "id": "MiniMax-M4-Highspeed",
+      "name": "MiniMax-M4-Highspeed",
+      "api": "anthropic-messages",
+      "provider": "minimax",
+      "baseUrl": "https://api.minimax.io/anthropic",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": { "input": 1.6, "output": 6.2, "cacheRead": 0.1, "cacheWrite": 0 },
       "contextWindow": 1000000,
       "maxTokens": 262144,
       "thinkingLevelMap": {

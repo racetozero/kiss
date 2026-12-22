@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Changed
+
+- KISS tracks Pi v1.11.0. The model catalog is `@earendil-works/pi-ai@1.11.0`:
+  it adds Claude Opus 5.6 and Claude Sonnet 5.6 on Anthropic and gateways,
+  Gemini Helium on Google, the Google AI Ultra plan, OpenRouter, Vercel AI
+  Gateway, OpenCode, and GitHub Copilot, Mistral 5 Flash and Nano, and
+  DeepSeek V4.1 Flash 1214 on many providers, and removes models that their
+  providers shut down, such as GPT-5 and o3 on OpenAI and Azure.
+- The default Google AI Ultra plan model is Gemini Helium, as in Pi v1.11.0.
+- The `read` tool names the file in an image result (`Read image file
+  shots/a.png [image/png]`), so after several image reads the model can tell
+  the images apart.
+- PowerShell commands run with `POWERSHELL_TELEMETRY_OPTOUT=1` unless the
+  environment sets it, so `pwsh` skips its startup telemetry.
+
+### Fixed
+
+- Gemini Helium and other Gemini models whose IDs have no version get a
+  thinking level instead of a token budget, from Pi v1.11.0. KISS now reads
+  `compat.thinkingConfig` from the catalog and from `models.json`.
+- A Radius sign-in is no longer sent to a gateway other than the one that
+  issued it, for example after `RADIUS_GATEWAY` changed. KISS asks you to
+  sign in to Radius again. Sign-ins from before this release have no gateway
+  and still work.
+- Fuzzy model search finds the model for a model word followed by its
+  version: `opus55` finds Claude Opus 5.5 before Claude Sonnet 5.5.
+
 ## 0.0.50 - 2026-12-15
 
 ### Fixed

@@ -187,6 +187,7 @@ fn credential_from_token(token: TokenResponse, client_id: Option<&str>) -> Resul
         client_id: client_id.map(str::to_string),
         dpop_key: None,
         dpop_nonce: None,
+        gateway: None,
     })
 }
 
@@ -780,6 +781,7 @@ mod tests {
                 client_id: Some("issued-client".into()),
                 dpop_key: None,
                 dpop_nonce: None,
+                gateway: None,
             };
             let config = OAuthConfig {
                 auth_base_url: base,
@@ -858,6 +860,7 @@ mod tests {
             client_id: None,
             dpop_key: None,
             dpop_nonce: None,
+            gateway: None,
         };
         let error = refresh(&credential, &test_config(base))
             .await

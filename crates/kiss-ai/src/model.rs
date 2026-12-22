@@ -78,6 +78,10 @@ pub struct OpenAICompat {
     /// Send reasoning from earlier assistant messages back (Amazon Bedrock).
     /// Kimi K3 fails on Converse when it is sent. The default is true.
     pub supports_reasoning_replay: Option<bool>,
+    /// How a Google model takes its thinking setting: `level` sends
+    /// `thinkingLevel`, `budget` sends `thinkingBudget`. Without it the model
+    /// ID decides, which misses IDs without a version such as `gemini-helium`.
+    pub thinking_config: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -148,6 +152,7 @@ impl OpenAICompat {
             supports_reasoning_replay: override_values
                 .supports_reasoning_replay
                 .or(self.supports_reasoning_replay),
+            thinking_config: override_values.thinking_config.or(self.thinking_config),
         }
     }
 }

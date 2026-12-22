@@ -120,7 +120,7 @@ impl AgentTool for ReadTool {
             let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
             return Ok(ToolResult {
                 content: vec![
-                    ContentBlock::text(format!("Read image file [{mime}]")),
+                    ContentBlock::text(format!("Read image file {path} [{mime}]")),
                     ContentBlock::Image {
                         data,
                         mime_type: mime.to_string(),
@@ -332,6 +332,10 @@ mod tests {
             )
             .await
             .unwrap();
+        // The note names the file, so the model can tell images apart.
+        assert!(
+            matches!(&r.content[0], ContentBlock::Text { text, .. } if text == "Read image file i.png [image/png]")
+        );
         assert!(
             matches!(&r.content[1], ContentBlock::Image { mime_type, .. } if mime_type == "image/png")
         );

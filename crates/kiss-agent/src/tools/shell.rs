@@ -196,6 +196,11 @@ pub fn command(shell_path: Option<&str>, source: &str, prefix: Option<&str>) -> 
     }
     if matches!(name.as_str(), "powershell" | "pwsh") {
         command.args(["-NoProfile", "-NonInteractive", "-Command"]);
+        // pwsh spends about 25 ms of each start on telemetry. A value that
+        // the user set is kept.
+        if std::env::var_os("POWERSHELL_TELEMETRY_OPTOUT").is_none() {
+            command.env("POWERSHELL_TELEMETRY_OPTOUT", "1");
+        }
     } else {
         command.arg("-c");
     }
@@ -206,6 +211,25 @@ pub fn command(shell_path: Option<&str>, source: &str, prefix: Option<&str>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn powershell_skips_startup_telemetry_unless_the_user_set_it() {
+        let envs = |shell: &str| {
+            command(Some(shell), "echo", None)
+                .as_std()
+                .get_envs()
+                .filter(|(name, _)| *name == "POWERSHELL_TELEMETRY_OPTOUT")
+                .map(|(_, value)| value.map(|value| value.to_owned()))
+                .collect::<Vec<_>>()
+        };
+        let expected = match std::env::var_os("POWERSHELL_TELEMETRY_OPTOUT") {
+            Some(_) => vec![],
+            None => vec![Some("1".into())],
+        };
+        assert_eq!(envs("pwsh"), expected);
+        assert_eq!(envs("/opt/powershell/powershell"), expected);
+        assert!(envs("bash").is_empty());
+    }
 
     #[test]
     fn windows_bash_gets_the_command_in_the_environment_except_wsl_launchers() {

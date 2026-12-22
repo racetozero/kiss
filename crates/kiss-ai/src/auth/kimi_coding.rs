@@ -78,6 +78,7 @@ fn credential(body: &Value) -> Result<OAuthCredential> {
         client_id: None,
         dpop_key: None,
         dpop_nonce: None,
+        gateway: None,
     })
 }
 

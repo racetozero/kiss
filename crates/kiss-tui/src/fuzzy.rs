@@ -5,12 +5,22 @@
 pub struct PreparedFuzzyQuery {
     chars: Vec<char>,
     ascii: Option<Vec<u8>>,
+    /// Length of the query's leading run of two or more ASCII letters or
+    /// digits (`opus` in `opus55`), else of the whole query.
+    anchor: usize,
 }
 
 impl PreparedFuzzyQuery {
     pub fn new(query: &str) -> Self {
+        let chars: Vec<char> = query.to_lowercase().chars().collect();
+        let run = |test: fn(&char) -> bool| chars.iter().take_while(|c| test(c)).count();
+        let anchor = [run(char::is_ascii_lowercase), run(char::is_ascii_digit)]
+            .into_iter()
+            .find(|&length| length >= 2)
+            .unwrap_or(chars.len());
         Self {
-            chars: query.to_lowercase().chars().collect(),
+            anchor,
+            chars,
             ascii: query.is_ascii().then(|| {
                 query
                     .bytes()
@@ -26,12 +36,13 @@ impl PreparedFuzzyQuery {
         if let Some(query) = self.ascii.as_deref()
             && candidate.is_ascii()
         {
-            return score_ascii(query, candidate.as_bytes());
+            return score_ascii(query, candidate.as_bytes(), self.anchor);
         }
         let candidate: Vec<char> = candidate.chars().flat_map(char::to_lowercase).collect();
         best_alignment(
             &self.chars,
             &candidate,
+            self.anchor,
             |character| character,
             |character| matches!(character, '/' | '_' | '-' | '.' | ' '),
         )
@@ -43,10 +54,11 @@ impl PreparedFuzzyQuery {
     }
 }
 
-fn score_ascii(query: &[u8], candidate: &[u8]) -> Option<i64> {
+fn score_ascii(query: &[u8], candidate: &[u8], anchor: usize) -> Option<i64> {
     best_alignment(
         query,
         candidate,
+        anchor,
         |byte| byte.to_ascii_lowercase(),
         |byte| matches!(byte, b'/' | b'_' | b'-' | b'.' | b' '),
     )
@@ -57,6 +69,7 @@ fn score_ascii(query: &[u8], candidate: &[u8]) -> Option<i64> {
 fn best_alignment<T: Copy + PartialEq>(
     query: &[T],
     candidate: &[T],
+    anchor: usize,
     lower: impl Fn(T) -> T,
     boundary: impl Fn(T) -> bool,
 ) -> Option<i64> {
@@ -89,16 +102,19 @@ fn best_alignment<T: Copy + PartialEq>(
         (query_index == query.len()).then_some(score)
     };
     // The greedy alignment can scatter the query over an earlier, unrelated
-    // part of the candidate (`opus` in `openrouter/...`), so also score each
-    // contiguous occurrence and keep the best alignment.
-    let contiguous = (1..=candidate.len().saturating_sub(query.len())).filter(|&start| {
-        candidate[start..start + query.len()]
+    // part of the candidate (`opus` in `openrouter/...`, or `opus55` taking
+    // `o` and `p` from `anthropic`), so also align from each occurrence of
+    // the anchor and keep the best alignment. Every contiguous occurrence of
+    // the query starts with the anchor.
+    let anchor = &query[..anchor];
+    let anchored = (1..=candidate.len().saturating_sub(anchor.len())).filter(|&start| {
+        candidate[start..start + anchor.len()]
             .iter()
-            .zip(query)
+            .zip(anchor)
             .all(|(item, query)| lower(*item) == *query)
     });
     std::iter::once(0)
-        .chain(contiguous)
+        .chain(anchored)
         .filter_map(greedy_from)
         .max()
         // Prefer shorter candidates.
@@ -170,6 +186,19 @@ mod tests {
     }
 
     #[test]
+    fn model_word_followed_by_its_version_finds_that_model() {
+        let ranked = fuzzy_rank(
+            "opus55",
+            [
+                "anthropic/claude-sonnet-5-5",
+                "anthropic/claude-opus-5-5",
+                "anthropic/claude-sonnet-5-6",
+            ],
+        );
+        assert_eq!(ranked[0], 1);
+    }
+
+    #[test]
     fn equal_candidates_keep_their_own_positions() {
         assert_eq!(fuzzy_rank("cont", ["continue", "continue"]), [0, 1]);
     }
@@ -195,6 +224,7 @@ mod tests {
             let unicode_only = PreparedFuzzyQuery {
                 chars: lowered,
                 ascii: None,
+                anchor: prepared.anchor,
             };
             for candidate in ["src/main.rs", "some_file-42.rs", "README.md", ""] {
                 assert_eq!(prepared.score(candidate), unicode_only.score(candidate));

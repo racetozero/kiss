@@ -142,6 +142,7 @@ async fn mint(
         client_id: None,
         dpop_key: None,
         dpop_nonce: None,
+        gateway: None,
     })
 }
 

@@ -85,6 +85,7 @@ fn credential(body: &Value, old_refresh: Option<&str>) -> Result<OAuthCredential
         client_id: None,
         dpop_key: None,
         dpop_nonce: None,
+        gateway: None,
     })
 }
 

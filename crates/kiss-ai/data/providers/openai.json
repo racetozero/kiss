@@ -174,126 +174,6 @@
       },
       "type": "chat"
     },
-    "chat:gpt-5": {
-      "id": "gpt-5",
-      "name": "GPT-5",
-      "api": "openai-responses",
-      "provider": "openai",
-      "baseUrl": "https://api.openai.com/v1",
-      "reasoning": true,
-      "input": ["text", "image"],
-      "cost": { "input": 1.25, "output": 10, "cacheRead": 0.125, "cacheWrite": 0 },
-      "contextWindow": 400000,
-      "maxTokens": 128000,
-      "thinkingLevelMap": {
-        "off": null,
-        "minimal": "minimal",
-        "low": "low",
-        "medium": "medium",
-        "high": "high",
-        "xhigh": null,
-        "max": null
-      },
-      "compat": { "supportsStrictMode": true, "supportsOpenAIGrammarTools": true },
-      "inputLimits": {
-        "maxRequestBytes": 536870912,
-        "images": {
-          "maxPerRequest": 1500,
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
-      },
-      "type": "chat"
-    },
-    "chat:gpt-5-mini": {
-      "id": "gpt-5-mini",
-      "name": "GPT-5 Mini",
-      "api": "openai-responses",
-      "provider": "openai",
-      "baseUrl": "https://api.openai.com/v1",
-      "reasoning": true,
-      "input": ["text", "image"],
-      "cost": { "input": 0.25, "output": 2, "cacheRead": 0.025, "cacheWrite": 0 },
-      "contextWindow": 400000,
-      "maxTokens": 128000,
-      "thinkingLevelMap": {
-        "off": null,
-        "minimal": "minimal",
-        "low": "low",
-        "medium": "medium",
-        "high": "high",
-        "xhigh": null,
-        "max": null
-      },
-      "compat": { "supportsStrictMode": true, "supportsOpenAIGrammarTools": true },
-      "inputLimits": {
-        "maxRequestBytes": 536870912,
-        "images": {
-          "maxPerRequest": 1500,
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
-      },
-      "type": "chat"
-    },
-    "chat:gpt-5-nano": {
-      "id": "gpt-5-nano",
-      "name": "GPT-5 Nano",
-      "api": "openai-responses",
-      "provider": "openai",
-      "baseUrl": "https://api.openai.com/v1",
-      "reasoning": true,
-      "input": ["text", "image"],
-      "cost": { "input": 0.05, "output": 0.4, "cacheRead": 0.005, "cacheWrite": 0 },
-      "contextWindow": 400000,
-      "maxTokens": 128000,
-      "thinkingLevelMap": {
-        "off": null,
-        "minimal": "minimal",
-        "low": "low",
-        "medium": "medium",
-        "high": "high",
-        "xhigh": null,
-        "max": null
-      },
-      "compat": { "supportsStrictMode": true, "supportsOpenAIGrammarTools": true },
-      "inputLimits": {
-        "maxRequestBytes": 536870912,
-        "images": {
-          "maxPerRequest": 1500,
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
-      },
-      "type": "chat"
-    },
-    "chat:gpt-5-pro": {
-      "id": "gpt-5-pro",
-      "name": "GPT-5 Pro",
-      "api": "openai-responses",
-      "provider": "openai",
-      "baseUrl": "https://api.openai.com/v1",
-      "reasoning": true,
-      "input": ["text", "image"],
-      "cost": { "input": 15, "output": 120, "cacheRead": 0, "cacheWrite": 0 },
-      "contextWindow": 400000,
-      "maxTokens": 128000,
-      "thinkingLevelMap": {
-        "off": null,
-        "minimal": null,
-        "low": null,
-        "medium": null,
-        "high": "high",
-        "xhigh": null,
-        "max": null
-      },
-      "compat": { "supportsStrictMode": true, "supportsOpenAIGrammarTools": true },
-      "inputLimits": {
-        "maxRequestBytes": 536870912,
-        "images": {
-          "maxPerRequest": 1500,
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
-      },
-      "type": "chat"
-    },
     "chat:gpt-5.1": {
       "id": "gpt-5.1",
       "name": "GPT-5.1",
@@ -1037,6 +917,54 @@
       },
       "type": "chat"
     },
+    "chat:gpt-6-luna-healthcare": {
+      "id": "gpt-6-luna-healthcare",
+      "name": "GPT-6 Luna Healthcare",
+      "api": "openai-responses",
+      "provider": "openai",
+      "baseUrl": "https://api.openai.com/v1",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": {
+        "input": 0.1,
+        "output": 0.5,
+        "cacheRead": 0.01,
+        "cacheWrite": 0.125,
+        "tiers": [
+          {
+            "inputTokensAbove": 272000,
+            "input": 0.2,
+            "output": 0.75,
+            "cacheRead": 0.02,
+            "cacheWrite": 0.25
+          }
+        ]
+      },
+      "contextWindow": 1050000,
+      "maxTokens": 128000,
+      "thinkingLevelMap": {
+        "off": "none",
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "compat": {
+        "supportsStrictMode": true,
+        "supportsOpenAIGrammarTools": true,
+        "supportsExplicitPromptCacheMode": true
+      },
+      "inputLimits": {
+        "maxRequestBytes": 536870912,
+        "images": {
+          "maxPerRequest": 1500,
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
     "chat:gpt-6-sol": {
       "id": "gpt-6-sol",
       "name": "GPT-6 Sol",
@@ -1227,6 +1155,54 @@
         "supportsMidConvoSystemMessages": true,
         "supportsExplicitPromptCacheMode": true,
         "supportsMidConvoEffort": true
+      },
+      "inputLimits": {
+        "maxRequestBytes": 536870912,
+        "images": {
+          "maxPerRequest": 1500,
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
+    "chat:gpt-6.1-terra-healthcare": {
+      "id": "gpt-6.1-terra-healthcare",
+      "name": "GPT-6.1 Terra Healthcare",
+      "api": "openai-responses",
+      "provider": "openai",
+      "baseUrl": "https://api.openai.com/v1",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": {
+        "input": 1,
+        "output": 5,
+        "cacheRead": 0.05,
+        "cacheWrite": 1.25,
+        "tiers": [
+          {
+            "inputTokensAbove": 272000,
+            "input": 2,
+            "output": 7.5,
+            "cacheRead": 0.1,
+            "cacheWrite": 2.5
+          }
+        ]
+      },
+      "contextWindow": 1050000,
+      "maxTokens": 128000,
+      "thinkingLevelMap": {
+        "off": "none",
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "compat": {
+        "supportsStrictMode": true,
+        "supportsOpenAIGrammarTools": true,
+        "supportsExplicitPromptCacheMode": true
       },
       "inputLimits": {
         "maxRequestBytes": 536870912,
@@ -1489,6 +1465,54 @@
       },
       "type": "chat"
     },
+    "chat:gpt-6.3-astra-healthcare": {
+      "id": "gpt-6.3-astra-healthcare",
+      "name": "GPT-6.3 Astra Healthcare",
+      "api": "openai-responses",
+      "provider": "openai",
+      "baseUrl": "https://api.openai.com/v1",
+      "reasoning": true,
+      "input": ["text", "image"],
+      "cost": {
+        "input": 8,
+        "output": 40,
+        "cacheRead": 0.4,
+        "cacheWrite": 10,
+        "tiers": [
+          {
+            "inputTokensAbove": 272000,
+            "input": 16,
+            "output": 60,
+            "cacheRead": 0.8,
+            "cacheWrite": 20
+          }
+        ]
+      },
+      "contextWindow": 1050000,
+      "maxTokens": 128000,
+      "thinkingLevelMap": {
+        "off": null,
+        "minimal": null,
+        "low": "low",
+        "medium": "medium",
+        "high": "high",
+        "xhigh": "xhigh",
+        "max": "max"
+      },
+      "compat": {
+        "supportsStrictMode": true,
+        "supportsOpenAIGrammarTools": true,
+        "supportsExplicitPromptCacheMode": true
+      },
+      "inputLimits": {
+        "maxRequestBytes": 536870912,
+        "images": {
+          "maxPerRequest": 1500,
+          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
+        }
+      },
+      "type": "chat"
+    },
     "chat:gpt-daybreak-blue-latest": {
       "id": "gpt-daybreak-blue-latest",
       "name": "Daybreak Blue",
@@ -1554,66 +1578,6 @@
         "max": "max"
       },
       "compat": { "supportsStrictMode": true, "supportsExplicitPromptCacheMode": true },
-      "inputLimits": {
-        "maxRequestBytes": 536870912,
-        "images": {
-          "maxPerRequest": 1500,
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
-      },
-      "type": "chat"
-    },
-    "chat:o3": {
-      "id": "o3",
-      "name": "o3",
-      "api": "openai-responses",
-      "provider": "openai",
-      "baseUrl": "https://api.openai.com/v1",
-      "reasoning": true,
-      "input": ["text", "image"],
-      "cost": { "input": 2, "output": 8, "cacheRead": 0.5, "cacheWrite": 0 },
-      "contextWindow": 200000,
-      "maxTokens": 100000,
-      "thinkingLevelMap": {
-        "off": null,
-        "minimal": null,
-        "low": "low",
-        "medium": "medium",
-        "high": "high",
-        "xhigh": null,
-        "max": null
-      },
-      "compat": { "supportsStrictMode": true },
-      "inputLimits": {
-        "maxRequestBytes": 536870912,
-        "images": {
-          "maxPerRequest": 1500,
-          "resize": { "maxWidth": 2000, "maxHeight": 2000, "maxBytes": 4718592, "jpegQuality": 80 }
-        }
-      },
-      "type": "chat"
-    },
-    "chat:o3-pro": {
-      "id": "o3-pro",
-      "name": "o3-pro",
-      "api": "openai-responses",
-      "provider": "openai",
-      "baseUrl": "https://api.openai.com/v1",
-      "reasoning": true,
-      "input": ["text", "image"],
-      "cost": { "input": 20, "output": 80, "cacheRead": 0, "cacheWrite": 0 },
-      "contextWindow": 200000,
-      "maxTokens": 100000,
-      "thinkingLevelMap": {
-        "off": null,
-        "minimal": null,
-        "low": "low",
-        "medium": "medium",
-        "high": "high",
-        "xhigh": null,
-        "max": null
-      },
-      "compat": { "supportsStrictMode": true },
       "inputLimits": {
         "maxRequestBytes": 536870912,
         "images": {

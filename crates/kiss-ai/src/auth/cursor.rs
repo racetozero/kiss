@@ -122,6 +122,7 @@ pub async fn login_browser(
             client_id: None,
             dpop_key: None,
             dpop_nonce: None,
+            gateway: None,
         });
     }
 }
@@ -160,6 +161,7 @@ pub async fn refresh(
         client_id: None,
         dpop_key: None,
         dpop_nonce: None,
+        gateway: None,
     })
 }
 

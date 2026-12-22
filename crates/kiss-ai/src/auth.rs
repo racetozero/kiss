@@ -47,6 +47,10 @@ pub struct OAuthCredential {
     /// Google AI Ultra: the latest `DPoP-Nonce` from a refresh.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dpop_nonce: Option<String>,
+    /// Radius: the origin of the gateway that issued the tokens, so another
+    /// gateway never gets them. Sign-ins from before KISS stored it have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
 }
 
 impl OAuthCredential {
@@ -474,6 +478,11 @@ async fn resolve_api_key_async_generic(
 ) -> Result<Option<String>> {
     let mut file = read_auth_file();
     if let Some(entry) = file.entries.get(provider).cloned() {
+        if provider == "radius"
+            && let AuthEntry::OAuth(credential) = &entry
+        {
+            radius::OAuthConfig::default().check_issuer(credential)?;
+        }
         match entry {
             AuthEntry::Detailed { key, .. }
                 if provider == "google-vertex"
@@ -882,6 +891,7 @@ mod tests {
             available_model_ids: None,
             dpop_key: Some(Box::new(key)),
             dpop_nonce: None,
+            gateway: None,
         };
         let mut auth = AuthFile::default();
         auth.entries.insert(
@@ -892,6 +902,7 @@ mod tests {
         let refreshed = OAuthCredential {
             access: "new".into(),
             dpop_nonce: Some("nonce-1".into()),
+            gateway: None,
             ..login.clone()
         };
         accounts::save_refreshed_at(
@@ -1127,6 +1138,7 @@ mod tests {
                     client_id: None,
                     dpop_key: None,
                     dpop_nonce: None,
+                    gateway: None,
                 }),
             );
         }
