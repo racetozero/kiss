@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.0.51 - 2026-12-21
+
 ### Changed
 
 - KISS tracks Pi v1.11.0. The model catalog is `@earendil-works/pi-ai@1.11.0`:
