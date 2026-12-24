@@ -1,190 +1,107 @@
 /// The RPC server: it reads commands as lines of JSON and writes their answers and the events of
 /// the session, over a pair of streams or over WebSocket.
 ///
-/// Only a line feed ends a line; see [[LineBuffer]]. One task writes, so lines never mix. A command
-/// that has to wait runs in a task of its own, so that an `abort` reaches the agent while it works.
-/// `prompt` answers when the prompt is accepted, and the event `agent_settled` tells its end.
+/// Only a line feed ends a line; see [[LineBuffer]]. A command that has to wait runs in a task of
+/// its own, so that an `abort` reaches the agent while it works. `prompt` answers when the prompt is
+/// accepted, and the event `agent_settled` tells its end.
 namespace sdk
-
-/// What a client gets.
-priv enum Outgoing {
-    Line(str)
-    /// A whole frame of a WebSocket.
-    Frame(Vec<u8>)
-}
-
-/// What the tasks of one client share.
-priv struct Link {
-    lines: std.sync.Channel<Outgoing>
-    /// Commands on their way to a task.
-    waiting: std.sync.Channel<Request>
-}
-
-priv fn new_link() -> Link { Link { lines: std.sync.Channel.unbounded<Outgoing>(), waiting: std.sync.Channel.unbounded<Request>() } }
-
-priv fn release_link(move l: Link) {
-    let Link { lines, waiting } = move l
-    std.sync.Channel.release(move lines)
-    std.sync.Channel.release(move waiting)
-}
-
-priv fn put_line(l: Link, move line: str) { let _ = l.lines.try_send(.Line(line)) }
 
 /// The answer to something that is no command.
 priv fn parse_error_line(why: str) -> str { Response.err("parse", why).to_line() }
 
-/// Answers one line, or answers true when the command needs a task that runs [[run_waiting]].
-priv fn dispatch(s: Session, l: Link, line: str) -> bool needs { Io, agent.Tools } {
-    let r = decode_request(line) catch { e => {
-        put_line(l, parse_error_line("$e"))
-        return false
-    } }
-    if r.command is .Abort | .Compact { .. } | .Bash { .. } {
-        let _ = l.waiting.try_send(move r)
-        return true
+/// Answers one line, or hands a command that has to wait to [[serve_waiting]].
+priv fn dispatch(s: Session, l: Link, waiting: std.sync.Channel<Request>, line: str) needs { Io, agent.Tools } {
+    match try decode_request(line) {
+        .Err(e) => l.put(parse_error_line("$e"))
+        .Ok(r) => if r.command is .Abort | .Compact { .. } | .Bash { .. } {
+            let _ = waiting.try_send(r.clone())
+        } else {
+            l.put(s.execute_with_id(r.command, r.id).to_line())
+        }
     }
-    put_line(l, s.execute_with_id(r.command, r.id).to_line())
-    false
 }
 
-priv fn run_waiting(s: Session, l: Link) needs { Io, agent.Tools } {
-    let taken = l.waiting.try_recv().ok()
-    if taken is .Some(r) { put_line(l, s.execute_with_id(r.command, r.id).to_line()) }
+/// Runs each command that has to wait in a task, until the channel is closed and all are answered.
+priv fn serve_waiting(s: Session, l: Link, waiting: std.sync.Channel<Request>) needs { Io, agent.Tools } {
+    // A task cannot be given a value of its own, so it takes its command from here.
+    let handed = std.sync.Channel.unbounded<Request>()
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while (try waiting.recv()).ok() is .Some(r) {
+            let _ = handed.try_send(r.clone())
+            tasks.push_linear(fork { answer_next(s, l, handed) })
+        }
+        tasks.drain_with { move t => t.join_ok() }
+    }
+    std.sync.Channel.release(move handed)
+}
+
+priv fn answer_next(s: Session, l: Link, handed: std.sync.Channel<Request>) needs { Io, agent.Tools } {
+    if handed.try_recv().ok() is .Some(r) { l.put(s.execute_with_id(r.command, r.id).to_line()) }
 }
 
 /// Copies the events of the session until the session is closed or the task is cancelled.
-priv fn pump_events(events: EventStream, l: Link) { while events.recv() is .Some(event) { put_line(l, event.clone()) } }
+priv fn pump_events(events: EventStream, l: Link) { while events.recv() is .Some(event) { l.put(event.clone()) } }
 
-/// Where the lines of a client go.
-@derive(Copy, Eq)
-priv enum OutKind {
-    /// Each line ends with a line feed.
-    Stream
-    /// Each line is a message.
-    WebSocket
-}
-
-/// The most bytes that one write takes from the queue.
-priv const WRITE_BATCH: u64 = 65_536
-
-/// Writes the lines until [[Link]]`.lines` is closed and empty. When the client is gone it wakes
-/// the reader.
-priv fn write_lines(l: Link, fd: std.os.Fd, kind: OutKind, gone: std.sync.InboxSignal) needs { std.sys.Fs, std.sys.Net } {
-    let out = std.bytes.Bytes.new()
-    let codec = net.WsCodec.new(true)
-    while (try l.lines.recv()).ok() is .Some(first) {
-        out.clear()
-        push_out(codec, first, kind, mut out)
-        while out.len() < WRITE_BATCH && l.lines.try_recv().ok() is .Some(more) { push_out(codec, more, kind, mut out) }
-        let written = if kind is .Stream { try std.sys.Fs.write_all(fd, out) } else { try std.sys.Net.send(fd, out) }
-        if written.is_err() {
-            std.sync.Channel.close(l.lines)
-            let _ = gone.signal()
-            return
-        }
+/// Runs `read`, which dispatches what a client sends, beside the tasks that answer it. It returns
+/// when every command is answered; `read` answers false when the client gets no more answers.
+priv fn serve_client(s: Session, l: Link, output: std.os.Fd, kind: LinkKind, read: std.sync.Channel<Request> -> bool) needs { Io, agent.Tools } {
+    let waiting = std.sync.Channel.unbounded<Request>()
+    // Before the first command, so that no event of it is lost.
+    let events = s.events()
+    scope {
+        let writer = fork { write_queue(l, output, kind) }
+        let pump = fork { pump_events(events, l) }
+        let slow = fork { serve_waiting(s, l, waiting) }
+        let is_answered = read(waiting)
+        pump.cancel()
+        std.sync.Channel.close(waiting)
+        if is_answered { slow.join_ok() } else { slow.cancel() }
+        l.finish()
+        writer.join_ok()
     }
-}
-
-priv fn push_out(codec: net.WsCodec, next: Outgoing, kind: OutKind, mut out: std.bytes.Bytes) {
-    match next {
-        .Frame(bytes) => out.push_bytes(bytes)
-        .Line(line) => if kind is .Stream {
-            out.push_str(line)
-            out.push_byte('\n')
-        } else {
-            codec.encode(.Text(line.clone()), 0, mut out)
-        }
-    }
+    events.release()
+    std.sync.Channel.release(move waiting)
 }
 
 /// Serves one session on the standard input and output of the process. It returns when the input
 /// has ended and every command is answered.
-pub fn serve_stdio(s: Session) needs { Io, agent.Tools } fails { ai.Error } {
+pub fn serve_stdio(s: Session) needs { Io, agent.Tools } {
     let input = std.os.from_raw(0)
     let output = std.os.from_raw(1)
-    let done = try serve_streams(s, input, output)
+    serve_streams(s, input, output)
     // The streams belong to the process.
     let _ = std.os.into_raw(move input)
     let _ = std.os.into_raw(move output)
-    done?
 }
 
 /// Serves one session on a pair of streams. It ends when the input ends, when nobody reads the
 /// output any more, or when its scope is cancelled.
-pub fn serve_streams(s: Session, input: std.os.Fd, output: std.os.Fd) needs { Io, agent.Tools } fails { ai.Error } {
-    // A poller tells nothing about files, and a file never lets a reader wait.
-    let polls = if (try std.sys.Fs.stat_fd(input)) is .Ok(st) { !(st.kind is .File) } else { true }
-    let slot = std.sync.IoSlot.new()
-    let wake = slot.inbox()
-    let gone = slot.inbox_signal(wake)
-    let l = new_link()
-    let done = if move gone is .Some(signal) {
-        exchange_lines(s, l, input, output, mut slot, wake, signal, polls)
-        signal.release()
-        Result<(), ai.Error>.Ok(())
-    } else { Result<(), ai.Error>.Err(ai.Error.new("Could not watch the input of the RPC server")) }
-    std.sync.IoSlot.close(move slot) ?? ()
-    release_link(move l)
-    done?
-}
-
-priv fn exchange_lines(s: Session, l: Link, input: std.os.Fd, output: std.os.Fd, mut slot: std.sync.IoSlot, wake: std.sync.WaitSource, gone: std.sync.InboxSignal, polls: bool) needs { Io, agent.Tools } {
-    let sources: Vec<std.sync.WaitSource> = [wake]
-    // A device such as /dev/null cannot be watched, and does not let a reader wait either.
-    if polls && (try slot.io(input.borrow(), std.sys.Interest.of(.Readable))).ok() is .Some(source) { sources.push(source) }
-    // Before the first command, so that no event of it is lost.
-    let events = s.events()
-    scope {
-        let writer = fork { write_lines(l, output, .Stream, gone) }
-        let pump = fork { pump_events(events, l) }
-        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        let buffer = LineBuffer.new()
-        let chunk = std.bytes.Bytes.with_capacity(WRITE_BATCH)
-        let is_open = true
-        while is_open && !std.sync.Channel.is_closed(l.lines) && !std.tasks.scope_cancelled() {
-            if sources.len() > 1 {
-                // The writer or the scope ends the wait when it answers anything else.
-                if (try std.sync.wait_any(mut slot, sources, .None)).ok() != .Some(.Some(1)) { break }
+pub fn serve_streams(s: Session, input: std.os.Fd, output: std.os.Fd) needs { Io, agent.Tools } {
+    let l = Link.new()
+    serve_client(s, l, output, .Stream) { waiting =>
+        let failed = l.read(input) { line, is_whole =>
+            if std.bytes.is_valid_utf8(line) {
+                if text_of_line(line) is .Some(text) { dispatch(s, l, waiting, text) }
+                return true
             }
-            chunk.clear()
-            let n = std.sys.Fs.read_some(input, mut chunk) catch { e => {
-                put_line(l, parse_error_line(ai.io_text(e)))
-                break
-            } }
-            let lines: Vec<str> = []
-            if n == 0 {
-                is_open = false
-                if !std.bytes.is_valid_utf8(buffer.buffer) { put_line(l, parse_error_line(net.utf8_error(buffer.buffer))) } else if buffer.finish() is .Some(last) { lines.push(last.clone()) }
-            }
-            let fault: Option<str> = .None
-            each_line(mut buffer, chunk, { line =>
-                if fault is .None && !std.bytes.is_valid_utf8(line) {
-                    // The line feed belongs to what Rust checks, and ends a character that was cut.
-                    let whole = std.bytes.Bytes.new()
-                    whole.push_bytes(line)
-                    whole.push_byte('\n')
-                    fault = .Some(net.utf8_error(whole))
-                }
-                if fault is .None && text_of_line(line) is .Some(text) { lines.push(text.clone()) }
-            })
-            for line in lines { if dispatch(s, l, line) { tasks.push_linear(fork { run_waiting(s, l) }) } }
-            if fault is .Some(why) {
-                put_line(l, parse_error_line(why))
-                break
-            }
+            // The line feed belongs to what Rust checks, and ends a character that was cut.
+            let checked = std.bytes.Bytes.new()
+            checked.push_bytes(line)
+            if is_whole { checked.push_byte('\n') }
+            l.put(parse_error_line(net.utf8_error(checked)))
+            false
         }
-        pump.cancel()
-        tasks.drain_with { move t => t.join_ok() }
-        std.sync.Channel.close(l.lines)
-        writer.join_ok()
+        if failed is .Some(why) { l.put(parse_error_line(why)) }
+        true
     }
-    events.release()
+    l.release()
 }
 
 // ----- WebSocket ------------------------------------------------------------
 
 /// Serves one session to every client that connects to `address` over WebSocket. All clients share
-/// the session. It returns only when it cannot listen.
+/// the session. It returns only when it cannot listen, or when its scope is cancelled.
 pub fn serve_websocket(s: Session, address: std.sys.SocketAddr) needs { Io, agent.Tools } fails { ai.Error } {
     let listener = try { std.sys.Net.listen(address, std.sys.ListenOptions {})? } catch { e => fail coding.io_error(e) }
     let port = std.sys.Net.local_port(listener) ?? address.port()
@@ -206,7 +123,7 @@ priv fn accept_clients(s: Session, listener: std.os.Fd, clients: std.sync.Channe
             match move accepted {
                 .Ok(fd) => {
                     if move clients.try_send(move fd) is .Err(back) { match move back { .Full { item } | .Closed { item } => std.sys.Net.close_quiet(move item) } }
-                    tasks.push_linear(fork { serve_client(s, clients) })
+                    tasks.push_linear(fork { talk_websocket(s, clients) })
                 }
                 .Err(e) => { failed = .Some(e) }
             }
@@ -230,7 +147,8 @@ priv fn wait_readable(fd: std.os.Fd) -> bool needs { std.sys.Poll } {
     ready
 }
 
-priv fn serve_client(s: Session, clients: std.sync.Channel<std.os.Fd>) needs { Io, agent.Tools } {
+/// Serves the next client of the channel until its connection ends.
+priv fn talk_websocket(s: Session, clients: std.sync.Channel<std.os.Fd>) needs { Io, agent.Tools } {
     let taken = clients.try_recv().ok()
     let .Some(fd) = move taken else { return }
     let ended = try {
@@ -244,7 +162,7 @@ priv fn serve_client(s: Session, clients: std.sync.Channel<std.os.Fd>) needs { I
 /// The Rust build prints the error with its cause, and the text of its WebSocket library has the
 /// cause already, so it is there twice.
 priv fn protocol_error(why: str) -> ai.Error { ai.Error.new("WebSocket protocol error: $why: $why") }
-priv fn socket_error(e: std.sys.IoError) -> ai.Error { ai.Error.new("IO error: ${ai.io_text(e)}: ${ai.io_text(e)}") }
+priv fn socket_error(why: str) -> ai.Error { ai.Error.new("IO error: $why: $why") }
 
 /// Answers the HTTP request that opens a WebSocket. A wrong request gets no answer, only the end of
 /// the connection, as from the Rust build.
@@ -253,7 +171,7 @@ priv fn shake_hands(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { a
     let end: u64 = 0
     loop {
         if !wait_readable(fd) { fail protocol_error("Handshake not finished") }
-        let n = std.sys.Net.recv(fd, mut rx) catch { e => fail socket_error(e) }
+        let n = std.sys.Net.recv(fd, mut rx) catch { e => fail socket_error(ai.io_text(e)) }
         if n == 0 { fail protocol_error("Handshake not finished") }
         end = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n")
         if end < rx.len() { break }
@@ -274,106 +192,61 @@ priv fn shake_hands(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { a
     if key.is_empty() { fail protocol_error("No \"Sec-WebSocket-Key\" header") }
     let is_key = key.len() == 24 && (try std.enc.base64_decode_vec(key, .Standard)).ok() is .Some(raw) && raw.len() == 16
     if !is_key { fail protocol_error("Invalid \"Sec-WebSocket-Key\" header value") }
-    std.sys.Net.send(fd, "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: ${net.ws_accept(key)}\r\n\r\n") catch { e => fail socket_error(e) }
+    std.sys.Net.send(fd, "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: ${net.ws_accept(key)}\r\n\r\n") catch { e => fail socket_error(ai.io_text(e)) }
 }
 
 /// Serves one client until it closes the connection.
 priv fn serve_messages(s: Session, fd: std.os.Fd) needs { Io, agent.Tools } fails { ai.Error } {
-    let slot = std.sync.IoSlot.new()
-    let wake = slot.inbox()
-    let gone = slot.inbox_signal(wake)
-    let l = new_link()
-    let done: Result<net.WsMessage, ai.Error> = .Err(ai.Error.new("Could not watch the connection"))
-    if move gone is .Some(signal) {
-        done = try exchange_messages(s, l, fd, mut slot, wake, signal)
-        signal.release()
+    let l = Link.new()
+    let codec = net.WsCodec.new(true)
+    let farewell: net.WsMessage = .Close { code: 1005, reason: "" }
+    let fault: Option<ai.Error> = .None
+    serve_client(s, l, fd, .WebSocket) { waiting =>
+        let end = read_pieces(l, fd) { piece =>
+            if piece.is_empty() {
+                fault = .Some(protocol_error("Connection reset without closing handshake"))
+                return false
+            }
+            codec.feed(piece)
+            loop {
+                let pongs = std.bytes.Bytes.new()
+                let next = try codec.next(0, mut pongs)
+                // Only the writer writes, so that no frame ends up inside another.
+                if !pongs.is_empty() { let _ = l.queue.try_send(.Frame(pongs.into_vec())) }
+                match next {
+                    .Err(e) => {
+                        fault = .Some(codec_error(e.why))
+                        return false
+                    }
+                    .Ok(.None) => return true
+                    .Ok(.Some(.Text(text))) => dispatch_message(s, l, waiting, text)
+                    .Ok(.Some(.Binary(bytes))) => if std.bytes.is_valid_utf8(bytes) {
+                        dispatch_message(s, l, waiting, std.text.from_utf8_lossy(bytes))
+                    } else {
+                        l.put(parse_error_line(net.utf8_error(bytes)))
+                    }
+                    .Ok(.Some(.Close { code, reason })) => {
+                        farewell = if code == 1005 || is_close_code(code) { .Close { code, reason: reason.clone() } } else { .Close { code: 1002, reason: "Protocol violation" } }
+                        return false
+                    }
+                }
+            }
+        }
+        if end is .Failed(why) { fault = .Some(socket_error(why)) }
+        fault is .None
     }
-    std.sync.IoSlot.close(move slot) ?? ()
-    release_link(move l)
-    let farewell = done?
+    l.release()
+    if fault is .Some(why) { fail why.clone() }
     let out = std.bytes.Bytes.new()
-    net.WsCodec.new(true).encode(farewell, 0, mut out)
+    codec.encode(farewell, 0, mut out)
     std.sys.Net.send(fd, out) ?? ()
 }
 
-/// Answers the message that ends the connection.
-priv fn exchange_messages(s: Session, l: Link, fd: std.os.Fd, mut slot: std.sync.IoSlot, wake: std.sync.WaitSource, gone: std.sync.InboxSignal) -> net.WsMessage needs { Io, agent.Tools } fails { ai.Error } {
-    let source = slot.io(fd.borrow(), std.sys.Interest.of(.Readable)) catch { e => fail coding.io_error(e) }
-    let farewell: net.WsMessage = .Close { code: 1005, reason: "" }
-    let fault: Option<ai.Error> = .None
-    let events = s.events()
-    scope {
-        let writer = fork { write_lines(l, fd, .WebSocket, gone) }
-        let pump = fork { pump_events(events, l) }
-        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        let codec = net.WsCodec.new(true)
-        let chunk = std.bytes.Bytes.new()
-        let pongs = std.bytes.Bytes.new()
-        while (try std.sync.wait_any(mut slot, [wake, source], .None)).ok() == .Some(.Some(1)) {
-            chunk.clear()
-            let received = try std.sys.Net.recv(fd, mut chunk)
-            let n = match received {
-                .Ok(n) => n
-                .Err(e) => {
-                    fault = .Some(socket_error(e))
-                    break
-                }
-            }
-            if n == 0 {
-                fault = .Some(protocol_error("Connection reset without closing handshake"))
-                break
-            }
-            codec.feed(chunk)
-            let is_done = false
-            while !is_done {
-                let next = try codec.next(0, mut pongs)
-                // Only the writer writes, so that no frame ends up inside another.
-                if !pongs.is_empty() { let _ = l.lines.try_send(.Frame(std.mem.replace(mut pongs, std.bytes.Bytes.new()).into_vec())) }
-                let message = match next {
-                    .Ok(.Some(m)) => m.clone()
-                    .Ok(.None) => break
-                    .Err(e) => {
-                        fault = .Some(codec_error(e.why))
-                        is_done = true
-                        break
-                    }
-                }
-                let text = ""
-                match message {
-                    .Text(t) => { text = t.clone() }
-                    .Binary(bytes) => {
-                        if !std.bytes.is_valid_utf8(bytes) {
-                            put_line(l, parse_error_line(net.utf8_error(bytes)))
-                            continue
-                        }
-                        text = std.text.from_utf8_lossy(bytes)
-                    }
-                    .Close { code, reason } => {
-                        farewell = if code == 1005 || is_close_code(code) { .Close { code, reason: reason.clone() } } else { .Close { code: 1002, reason: "Protocol violation" } }
-                        is_done = true
-                        break
-                    }
-                }
-                // A client may put several commands into one message, each on its own line.
-                let buffer = LineBuffer.new()
-                let lines = buffer.push(text)
-                if buffer.finish() is .Some(last) { lines.push(last.clone()) }
-                for line in lines { if dispatch(s, l, line) { tasks.push_linear(fork { run_waiting(s, l) }) } }
-            }
-            if is_done { break }
-        }
-        pump.cancel()
-        if fault is .Some(_) {
-            tasks.drain_with { move t => std.tasks.Task.cancel(move t) }
-        } else {
-            tasks.drain_with { move t => t.join_ok() }
-        }
-        std.sync.Channel.close(l.lines)
-        writer.join_ok()
-    }
-    events.release()
-    if fault is .Some(why) { fail why.clone() }
-    farewell
+/// Dispatches the commands of one message. A client may put several into it, each on its own line.
+priv fn dispatch_message(s: Session, l: Link, waiting: std.sync.Channel<Request>, text: str) needs { Io, agent.Tools } {
+    let buffer = LineBuffer.new()
+    for line in buffer.push(text) { dispatch(s, l, waiting, line) }
+    if buffer.finish() is .Some(last) { dispatch(s, l, waiting, last) }
 }
 
 /// The codes that a client may close with.

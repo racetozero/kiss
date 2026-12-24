@@ -1,0 +1,368 @@
+/// The ACP server as an editor sees it, against the scripted provider.
+namespace modes
+
+priv bundle TestIo = { sdk.Io, std.sys.SystemEnv }
+
+priv fn json_of(text: str) -> core.Json { core.parse_json(text) ?? .Null }
+
+test "prompt keeps images and embeds resources" {
+    provide { std.sys.Clock.Fixed } {
+        let blocks: Vec<core.Json> = [json_of(text) for text in [
+            "{\"type\":\"text\",\"text\":\"inspect\"}"
+            "{\"type\":\"image\",\"data\":\"aGVsbG8=\",\"mimeType\":\"image/png\"}"
+            "{\"type\":\"resource_link\",\"name\":\"main\",\"uri\":\"file:///work/main.rs\"}"
+            "{\"type\":\"resource\",\"resource\":{\"text\":\"fn main() {}\",\"uri\":\"file:///work/main.rs\"}}"
+            "{\"type\":\"resource\",\"resource\":{\"blob\":\"AAE=\",\"uri\":\"file:///work/data.bin\"}}"
+        ]]
+        let message = (try prompt_message(blocks)).ok()
+        let content: Vec<ai.ContentBlock> = if message is .Some(m) && m.content is .Blocks(b) { b.clone() } else { [] }
+        assert content.len() == 5
+        assert content[1] is .Image(_)
+        assert ai.join_text(content, "\n").contains("<resource uri=\"file:///work/main.rs\">\nfn main() {}\n</resource>")
+        assert ai.join_text(content, "\n").contains("AAE=")
+    }
+}
+
+test "tool paths are absolute and kinds are specific" {
+    let place = agent.Place { cwd: "/work/project", temp: "/tmp" }
+    assert tool_path(json_of("{\"path\":\"src/main.rs\"}"), place) == .Some("/work/project/src/main.rs")
+    assert tool_path(json_of("{\"filePath\":\"/x\"}"), place) == .Some("/x")
+    assert tool_kind("read") == "read" && tool_kind("edit") == "edit" && tool_kind("bash") == "execute"
+}
+
+test "edit results prefer structured diffs" {
+    let r = agent.ToolResult { content: [ai.ContentBlock.text("edited")], details: json_of("{\"diff\":\"fallback patch\"}") }
+    let out = std.bytes.Bytes.new()
+    push_tool_content(mut out, r, .Some(FileDiff { path: "/work/main.rs", old_text: .Some("old"), new_text: "new" }))
+    assert out.to_str()? == "[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"edited\"}},{\"type\":\"diff\",\"path\":\"/work/main.rs\",\"oldText\":\"old\",\"newText\":\"new\"}]"
+    out.clear()
+    push_tool_content(mut out, r, .None)
+    assert out.to_str()?.ends_with("{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":\"fallback patch\"}}]")
+}
+
+test "model errors are not reported as refusals" {
+    assert prompt_outcome(.Length, .None) == Result<str, str>.Ok("max_tokens")
+    assert prompt_outcome(.Error, .Some("provider failed")) == Result<str, str>.Err("provider failed")
+}
+
+/// The servers of a declaration, or the data of the error.
+priv fn servers_of(items: str) -> Result<ai.Dict<mcp.ServerEntry>, str> {
+    let made = try declared_servers(json_of("{\"mcpServers\":$items}"))
+    match made {
+        .Ok(servers) => .Ok(servers.clone())
+        .Err(error) => .Err(error.data ?? "")
+    }
+}
+
+test "mcp declarations map without losing environment or headers" {
+    let made = servers_of("[{\"name\":\"local\",\"command\":\"/bin/tool\",\"args\":[\"serve\"],\"env\":[{\"name\":\"TOKEN\",\"value\":\"value\"}]},{\"type\":\"http\",\"name\":\"web\",\"url\":\"https://example.com/mcp\",\"headers\":[{\"name\":\"X-A\",\"value\":\"1\"}]}]")
+    let .Ok(servers) = made else {
+        assert made.is_ok()
+        return
+    }
+    let local = servers.entries[0].1
+    let web = servers.entries[1].1
+    assert local.command == .Some("/bin/tool")
+    assert local.args == ["serve"]
+    assert local.env.entries[0].1 == "value"
+    assert web.url == .Some("https://example.com/mcp")
+    assert web.headers.entries[0].1 == "1"
+}
+
+test "mcp declarations reject relative commands and duplicate names" {
+    let one = "{\"name\":\"local\",\"command\":\"/bin/tool\",\"args\":[],\"env\":[]}"
+    assert servers_of("[{\"name\":\"local\",\"command\":\"tool\",\"args\":[],\"env\":[]}]").err() == .Some("\"MCP command must be absolute: tool\"")
+    assert servers_of("[$one,$one]").err() == .Some("\"duplicate MCP server name: local\"")
+}
+
+// ----- whole conversations --------------------------------------------------
+
+/// An editor that is connected to a server.
+priv struct Editor {
+    input: std.os.Fd
+    output: std.os.Fd
+    buffer: sdk.LineBuffer
+    waiting: std.VecDeque<core.Json>
+    next_id: u64 = 0
+    /// The updates of the session since the last look at them.
+    updates: Vec<core.Json> = []
+    failed: Vec<str> = []
+}
+
+priv fn Editor.note(mut e: Editor, holds: bool, what: str) { if !holds { e.failed.push(what.clone()) } }
+
+/// Sends a request and answers its id.
+priv fn Editor.start(mut e: Editor, method: str, params: str) -> u64 needs { std.sys.Net } {
+    e.next_id += 1
+    std.sys.Net.send(e.input, "{\"jsonrpc\":\"2.0\",\"id\":${e.next_id},\"method\":\"$method\",\"params\":$params}\n") ?? ()
+    e.next_id
+}
+
+/// Waits for the answer to a request, and keeps the updates that come before it.
+priv fn Editor.answer(mut e: Editor, id: u64) -> core.Json needs { std.sys.Net } {
+    loop {
+        while e.waiting.pop_front() is .Some(v) {
+            if v.get_u64("id") == .Some(id) { return v }
+            if v.get("params") is .Some(p) && p.get("update") is .Some(u) { e.updates.push(u.to_owned()) }
+        }
+        let chunk = std.bytes.Bytes.new()
+        if (std.sys.Net.recv(e.output, mut chunk) ?? 0) == 0 { return .Null }
+        for line in e.buffer.push(chunk) { e.waiting.push_back(json_of(line)) }
+    }
+}
+
+priv fn Editor.ask(mut e: Editor, method: str, params: str) -> core.Json needs { std.sys.Net } {
+    let id = e.start(method, params)
+    e.answer(id)
+}
+
+/// Opens a session in `dir` and answers its id.
+priv fn Editor.open(mut e: Editor, dir: str) -> str needs { std.sys.Net } {
+    let _ = e.ask("initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{}}")
+    at(e.ask("session/new", "{\"cwd\":\"$dir\",\"mcpServers\":[]}"), "result.sessionId").text().to_owned()
+}
+
+priv fn Editor.start_prompt(mut e: Editor, session: str, text: str) -> u64 needs { std.sys.Net } {
+    e.start("session/prompt", "{\"sessionId\":\"$session\",\"prompt\":[{\"type\":\"text\",\"text\":\"$text\"}]}")
+}
+
+/// Whether one of the updates contains all of `parts`.
+priv fn Editor.saw(e: Editor, parts: [str]) -> bool {
+    for u in e.updates {
+        let text = u.dump()
+        let has_all = true
+        for part in parts { has_all = has_all && text.contains(part) }
+        if has_all { return true }
+    }
+    false
+}
+
+/// The member at a path such as `result.sessionId`, or `null`.
+priv fn at(v: core.Json, path: str) -> core.Json {
+    let here = v.clone()
+    for key in path.split(".") { here = if here.get(key) is .Some(x) { x.to_owned() } else { .Null } }
+    here
+}
+
+priv fn pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let one = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    errdefer std.sys.Net.close_quiet(move one)
+    let other = std.sys.Net.accept(listener)?
+    (one, other)
+}
+
+/// Runs `body` with an editor. `models` replaces the models of the catalog. Answers what did not
+/// hold.
+priv fn with_editor(move script: sdk.MockScript, is_saved: bool, models: str, body: (mut Editor, sdk.MockProvider, str) -> ()) -> Vec<str> needs { sdk.Io, std.sys.Env } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("kiss-acp")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    let dir = temp.path().clone()
+    let (client_in, server_in) = pair()?
+    errdefer std.sys.Net.close_quiet(move client_in)
+    errdefer std.sys.Net.close_quiet(move server_in)
+    let (client_out, server_out) = pair()?
+    errdefer std.sys.Net.close_quiet(move client_out)
+    errdefer std.sys.Net.close_quiet(move server_out)
+    let p = sdk.MockProvider.start(dir, move script)?
+    if !models.is_empty() {
+        let catalog = json_of(coding.read_text(p.catalog_path) ?? "")
+        let mock = at(catalog, "providers.mock")
+        mock.set("models", json_of(models))
+        coding.write_file(p.catalog_path, "{\"providers\":{\"mock\":${mock.dump()}}}") ?? ()
+    }
+    let options = sdk.SessionOptions {
+        cwd: dir.clone(), model: .Some("mock/mock-1"), models_file: .Some(p.catalog_path.clone()), settings: .Some(coding.Settings.from_layers(core.Json.object(), .None, ""))
+        session: if is_saved { .Create } else { .InMemory }, session_dir: .Some("$dir/sessions"), no_context_files: true
+    }
+    let server = new_acp_server(ai.Environment.empty("$dir/home"), options)
+    let e = Editor { input: move client_in, output: move client_out, buffer: sdk.LineBuffer.new(), waiting: std.VecDeque.new() }
+    talk(server, p, server_in, server_out, mut e, { mut inner => body(mut inner, p, dir) })
+    let Editor { input, output, failed, .. } = move e
+    std.sys.Net.close_quiet(move input)
+    std.sys.Net.close_quiet(move output)
+    std.sys.Net.close_quiet(move server_in)
+    std.sys.Net.close_quiet(move server_out)
+    release_acp_server(move server)
+    p.release()
+    failed
+}
+
+priv fn talk(server: AcpServer, p: sdk.MockProvider, input: std.os.Fd, output: std.os.Fd, mut e: Editor, body: (mut Editor) -> ()) needs { sdk.Io } {
+    scope {
+        let provider = fork { p.serve() }
+        let serving = fork { serve_acp(server, input, output) }
+        body(mut e)
+        std.sys.Net.shutdown_write(e.input) ?? ()
+        let _ = serving.join_ok()
+        p.stop()
+        provider.join_ok()
+    }
+}
+
+priv fn call_turn(name: str, id: str, arguments: str) -> sdk.MockTurn { .ToolCall { id: id.clone(), name: name.clone(), arguments: json_of(arguments) } }
+
+test "unsupported protocol versions negotiate to stable v1" {
+    provide { TestIo } {
+        let faults = with_editor(sdk.MockScript.text("x"), false, "") { mut e, _p, _dir =>
+            for version in ["0", "1", "9"] { e.note(at(e.ask("initialize", "{\"protocolVersion\":$version}"), "result.protocolVersion").dump() == "1", version) }
+        }?
+        assert faults == []
+    }
+}
+
+test "official client streams a native kiss prompt" {
+    provide { TestIo } {
+        let faults = with_editor(sdk.MockScript.text("hello from ACP"), false, "") { mut e, _p, dir =>
+            let ready = e.ask("initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{}}")
+            e.note(at(ready, "result.agentCapabilities.loadSession").dump() == "false", "no saved sessions")
+            e.note(at(ready, "result.agentCapabilities.promptCapabilities.image").dump() == "true", "images")
+            e.note(at(ready, "result.agentCapabilities.sessionCapabilities.list").is_null(), "no list")
+            e.note(e.ask("session/list", "{}").get("error") is .Some(_), "a list is refused")
+            let session = e.open(dir)
+            let id = e.start_prompt(session, "say hello")
+            let done = e.answer(id)
+            let text = ""
+            for u in e.updates { if u.get_str("sessionUpdate") == .Some("agent_message_chunk") { text.push(at(u, "content.text").text()) } }
+            e.note(text == "hello from ACP", text)
+            e.note(at(done, "result.stopReason").text() == "end_turn", "the reason")
+        }?
+        assert faults == []
+    }
+}
+
+/// A script whose first answer keeps the session busy.
+priv fn slow_script() -> sdk.MockScript { sdk.MockScript { turns: [[call_turn("bash", "slow", "{\"command\":\"echo on; sleep 9\"}")], [.Text("must not run")]] } }
+
+/// Waits until the command of [[slow_script]] runs: its output is there.
+priv fn wait_until_busy(mut e: Editor) needs { std.sys.Net } {
+    // An answer of its own drains the updates; the command prints within a few of them.
+    for _ in 0..2000 {
+        let _ = e.ask("session/none", "{}")
+        if e.saw(["\"tool_call_update\"", "\"on\\n\""]) { return }
+    }
+    e.note(false, "the first prompt never became busy")
+}
+
+test "close prevents a queued prompt from starting" {
+    provide { TestIo } {
+        let faults = with_editor(slow_script(), false, "") { mut e, p, dir =>
+            let session = e.open(dir)
+            let first = e.start_prompt(session, "keep busy")
+            wait_until_busy(mut e)
+            let second = e.start_prompt(session, "do not start")
+            let _ = e.ask("session/close", "{\"sessionId\":\"$session\"}")
+            e.note(at(e.answer(first), "result.stopReason").text() == "cancelled", "the running prompt ends")
+            e.note(at(e.answer(second), "error.code").dump() == "-32002", "the queued prompt finds no session")
+            e.note(p.requests().len() == 1, "no request for the queued prompt")
+        }?
+        assert faults == []
+    }
+}
+
+test "cancel stops a prompt before it starts" {
+    provide { TestIo } {
+        let faults = with_editor(slow_script(), false, "") { mut e, p, dir =>
+            let session = e.open(dir)
+            let first = e.start_prompt(session, "keep busy")
+            wait_until_busy(mut e)
+            let second = e.start_prompt(session, "do not start")
+            std.sys.Net.send(e.input, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"$session\"}}\n") ?? ()
+            e.note(at(e.answer(first), "result.stopReason").text() == "cancelled", "the running prompt ends")
+            e.note(at(e.answer(second), "result.stopReason").text() == "cancelled", "the queued prompt is cancelled")
+            e.note(p.requests().len() == 1, "no request for the queued prompt")
+        }?
+        assert faults == []
+    }
+}
+
+test "cancellation returns the acp cancelled stop reason" {
+    provide { TestIo } {
+        let faults = with_editor(slow_script(), false, "") { mut e, _p, dir =>
+            let session = e.open(dir)
+            let id = e.start_prompt(session, "run slowly")
+            wait_until_busy(mut e)
+            std.sys.Net.send(e.input, "{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":\"$session\"}}\n") ?? ()
+            e.note(at(e.answer(id), "result.stopReason").text() == "cancelled", "the reason")
+        }?
+        assert faults == []
+    }
+}
+
+test "load reopens persistent history and replays it" {
+    provide { TestIo } {
+        let faults = with_editor(sdk.MockScript.text("persisted answer"), true, "") { mut e, _p, dir =>
+            let session = e.open(dir)
+            let listed = e.ask("session/list", "{\"cwd\":\"$dir\"}")
+            e.note(at(listed, "result.sessions").count() == 1 && listed.dump().contains(session), "the open session is in the list")
+            let id = e.start_prompt(session, "persist this")
+            let _ = e.answer(id)
+            let _ = e.ask("session/close", "{\"sessionId\":\"$session\"}")
+            e.updates.clear()
+            let loaded = e.ask("session/load", "{\"sessionId\":\"$session\",\"cwd\":\"$dir\",\"mcpServers\":[]}")
+            e.note(loaded.get("result") is .Some(_), loaded.dump())
+            e.note(e.saw(["user_message_chunk", "persist this"]), "the prompt is replayed")
+            e.note(e.saw(["agent_message_chunk", "persisted answer"]), "the answer is replayed")
+        }?
+        assert faults == []
+    }
+}
+
+test "stable session list and delete manage persistent history" {
+    provide { TestIo } {
+        let faults = with_editor(sdk.MockScript.text("listed answer"), true, "") { mut e, _p, dir =>
+            let ready = e.ask("initialize", "{\"protocolVersion\":1,\"clientCapabilities\":{}}")
+            e.note(at(ready, "result.agentCapabilities.sessionCapabilities").dump() == "{\"list\":{},\"delete\":{},\"resume\":{},\"close\":{}}", "the capabilities")
+            let session = e.open(dir)
+            let id = e.start_prompt(session, "list this session")
+            let _ = e.answer(id)
+            let _ = e.ask("session/close", "{\"sessionId\":\"$session\"}")
+            let sessions = at(e.ask("session/list", "{\"cwd\":\"$dir\"}"), "result.sessions")
+            e.note(sessions.count() == 1, "one session")
+            if sessions.at(0) is .Some(s) {
+                e.note(s.get_str("sessionId") == .Some(session), "its id")
+                e.note(s.get_str("title") == .Some("list this session"), "its title")
+                e.note(s.get_str("updatedAt") is .Some(_), "its time")
+            }
+            for _ in 0..2 { e.note(e.ask("session/delete", "{\"sessionId\":\"$session\"}").get("result") is .Some(_), "a deletion always works") }
+            e.note(at(e.ask("session/list", "{}"), "result.sessions").count() == 0, "no session is left")
+        }?
+        assert faults == []
+    }
+}
+
+test "stable config options change model and thinking level" {
+    provide { TestIo } {
+        let models = "[{\"id\":\"mock-1\",\"name\":\"Mock 1\",\"reasoning\":true,\"contextWindow\":128000,\"maxTokens\":4096},{\"id\":\"mock-2\",\"name\":\"Mock 2\",\"reasoning\":true,\"contextWindow\":128000,\"maxTokens\":4096}]"
+        let faults = with_editor(sdk.MockScript.text("configured"), false, models) { mut e, _p, dir =>
+            let session = e.open(dir)
+            let changed = e.ask("session/set_config_option", "{\"sessionId\":\"$session\",\"configId\":\"model\",\"value\":\"mock/mock-2\"}")
+            e.note(at(changed, "result.configOptions").count() == 2, "two options")
+            e.note(changed.dump().contains("\"id\":\"model\",\"name\":\"Model\",\"category\":\"model\",\"type\":\"select\",\"currentValue\":\"mock/mock-2\""), "the model")
+            let thinking = e.ask("session/set_config_option", "{\"sessionId\":\"$session\",\"configId\":\"thought_level\",\"value\":\"high\"}")
+            e.note(thinking.dump().contains("\"category\":\"thought_level\",\"type\":\"select\",\"currentValue\":\"high\""), "the level")
+            // The session itself has them too: it opens with what it got.
+            let again = e.ask("session/resume", "{\"sessionId\":\"$session\",\"cwd\":\"$dir\"}")
+            e.note(again.dump().contains("mock/mock-2\",\"options\"") && again.dump().contains("\"currentValue\":\"high\""), "the session keeps them")
+        }?
+        assert faults == []
+    }
+}
+
+test "tool execution streams status location and structured diff" {
+    provide { TestIo } {
+        let script = sdk.MockScript { turns: [[call_turn("write", "write-1", "{\"path\":\"created.txt\",\"content\":\"from ACP\\n\"}")], [.Text("done")]] }
+        let faults = with_editor(move script, false, "") { mut e, _p, dir =>
+            let session = e.open(dir)
+            let id = e.start_prompt(session, "write a file")
+            let _ = e.answer(id)
+            e.note(coding.read_text("$dir/created.txt") == .Some("from ACP\n"), "the file is there")
+            e.note(e.saw(["\"sessionUpdate\":\"tool_call\"", "\"toolCallId\":\"write-1\""]), "the call")
+            e.note(e.saw(["\"status\":\"in_progress\"", "\"path\":\"$dir/created.txt\""]), "its file")
+            e.note(e.saw(["\"status\":\"completed\"", "\"type\":\"diff\""]), "the change")
+            e.note(e.saw(["\"sessionUpdate\":\"usage_update\"", "\"size\":128000"]), "the usage")
+        }?
+        assert faults == []
+    }
+}

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from acp_cases import ACP
+import acp_cases
 from harness import Case, Client, Reply, SocketClient, calls, text, thinks
 
 MODEL = ["--model", "mock/mock-1"]
@@ -345,4 +345,4 @@ SOCKETS: dict[str, object] = {
 }
 SOCKET_CASES = [Case(f"ws-{name}", SOCKET_ARGS, socket_script=script) for name, script in SOCKETS.items()]  # type: ignore[arg-type]
 
-CASES: list[Case] = [*PRINT_CASES, *JSON_CASES, *RPC_CASES, *SOCKET_CASES, *ACP]
+CASES: list[Case] = [*PRINT_CASES, *JSON_CASES, *RPC_CASES, *SOCKET_CASES, *acp_cases.cases()]
