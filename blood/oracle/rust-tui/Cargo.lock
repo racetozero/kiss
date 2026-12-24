@@ -960,6 +960,7 @@ checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 name = "tui-oracle"
 version = "0.0.0"
 dependencies = [
+ "idna_adapter",
  "kiss-tui",
  "pulldown-cmark",
  "unicase",

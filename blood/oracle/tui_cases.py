@@ -256,11 +256,12 @@ def markdown_cases(paths: list[str]) -> tuple[list[str], list[str]]:
     widths: list[int] = [1, 8, 12, 20, 40, 60, 80, 120]
     for doc in real:
         doc = without_backends(doc)
-        rendered.append(line(R.choice(widths[3:]), max(len(doc.encode()) // 40, 1), doc))
-    for _ in range(4_000):
-        rendered.append(line(R.choice(widths), R.choice([1, 2, 3, 7]), without_backends(tidy_markdown())))
-    for _ in range(8_000):
-        rendered.append(line(R.choice(widths), R.choice([1, 2, 5]), without_backends(random_markdown(R.choice([6, 16, 40])))))
+        rendered.append(line(R.choice(widths[3:]), max(len(doc.encode()) // 20, 1), doc))
+    for index in range(12_000):
+        doc = without_backends(tidy_markdown() if index % 3 == 0 else random_markdown(R.choice([6, 16, 40])))
+        # Every prefix of a few documents, about 20 prefixes of the others.
+        step: int = 1 if index % 40 == 0 else len(doc) // R.randrange(10, 30) + 1
+        rendered.append(line(R.choice(widths), step, doc))
     return events, rendered
 
 

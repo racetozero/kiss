@@ -30,6 +30,15 @@ priv fn is_whitespace(c: u32) -> bool { std.text.is_whitespace(std.text.Char(c))
 @inline
 priv fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7F && c < 0xA0) }
 
+/// The next run of characters that are not Unicode white space, from `at` on: its start and end.
+/// Moves `at` after it. The start is the length of `b` when no word is left.
+priv fn next_word(b: [u8], mut at: u64) -> (u64, u64) {
+    while at < b.len() && is_whitespace(decode(b, at)) { at += utf8_size(b[at]) }
+    let start = at
+    while at < b.len() && !is_whitespace(decode(b, at)) { at += utf8_size(b[at]) }
+    (start, at)
+}
+
 /// `s` in lower case, one character at a time: a final sigma is not special here, but the only
 /// character with a longer lower case, U+0130, is.
 priv fn push_lower(c: u32, mut out: Vec<u32>) {

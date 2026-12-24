@@ -69,6 +69,46 @@ fn chars(out: &mut String) {
     }
 }
 
+/// What the crate `idna` knows of every character outside ASCII: its mapped text, bidirectional
+/// class, joining type, and whether it is a virama and a mark.
+fn hosts(out: &mut String) {
+    use idna_adapter::*;
+    let data = Adapter::new();
+    for c in '\u{80}'..=char::MAX {
+        let mapped: String = data.map_normalize(std::iter::once(c)).collect();
+        let bidi = data.bidi_class(c);
+        let mask = bidi.to_mask();
+        let class = if bidi.is_ltr() {
+            'L'
+        } else if bidi.is_nonspacing_mark() {
+            'M'
+        } else if bidi.is_european_number() {
+            'E'
+        } else if bidi.is_arabic_number() {
+            'A'
+        } else if RTL_MASK.intersects(mask) {
+            'R'
+        } else if MIDDLE_LTR_MASK.intersects(mask) {
+            'N'
+        } else {
+            'X'
+        };
+        let joining = data.joining_type(c);
+        let left = joining.to_mask().intersects(LEFT_OR_DUAL_JOINING_MASK);
+        let right = joining.to_mask().intersects(RIGHT_OR_DUAL_JOINING_MASK);
+        let join = match (joining.is_transparent(), left, right) {
+            (true, ..) => 'T',
+            (_, true, true) => 'D',
+            (_, true, _) => 'L',
+            (_, _, true) => 'R',
+            _ => 'U',
+        };
+        write!(out, "{:x} {class}{join}{}{} ", c as u32, u8::from(data.is_virama(c)), u8::from(data.is_mark(c))).unwrap();
+        show(out, &mapped);
+        out.push('\n');
+    }
+}
+
 fn width(out: &mut String, case: &[Vec<u8>]) {
     let s = text(&case[0]);
     write!(out, "{}", s.width()).unwrap();
@@ -449,6 +489,8 @@ fn main() {
     let mut out = String::new();
     if group == "chars" {
         chars(&mut out);
+    } else if group == "hosts" {
+        hosts(&mut out);
     } else {
         let run: fn(&mut String, &[Vec<u8>]) = match group.as_str() {
             "width" => width,

@@ -296,6 +296,32 @@ priv fn events(mut out: std.bytes.Bytes, case: Vec<Vec<u8>>) {
     }
 }
 
+@overflow(wrap)
+priv fn digest(lines: [str]) -> u64 {
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    for line in lines {
+        for c in std.bytes.of_str(line) { hash = (hash ^ c.to_u64()) * 0x0100_0000_01b3 }
+        hash = (hash ^ 10) * 0x0100_0000_01b3
+    }
+    hash
+}
+
+priv fn markdown(mut out: std.bytes.Bytes, case: Vec<Vec<u8>>) {
+    let width = number(case[0])
+    let step = number(case[1])
+    let source = text(case[2])
+    let r = tui.MarkdownRenderer.new(if step % 2 == 0 { tui.Theme.dark() } else { tui.Theme.light() })
+    show_all(mut out, "full", r.render_with_state(source, width, false, .Off))
+    let cache = tui.StreamingMarkdownCache.new()
+    let end: u64 = 0
+    while end < source.len() {
+        end = std.num.min(end + step, source.len())
+        while !source.is_char_boundary(end) { end += 1 }
+        let lines = cache.render(r, source[0..end], width, .Off)
+        out.push_str("$end ${lines.len()} ${digest(lines)}\n")
+    }
+}
+
 pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let group = std.os.args()[0].clone()
     let out = std.bytes.Bytes.new()
@@ -331,6 +357,10 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
                 frames(mut out, case)
             } else if group == "events" {
                 events(mut out, case)
+            } else if group == "link" {
+                out.push_str("${tui.is_web_link(text(case[0]))}\n")
+            } else if group == "markdown" {
+                markdown(mut out, case)
             } else {
                 std.sys.Stdio.eprintln("unknown group $group")
                 return
