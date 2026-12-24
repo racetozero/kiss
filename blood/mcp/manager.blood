@@ -132,7 +132,7 @@ priv fn connect(m: Manager, client: ai.Client, s: Slot) -> Option<ai.Error> need
 }
 
 priv fn attempt(m: Manager, client: ai.Client, s: Slot, mode: Mode, end: Option<u64>) -> Attempt needs { Io } {
-    run_stdio(client.env, s, mode, end)
+    if s.entry.command is .Some(_) { run_stdio(client.env, s, mode, end) } else { run_http(m, client, s, mode, end) }
 }
 
 // The operations.
