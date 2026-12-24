@@ -99,7 +99,12 @@ priv fn change(mut app: App, choice: u64, index: u64, step: u64, value: str, sav
             2 => app.apply_theme(if index % 8 == 2 { tui.Theme.light() } else { tui.Theme.dark() })
             _ => {}
         }
-        18 => if saved is .Some(cell) { app.cells.push(cell.clone()) } else { app.cells.replace([Cell.of(.User, value), Cell.of(.Answer, value)]) }
+        18 => if saved is .Some(cell) { app.cells.push(cell.clone()) } else if index % 8 == 0 {
+            // A clone of the session has the same rows.
+            let same: Vec<Cell> = [c.clone() for c in app.cells.all()]
+            if index % 16 == 0 { same.push(Cell.of(.Notice, value)) }
+            app.cells.replace(move same)
+        } else { app.cells.replace([Cell.of(.User, value), Cell.of(.Answer, value)]) }
         _ => {}
     }
 }

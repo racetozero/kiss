@@ -247,7 +247,8 @@ priv fn DiffRenderer.spill(mut r: DiffRenderer, limit: u64, write: [u8] -> ()) {
 
 /// Lines the held rows up with the first unfrozen row of the new frame. Returns whether it could.
 priv fn DiffRenderer.align<L: Lines>(mut r: DiffRenderer, frozen: u64, epoch: Option<u64>, lines: L) -> bool {
-    if !((frozen == 0 && r.base == 0) || epoch == r.epoch) { return false }
+    // A renderer that holds the whole previous frame compares every row itself.
+    if r.base > 0 && epoch != r.epoch { return false }
     if frozen >= r.base { return true }
     // The caller thawed unchanged rows, so the frame holds them again.
     let returning = r.base - frozen

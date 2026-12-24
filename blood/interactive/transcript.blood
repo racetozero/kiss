@@ -67,6 +67,11 @@ pub struct Transcript {
     /// hold them.
     priv thawed: Vec<str> = []
     priv thawed_from: u64 = 0
+    /// How many frozen rows the renderer did not hold after the last frame.
+    priv unheld: u64 = 0
+    /// Those rows when other cells took the place of all: how many, and their hash. The next frame
+    /// compares its own rows with it.
+    priv replaced: Option<(u64, u64)> = .None
     /// A frame that renders this many rows above the viewport freezes them at once; see
     /// [[Transcript.render]]. Tests make it small.
     priv spare_rows: u64 = 256
@@ -117,11 +122,13 @@ pub fn Transcript.insert(mut t: Transcript, at: u64, move cell: Cell) {
 /// Opens saved cell `i`; see [[Cell.open]].
 pub fn Transcript.open_saved(mut t: Transcript, i: u64, manager: Mutex<coding.SessionManager>) -> Option<Cell> needs { coding.Io } { t.cells[i].open(manager) }
 
-/// Replaces every cell, as when the session changes. The old frozen rows stay for the comparison
-/// with the next frame.
+/// Replaces every cell, as when the session changes. The next frame compares its rows with the old
+/// frozen rows.
 pub fn Transcript.replace(mut t: Transcript, move cells: Vec<Cell>) {
-    t.thaw(0, true, false)
+    let replaced = t.replaced
+    if t.frozen > 0 && t.thawed.is_empty() { replaced = .Some((t.unheld, t.hash_rows(t.unheld))) } else { t.thaw(0, true, false) }
     let next = Transcript.new(std.mem.take(mut t.head), move cells)
+    next.replaced = replaced
     next.epoch = t.epoch
     next.after_hidden_frame = t.after_hidden_frame
     next.prefix_in_frame = t.prefix_in_frame
@@ -129,6 +136,23 @@ pub fn Transcript.replace(mut t: Transcript, move cells: Vec<Cell>) {
     next.thawed_from = t.thawed_from
     next.spare_rows = t.spare_rows
     t = move next
+}
+
+/// A hash of the first `count` rows of the frame.
+priv fn Transcript.hash_rows(t: Transcript, count: u64) -> u64 {
+    let hash: u64 = 0
+    let row: u64 = 0
+    t.each { line =>
+        if row < count { hash = std.hash.wyhash(line, hash) }
+        row += 1
+    }
+    if row < count {
+        for line in t.live_rows() {
+            if row < count { hash = std.hash.wyhash(line, hash) }
+            row += 1
+        }
+    }
+    hash
 }
 
 /// Drops every rendered row, as after a change of the theme.
@@ -258,6 +282,8 @@ pub fn Transcript.render(mut t: Transcript, width: u64, theme: tui.Theme, look: 
         if t.thawed_differs(view_at.held_from) { t.epoch += 1 }
         t.thawed = []
     }
+    if t.replaced is .Some(old) && t.hash_rows(old.0) != old.1 { t.epoch += 1 }
+    t.replaced = .None
 }
 
 /// Frozen rows must stay above the viewport of the last frame. The renderer holds the rows that the
@@ -346,6 +372,7 @@ pub fn Transcript.live_rows(t: Transcript) -> Vec<view str> {
 /// Freezes the cells that the renderer has just written, unchanged and verbatim, above its viewport,
 /// and lets it drop their rows.
 pub fn Transcript.freeze(mut t: Transcript, mut renderer: tui.DiffRenderer, width: u64) {
+    t.unheld = renderer.held_from()
     if !t.prefix_in_frame || t.changed_from != std.u64.MAX { return }
     let limit = renderer.rows_above_viewport()
     let row = t.frozen_rows
@@ -367,6 +394,7 @@ pub fn Transcript.freeze(mut t: Transcript, mut renderer: tui.DiffRenderer, widt
     }
     if end == t.frozen { return }
     renderer.release_rows(row)
+    t.unheld = renderer.held_from()
     for i in t.frozen..end { t.pack_rows(i) }
     t.frozen = end
     t.frozen_rows = row
