@@ -1,0 +1,4 @@
+/// The table of `/commands` that the editor offers.
+Package {
+    name: "slash"
+}

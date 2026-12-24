@@ -1,0 +1,9 @@
+/// Parses the cases that `oracle/kiss-rs args` reads and prints the same records, or answers its own
+/// command line like kiss.
+Package {
+    name: "oracle.cli"
+    entry: "oracle.cmdline.main"
+    caps: [.Stdio, .Env, .Fs]
+    deps: [Dep { name: "cli", caps: [.Stdio, .Env, .Fs] }]
+    ffi: Ffi { symbols: [] }
+}
