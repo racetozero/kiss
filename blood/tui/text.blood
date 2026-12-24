@@ -351,7 +351,8 @@ priv fn cut(text: str, width: u64) -> str {
 pub fn fit_to_width(text: str, width: u64) -> str {
     let w = display_width(text)
     if w > width { return truncate_to_width(strip_ansi(text), width) }
-    let out = text.clone()
+    let out: str = std.text.with_capacity(text.len() + width - w)
+    out.push(text)
     push_spaces(mut out, width - w)
     out
 }

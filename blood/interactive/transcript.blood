@@ -120,7 +120,10 @@ pub fn Transcript.insert(mut t: Transcript, at: u64, move cell: Cell) {
 }
 
 /// Opens saved cell `i`; see [[Cell.open]].
-pub fn Transcript.open_saved(mut t: Transcript, i: u64, manager: Mutex<coding.SessionManager>) -> Option<Cell> needs { coding.Io } { t.cells[i].open(manager) }
+pub fn Transcript.open_saved(mut t: Transcript, i: u64, manager: Mutex<coding.SessionManager>) -> Option<Cell> needs { coding.Io } {
+    let scratch = lz4.CompressScratch.new()
+    t.cells[i].open(manager, mut scratch)
+}
 
 /// Replaces every cell, as when the session changes. The next frame compares its rows with the old
 /// frozen rows.
@@ -250,6 +253,7 @@ pub fn Transcript.render(mut t: Transcript, width: u64, theme: tui.Theme, look: 
 
     // Thawed rows wait for a comparison with live rows.
     let may_freeze = view_at.height > 0 && t.thawed.is_empty()
+    let scratch = lz4.CompressScratch.new()
     // The live rows so far, each cell with its separator.
     let live: u64 = 0
     for i in t.frozen..t.cells.len() {
@@ -260,7 +264,7 @@ pub fn Transcript.render(mut t: Transcript, width: u64, theme: tui.Theme, look: 
                 let _ = t.rows[i].stream[0].render(mut md, t.cells[i].text, width, look.mermaid)
             } else {
                 t.rows[i].stream = []
-                t.rows[i].lines = t.cell_rows(i, width, theme, look, mut md, manager)
+                t.rows[i].lines = t.cell_rows(i, width, theme, look, mut md, manager, mut scratch)
             }
             t.rows[i].state = .Live
             t.rows[i].width = width
@@ -271,7 +275,7 @@ pub fn Transcript.render(mut t: Transcript, width: u64, theme: tui.Theme, look: 
         if !may_freeze || live <= view_at.height + t.spare_rows { continue }
         loop {
             let next = live_count(t.rows[t.frozen]) + 1
-            if live < view_at.height + next || !t.freeze_next(width) { break }
+            if live < view_at.height + next || !t.freeze_next(width, mut scratch) { break }
             live -= next
         }
     }
@@ -302,9 +306,10 @@ priv fn Transcript.thaw_visible(mut t: Transcript, limit: u64) {
 
 /// A changed frozen cell thaws only when its rows differ.
 priv fn Transcript.verify(mut t: Transcript, width: u64, theme: tui.Theme, look: Look, mut md: tui.MarkdownRenderer, manager: Mutex<coding.SessionManager>) needs { coding.Io } {
+    let scratch = lz4.CompressScratch.new()
     for i in (if t.verify_frozen { 0 } else { t.changed_from })..t.frozen {
         if !t.verify_frozen && t.rows[i].revision == t.revisions[i] && t.rows[i].look == look { continue }
-        let lines = t.cell_rows(i, width, theme, look, mut md, manager)
+        let lines = t.cell_rows(i, width, theme, look, mut md, manager, mut scratch)
         if !same_as_frozen(t.rows[i], lines) {
             t.thaw(i, true, false)
             return
@@ -327,8 +332,8 @@ priv fn same_as_frozen(r: CellRows, lines: Vec<str>) -> bool {
     true
 }
 
-priv fn Transcript.cell_rows(mut t: Transcript, i: u64, width: u64, theme: tui.Theme, look: Look, mut md: tui.MarkdownRenderer, manager: Mutex<coding.SessionManager>) -> Vec<str> needs { coding.Io } {
-    if t.cells[i].open(manager) is .Some(saved) { return render_cell(saved, width, theme, look, mut md) }
+priv fn Transcript.cell_rows(mut t: Transcript, i: u64, width: u64, theme: tui.Theme, look: Look, mut md: tui.MarkdownRenderer, manager: Mutex<coding.SessionManager>, mut scratch: lz4.CompressScratch) -> Vec<str> needs { coding.Io } {
+    if t.cells[i].open(manager, mut scratch) is .Some(saved) { return render_cell(saved, width, theme, look, mut md) }
     render_cell(t.cells[i], width, theme, look, mut md)
 }
 
@@ -395,14 +400,15 @@ pub fn Transcript.freeze(mut t: Transcript, mut renderer: tui.DiffRenderer, widt
     if end == t.frozen { return }
     renderer.release_rows(row)
     t.unheld = renderer.held_from()
-    for i in t.frozen..end { t.pack_rows(i) }
+    let scratch = lz4.CompressScratch.new()
+    for i in t.frozen..end { t.pack_rows(i, mut scratch) }
     t.frozen = end
     t.frozen_rows = row
 }
 
 /// Freezes the first live cell before any frame has it. The caller knows that it ends above the
 /// next viewport. Answers false for a cell that must stay live.
-priv fn Transcript.freeze_next(mut t: Transcript, width: u64) -> bool {
+priv fn Transcript.freeze_next(mut t: Transcript, width: u64, mut scratch: lz4.CompressScratch) -> bool {
     let i = t.frozen
     if !t.rows[i].stream.is_empty() { return false }
     // The renderer wraps a wide row, so it must have it.
@@ -412,13 +418,13 @@ priv fn Transcript.freeze_next(mut t: Transcript, width: u64) -> bool {
         t.frozen_rows = t.head.len()
     }
     t.frozen_rows += (if t.frozen_rows > 0 { 1 } else { 0 }) + t.rows[i].lines.len()
-    t.pack_rows(i)
+    t.pack_rows(i, mut scratch)
     t.frozen += 1
     true
 }
 
 /// Turns the live rows of cell `i` into one compressed text.
-priv fn Transcript.pack_rows(mut t: Transcript, i: u64) {
+priv fn Transcript.pack_rows(mut t: Transcript, i: u64, mut scratch: lz4.CompressScratch) {
     let live = std.mem.replace(mut t.rows[i], CellRows {})
     let size: u64 = 0
     for line in live.lines { size += line.len() }
@@ -428,7 +434,7 @@ priv fn Transcript.pack_rows(mut t: Transcript, i: u64) {
         text.push(line)
         ends.push(text.len().to_u32())
     }
-    t.rows[i] = CellRows { state: .Frozen, revision: live.revision, look: live.look, text: Packed.of(text), ends: move ends }
+    t.rows[i] = CellRows { state: .Frozen, revision: live.revision, look: live.look, text: Packed.of(text, mut scratch), ends: move ends }
 }
 
 /// The frozen prefix of the last frame.

@@ -18,9 +18,10 @@ test "restored cells render the rows of copied text" {
         // The user, the thinking, the answer and the shell.
         assert restored.len() == 4
         let copied: Vec<Cell> = []
+        let scratch = lz4.CompressScratch.new()
         for cell in restored {
             let own = cell.clone()
-            if own.open(b.session.manager) is .Some(opened) { copied.push(opened.clone()) }
+            if own.open(b.session.manager, mut scratch) is .Some(opened) { copied.push(opened.clone()) }
         }
         assert copied.len() == 4
         let one = test_app()

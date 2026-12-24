@@ -50,10 +50,12 @@ pub struct Packed {
     priv len: u64 = 0
 }
 
-pub fn Packed.of(text: str) -> Packed {
-    let small = lz4.compress_block(text) ?? []
+/// `scratch` holds the tables of the compressor, which cost more than a short text.
+pub fn Packed.of(text: str, mut scratch: lz4.CompressScratch) -> Packed {
+    let small: Vec<u8> = []
+    let _ = lz4.compress_block_into(text, mut scratch, mut small) ?? 0
     // Text that does not shrink stays as it is.
-    if small.is_empty() || small.len() >= text.len() { Packed { bytes: std.bytes.of_str(text), len: text.len() } } else { Packed { bytes: small.view_of().to_vec(), len: text.len() } }
+    if small.is_empty() || small.len() >= text.len() { Packed { bytes: std.bytes.of_str(text), len: text.len() } } else { Packed { bytes: move small, len: text.len() } }
 }
 
 pub fn Packed.text(p: Packed) -> str {
@@ -104,11 +106,11 @@ priv fn cell_of_message(message: agent.AgentMessage, part: SavedPart) -> Option<
 
 /// The cell that a saved cell stands for, from memory when it was read before. `.None` for any other
 /// cell, and when the session has no such entry.
-pub fn Cell.open(mut c: Cell, manager: Mutex<coding.SessionManager>) -> Option<Cell> needs { coding.Io } {
+pub fn Cell.open(mut c: Cell, manager: Mutex<coding.SessionManager>, mut scratch: lz4.CompressScratch) -> Option<Cell> needs { coding.Io } {
     let .Saved(part) = c.kind else { return .None }
     if c.kept.len > 0 { return .Some(unpack_cell(c.kept.text(), part)) }
     let found = manager.with { mut m => read_saved_cell(mut m, c.id, part) }
-    if found is .Some(cell) { c.kept = Packed.of(pack_cell(cell)) }
+    if found is .Some(cell) { c.kept = Packed.of(pack_cell(cell), mut scratch) }
     found
 }
 

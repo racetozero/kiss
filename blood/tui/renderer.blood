@@ -264,6 +264,12 @@ priv fn DiffRenderer.pass_frozen<F: FrozenRows>(mut r: DiffRenderer, frozen: F, 
     let change = Change { first: std.u64.MAX, last: 0, cursor: .None }
     if count == r.base { return change }
     let held = r.held.rows.len()
+    if held == 0 {
+        // As in the first frame of a long session: nothing to compare, and the rows are expensive.
+        let first = r.base
+        r.base = count
+        return Change { first, last: count - 1, cursor: .None }
+    }
     let row: u64 = 0
     frozen.each { line =>
         if row >= r.base && (row - r.base >= held || !std.bytes.eq(r.held.prepared(row - r.base), line)) {
