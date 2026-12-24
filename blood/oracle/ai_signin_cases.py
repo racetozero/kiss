@@ -203,6 +203,71 @@ def external_homes(r: random.Random, folder: Path) -> None:
                 target.symlink_to(target.with_suffix(".real"))
 
 
+def host_cases(r: random.Random) -> list[dict]:
+    """Flows whose hosts are fixed. The oracle's own proxy answers for every host."""
+    known = ["chat:gpt-6.1-sol", "claude-haiku-4.5", "claude-opus-4.8", "gpt-6.1-sol", "claude-fable-5.1"]
+    cases = []
+
+    def models() -> dict:
+        rows = []
+        for _ in range(r.randint(0, 6)):
+            row = {"id": r.choice([*known, "unknown/model x", 5]), "model_picker_enabled": r.choice([True, True, False, None])}
+            if r.random() < 0.7:
+                row["policy"] = {"state": r.choice(["enabled", "disabled", "unconfigured", "unconfigured"])}
+            if r.random() < 0.3:
+                row["capabilities"] = {"supports": {"tool_calls": r.choice([True, False, None])}}
+            rows.append(row)
+        return r.choice([{"data": rows}] * 7 + [{"data": 5}])
+
+    def session() -> list:
+        token = {"token": r.choice(["tid=1;proxy-ep=proxy.test;x=1", "tid=2", "tid=2", ""]), "expires_at": r.choice([4000000000, 4000000000, None])}
+        first = r.choice([["200 OK", token]] * 6 + [["401 Unauthorized", {}], ["200 OK", "{"]])
+        second = r.choice([["200 OK", models()]] * 7 + [["500 Internal Server Error", {}], ["200 OK", "x"]])
+        policies = [r.choice([["200 OK", {}], ["200 OK", {}], ["403 Forbidden", {}], ["429 Too Many Requests", {}, r.choice(["Retry-After: 0\r\n", "Retry-After: 0.1\r\n", "Retry-After: 60\r\n"])]]) for _ in range(12)]
+        return [first, second, *policies]
+
+    for _ in range(40):
+        login = {"type": "oauth", "access": "old", "refresh": "gho", "expires": 0, "accountId": r.choice(["", "", "ghe.test"])}
+        cases.append({"flow": "copilot.refresh", "login": login, "replies": session()})
+    for _ in range(8):
+        start = {"device_code": "dc", "user_code": "UC", "verification_uri": r.choice(["https://github.com/login/device"] * 4 + ["file:/x"]), "interval": 0, "expires_in": 60}
+        poll = r.choice([["200 OK", {"access_token": "gho"}]] * 4 + [["200 OK", {"error": "access_denied"}], ["500 Internal Server Error", {}], ["200 OK", "{"]])
+        pending = [["200 OK", {"error": "authorization_pending"}]] * r.randint(0, 1)
+        cases.append({"flow": "copilot.device", "domain": r.choice(["github.com", "ghe.test"]), "replies": [["200 OK", start], *pending, poll, *session()]})
+
+    def sse(events: list) -> str:
+        return "".join(f"data: {event if isinstance(event, str) else json.dumps(event)}\n\n" for event in events)
+
+    item = {"type": "compaction", "encrypted_content": "abc"}
+    for number in range(40):
+        provider, api, host = r.choice([("openai", "openai-responses", "https://api.openai.com/v1"), ("openai-codex", "openai-codex-responses", "https://chatgpt.com/backend-api")])
+        events = [{"type": "response.created", "response": {}}, {"type": "response.output_item.done", "item": item}, {"type": "response.completed", "response": {"usage": {"input_tokens": 90, "input_tokens_details": {"cached_tokens": 40}, "output_tokens": 7}}}]
+        change = r.random()
+        if change < 0.1:
+            events.insert(1, events[1])
+        elif change < 0.2:
+            del events[r.randint(0, 2)]
+        elif change < 0.3:
+            events[r.randint(1, 2)] = {"type": "response.failed", "response": {"error": {"code": "x", "message": "no"}}}
+        elif change < 0.35:
+            events[1] = "{"
+        elif change < 0.4:
+            events[2] = {"type": "response.completed", "response": {}}
+        reply = r.choice([["200 OK", sse(events), "Content-Type: text/event-stream\r\n"]] * 7 + [["400 Bad Request", {"error": {"message": "bad"}}]])
+        messages = []
+        for turn in range(r.randint(0, 4)):
+            messages.append({"role": "user", "content": r.choice(["hi", "x" * 5000, [{"type": "text", "text": "a"}, {"type": "image", "data": "AAEC", "mimeType": "image/png"}]]), "timestamp": 0})
+            messages.append({"role": "assistant", "content": [{"type": "text", "text": "said"}, {"type": "toolCall", "id": f"call_{turn}|fc_1", "name": "read", "arguments": {}}], "api": api, "provider": provider, "model": "m", "usage": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}, "stopReason": "toolUse", "timestamp": 0})
+            messages.append({"role": "toolResult", "toolCallId": f"call_{turn}|fc_1", "toolName": "read", "content": [{"type": "text", "text": "out"}], "isError": False, "timestamp": 0})
+        cases.append({
+            "flow": "compact", "system": r.choice([None, "Be exact."]), "messages": messages, "replies": [reply],
+            "model": {"id": "gpt-6.1-sol", "name": "G", "api": api, "provider": provider, "baseUrl": r.choice([host, host, "https://elsewhere.test"]) if number > 3 else host, "reasoning": True, "input": ["text", "image"], "contextWindow": 200000, "maxTokens": 1000, "cost": {"input": 1, "output": 2, "cacheRead": 0.1, "cacheWrite": 0}},
+            "options": {"credential": r.choice([CHATGPT, CHATGPT, "sk"]), "sessionId": f"s-{number}", "reasoning": r.choice(["off", "high"])} | ({"fastMode": True} if r.random() < 0.3 else {}),
+        })
+    return cases
+
+
 def write(folder: Path, r: random.Random) -> None:
+    (folder / "hosts.jsonl").write_text("".join(json.dumps(case) + "\n" for case in host_cases(r)))
     (folder / "signin.jsonl").write_text("".join(json.dumps(case) + "\n" for case in signin_cases(r)))
     external_homes(r, folder / "external")

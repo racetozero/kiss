@@ -319,7 +319,7 @@ priv fn await_callback(server: CallbackServer, timeout_ms: u64, late: str, answe
         let request = first_bytes(fd) ?? ""
         let given = answer(callback_url(request))
         // The browser can leave before its answer, which changes nothing for the login.
-        let _ = try std.sys.Net.send(fd, "HTTP/1.1 ${given.status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${given.page.len()}\r\nConnection: close\r\n\r\n${given.page}")
+        std.sys.Net.send(fd, "HTTP/1.1 ${given.status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${given.page.len()}\r\nConnection: close\r\n\r\n${given.page}") ?? ()
         if given.end is .Some(done) { return done.clone() }
     }
 }

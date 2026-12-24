@@ -257,7 +257,11 @@ priv fn start_cursor_run(c: Client, model: Model, context: Context, options: Str
     let http1 = callee.transport is .Http1
     let request_id = if http1 { new_uuid() } else { "" }
     let x = if http1 { open_cursor_sse(c, callee, request_id, first)? } else { open_cursor_duplex(c, callee, first)? }
-    if x.status < 200 || x.status > 299 { fail Error { text: http_refusal(c, move x).text } }
+    if x.status < 200 || x.status > 299 {
+        // Without the end of the request the refusal can stay open.
+        x.finish_sending()
+        fail Error { text: http_refusal(c, move x).text }
+    }
     CursorRun {
         key: if options.session_id is .Some(session) { session.clone() } else { response_id.clone() }, response_id, model: model.clone(), system: (context.system_prompt ?? "").clone()
         tools: context.tools.clone(), callee, request_id, sequence: 1, x: move x, received: std.bytes.Bytes.new(), blobs, outbox: [], wait: .None
@@ -341,9 +345,11 @@ priv fn flush_cursor(c: Client, mut run: CursorRun) needs { Io } fails { Error }
 }
 
 /// How a turn of a run ended.
+@derive(Copy)
 priv enum CursorEnd { Stopped, Parked }
 
 /// The open blocks of the reply.
+@derive(Copy)
 priv struct CursorBlocks { text: Option<u64> = .None, thinking: Option<u64> = .None }
 
 priv fn close_cursor_blocks(mut open: CursorBlocks, b: Builder, emit: Event -> ()) {

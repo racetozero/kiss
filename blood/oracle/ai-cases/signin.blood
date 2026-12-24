@@ -126,7 +126,7 @@ fn show(seen: Mutex<Vec<str>>, urls: std.sync.Channel<str>, url: str) {
     let _ = urls.try_send(url.clone())
 }
 
-fn visitor(seen: Mutex<Vec<str>>, urls: std.sync.Channel<str>, visits: Vec<str>) needs { std.sys.Net, std.tasks.Tasks } {
+fn visitor(seen: Mutex<Vec<str>>, urls: std.sync.Channel<str>, visits: Vec<str>) needs { std.sys.Net } {
     let url = urls.recv() ?? return
     for page in visit(url, visits) { keep(seen, page) }
 }
@@ -176,7 +176,7 @@ fn signin_case(env: ai.Environment, case: core.Json) -> str needs { ai.Io, std.s
             .Err(e) => "error ${e.text}"
         }
         // The page of the last visit can still be on its way.
-        let _ = try std.tasks.sleep(std.time.millis(60))
+        std.tasks.sleep(std.time.millis(60)) ?? ()
         std.sync.Channel.close(urls)
         s.stop()
         let _ = browser.join_ok()
@@ -253,4 +253,31 @@ fn credential(c: ai.Client, provider: str) needs { ai.Io, std.sys.Stdio } {
         })
     }
     line(auth_file(c.env.home ?? ""))
+}
+
+/// One flow that goes to a fixed host.
+fn hosted(c: ai.Client, path: str) needs { ai.Io, std.sys.Stdio } fails { Broken, ai.Error } {
+    let case = core.parse_json(read_file(path)?) ?? .Null
+    let missing: core.Json = .Null
+    let copilot = ai.CopilotLogin { domain: (case.get_str("domain") ?? "github.com").to_owned() }
+    let shown = match case.get_str("flow") ?? "" {
+        "copilot.refresh" => {
+            let .OAuth(login) = ai.AuthEntry.from_json(case.get("login") ?? missing)? else { fail Broken { why: "no login" } }
+            login_text(ai.copilot_refresh(c, login)?)
+        }
+        "copilot.device" => {
+            let device = copilot.start(c)?
+            line("device ${device.device_code} ${device.user_code} ${device.verification_uri}")
+            login_text(copilot.finish(c, device)?)
+        }
+        "compact" => {
+            let model = ai.Model.from_json(case.get("model") ?? missing)?
+            let context = ai.Context {}
+            if case.get_str("system") is .Some(system) { context.system_prompt = .Some(system.to_owned()) }
+            if case.get("messages") is .Some(.Array(messages)) { for m in messages { context.messages.push(ai.Message.from_json(m)?) } }
+            ai.compact_remotely(c, model, context, read_options(case.get("options") ?? missing))?.details(model).dump()
+        }
+        _ => fail Broken { why: "unknown flow" }
+    }
+    line(shown)
 }

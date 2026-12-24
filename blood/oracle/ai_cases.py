@@ -14,6 +14,7 @@ import sys
 import zlib
 from pathlib import Path
 
+import ai_cursor_cases
 import ai_signin_cases
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -781,6 +782,7 @@ def main() -> None:
     (folder / "rest.jsonl").write_text("".join(json.dumps(case) + "\n" for case in rest_cases(random.Random(seed + 1), streams)))
     (folder / "bedrock.jsonl").write_text("".join(json.dumps(case) + "\n" for case in bedrock_cases(random.Random(seed + 3), streams)))
     (folder / "sockets.jsonl").write_text("".join(json.dumps(case) + "\n" for case in socket_cases(random.Random(seed + 2), max(streams // 5, 20))))
+    ai_cursor_cases.write(folder, random.Random(seed + 5), max(streams // 5, 20))
     ai_signin_cases.write(folder, random.Random(seed + 4))
     (folder / "texts.bin").write_bytes(b"\0".join(text_cases(r, texts)))
     (folder / "patterns.tsv").write_text("\n".join(patterns(r, 1500)))

@@ -32,7 +32,10 @@ priv fn browse(url: str) -> str needs { std.sys.Net } {
         let rx = std.bytes.Bytes.new()
         while std.sys.Net.recv(fd, mut rx)? > 0 {}
         std.text.from_utf8_lossy(rx)
-    } catch { _ => "no reply" }
+    } catch {
+        std.Malformed { .. } => "no URL"
+        std.sys.IoError { .. } => "no reply"
+    }
 }
 
 /// Runs `login` while a second task opens the page that `visit` makes of the authorization URL.
@@ -83,7 +86,8 @@ test "cancellation and expiry end a pending token request" {
         // The request itself hangs until its limit.
         try {
             let _ = poll_device<str>(1_000, 40, false) { left => {
-                let _ = try std.tasks.sleep(std.time.millis(left.to_i64()))
+                let end = now_ms() + left.to_i64()
+                while now_ms() < end {}
                 Poll.Pending
             } }?
         } catch { e => { why = e.text } }

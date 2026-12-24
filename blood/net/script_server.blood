@@ -91,7 +91,7 @@ priv fn play(s: ScriptServer, fd: std.os.Fd, request: str, steps: Vec<Step>, mut
                 let .Some(text) = expect_message(fd, mut codec, mut rx)? else { return false }
                 s.seen.with { mut seen => seen.push(text.clone()) }
             }
-            .Wait(ms) => { let _ = try std.tasks.sleep(std.time.millis(ms.to_i64())) }
+            .Wait(ms) => std.tasks.sleep(std.time.millis(ms.to_i64())) ?? ()
             .Hangup => return false
         }
     }

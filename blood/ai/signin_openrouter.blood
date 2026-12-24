@@ -54,7 +54,7 @@ pub fn OpenRouterLogin.browser(l: OpenRouterLogin, c: Client, show: (str) -> ())
         if u.path != path { return bad }
         try {
             CallbackAnswer { status: "200 OK", page: "OpenRouter authentication is complete. You can close this window.", end: .Some(.Login(l.finish(c, pending, u.href())?)) }
-        } catch { _ => bad }
+        } catch { Error { .. } => bad }
     }?
     login_of(end)?
 }

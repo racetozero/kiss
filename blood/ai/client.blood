@@ -111,9 +111,12 @@ pub fn Client.upkeep(c: Client) needs { Io } {
         let next = close_idle_sockets(c)
         if tend_cursor_runs(c) is .Some(ns) { next = .Some(std.num.min(ns, next ?? ns)) }
         if next is .Some(ns) {
-            let _: Option<bool> = try { with_timeout(std.time.nanos(ns)) { c.upkeep_wake.recv()? } }
+            let _ = try { with_timeout(std.time.nanos(ns)) { c.upkeep_wake.recv()? } } catch {
+                std.tasks.Timeout { .. } => false
+                std.sync.ChannelClosed { .. } => return
+            }
         } else {
-            let _ = try c.upkeep_wake.recv()
+            let _ = c.upkeep_wake.recv() ?? return
         }
     }
 }

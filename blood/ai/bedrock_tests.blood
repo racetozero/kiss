@@ -7,7 +7,7 @@ priv fn claude_on_bedrock() -> Model {
     }
 }
 
-test "bedrock scales oversized images before sending" {
+test "oversized images are scaled before sending" {
     provide { Io } {
         let c = bare_client()
         defer c.release()
@@ -53,7 +53,7 @@ test "bedrock fast mode uses priority service tier" {
     assert plain.get("serviceTier") is .None && pick(fast, "serviceTier").dump() == "{\"type\":\"priority\"}"
 }
 
-test "converts messages and tools to the wire form" {
+test "converts messages and tools to sdk types" {
     provide { Io } {
         let c = bare_client()
         defer c.release()

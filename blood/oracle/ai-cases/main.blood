@@ -413,7 +413,7 @@ fn bench_stream(c: ai.Client, api: str) needs { ai.Io, std.sys.Net, std.sys.Stdi
     line("$api $deltas deltas: ${std.text.fmt_f64_fixed(best.to_f64() / 1000000.0, 1)} ms")
 }
 
-fn run(c: ai.Client, mode: str, path: str) needs { ai.Io, std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { Broken, ai.Error } {
+fn run(c: ai.Client, mode: str, path: str, more: str) needs { ai.Io, std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { Broken, ai.Error } {
     match mode {
         "models" => models(c)
         "patterns" => patterns(c, path)?
@@ -424,6 +424,12 @@ fn run(c: ai.Client, mode: str, path: str) needs { ai.Io, std.sys.Net, std.sys.D
         "signin" => signins(c, path)?
         "external" => externals(path)?
         "credential" => credential(c, path)
+        "probe" => probe(c, path)
+        "hosted" => { try { hosted(c, path)? } catch {
+            ai.Error { text, .. } => line("error $text")
+            Broken { why } => fail Broken { why }
+        } }
+        "cursor" => cursor(c, path, more)?
         "bench" => bench(c, path)?
         "bench-stream" => bench_stream(c, path)?
         _ => fail Broken { why: "unknown mode $mode" }
@@ -439,7 +445,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Stdio
         let c = ai.Client.new(move env)
         let path = if args.len() > 1 { args[1] } else { "" }
         let why = ""
-        try { run(c, args[0], path)? } catch {
+        try { run(c, args[0], path, if args.len() > 2 { args[2] } else { "" })? } catch {
             Broken { why: text } => { why = text }
             ai.Error { text, .. } => { why = text }
         }

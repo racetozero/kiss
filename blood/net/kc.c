@@ -2,9 +2,10 @@
  * between exchanges, so a caller that reuses a `kc` reuses its connection. Nothing here blocks:
  * the caller waits on the sockets `kc_socks` lists and then calls `kc_step`. */
 #ifdef __linux__
-#define _GNU_SOURCE /* memmem */
+#define _GNU_SOURCE /* memmem, RTLD_DEFAULT */
 #endif
 #include <curl/curl.h>
+#include <dlfcn.h>
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -25,6 +26,7 @@ struct kc {
   int32_t socks, births;
   int32_t code; /* -1 while running, then the CURLcode */
   int32_t h2;   /* the connection agreed on HTTP/2 */
+  int32_t ended; /* the server ended its stream */
   int64_t timer_ms;
   char error[CURL_ERROR_SIZE];
 };
@@ -35,7 +37,12 @@ struct kc_opts {
 };
 
 static pthread_once_t once = PTHREAD_ONCE_INIT;
-static void init(void) { curl_global_init(CURL_GLOBAL_DEFAULT); }
+static void init(void) {
+  curl_global_init(CURL_GLOBAL_DEFAULT);
+  /* `on_log` needs the frames of HTTP/2. curl 8.3 and later can show them. */
+  CURLcode (*trace)(const char *) = (CURLcode(*)(const char *))dlsym(RTLD_DEFAULT, "curl_global_trace");
+  if (trace) trace("http/2");
+}
 
 static int push(struct bytes *b, const char *p, size_t n) {
   if (b->from == b->len) b->from = b->len = 0;
@@ -102,7 +109,10 @@ static int on_sock(CURL *e, curl_socket_t fd, int what, void *u, void *own) {
 /* curl names the protocol that TLS agreed on only in its log. A new choice replaces the old one. */
 static int on_log(CURL *e, curl_infotype kind, char *p, size_t n, void *u) {
   (void)e;
-  if (kind == CURLINFO_TEXT && n >= 4 && !memcmp(p, "ALPN", 4))
+  if (kind != CURLINFO_TEXT) return 0;
+  /* curl waits for the end of our body even when the server has ended the reply. */
+  if (memmem(p, n, "<- FRAME[", 9) && memmem(p, n, "eos=1", 5)) ((struct kc *)u)->ended = 1;
+  if (n >= 4 && !memcmp(p, "ALPN", 4))
     ((struct kc *)u)->h2 = memmem(p, n, "accepted", 8) && memmem(p, n, "h2", 2);
   return 0;
 }
@@ -169,6 +179,7 @@ int32_t kc_begin(struct kc *k, const char *url, const char *method, const char *
   CURL *e = k->easy = curl_easy_init();
   if (!e) return -1;
   k->code = -1;
+  k->ended = 0;
   k->error[0] = 0;
   while (*headers) {
     const char *end = strchr(headers, '\n');
@@ -233,6 +244,8 @@ int32_t kc_begin(struct kc *k, const char *url, const char *method, const char *
   return rc == CURLM_OK ? 0 : (int32_t)rc;
 }
 
+void kc_upload(struct kc *k, const uint8_t *p, size_t n);
+
 /* Handles readiness on `fd` (mask 1 read, 2 write), or an elapsed timer when `fd` is -1. */
 void kc_step(struct kc *k, int32_t fd, int32_t mask) {
   int running = 0, left = 0;
@@ -242,6 +255,7 @@ void kc_step(struct kc *k, int32_t fd, int32_t mask) {
   } else {
     curl_multi_socket_action(k->multi, fd, mask, &running);
   }
+  if (k->ended && k->up_open) kc_upload(k, NULL, 0);
   CURLMsg *m;
   while ((m = curl_multi_info_read(k->multi, &left)))
     if (m->msg == CURLMSG_DONE && m->easy_handle == k->easy) k->code = (int32_t)m->data.result;

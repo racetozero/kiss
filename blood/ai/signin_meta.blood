@@ -45,7 +45,8 @@ priv fn MetaLogin.mint(l: MetaLogin, c: Client, identity: str) -> OAuthCredentia
     if !reply.ok { fail Error { text: "Meta API key mint failed (HTTP $status)${meta_error_detail(v)}" } }
     let access = (v.get_str("api_key") ?? "").to_owned()
     if access.is_empty() {
-        let setup = try { " Complete setup at ${trusted_http_url((v.get_str("action_url") ?? "").to_owned(), "Meta")?}" } catch { _ => "" }
+        let page = trusted_http_url((v.get_str("action_url") ?? "").to_owned(), "Meta") ?? ""
+        let setup = if page.is_empty() { "" } else { " Complete setup at $page" }
         fail Error { text: "Meta did not issue an API key.$setup" }
     }
     OAuthCredential { access, refresh: identity.clone(), expires: expires_after(86_400, 0) }

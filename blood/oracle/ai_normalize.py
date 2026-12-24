@@ -72,7 +72,7 @@ def without_chance(text: str) -> str:
 
 def main() -> None:
     raw = sys.stdin.buffer.read().decode(errors="replace")
-    if sys.argv[1:] == ["signin"]:
+    if sys.argv[1:] in (["signin"], ["cursor-runs"], ["host-flows"], ["matrix"]):
         sys.stdout.write(without_chance(raw))
         return
     lines = re.sub(r"call_[0-9a-f]{32}", "call_random", raw).split("\n")

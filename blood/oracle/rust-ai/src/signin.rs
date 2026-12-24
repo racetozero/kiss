@@ -239,3 +239,38 @@ pub async fn credential(provider: &str) {
     }
     println!("{}", auth_file(&std::env::var("HOME").unwrap()));
 }
+
+/// One flow that goes to a fixed host.
+pub async fn hosted(path: &str) {
+    let case: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let cancel = CancellationToken::new();
+    let copilot = auth::github_copilot::OAuthConfig { domain: case["domain"].as_str().unwrap_or("github.com").into() };
+    let shown = match case["flow"].as_str().unwrap() {
+        "copilot.refresh" => {
+            let login: OAuthCredential = serde_json::from_value(case["login"].clone()).unwrap();
+            auth::github_copilot::refresh(&login, &copilot).await.map(|login| login_text(&login))
+        }
+        "copilot.device" => async {
+            let device = auth::github_copilot::start(&copilot, &cancel).await?;
+            println!("device {} {} {}", device.device_code, device.user_code, device.verification_uri);
+            auth::github_copilot::finish(&copilot, &device, &cancel).await.map(|login| login_text(&login))
+        }
+        .await,
+        "compact" => {
+            use kiss_ai::api::openai_compaction::{build_remote_compaction_details, compact};
+            let model: kiss_ai::Model = serde_json::from_value(case["model"].clone()).unwrap();
+            let context = kiss_ai::Context {
+                system_prompt: case["system"].as_str().map(str::to_string),
+                messages: serde_json::from_value(case["messages"].clone()).unwrap(),
+                ..Default::default()
+            };
+            let options = crate::options(&case["options"]);
+            compact(&model, &context, &options).await.map(|result| build_remote_compaction_details(&model, &result).to_string())
+        }
+        other => panic!("unknown flow {other}"),
+    };
+    match shown {
+        Ok(text) => println!("{text}"),
+        Err(error) => println!("error {error}"),
+    }
+}

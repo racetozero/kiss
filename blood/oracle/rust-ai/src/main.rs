@@ -2,6 +2,7 @@
 //! the same lines; `blood/oracle/ai_check.sh` compares them.
 
 mod signin;
+mod tls;
 
 use kiss_ai::auth::accounts;
 use kiss_ai::json_salvage::{parse_salvage, parse_tool_arguments};
@@ -372,6 +373,71 @@ async fn streams(path: &str) {
 }
 
 /// Runs the public credential functions on the home directory of the process.
+/// Sends one request with each API of each provider to `endpoint`.
+async fn probe(endpoint: &str) {
+    let mut models = std::collections::BTreeMap::new();
+    for model in Registry::from_builtin().all() {
+        models.entry((model.provider.clone(), model.api.clone())).or_insert_with(|| model.clone());
+    }
+    let mut case = 0;
+    for mut model in models.into_values() {
+        let sockets = matches!(model.api.as_str(), "openai-codex-responses" | "azure-openai-responses") || model.provider == "openai" && model.api == "openai-responses";
+        for websocket in if sockets { vec![false, true] } else { vec![false] } {
+            model.base_url = if model.provider == "cursor" { format!("{endpoint}/proxy-case-{case}") } else { endpoint.into() };
+            model.id = format!("proxy-case-{case}");
+            model.headers.insert("x-kiss-proxy-case".into(), case.to_string());
+            let key = if model.provider == "openai-codex" { "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoidGVzdC1hY2NvdW50In19.test" } else { "test-key" };
+            let options = StreamOptions {
+                credential: Some(ResolvedCredential::api_key(key)),
+                transport: if websocket { kiss_ai::Transport::WebSocket } else { kiss_ai::Transport::Sse },
+                max_tokens: Some(16),
+                ..Default::default()
+            };
+            let context = Context { messages: vec![serde_json::from_value(json!({"role": "user", "content": "TLS proxy test", "timestamp": 0})).unwrap()], ..Default::default() };
+            let error = match tokio::time::timeout(Duration::from_secs(3), stream_simple(&model, &context, &options).result()).await {
+                Ok(reply) => reply.error_message.clone().unwrap_or_else(|| reply.text()),
+                Err(_) => "request timed out".into(),
+            };
+            println!("{}", json!({"case": case, "provider": model.provider, "api": model.api, "websocket": websocket, "error": error}));
+            case += 1;
+        }
+    }
+}
+
+/// Plays the turns of each Cursor case against `endpoint`, and prints what the user sees.
+async fn cursor(path: &str, endpoint: &str) {
+    for (number, line) in std::fs::read_to_string(path).unwrap().lines().enumerate() {
+        println!("# {number}");
+        let case: Value = serde_json::from_str(line).unwrap();
+        let mut model: Model = serde_json::from_value(case["model"].clone()).unwrap();
+        model.base_url = format!("{endpoint}/proxy-case-{number}");
+        let mut context = Context {
+            system_prompt: case["system"].as_str().map(str::to_string),
+            messages: serde_json::from_value(case["messages"].clone()).unwrap(),
+            tools: serde_json::from_value(case["tools"].clone()).unwrap(),
+            ..Default::default()
+        };
+        let options = options(&case["options"]);
+        let mut results = case["results"].as_array().unwrap().iter();
+        loop {
+            let mut stream = stream_simple(&model, &context, &options);
+            while let Some(event) = stream.next().await {
+                println!("{}", event_line(&event));
+            }
+            let reply = stream.result().await;
+            let call = reply.tool_calls().next().map(|call| (call.id.clone(), call.name.clone()));
+            let (Some((id, name)), Some(result)) = (call, results.next()) else { break };
+            context.messages.push(Message::Assistant(reply));
+            let mut result = result.clone();
+            result["role"] = json!("toolResult");
+            result["toolCallId"] = json!(id);
+            result["toolName"] = json!(name);
+            result["timestamp"] = json!(0);
+            context.messages.push(serde_json::from_value(result).unwrap());
+        }
+    }
+}
+
 fn accounts_file() {
     use kiss_ai::auth;
     let show = |step: &str| {
@@ -533,6 +599,12 @@ async fn main() {
         "proofs" => signin::proofs(path),
         "external" => signin::externals(path),
         "credential" => signin::credential(path).await,
+        "matrix" => std::process::exit(i32::from(tls::matrix(path).await > 0)),
+        "cursor-runs" => tls::cursor(path, &args[2]).await,
+        "host-flows" => tls::hosts(path, &args[2]).await,
+        "hosted" => signin::hosted(path).await,
+        "probe" => probe(path).await,
+        "cursor" => cursor(path, &args[2]).await,
         "bench" => bench(path),
         "bench-stream" => bench_stream(path).await,
         other => panic!("unknown mode {other}"),

@@ -1,6 +1,7 @@
 /// The logins that other coding agents keep on this computer, and their import into KISS.
 namespace ai
 
+@derive(Copy)
 pub enum ExternalKind { ApiKey, OAuth }
 
 @derive(Eq, Copy)
@@ -19,7 +20,7 @@ pub struct ExternalSource {
 
 priv fn external_source(application: str, provider: str, kind: ExternalKind, location: str, format: StoreFormat, entry_key: str) -> ExternalSource {
     ExternalSource {
-        id: "${std.text.ascii_lower_str(application).replace(" ", "-")}:$provider:$location", application: application.clone(), provider: provider.clone(), kind: kind.clone()
+        id: "${std.text.ascii_lower_str(application).replace(" ", "-")}:$provider:$location", application: application.clone(), provider: provider.clone(), kind
         location: location.clone(), format, entry_key: entry_key.clone()
     }
 }

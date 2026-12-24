@@ -43,10 +43,8 @@ priv fn exec_control(field: u64, id: i64, error: str) -> std.bytes.Bytes {
 priv fn exec_reply(id: i64, exec_id: str, field: u64, result: [u8]) -> std.bytes.Bytes {
     let inner = std.bytes.Bytes.new()
     pb_number(mut inner, 1, id)
-    // Rust writes the fields in the order of their numbers, and so does this.
-    if field < 15 { pb_bytes(mut inner, field, result) }
+    pb_bytes(mut inner, field, result)
     pb_text(mut inner, 15, exec_id)
-    if field > 15 { pb_bytes(mut inner, field, result) }
     pb_wrap(2, inner)
 }
 

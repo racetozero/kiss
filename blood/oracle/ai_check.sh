@@ -54,6 +54,28 @@ check signin signin.jsonl empty
 "$target/release/ai-oracle" proofs "$work/signin-empty.blood.raw"
 check external external empty
 
+# These servers need TLS or HTTP/2, so the Rust program plays them and runs either program.
+served() {
+    mode=$1
+    file=$2
+    for side in rust blood; do
+        program=$target/release/ai-oracle
+        [ "$side" = blood ] && program=$work/ai-cases
+        "$target/release/ai-oracle" "$mode" $file "$program" >"$work/$mode.$side.raw" || failed=1
+        python3 "$here/ai_normalize.py" "$mode" <"$work/$mode.$side.raw" >"$work/$mode.$side"
+    done
+    if cmp -s "$work/$mode.rust" "$work/$mode.blood"; then
+        echo "ok   $mode: $(wc -l <"$work/$mode.rust" | tr -d ' ') equal lines"
+    else
+        echo "DIFF $mode: diff $work/$mode.rust $work/$mode.blood"
+        failed=1
+    fi
+}
+
+served host-flows "$work/cases/hosts.jsonl"
+served cursor-runs "$work/cases/cursor.jsonl"
+served matrix ""
+
 for script in ai_aws_credentials ai_credentials; do
     for side in rust blood; do
         program=$target/release/ai-oracle
