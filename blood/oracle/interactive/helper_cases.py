@@ -64,8 +64,15 @@ def understood(s: Session) -> None:
     s.until(lambda screen: any(end in screen for end in ("inserted into draft", "no speech detected", "voice: ")), 12)
 
 
+def set_voice(s: Session, line: str) -> None:
+    """Both programs first start ffmpeg and whisper-cli to see that they exist. macOS checks a new
+    script when it starts, so that took up to 280 ms, in which the screen shows nothing new."""
+    s.enter(line)
+    s.settle(1.0)
+
+
 def dictate(s: Session) -> None:
-    s.enter("/voice tap")
+    set_voice(s, "/voice tap")
     s.snap("on")
     s.key("space")
     heard(s)
@@ -94,23 +101,23 @@ def changed(old: str, new: str, source: str = FFMPEG) -> str:
 voice("tap", LOCAL)
 voice("language", LOCAL, settings={"voiceLanguage": "de"})
 voice("input", LOCAL, {**MODEL, "KISS_VOICE_INPUT": "a device"})
-voice("no ffmpeg", {"bin/whisper-cli": WHISPER, "model.bin": "x"}, script=lambda s: (s.enter("/voice tap"), s.key("space"), s.snap("refused")) and None)
-voice("no whisper", {"bin/ffmpeg": FFMPEG, "model.bin": "x"}, script=lambda s: (s.enter("/voice tap"), s.key("space"), s.snap("refused")) and None)
-voice("no model file", {"bin/ffmpeg": FFMPEG, "bin/whisper-cli": WHISPER}, script=lambda s: (s.enter("/voice tap"), s.key("space"), s.snap("refused")) and None)
-voice("no model", LOCAL, PATH, script=lambda s: (s.enter("/voice tap"), s.key("space"), s.snap("refused"), s.enter("/voice local"), s.snap("command")) and None)
-voice("microphone ends", {**LOCAL, "bin/ffmpeg": changed("read line", "exit 7")}, script=lambda s: (s.enter("/voice tap"), s.key("space"), s.settle(0.6), s.snap("failed")) and None)
-voice("microphone dies", {**LOCAL, "bin/ffmpeg": changed("read line", "kill -9 $$")}, script=lambda s: (s.enter("/voice tap"), s.key("space"), s.settle(0.6), s.snap("failed")) and None)
+voice("no ffmpeg", {"bin/whisper-cli": WHISPER, "model.bin": "x"}, script=lambda s: (set_voice(s, "/voice tap"), s.key("space"), s.snap("refused")) and None)
+voice("no whisper", {"bin/ffmpeg": FFMPEG, "model.bin": "x"}, script=lambda s: (set_voice(s, "/voice tap"), s.key("space"), s.snap("refused")) and None)
+voice("no model file", {"bin/ffmpeg": FFMPEG, "bin/whisper-cli": WHISPER}, script=lambda s: (set_voice(s, "/voice tap"), s.key("space"), s.snap("refused")) and None)
+voice("no model", LOCAL, PATH, script=lambda s: (set_voice(s, "/voice tap"), s.key("space"), s.snap("refused"), set_voice(s, "/voice local"), s.snap("command")) and None)
+voice("microphone ends", {**LOCAL, "bin/ffmpeg": changed("read line", "exit 7")}, script=lambda s: (set_voice(s, "/voice tap"), s.key("space"), s.settle(0.6), s.snap("failed")) and None)
+voice("microphone dies", {**LOCAL, "bin/ffmpeg": changed("read line", "kill -9 $$")}, script=lambda s: (set_voice(s, "/voice tap"), s.key("space"), s.settle(0.6), s.snap("failed")) and None)
 voice("microphone fails at the end", {**LOCAL, "bin/ffmpeg": FFMPEG + "exit 3\n"})
 voice("microphone does not stop", {**LOCAL, "bin/ffmpeg": changed("read line", "exec sleep 20")})
 voice("nothing recorded", {**LOCAL, "bin/ffmpeg": changed("head -c 8000", "head -c 200")})
-voice("too long", {**LOCAL, "bin/ffmpeg": changed("head -c 8000", "head -c 3900000")}, script=lambda s: (s.enter("/voice tap"), s.key("space"), s.settle(1.0), s.snap("failed")) and None)
+voice("too long", {**LOCAL, "bin/ffmpeg": changed("head -c 8000", "head -c 3900000")}, script=lambda s: (set_voice(s, "/voice tap"), s.key("space"), s.settle(1.0), s.snap("failed")) and None)
 voice("whisper fails", {**LOCAL, "bin/whisper-cli": WHISPER.replace('printf "  what', 'echo "  no such model  " >&2; exit 5; printf "  what')})
 voice("whisper writes nothing", {**LOCAL, "bin/whisper-cli": WHISPER.replace('printf "  what was said\\n" >"$out.txt"', "true")})
 voice("whisper hears silence", {**LOCAL, "bin/whisper-cli": WHISPER.replace("  what was said", " ")})
 
 
 def cancelled(s: Session) -> None:
-    s.enter("/voice tap")
+    set_voice(s, "/voice tap")
     s.key("space")
     heard(s)
     s.key("escape")
@@ -118,7 +125,7 @@ def cancelled(s: Session) -> None:
     s.type(" typed")
     s.snap("typing")
     s.key("ctrl+c")
-    s.enter("/voice off")
+    set_voice(s, "/voice off")
     s.type(" ")
     s.snap("off")
 
@@ -127,7 +134,7 @@ voice("cancelled", LOCAL, script=cancelled)
 
 
 def held(s: Session) -> None:
-    s.enter("/voice hold")
+    set_voice(s, "/voice hold")
     # A terminal with key events: Space goes down, repeats, and comes up.
     s.write(b"\x1b[32;1:1u")
     heard(s)
@@ -256,7 +263,7 @@ def cloud(name: str, backend: str, during: list[object], after: list[object], re
         with ONE_AT_A_TIME:
             server = Speech(during, after, refuses)
             try:
-                s.enter("/voice tap")
+                set_voice(s, "/voice tap")
                 s.key("space")
                 if refuses or not trusts:
                     s.settle(1.0)
