@@ -1,0 +1,273 @@
+/// Diff operations, their clean-up and grouping, as in `similar`'s `compact`, `replace` and
+/// `group_diff_ops`.
+namespace textdiff
+
+@derive(Copy, Eq)
+pub enum Tag {
+    Equal
+    Delete
+    Insert
+    Replace
+}
+
+/// One run of lines. `old_len` is 0 for an insertion and `new_len` is 0 for a deletion.
+@derive(Copy, Eq)
+pub struct Op {
+    tag: Tag
+    old_at: u64
+    old_len: u64
+    new_at: u64
+    new_len: u64
+}
+
+priv fn equal(old_at: u64, new_at: u64, len: u64) -> Op {
+    Op { tag: .Equal, old_at, old_len: len, new_at, new_len: len }
+}
+
+priv fn delete(old_at: u64, old_len: u64, new_at: u64) -> Op {
+    Op { tag: .Delete, old_at, old_len, new_at, new_len: 0 }
+}
+
+priv fn insert(old_at: u64, new_at: u64, new_len: u64) -> Op {
+    Op { tag: .Insert, old_at, old_len: 0, new_at, new_len }
+}
+
+priv fn common_prefix(old: [u32], old_from: u64, old_to: u64, new: [u32], new_from: u64, new_to: u64) -> u64 {
+    if old_from >= old_to || new_from >= new_to { return 0 }
+    let most = std.num.min(old_to - old_from, new_to - new_from)
+    let n: u64 = 0
+    while n < most && old[old_from + n] == new[new_from + n] { n += 1 }
+    n
+}
+
+priv fn common_suffix(old: [u32], old_from: u64, old_to: u64, new: [u32], new_from: u64, new_to: u64) -> u64 {
+    if old_from >= old_to || new_from >= new_to { return 0 }
+    let most = std.num.min(old_to - old_from, new_to - new_from)
+    let n: u64 = 0
+    while n < most && old[old_to - 1 - n] == new[new_to - 1 - n] { n += 1 }
+    n
+}
+
+priv fn is_blank(op: Op) -> bool { op.old_len == 0 && op.new_len == 0 }
+
+/// Moves the start of an op by `by` lines and keeps its length.
+priv fn slide_left(mut op: Op, by: u64) {
+    op.old_at -= by
+    op.new_at -= by
+}
+
+priv fn slide_right(mut op: Op, by: u64) {
+    op.old_at += by
+    op.new_at += by
+}
+
+/// Changes the length on the side or sides that the op has.
+priv fn lengthen(mut op: Op, by: u64) {
+    if op.tag != .Insert { op.old_len += by }
+    if op.tag != .Delete { op.new_len += by }
+}
+
+priv fn shorten(mut op: Op, by: u64) {
+    if op.tag != .Insert { op.old_len -= by }
+    if op.tag != .Delete { op.new_len -= by }
+}
+
+priv fn drop_at(mut ops: Vec<Op>, i: u64) { let _ = ops.try_remove(i) }
+
+priv fn insert_at(mut ops: Vec<Op>, i: u64, op: Op) {
+    ops.push(op)
+    ops.copy_within(i + 1, i, ops.len() - 1 - i)
+    ops[i] = op
+}
+
+/// Swaps a neighbouring insertion and deletion and repairs the index of the side each one lacks.
+priv fn swap_pair(mut ops: Vec<Op>, left: u64) {
+    let a = ops[left]
+    let b = ops[left + 1]
+    let old_end = b.old_at + b.old_len
+    let new_end = b.new_at + b.new_len
+    if b.tag == .Insert { b.old_at = a.old_at } else { b.new_at = a.new_at }
+    if a.tag == .Insert { a.old_at = old_end } else { a.new_at = new_end }
+    ops[left] = b
+    ops[left + 1] = a
+}
+
+/// Slides the change at `at` up as far as equal lines permit and merges what it meets.
+priv fn shift_up(mut ops: Vec<Op>, old: [u32], new: [u32], at: u64) -> u64 {
+    let p = at
+    while p >= 1 && p - 1 < ops.len() {
+        let prev = ops[p - 1]
+        let this = ops[p]
+        if prev.tag == .Equal {
+            if this.tag == .Delete && !(p >= 2 && ops[p - 2].tag == .Delete) { break }
+            let suffix = if this.tag == .Insert {
+                common_suffix(old, prev.old_at, prev.old_at + prev.old_len, new, this.new_at, this.new_at + this.new_len)
+            } else {
+                common_suffix(old, this.old_at, this.old_at + this.old_len, new, prev.new_at, prev.new_at + prev.new_len)
+            }
+            if suffix > 0 {
+                if p + 1 < ops.len() && ops[p + 1].tag == .Equal {
+                    slide_left(mut ops[p + 1], suffix)
+                    lengthen(mut ops[p + 1], suffix)
+                } else {
+                    let o = if this.tag == .Insert { prev } else { this }
+                    let w = if this.tag == .Insert { this } else { prev }
+                    insert_at(mut ops, p + 1, equal(o.old_at + o.old_len - suffix, w.new_at + w.new_len - suffix, suffix))
+                }
+                slide_left(mut ops[p], suffix)
+                shorten(mut ops[p - 1], suffix)
+                if is_blank(ops[p - 1]) {
+                    drop_at(mut ops, p - 1)
+                    p -= 1
+                }
+            } else if is_blank(prev) {
+                drop_at(mut ops, p - 1)
+                p -= 1
+            } else {
+                break
+            }
+        } else if prev.tag == this.tag {
+            lengthen(mut ops[p - 1], if this.tag == .Insert { this.new_len } else { this.old_len })
+            drop_at(mut ops, p)
+            p -= 1
+        } else {
+            swap_pair(mut ops, p - 1)
+            p -= 1
+        }
+    }
+    p
+}
+
+priv fn shift_down(mut ops: Vec<Op>, old: [u32], new: [u32], at: u64) -> u64 {
+    let p = at
+    while p + 1 < ops.len() {
+        let next = ops[p + 1]
+        let this = ops[p]
+        if next.tag == .Equal {
+            if this.tag == .Delete && !(p + 2 < ops.len() && ops[p + 2].tag == .Delete) { break }
+            let prefix = if this.tag == .Insert {
+                common_prefix(old, next.old_at, next.old_at + next.old_len, new, this.new_at, this.new_at + this.new_len)
+            } else {
+                common_prefix(old, this.old_at, this.old_at + this.old_len, new, next.new_at, next.new_at + next.new_len)
+            }
+            if prefix > 0 {
+                if p >= 1 && ops[p - 1].tag == .Equal {
+                    lengthen(mut ops[p - 1], prefix)
+                } else {
+                    let old_at = if this.tag == .Insert { next.old_at } else { this.old_at }
+                    insert_at(mut ops, p, equal(old_at, this.new_at, prefix))
+                    p += 1
+                }
+                slide_right(mut ops[p], prefix)
+                slide_right(mut ops[p + 1], prefix)
+                shorten(mut ops[p + 1], prefix)
+                if is_blank(ops[p + 1]) { drop_at(mut ops, p + 1) }
+            } else if is_blank(next) {
+                drop_at(mut ops, p + 1)
+            } else {
+                break
+            }
+        } else if next.tag == this.tag {
+            lengthen(mut ops[p], if next.tag == .Insert { next.new_len } else { next.old_len })
+            drop_at(mut ops, p + 1)
+        } else {
+            swap_pair(mut ops, p)
+            p += 1
+        }
+    }
+    p
+}
+
+/// `similar`'s compaction pass: slides deletions, then insertions, up and down to merge them, and
+/// then gives every op the cursor of the side that it does not consume.
+priv fn compact(mut ops: Vec<Op>, old: [u32], new: [u32]) {
+    for pass in 0u64..2 {
+        let kind: Tag = if pass == 0 { .Delete } else { .Insert }
+        let p: u64 = 0
+        while p < ops.len() {
+            if ops[p].tag == kind {
+                p = shift_up(mut ops, old, new, p)
+                p = shift_down(mut ops, old, new, p)
+            }
+            p += 1
+        }
+    }
+    if ops.is_empty() { return }
+    let old_cursor = ops[0].old_at
+    let new_cursor = ops[0].new_at
+    for op in mut ops {
+        if op.tag == .Insert { op.old_at = old_cursor } else { old_cursor = op.old_at + op.old_len }
+        if op.tag == .Delete { op.new_at = new_cursor } else { new_cursor = op.new_at + op.new_len }
+    }
+}
+
+/// Joins neighbouring ops of one kind, and a deletion with an insertion into a replacement.
+priv fn merge(ops: Vec<Op>) -> Vec<Op> {
+    let out: Vec<Op> = []
+    let same: Option<Op> = .None
+    let gone: Option<Op> = .None
+    let added: Option<Op> = .None
+    for op in ops {
+        if op.tag == .Equal {
+            flush_change(mut gone, mut added, mut out)
+            same = .Some(joined(same, op))
+            continue
+        }
+        if same is .Some(e) { out.push(e) }
+        same = .None
+        if op.tag == .Delete { gone = .Some(joined(gone, op)) } else { added = .Some(joined(added, op)) }
+    }
+    if same is .Some(e) { out.push(e) }
+    flush_change(mut gone, mut added, mut out)
+    out
+}
+
+priv fn flush_change(mut gone: Option<Op>, mut added: Option<Op>, mut out: Vec<Op>) {
+    if gone is .Some(d) {
+        if added is .Some(a) {
+            out.push(Op { tag: .Replace, old_at: d.old_at, old_len: d.old_len, new_at: a.new_at, new_len: a.new_len })
+        } else {
+            out.push(d)
+        }
+    } else if added is .Some(a) {
+        out.push(a)
+    }
+    gone = .None
+    added = .None
+}
+
+priv fn joined(have: Option<Op>, op: Op) -> Op {
+    let .Some(first) = have else { return op }
+    let all = first
+    lengthen(mut all, if op.tag == .Insert { op.new_len } else { op.old_len })
+    all
+}
+
+/// Splits ops into hunks that keep at most `radius` equal lines around each change.
+priv fn group(move ops: Vec<Op>, radius: u64) -> Vec<Vec<Op>> {
+    let out: Vec<Vec<Op>> = []
+    if ops.is_empty() { return out }
+    if ops[0].tag == .Equal {
+        let extra = ops[0].old_len.saturating_sub(radius)
+        slide_right(mut ops[0], extra)
+        shorten(mut ops[0], extra)
+    }
+    let last = ops.len() - 1
+    if ops[last].tag == .Equal {
+        let extra = ops[last].old_len.saturating_sub(radius)
+        shorten(mut ops[last], extra)
+    }
+    let pending: Vec<Op> = []
+    for op in ops {
+        if op.tag == .Equal && op.old_len > radius * 2 {
+            pending.push(equal(op.old_at, op.new_at, radius))
+            out.push(std.mem.replace(mut pending, []))
+            let skip = op.old_len - radius
+            pending.push(equal(op.old_at + skip, op.new_at + skip, radius))
+            continue
+        }
+        pending.push(op)
+    }
+    if !pending.is_empty() && !(pending.len() == 1 && pending[0].tag == .Equal) { out.push(move pending) }
+    out
+}

@@ -1,0 +1,555 @@
+/// JavaScript patterns, as JSON Schema uses them: the crate `jsonschema-regex` 0.64.1.
+namespace rx
+
+/// A compiled JavaScript pattern. It answers whether a text contains a match.
+pub struct EcmaRegex {
+    priv plain: Option<Regex>
+    /// For look-around and backreferences.
+    priv fancy: Option<Backtracker>
+}
+
+/// What a worker needs to search with one [[EcmaRegex]].
+pub struct EcmaMatcher {
+    /// One state for a plain pattern, none for a fancy one.
+    priv plain: Vec<Matcher>
+}
+
+/// The pattern is not one that the Rust crates accept.
+@derive(Copy)
+pub struct NotARegex {}
+
+/// The size limit of the crate `regex` when nobody sets one.
+priv const DEFAULT_SIZE_LIMIT: u64 = 10 << 20
+
+pub fn EcmaRegex.compile(pattern: str) -> EcmaRegex fails { NotARegex } {
+    let text = escape_class_marks(pattern)
+    while true {
+        let first = try parse(text)
+        if first is .Ok(_) { return EcmaRegex { plain: .Some(compile_plain(text) catch { _ => fail NotARegex {} }), fancy: .None } }
+        let .Err(fault) = first else { break }
+        if control_escape(text, fault) is .Some(fixed) {
+            text = fixed.clone()
+            continue
+        }
+        // Look-around and backreferences are left. When the rest is not JavaScript either, the
+        // crate passes the pattern on as it is, and then its classes keep their Rust meaning.
+        let is_ecma = is_ecma_regex(text)
+        if !is_ecma && !fault.why.starts_with("look-around") && !fault.why.starts_with("backreferences") { break }
+        let second = try parse_fancy(text)
+        if second is .Err(f) && is_ecma && control_escape(text, f) is .Some(fixed) {
+            text = fixed.clone()
+            continue
+        }
+        return EcmaRegex { plain: .None, fancy: .Some(compile_fancy(text, is_ecma) catch { _ => fail NotARegex {} }) }
+    }
+    fail NotARegex {}
+}
+
+priv fn mode_of(is_ecma: bool) -> Mode {
+    Mode { fold: false, multi_line: false, dot_all: false, unicode: true, crlf: false, is_ecma }
+}
+
+/// `text` parses, but the crate hands every pattern to `fancy-regex`, whose parser has its own idea
+/// of a few forms.
+priv fn compile_plain(text: str) -> Regex fails { Fault, TooBig } {
+    let (ast, root) = parse_fancy(text)?
+    refuse_unusual(ast, text)?
+    let (trees, top) = translate(ast, root, mode_of(true), true)?
+    let program = build_program(trees, top, DEFAULT_SIZE_LIMIT)?
+    Regex.from_program(move program, trees, top)
+}
+
+priv fn compile_fancy(text: str, is_ecma: bool) -> Backtracker fails { Fault, TooBig } {
+    let (ast, root) = parse_fancy(text)?
+    refuse_unusual(ast, text)?
+    let captures: u32 = 0
+    for n in ast.nodes {
+        if n is .Group { capture, .. } { captures = std.num.max(captures, capture) }
+    }
+    for i in 0..ast.nodes.len() {
+        let is_known = match ast.nodes[i] {
+            .Back(number) => number <= captures
+            .BackName(name) => has_name(ast, name)
+            _ => true
+        }
+        if !is_known { fail fault("invalid back reference", ast.spans[i]) }
+    }
+    let (trees, top) = translate_fancy(ast, root, mode_of(is_ecma))?
+    Backtracker.of(trees, top, captures, is_ecma)?
+}
+
+pub fn EcmaRegex.matcher(re: EcmaRegex) -> EcmaMatcher {
+    EcmaMatcher { plain: if re.plain is .Some(p) { [p.matcher()] } else { [] } }
+}
+
+pub fn EcmaMatcher.is_match(mut m: EcmaMatcher, re: EcmaRegex, text: str) -> bool fails { TooHard } {
+    if re.fancy is .Some(b) { return b.is_match(text)? }
+    let .Some(p) = re.plain else { return false }
+    m.plain[0].is_match(p, std.bytes.of_str(text))
+}
+
+/// Refuses what `regex` takes and the crate does not: `\a`, `a**`, `(?:)*` and `(?-u)`.
+priv fn refuse_unusual(ast: Ast, text: str) fails { Fault } {
+    for i in 0..ast.nodes.len() {
+        let span = ast.spans[i]
+        match ast.nodes[i] {
+            .Char(s) => if s.c == 7 && text[span.from.at..span.to.at] == "\\a" { fail fault("unrecognized escape sequence", span) }
+            .Flags(f) => refuse_bytes(f, span)?
+            .Group { flags, .. } => if flags is .Some(f) { refuse_bytes(f, span)? }
+            .Repeat { body, .. } => {
+                let inner = ast.spans[body.to_u64()]
+                // `a*+` is a repetition that gives nothing back.
+                let is_double = ast.nodes[body.to_u64()] is .Repeat { .. } && text[inner.to.at..span.to.at] != "+"
+                if is_double || is_nothing(ast, body) { fail fault("repetition operator missing expression", span) }
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn refuse_bytes(f: Flags, span: Span) fails { Fault } {
+    if f.unicode == .Some(false) { fail fault("unrecognized flag", span) }
+}
+
+priv fn is_nothing(a: Ast, at: u32) -> bool {
+    match a.nodes[at.to_u64()] {
+        .Empty => true
+        .Around(_, _) => true
+        .Group { capture, body, .. } => capture == 0 && is_nothing(a, body)
+        _ => false
+    }
+}
+
+/// The pattern with the `\cA` that `f` complains about replaced by its control character.
+priv fn control_escape(text: str, f: Fault) -> Option<str> {
+    if f.why != "unrecognized escape sequence" || text[f.span.from.at..f.span.to.at] != "\\c" { return .None }
+    let at = f.span.to.at
+    if at >= text.len() { return .None }
+    let letter = text.byte(at)
+    if !((letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z')) { return .None }
+    let out = text[..f.span.from.at].clone()
+    out.push_byte(letter % 32)
+    out.push(text[at + 1..])
+    .Some(out)
+}
+
+@derive(Copy, Eq)
+priv enum ClassPart {
+    ItemStart
+    AfterStart
+    RangeEnd
+}
+
+priv fn ClassPart.after(c: ClassPart) -> ClassPart { if c is .RangeEnd { .ItemStart } else { .AfterStart } }
+
+/// Escapes what Rust reads as class operations and JavaScript reads as text: `[`, `&&`, `~~` and
+/// `--` inside a class.
+priv fn escape_class_marks(pattern: str) -> str {
+    let b: [u8] = pattern
+    let marks: Vec<u64> = []
+    let in_class = false
+    let is_escaped = false
+    let part: ClassPart = .ItemStart
+    let after_class_escape = false
+    let is_first = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let at = i
+        // A character counts once, by its first byte.
+        i += 1
+        while i < b.len() && b[i] & 0xC0 == 0x80 { i += 1 }
+        let next: u8 = if i < b.len() { b[i] } else { 0 }
+        let has_next = i < b.len()
+        if is_escaped {
+            is_escaped = false
+            if in_class {
+                part = part.after()
+                after_class_escape = c is 'd' | 'D' | 's' | 'S' | 'w' | 'W'
+                is_first = false
+            }
+            continue
+        }
+        if c == '\\' {
+            is_escaped = true
+            continue
+        }
+        if c == '[' {
+            if in_class {
+                marks.push(at)
+                part = part.after()
+                is_first = false
+            } else {
+                in_class = true
+                part = .ItemStart
+                is_first = true
+            }
+            after_class_escape = false
+            continue
+        }
+        if !in_class { continue }
+        if c == ']' {
+            in_class = false
+            part = .ItemStart
+            after_class_escape = false
+            continue
+        }
+        if c == '^' && is_first {
+            is_first = false
+            continue
+        }
+        if c == '-' && after_class_escape && has_next && next == '-' {
+            marks.push(at)
+            marks.push(i)
+            i += 1
+            part = part.after()
+            after_class_escape = false
+            is_first = false
+            continue
+        }
+        if c == '-' && part is .AfterStart && has_next && next != ']' {
+            part = .RangeEnd
+            after_class_escape = false
+            continue
+        }
+        if (c == '&' || c == '~') && has_next && next == c {
+            marks.push(at)
+            marks.push(i)
+            i += 1
+            part = part.after()
+        } else if c == '-' && ((at > 0 && b[at - 1] == '-') || (has_next && next == '-')) {
+            marks.push(at)
+        }
+        part = part.after()
+        after_class_escape = false
+        is_first = false
+    }
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    for m in marks {
+        out.push_bytes(b[from..m])
+        out.push_byte('\\')
+        from = m
+    }
+    out.push_bytes(b[from..])
+    out.into_str_lossy()
+}
+
+@derive(Copy, Eq)
+priv enum Previous {
+    Nothing
+    Atom
+    Assertion
+    Quantifier
+}
+
+/// An open group with the names that its branches declared. Two groups can have one name only when
+/// they are in different branches.
+priv struct Frame {
+    is_look: bool
+    current: Vec<str>
+    finished: Vec<str>
+}
+
+priv struct EcmaParser {
+    text: view str
+    at: u64
+    previous: Previous
+    frames: Vec<Frame>
+    groups: u64
+    names: Vec<str>
+    back_numbers: Vec<u64>
+    back_names: Vec<str>
+}
+
+priv const NO_CHAR: u32 = 0xFFFF_FFFF
+
+/// Whether `pattern` is a JavaScript pattern in Unicode mode.
+pub fn is_ecma_regex(pattern: str) -> bool {
+    let p = EcmaParser {
+        text: pattern
+        at: 0
+        previous: .Nothing
+        frames: [Frame { is_look: false, current: [], finished: [] }]
+        groups: 0
+        names: []
+        back_numbers: []
+        back_names: []
+    }
+    let answer = try p.parse()
+    answer is .Ok(_)
+}
+
+priv fn EcmaParser.peek(p: EcmaParser) -> u32 {
+    if p.at < p.text.len() { p.text.decode_char(p.at).c } else { NO_CHAR }
+}
+
+priv fn EcmaParser.bump(mut p: EcmaParser) -> u32 fails { NotARegex } {
+    if p.at >= p.text.len() { fail NotARegex {} }
+    let d = p.text.decode_char(p.at)
+    p.at += d.len
+    d.c
+}
+
+priv fn EcmaParser.eat(mut p: EcmaParser, mark: str) -> bool {
+    if !p.text.matches_at(p.at, mark) { return false }
+    p.at += mark.len()
+    true
+}
+
+priv fn EcmaParser.expect(mut p: EcmaParser, mark: str) fails { NotARegex } {
+    if !p.eat(mark) { fail NotARegex {} }
+}
+
+priv fn EcmaParser.parse(mut p: EcmaParser) fails { NotARegex } {
+    while p.at < p.text.len() {
+        let c = p.bump()?
+        match c {
+            '|' => {
+                let last = p.frames.len() - 1
+                let names = std.mem.replace(mut p.frames[last].current, [])
+                for n in names { p.frames[last].finished.push(n.clone()) }
+                p.previous = .Nothing
+            }
+            '(' => {
+                p.open_group()?
+                p.previous = .Nothing
+            }
+            ')' => p.close_group()?
+            '*' | '+' | '?' => p.quantified()?
+            '{' => {
+                p.counted()?
+                p.quantified()?
+            }
+            '}' | ']' => fail NotARegex {}
+            '^' | '$' => p.previous = .Assertion
+            '\\' => p.atom_escape()?
+            '[' => {
+                p.class()?
+                p.previous = .Atom
+            }
+            _ => p.previous = .Atom
+        }
+    }
+    if p.frames.len() != 1 { fail NotARegex {} }
+    for n in p.back_numbers {
+        if n > p.groups { fail NotARegex {} }
+    }
+    for n in p.back_names {
+        if !p.names.contains(n) { fail NotARegex {} }
+    }
+}
+
+priv fn EcmaParser.quantified(mut p: EcmaParser) fails { NotARegex } {
+    if p.previous != .Atom { fail NotARegex {} }
+    let _ = p.eat("?")
+    p.previous = .Quantifier
+}
+
+priv fn EcmaParser.counted(mut p: EcmaParser) fails { NotARegex } {
+    let low = p.digits()?
+    if p.eat(",") && p.peek() != '}' {
+        let high = p.digits()?
+        if low.len() > high.len() || (low.len() == high.len() && low > high) { fail NotARegex {} }
+    }
+    p.expect("}")?
+}
+
+/// A run of digits without its leading zeros, which can be longer than any number type.
+priv fn EcmaParser.digits(mut p: EcmaParser) -> str fails { NotARegex } {
+    let start = p.at
+    while p.peek() >= '0' && p.peek() <= '9' { p.at += 1 }
+    if p.at == start { fail NotARegex {} }
+    while start < p.at && p.text.byte(start) == '0' { start += 1 }
+    p.text[start..p.at].clone()
+}
+
+priv fn EcmaParser.open_group(mut p: EcmaParser) fails { NotARegex } {
+    let is_look = false
+    if !p.eat("?") {
+        p.groups += 1
+    } else if p.eat("=") || p.eat("!") || p.eat("<=") || p.eat("<!") {
+        is_look = true
+    } else if p.eat("<") {
+        let name = p.group_name()?
+        for f in p.frames {
+            if f.current.contains(name) { fail NotARegex {} }
+        }
+        let last = p.frames.len() - 1
+        p.frames[last].current.push(name.clone())
+        p.names.push(move name)
+        p.groups += 1
+    } else if !p.eat(":") {
+        p.modifiers()?
+    }
+    p.frames.push(Frame { is_look, current: [], finished: [] })
+}
+
+/// `(?ims-ims:`, each letter once.
+priv fn EcmaParser.modifiers(mut p: EcmaParser) fails { NotARegex } {
+    let seen: Vec<u32> = []
+    let letters: u64 = 0
+    while true {
+        let c = p.bump()?
+        if c == ':' { break }
+        if !(c is 'i' | 'm' | 's' | '-') || seen.contains(c) { fail NotARegex {} }
+        seen.push(c)
+        if c != '-' { letters += 1 }
+    }
+    if letters == 0 { fail NotARegex {} }
+}
+
+priv fn EcmaParser.close_group(mut p: EcmaParser) fails { NotARegex } {
+    if p.frames.len() == 1 { fail NotARegex {} }
+    let .Some(f) = p.frames.try_pop() else { fail NotARegex {} }
+    let last = p.frames.len() - 1
+    for n in f.current { p.frames[last].current.push(n.clone()) }
+    for n in f.finished { p.frames[last].current.push(n.clone()) }
+    p.previous = if f.is_look { .Assertion } else { .Atom }
+}
+
+priv fn EcmaParser.group_name(mut p: EcmaParser) -> str fails { NotARegex } {
+    let name = ""
+    while true {
+        let c = p.bump()?
+        if c == '>' { break }
+        if c == '\\' {
+            p.expect("u")?
+            c = p.unicode_escape()?
+            if c > 0x10FFFF || (c >= 0xD800 && c < 0xE000) { fail NotARegex {} }
+        }
+        let x = std.text.Char(c)
+        let is_start = std.text.is_alphabetic(x) || c == '$' || c == '_'
+        let is_part = std.text.is_alphanumeric(x) || c == '$' || c == '_' || c == 0x200C || c == 0x200D
+        if !(if name.is_empty() { is_start } else { is_part }) { fail NotARegex {} }
+        name.push_scalar(c)
+    }
+    if name.is_empty() { fail NotARegex {} }
+    name
+}
+
+priv fn EcmaParser.atom_escape(mut p: EcmaParser) fails { NotARegex } {
+    let start = p.at
+    let c = p.bump()?
+    p.previous = .Atom
+    match c {
+        'b' | 'B' => p.previous = .Assertion
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => {}
+        'p' | 'P' => p.property()?
+        'k' => {
+            p.expect("<")?
+            let name = p.group_name()?
+            p.back_names.push(move name)
+        }
+        _ => {
+            if c >= '1' && c <= '9' {
+                p.at = start
+                let digits = p.digits()?
+                p.back_numbers.push(std.num.parse_u64(digits) ?? 0xFFFF_FFFF_FFFF_FFFF)
+            } else {
+                let _ = p.character(c)?
+            }
+        }
+    }
+}
+
+/// The character that `\c..` stands for.
+priv fn EcmaParser.character(mut p: EcmaParser, c: u32) -> u32 fails { NotARegex } {
+    match c {
+        'f' => 12
+        'n' => 10
+        'r' => 13
+        't' => 9
+        'v' => 11
+        'c' => {
+            let letter = p.bump()?
+            if !((letter >= 'a' && letter <= 'z') || (letter >= 'A' && letter <= 'Z')) { fail NotARegex {} }
+            letter % 32
+        }
+        '0' => {
+            if p.peek() >= '0' && p.peek() <= '9' { fail NotARegex {} }
+            0
+        }
+        'x' => {
+            let high = p.hex_digit()?
+            high * 16 + p.hex_digit()?
+        }
+        'u' => p.unicode_escape()?
+        _ => {
+            if std.text.is_alphanumeric(std.text.Char(c)) { fail NotARegex {} }
+            c
+        }
+    }
+}
+
+priv fn EcmaParser.hex_digit(mut p: EcmaParser) -> u32 fails { NotARegex } { hex_value(p.bump()?) ?? fail NotARegex {} }
+
+priv fn EcmaParser.unicode_escape(mut p: EcmaParser) -> u32 fails { NotARegex } {
+    if p.eat("{") {
+        let value: u32 = 0
+        let count: u64 = 0
+        while !p.eat("}") {
+            value = std.num.min(value, 0x11_0000u32) * 16 + p.hex_digit()?
+            count += 1
+        }
+        if count == 0 || value > 0x10FFFF { fail NotARegex {} }
+        return value
+    }
+    let lead = p.hex4()?
+    if lead >= 0xD800 && lead < 0xDC00 && p.text.matches_at(p.at, "\\u") {
+        let back = p.at
+        p.at += 2
+        let trail = try p.hex4()
+        if trail is .Ok(t) && t >= 0xDC00 && t < 0xE000 { return 0x10000 + ((lead - 0xD800) << 10) + (t - 0xDC00) }
+        p.at = back
+    }
+    lead
+}
+
+priv fn EcmaParser.hex4(mut p: EcmaParser) -> u32 fails { NotARegex } {
+    let value: u32 = 0
+    for _ in 0..4 { value = value * 16 + p.hex_digit()? }
+    value
+}
+
+priv fn EcmaParser.property(mut p: EcmaParser) fails { NotARegex } {
+    p.expect("{")?
+    p.property_word()?
+    if p.eat("=") { p.property_word()? }
+    p.expect("}")?
+}
+
+priv fn EcmaParser.property_word(mut p: EcmaParser) fails { NotARegex } {
+    let start = p.at
+    while p.at < p.text.len() && is_word_byte(p.text.byte(p.at)) { p.at += 1 }
+    if p.at == start { fail NotARegex {} }
+}
+
+priv fn EcmaParser.class(mut p: EcmaParser) fails { NotARegex } {
+    let _ = p.eat("^")
+    while !p.eat("]") {
+        let from = p.class_atom()?
+        if p.peek() == '-' && !p.text.matches_at(p.at, "-]") {
+            p.at += 1
+            let to = p.class_atom()?
+            if from == NO_CHAR || to == NO_CHAR || from > to { fail NotARegex {} }
+        }
+    }
+}
+
+/// A character of a class, or [[NO_CHAR]] for a set such as `\d`.
+priv fn EcmaParser.class_atom(mut p: EcmaParser) -> u32 fails { NotARegex } {
+    let c = p.bump()?
+    if c != '\\' { return c }
+    let e = p.bump()?
+    match e {
+        'b' => 8
+        '-' => '-'
+        'd' | 'D' | 's' | 'S' | 'w' | 'W' => NO_CHAR
+        'p' | 'P' => {
+            p.property()?
+            NO_CHAR
+        }
+        _ => p.character(e)?
+    }
+}

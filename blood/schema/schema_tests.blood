@@ -1,0 +1,254 @@
+namespace schema
+
+priv fn json(text: str) -> core.Json {
+    core.parse_json(text) catch { core.JsonError { why, .. } => .Str("bad test data: $why") }
+}
+
+/// The error for `args`, or an empty text when the schema takes them.
+priv fn errors(rules: str, args: str) -> str {
+    let checked = try validate_arguments(json(rules), json(args))
+    if checked is .Err(e) { e.message.clone() } else { "" }
+}
+
+priv fn is_broken(rules: str) -> bool {
+    let built = try Validator.compile(json(rules))
+    built is .Err(_)
+}
+
+test "the quick check accepts plain calls and leaves the rest to the full validator" {
+    let rules = json(r#"{"type": "object", "description": "Read a file", "properties": {
+        "path": {"type": "string"}, "limit": {"type": "integer"}, "mode": {"enum": ["text", "image"]},
+        "tags": {"type": "array", "items": {"type": "string"}}}, "required": ["path"], "additionalProperties": false}"#)
+    for accepted in [r#"{"path": "a"}"#, r#"{"path": "a", "limit": 3, "mode": "image", "tags": ["x", "y"]}"#] {
+        assert is_certainly_valid(rules, json(accepted))
+    }
+    for unknown in [
+        "{}", r#"{"path": 4}"#, r#"{"path": "a", "other": true}"#, r#"{"path": "a", "mode": "binary"}"#,
+        r#"{"path": "a", "tags": ["x", 1]}"#, r#"{"path": "a", "limit": 3.0}"#,
+    ] {
+        assert !is_certainly_valid(rules, json(unknown))
+    }
+    // The full validator accepts a float with an integer value.
+    validate_arguments(rules, json(r#"{"path": "a", "limit": 3.0}"#))?
+    // A keyword outside the list always goes to the full validator.
+    for other in [
+        r#"{"type": "string", "minLength": 1}"#, r#"{"oneOf": [{"type": "string"}]}"#,
+        r#"{"$schema": "http://json-schema.org/draft-07/schema#", "type": "string"}"#,
+        r#"{"type": "array", "items": [{"type": "string"}]}"#, "false",
+    ] {
+        assert !is_certainly_valid(json(other), .Str("text"))
+    }
+}
+
+test "the quick check accepts normal calls to the file and shell tools" {
+    // The parameters of the tools read, bash, edit and write, without their descriptions.
+    for (rules, args) in [
+        (r#"{"type": "object", "properties": {"path": {"type": "string", "description": "x"}, "offset": {"type": "number"},
+            "limit": {"type": "number"}}, "required": ["path"]}"#, r#"{"path": "src/lib.rs", "offset": 10, "limit": 200}"#),
+        (r#"{"type": "object", "properties": {"command": {"type": "string"}, "timeout": {"type": "number"},
+            "cwd": {"type": "string"}}, "required": ["command"]}"#, r#"{"command": "ls", "timeout": 30}"#),
+        (r#"{"type": "object", "properties": {"path": {"type": "string"}, "edits": {"type": "array", "items": {
+            "type": "object", "properties": {"oldText": {"type": "string"}, "newText": {"type": "string"}},
+            "required": ["oldText", "newText"]}}}, "required": ["path", "edits"]}"#,
+            r#"{"path": "a.rs", "edits": [{"oldText": "a", "newText": "b"}]}"#),
+        (r#"{"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"]}"#, r#"{"path": "a.rs", "content": "text"}"#),
+    ] {
+        assert is_certainly_valid(json(rules), json(args))
+    }
+}
+
+/// The generator of the Rust test, so that both ask about the same kind of schemas.
+@derive(Copy)
+priv struct Seed { state: u64 }
+
+priv fn Seed.next(mut s: Seed, bound: u64) -> u64 {
+    s.state ^= s.state << 13
+    s.state ^= s.state >> 7
+    s.state ^= s.state << 17
+    s.state % bound
+}
+
+priv fn Seed.value(mut s: Seed, depth: u64) -> core.Json {
+    match s.next(if depth == 0 { 9 } else { 11 }) {
+        0 => .Null
+        1 => .Bool(true)
+        2 => core.Json.from_u64(s.next(3))
+        3 => .Int(-1)
+        4 => .Float(1.0)
+        5 => .Float(1.5)
+        6 => .Str("")
+        7 => .Str(["a", "b", "text"][s.next(3)].clone())
+        8 => .UInt(18_446_744_073_709_551_615)
+        9 => {
+            let out = core.Json.array()
+            for _ in 0..s.next(3) { out.push(s.value(depth - 1)) }
+            out
+        }
+        _ => {
+            let out = core.Json.object()
+            for _ in 0..s.next(4) {
+                let name = ["a", "b", "c"][s.next(3)].clone()
+                out.set(name, s.value(depth - 1))
+            }
+            out
+        }
+    }
+}
+
+priv fn Seed.rules(mut s: Seed, depth: u64) -> core.Json {
+    if depth == 0 || s.next(12) == 0 {
+        return match s.next(6) {
+            0 => .Bool(true)
+            1 => .Bool(false)
+            // Not a schema.
+            2 => .Int(5)
+            _ => core.Json.object()
+        }
+    }
+    let kinds = ["object", "array", "string", "number", "integer", "boolean", "null"]
+    let out = core.Json.object()
+    for _ in 0..s.next(5) {
+        match s.next(16) {
+            0 | 1 | 2 | 3 => out.set_str("type", kinds[s.next(7)])
+            4 => out.set("type", .Array([.Str(kinds[s.next(7)].clone()), .Str(kinds[s.next(7)].clone())]))
+            5 => out.set("enum", .Array([s.value(1), s.value(1), .Int(1), .Str("a")]))
+            6 => out.set("const", s.value(1))
+            7 => out.set("required", .Array([.Str(["a", "b", "c"][s.next(3)].clone())]))
+            8 | 9 => {
+                let named = core.Json.object()
+                named.set("a", s.rules(depth - 1))
+                named.set("b", s.rules(depth - 1))
+                out.set("properties", move named)
+            }
+            10 => out.set("additionalProperties", s.rules(depth - 1))
+            11 => out.set("items", s.rules(depth - 1))
+            12 => out.set_str("description", "text")
+            // Keywords and forms that the quick check does not know.
+            13 => out.set("minLength", .Int(1))
+            14 => out.set("anyOf", .Array([s.rules(depth - 1), json(r#"{"type": "string"}"#)]))
+            // Not well formed.
+            _ => out.set(["type", "required", "properties", "enum"][s.next(4)], .Int(7))
+        }
+    }
+    out
+}
+
+test "the quick check never accepts what the full validator rejects" {
+    let s = Seed { state: 0x9e37_79b9_7f4a_7c15 }
+    let accepted: u64 = 0
+    let checker = Checker.new()
+    for _ in 0u64..3_000 {
+        let rules = s.rules(3)
+        for _ in 0u64..4 {
+            let value = s.value(2)
+            if !is_certainly_valid(rules, value) { continue }
+            accepted += 1
+            let built = try checker.compile(rules)
+            if built is .Ok(c) { assert c.failures(value, 1).is_empty() }
+        }
+    }
+    // The test is empty if the quick check accepts almost nothing.
+    assert accepted > 1_000
+}
+
+test "accepts valid and rejects invalid" {
+    let rules = json(r#"{"type": "object", "properties": {"path": {"type": "string"}, "limit": {"type": "number"}}, "required": ["path"]}"#)
+    let v = Validator.compile(rules)?
+    v.validate(json(r#"{"path": "a"}"#))?
+    let missing = v.failures(json(r#"{"limit": 3}"#), 5)
+    assert missing.len() == 1 && missing[0].path == "" && missing[0].message == "\"path\" is a required property"
+    let wrong = v.failures(json(r#"{"path": 4}"#), 5)
+    assert wrong.len() == 1 && wrong[0].path == "/path" && wrong[0].message == "4 is not of type \"string\""
+    let refused = try v.validate(json(r#"{"path": 4}"#))
+    assert refused is .Err(_)
+}
+
+test "coerces loose model arguments to the schema" {
+    let rules = json(r#"{"type": "object", "properties": {
+        "limit": {"type": "integer"}, "offset": {"type": "number"}, "paths": {"type": "array", "items": {"type": "string"}},
+        "force": {"type": "boolean"}, "label": {"type": "string"}, "mode": {"enum": [1, 2]}, "note": {"type": "string"},
+        "size": {"anyOf": [{"type": "integer"}, {"type": "string", "enum": ["auto"]}]},
+        "extra": {"type": ["integer", "null"]}}, "required": ["limit"]}"#)
+    let coerced = coerce_arguments(rules, json(r#"{"limit": "3.5", "offset": " 2.25 ", "paths": "src/lib.rs", "force": "true",
+        "label": 7, "mode": "2", "note": null, "size": "12", "extra": ""}"#))
+    assert coerced.dump() == r#"{"limit":3,"offset":2.25,"paths":["src/lib.rs"],"force":true,"label":"7","mode":2,"size":12,"extra":null}"#
+    validate_arguments(rules, coerced)?
+    // Values that do not convert stay, so validation reports them.
+    let kept = json(r#"{"limit": "many", "force": "yes"}"#)
+    assert coerce_arguments(rules, kept.clone()) == kept
+    let refused = try validate_arguments(rules, kept)
+    assert refused is .Err(_)
+    // Valid arguments come back unchanged.
+    let valid = json(r#"{"limit": 1, "paths": ["a"], "size": "auto"}"#)
+    assert coerce_arguments(rules, valid.clone()) == valid
+}
+
+test "errors come in the order of the crate, five at most" {
+    assert errors(r#"{"required": ["z"], "additionalProperties": false, "properties": {"b": {"type": "null"}}, "maxProperties": 1}"#, r#"{"a": 1, "b": 2}"#)
+        == "Invalid tool arguments: {\"a\":1,\"b\":2} has more than 1 property; \"z\" is a required property; /b: 2 is not of type \"null\"; Additional properties are not allowed ('a' was unexpected)"
+    assert errors(r#"{"type": "array", "items": {"type": "string"}, "minItems": 9}"#, "[1, 2, 3, 4, 5, 6]")
+        == "Invalid tool arguments: [1,2,3,4,5,6] has less than 9 items; /0: 1 is not of type \"string\"; /1: 2 is not of type \"string\"; /2: 3 is not of type \"string\"; /3: 4 is not of type \"string\""
+    assert errors(r#"{"properties": {"a/b": {"properties": {"~": false}}}}"#, r#"{"a/b": {"~": 1}}"#)
+        == "Invalid tool arguments: /a~1b/~0: False schema does not allow 1"
+}
+
+test "references lead to schemas and broken ones break the schema" {
+    let tree = r##"{"$defs": {"node": {"type": "object", "properties": {"next": {"$ref": "#/$defs/node"}, "v": {"type": "integer"}}}}, "$ref": "#/$defs/node"}"##
+    assert errors(tree, r#"{"v": 1, "next": {"v": 2}}"#) == ""
+    assert errors(tree, r#"{"next": {"next": {"v": "x"}}}"#) == "Invalid tool arguments: /next/next/v: \"x\" is not of type \"integer\""
+    // A schema that refers to itself for the same value says everything once more.
+    assert errors(r##"{"type": "string", "$ref": "#/$defs/a", "$defs": {"a": {"$ref": "#"}}}"##, "1")
+        == "Invalid tool arguments: 1 is not of type \"string\"; 1 is not of type \"string\""
+    assert errors(r##"{"$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"$ref": "#/$defs/a"}}, "$ref": "#/$defs/a"}"##, "1") == ""
+    for broken in [
+        r##"{"$ref": "#/$defs/none"}"##, r#"{"$ref": "http://example.com/x.json"}"#, r#"{"type": "strin"}"#, "5",
+        r#"{"pattern": "("}"#, r#"{"$schema": "https://example.com/own", "type": "null"}"#, r#"{"minLength": -1}"#,
+    ] {
+        assert is_broken(broken)
+        // A broken schema is not the model's fault.
+        assert errors(broken, "{}") == ""
+    }
+}
+
+test "long chains of schemas do not exhaust the stack" {
+    for (open, close) in [("", ""), ("\"allOf\": [{", "}]"), ("\"if\": true, \"then\": {", "}"), ("\"dependencies\": {\"a\": {", "}}"),
+        ("\"properties\": {\"a\": {", "}}")] {
+        let rules = r##"{"anyOf": [{"unevaluatedProperties": false, "$ref": "#/$defs/d0"}, true], "$ref": "#/$defs/d0", "$defs": {"##
+        for i in 0u64..3_000 { rules.push("\"d$i\": {$open\"$$ref\": \"#/$$defs/d${i + 1}\"$close}, ") }
+        rules.push(r#""d3000": {"type": "null"}}}"#)
+        assert !is_broken(rules)
+        // Past the depth where the check stops, nothing is reported.
+        assert errors(rules, r#"{"a": {"a": 1}}"#) == ""
+    }
+}
+
+test "deep schemas do not exhaust the stack" {
+    // Each definition nests about as deep as the parser allows, and refers to the next one.
+    let rules = r##"{"unevaluatedProperties": false, "$ref": "#/$defs/d0", "$defs": {"##
+    let open = "{\"allOf\": [".repeat(55)
+    let close = "]}".repeat(55)
+    for i in 0u64..40 { rules.push("\"d$i\": $open{\"$$ref\": \"#/$$defs/d${i + 1}\"}$close, ") }
+    rules.push(r#""d40": {"properties": {"a": true}}}}"#)
+    assert !is_broken(rules)
+    assert errors(rules, "1") == ""
+}
+
+test "every draft reads its own keywords" {
+    let seven = "http://json-schema.org/draft-07/schema#"
+    assert errors(r#"{"$schema": "http://json-schema.org/draft-04/schema#", "type": "integer"}"#, "1.0") == "Invalid tool arguments: 1.0 is not of type \"integer\""
+    assert errors("{\"$$schema\": \"$seven\", \"format\": \"date\"}", "\"x\"") == "Invalid tool arguments: \"x\" is not a \"date\""
+    assert errors(r#"{"format": "date"}"#, "\"x\"") == ""
+    assert errors("{\"$$schema\": \"$seven\", \"items\": [true], \"additionalItems\": false}", "[1, 2, 3]")
+        == "Invalid tool arguments: Additional items are not allowed (2, 3 were unexpected)"
+    assert is_broken(r#"{"items": [true]}"#)
+    assert errors(r#"{"allOf": [{"properties": {"a": true}}], "unevaluatedProperties": false}"#, r#"{"a": 1, "b": 2}"#)
+        == "Invalid tool arguments: Unevaluated properties are not allowed ('b' was unexpected)"
+}
+
+test "patterns are JavaScript patterns" {
+    assert errors(r#"{"pattern": "^(?!foo)\\w+$"}"#, "\"food\"") == "Invalid tool arguments: \"food\" does not match \"^(?!foo)\\w+$$\""
+    assert errors(r#"{"pattern": "^(?!foo)\\w+$"}"#, "\"bar\"") == ""
+    assert errors(r#"{"pattern": "^\\d$"}"#, "\"\u{0663}\"") != ""
+    assert errors(r#"{"pattern": "^(a+)+$"}"#, "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\"") != ""
+}

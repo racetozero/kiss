@@ -1,0 +1,478 @@
+/// `format`, `contentEncoding` and `contentMediaType`.
+namespace schema
+
+/// Whether a draft, by its rank, checks this format. The rest is ignored.
+fn is_known_format(name: str, rank: u64) -> bool {
+    match name {
+        "date" | "date-time" | "email" | "hostname" | "ipv4" | "ipv6" | "regex" | "time" | "uri" => true
+        "json-pointer" | "uri-reference" | "uri-template" => rank >= 6
+        "iri" | "iri-reference" | "relative-json-pointer" => rank >= 7
+        "duration" | "uuid" => rank >= 8
+        _ => false
+    }
+}
+
+/// `is_old` is for drafts 4 and 6, where a host name can hold any `xn--` label.
+fn has_format(text: str, name: str, is_old: bool) -> bool {
+    match name {
+        "date" => is_date(text)
+        "time" => is_time(text)
+        "date-time" => {
+            let at: u64 = 0
+            while at < text.len() && !(text.byte(at) is 'T' | 't') { at += 1 }
+            at < text.len() && is_date(text[..at]) && is_time(text[at + 1..])
+        }
+        "duration" => is_duration(text)
+        "email" => is_email(text)
+        "hostname" => is_hostname(text) && (is_old || has_sound_labels(text))
+        "ipv4" => is_ipv4(text)
+        "ipv6" => is_ipv6(text)
+        "uri" => is_uri(text, .Uri)
+        "uri-reference" => is_uri(text, .UriReference)
+        "iri" => is_uri(text, .Iri)
+        "iri-reference" => is_uri(text, .IriReference)
+        "uri-template" => is_uri_template(text)
+        "json-pointer" => text.is_empty() || is_pointer(text)
+        "relative-json-pointer" => is_relative_pointer(text)
+        "regex" => rx.is_ecma_regex(text)
+        "uuid" => is_uuid(text)
+        _ => true
+    }
+}
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+/// The number of two or four digits at `at`, or `.None` when something else is there.
+priv fn digits_at(text: str, at: u64, count: u64) -> Option<u64> {
+    if at + count > text.len() { return .None }
+    let value: u64 = 0
+    for i in at..at + count {
+        if !is_digit(text.byte(i)) { return .None }
+        value = value * 10 + (text.byte(i) - '0').to_u64()
+    }
+    .Some(value)
+}
+
+priv fn is_date(text: str) -> bool {
+    if text.len() != 10 || text.byte(4) != '-' || text.byte(7) != '-' { return false }
+    let year = digits_at(text, 0, 4) ?? return false
+    let month = digits_at(text, 5, 2) ?? return false
+    let day = digits_at(text, 8, 2) ?? return false
+    let is_leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+    let last: u64 = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31
+        4 | 6 | 9 | 11 => 30
+        2 => if is_leap { 29 } else { 28 }
+        _ => 0
+    }
+    day > 0 && day <= last
+}
+
+priv fn is_time(text: str) -> bool {
+    if text.len() < 9 || text.byte(2) != ':' || text.byte(5) != ':' { return false }
+    let hour = digits_at(text, 0, 2) ?? return false
+    let minute = digits_at(text, 3, 2) ?? return false
+    let second = digits_at(text, 6, 2) ?? return false
+    if hour > 23 || minute > 59 || second > 60 { return false }
+    let at: u64 = 8
+    if text.byte(at) == '.' {
+        at += 1
+        while at < text.len() && is_digit(text.byte(at)) { at += 1 }
+        if at == 9 { return false }
+    }
+    if at == text.len() { return false }
+    let zone = text.byte(at)
+    // A leap second comes only at the end of a day in UTC.
+    if zone is 'Z' | 'z' { return at + 1 == text.len() && (second != 60 || (hour == 23 && minute == 59)) }
+    if !(zone is '+' | '-') || text.len() - at != 6 || text.byte(at + 3) != ':' { return false }
+    let zone_hour = digits_at(text, at + 1, 2) ?? return false
+    let zone_minute = digits_at(text, at + 4, 2) ?? return false
+    if zone_hour > 23 || zone_minute > 59 { return false }
+    if second != 60 { return true }
+    let local = hour * 60 + minute
+    let zone_total = zone_hour * 60 + zone_minute
+    let utc = if zone == '+' { local + 1440 - zone_total } else { local + zone_total }
+    utc % 1440 == 1439
+}
+
+priv fn is_duration(text: str) -> bool {
+    if text.len() < 2 || text.byte(0) != 'P' { return false }
+    let units = "YMWD"
+    let seen = ""
+    let date_units = ""
+    let is_time_part = false
+    let i: u64 = 1
+    while i < text.len() {
+        if text.byte(i) == 'T' {
+            if is_time_part || seen.contains("W") { return false }
+            is_time_part = true
+            date_units = move seen
+            seen = ""
+            units = "HMS"
+            i += 1
+            continue
+        }
+        let start = i
+        while i < text.len() && is_digit(text.byte(i)) { i += 1 }
+        if i == start || i == text.len() { return false }
+        let unit = text[i..i + 1].clone()
+        // Units come in their order, each at most once, and weeks stand alone.
+        let place = units.find(unit) ?? return false
+        units = units[place + 1..].clone()
+        if !is_time_part && ((unit == "W" && !seen.is_empty()) || seen.contains("W")) { return false }
+        seen.push(unit)
+        i += 1
+    }
+    let time_units = if is_time_part { seen.clone() } else { "" }
+    if !is_time_part { date_units = move seen }
+    if (date_units.is_empty() && time_units.is_empty()) || (is_time_part && time_units.is_empty()) { return false }
+    date_units != "YD" && time_units != "HS"
+}
+
+priv fn is_hostname(text: str) -> bool {
+    if text.is_empty() || text.len() > 253 { return false }
+    for label in text.split(".") {
+        if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+        for i in 0..label.len() {
+            let c = label.byte(i)
+            if !(is_digit(c) || ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '-') { return false }
+        }
+    }
+    true
+}
+
+/// Whether the labels with `--` in the third place are Punycode for text that a name can hold.
+priv fn has_sound_labels(text: str) -> bool {
+    for label in text.split(".") {
+        if label.len() < 4 || !label.matches_at(2, "--") { continue }
+        if !label.starts_with("xn") { return false }
+        if !is_sound_label(decode_punycode(label[4..]) ?? return false) { return false }
+    }
+    true
+}
+
+/// The characters of a Punycode label (RFC 3492).
+priv fn decode_punycode(text: str) -> Option<Vec<u32>> {
+    let cut = text.rfind("-") ?? 0
+    let out: Vec<u32> = []
+    for i in 0..cut { out.push(text.byte(i).to_u32()) }
+    let at = if cut > 0 { cut + 1 } else { 0 }
+    let c: u64 = 128
+    let index: u64 = 0
+    let bias: u64 = 72
+    while at < text.len() {
+        let before = index
+        let weight: u64 = 1
+        let k: u64 = 36
+        while true {
+            if at >= text.len() { return .None }
+            let x = text.byte(at)
+            at += 1
+            let digit: u64 = if is_digit(x) {
+                (x - '0').to_u64() + 26
+            } else if (x | 32) >= 'a' && (x | 32) <= 'z' {
+                ((x | 32) - 'a').to_u64()
+            } else {
+                return .None
+            }
+            index += digit * weight
+            if index > 0xFFFF_FFFF { return .None }
+            let least: u64 = if k <= bias { 1 } else { std.num.min(k - bias, 26u64) }
+            if digit < least { break }
+            weight *= 36 - least
+            if weight > 0xFFFF_FFFF { return .None }
+            k += 36
+        }
+        let count = out.len() + 1
+        let delta = (index - before) / if before == 0 { 700u64 } else { 2 }
+        delta += delta / count
+        let steps: u64 = 0
+        while delta > 455 {
+            delta /= 35
+            steps += 36
+        }
+        bias = steps + 36 * delta / (delta + 38)
+        c += index / count
+        if c > 0x10FFFF || (c >= 0xD800 && c < 0xE000) { return .None }
+        index %= count
+        out.insert(index, c.to_u32()) catch { std.NotFound {} => return .None }
+        index += 1
+    }
+    .Some(move out)
+}
+
+/// The rules of RFC 5892 for a label, as the crate has them.
+priv fn is_sound_label(label: Vec<u32>) -> bool {
+    let text = ""
+    for c in label { text.push_scalar(c) }
+    if !matches_all(text, "^(?:[^\\p{M}]|$$)") { return false }
+    // Characters that are allowed nowhere, and those that need no category.
+    let free = "\\u200C\\u200D\\u00B7\\u0375\\u05F3\\u05F4\\u06FD\\u06FE\\u0F0B\\u3007\\u30FB\\u3040-\\u30FF\\u4E00-\\u9FFF"
+    let banned = "[\\u0640\\u07FA\\u302E\\u302F\\u3031-\\u3035\\u303B]"
+    if matches_all(text, banned) || !matches_all(text, "^[\\x00-\\x7F$free\\p{L}\\p{Mn}\\p{Mc}\\p{Nd}]*$$") { return false }
+    let has_kana = false
+    let has_dot = false
+    let has_arabic = false
+    let has_persian = false
+    for i in 0..label.len() {
+        let c = label[i]
+        let before: u32 = if i > 0 { label[i - 1] } else { 0 }
+        let after: u32 = if i + 1 < label.len() { label[i + 1] } else { 0 }
+        if c == 0x200D && !VIRAMAS.contains(before) { return false }
+        if c == 0xB7 && (before != 'l' || after != 'l') { return false }
+        if c == 0x375 && !(after >= 0x370 && after <= 0x3FF) { return false }
+        if (c == 0x5F3 || c == 0x5F4) && !(before >= 0x590 && before <= 0x5FF) { return false }
+        if c == 0x30FB {
+            has_dot = true
+        } else if (c >= 0x3040 && c <= 0x30FF) || (c >= 0x4E00 && c <= 0x9FFF) {
+            has_kana = true
+        }
+        if c >= 0x660 && c <= 0x669 { has_arabic = true }
+        if c >= 0x6F0 && c <= 0x6F9 { has_persian = true }
+    }
+    !(has_dot && !has_kana) && !(has_arabic && has_persian)
+}
+
+priv const VIRAMAS: Vec<u32> = [
+    0x94D, 0x9CD, 0xA4D, 0xACD, 0xB4D, 0xBCD, 0xC4D, 0xCCD, 0xD4D, 0xDCA, 0xE3A, 0xF84, 0x1039,
+    0x1714, 0x1734, 0x17D2, 0x1A60, 0x1B44, 0x1BAA, 0x1BF2, 0x1BF3, 0x2D7F, 0xA806, 0xA8C4, 0xA953,
+    0xABED, 0x10A3F, 0x11046, 0x1107F, 0x110B9, 0x11133, 0x111C0, 0x11235, 0x112EA, 0x1134D,
+    0x11442, 0x114C2, 0x115BF, 0x1163F, 0x116B6, 0x1172B, 0x11839, 0x119E0, 0x11A34, 0x11A47,
+    0x11A99, 0x11C3F, 0x11D44, 0x11D45, 0x11D97,
+]
+
+priv fn matches_all(text: str, pattern: str) -> bool {
+    let re = rx.EcmaRegex.compile(pattern) catch { rx.NotARegex {} => return false }
+    let m = re.matcher()
+    m.is_match(re, text) catch { rx.TooHard {} => false }
+}
+
+/// The crate `email_address` with its default options, for an ASCII address on a sound host.
+priv fn is_email(text: str) -> bool {
+    let address = text.clone()
+    if text.starts_with("\"\"@") { address = "\"a\"${text[2..]}" }
+    // `Name <a@b.c>` is an address too.
+    if (try address.rfind(" <")) is .Ok(at) {
+        let right = trim(address[at + 2..])
+        if !right.ends_with(">") { return false }
+        address = right[..right.len() - 1].clone()
+        if trim(text[..at]).is_empty() && address.starts_with("<") { return false }
+    } else if address.starts_with("<") {
+        return false
+    }
+    let cut = address.rfind("@") ?? return false
+    let local = address[..cut].clone()
+    let domain = address[cut + 1..].clone()
+    if local.is_empty() || local.len() > 64 || domain.is_empty() || domain.len() > 254 { return false }
+    if local.starts_with("\"") && local.ends_with("\"") {
+        if local.len() <= 2 || !is_quoted(local[1..local.len() - 1]) { return false }
+    } else {
+        for atom in local.split(".") {
+            if atom.is_empty() { return false }
+            for i in 0..atom.len() {
+                let c = atom.byte(i)
+                let is_letter = is_digit(c) || ((c | 32) >= 'a' && (c | 32) <= 'z')
+                if !is_letter && !(c < 128 && "!#$$%&'*+-/=?^_`{|}~".contains(std.text.from_scalar(c.to_u32()))) { return false }
+            }
+        }
+    }
+    if domain.starts_with("[") && domain.ends_with("]") {
+        let inner = domain[1..domain.len() - 1].clone()
+        if std.text.ascii_lower_str(inner).starts_with("ipv6:") { return is_ipv6(inner[5..]) }
+        return is_ipv4(inner)
+    }
+    is_hostname(domain) && has_sound_labels(domain)
+}
+
+/// `text` without the white space around it, by Unicode's rule as in Rust.
+fn trim(text: str) -> str {
+    let from: u64 = 0
+    let to: u64 = 0
+    for d in text.char_indices() {
+        if std.text.is_whitespace(d.1) { continue }
+        if to == 0 { from = d.0 }
+        to = d.0 + 1
+        while to < text.len() && text.byte(to) & 0xC0 == 0x80 { to += 1 }
+    }
+    text[from..to].clone()
+}
+
+priv fn is_quoted(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        i += 1
+        if c == '\\' {
+            if i >= text.len() || text.byte(i) <= ' ' || text.byte(i) > '~' { return false }
+            i += 1
+        } else if !(c == '\t' || (c >= ' ' && c <= '~' && c != '"')) {
+            return false
+        }
+    }
+    true
+}
+
+/// `/a/b`, with `~` only as `~0` and `~1`.
+priv fn is_pointer(text: str) -> bool {
+    if !text.starts_with("/") { return false }
+    for i in 0..text.len() {
+        if text.byte(i) == '~' && (i + 1 == text.len() || !(text.byte(i + 1) is '0' | '1')) { return false }
+    }
+    true
+}
+
+priv fn is_relative_pointer(text: str) -> bool {
+    let at: u64 = 0
+    while at < text.len() && is_digit(text.byte(at)) { at += 1 }
+    if at == 0 || (text.byte(0) == '0' && at > 1) { return false }
+    let rest = text[at..]
+    rest.is_empty() || rest == "#" || is_pointer(rest)
+}
+
+priv fn is_uuid(text: str) -> bool {
+    if text.len() != 36 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if i is 8 | 13 | 18 | 23 {
+            if c != '-' { return false }
+        } else if !is_hex(c) {
+            return false
+        }
+    }
+    true
+}
+
+/// RFC 6570, with the crate's slips: a name can start with a digit, and a length has four digits.
+priv fn is_uri_template(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c != '{' {
+            if c == '%' {
+                if i + 2 >= text.len() || !is_hex(text.byte(i + 1)) || !is_hex(text.byte(i + 2)) { return false }
+                i += 3
+                continue
+            }
+            if c <= ' ' || c is '"' | '<' | '>' | '\\' | '^' | '`' | '|' | '}' | 127 { return false }
+            i += 1
+            continue
+        }
+        i += 1
+        if i < text.len() && text.byte(i) is '+' | '#' | '.' | '/' | ';' | '?' | '&' | '=' | ',' | '!' | '@' | '|' { i += 1 }
+        while true {
+            if !skip_variable(text, mut i) { return false }
+            if i >= text.len() || text.byte(i) != ',' { break }
+            i += 1
+        }
+        if i >= text.len() || text.byte(i) != '}' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn skip_variable(text: str, mut i: u64) -> bool {
+    while true {
+        let start = i
+        while i < text.len() {
+            let c = text.byte(i)
+            if is_digit(c) || ((c | 32) >= 'a' && (c | 32) <= 'z') || c == '_' {
+                i += 1
+            } else if c == '%' {
+                if i + 2 >= text.len() || !is_hex(text.byte(i + 1)) || !is_hex(text.byte(i + 2)) { return false }
+                i += 3
+            } else {
+                break
+            }
+        }
+        if i == start { return false }
+        if i >= text.len() || text.byte(i) != '.' { break }
+        i += 1
+    }
+    if i < text.len() && text.byte(i) == '*' { i += 1 }
+    if i < text.len() && text.byte(i) == ':' {
+        i += 1
+        if i >= text.len() || text.byte(i) == '0' { return false }
+        let start = i
+        while i < text.len() && i - start < 4 && is_digit(text.byte(i)) { i += 1 }
+        return i > start
+    }
+    true
+}
+
+fn is_known_encoding(name: str) -> bool { name is "base64" | "base64url" | "base32" | "base32hex" | "base16" }
+
+/// Why `text` is not content of this kind, with `VALUE` for the value itself. An empty encoding or
+/// media type is not checked.
+fn content_failure(text: str, encoding: str, media_type: str) -> Option<str> {
+    let bytes = std.bytes.of_str(text)
+    if !encoding.is_empty() {
+        let .Some(decoded) = decode(text, encoding) else {
+            return .Some("VALUE is not compliant with \"$encoding\" content encoding")
+        }
+        bytes = decoded.clone()
+    }
+    if media_type.is_empty() { return .None }
+    if !encoding.is_empty() && utf8_fault(bytes) is .Some(fault) { return .Some(fault.clone()) }
+    let parsed = try core.parse_json_bytes(bytes)
+    if parsed is .Ok(_) { .None } else { .Some("VALUE is not compliant with \"$media_type\" media type") }
+}
+
+/// The bytes behind `text`, or `.None` when it breaks the strict rules of the crate `data-encoding`:
+/// full padding and no stray bits.
+priv fn decode(text: str, encoding: str) -> Option<Vec<u8>> {
+    let (letters, width, group): (str, u32, u64) = match encoding {
+        "base64" => ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", 6, 4)
+        "base64url" => ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", 6, 4)
+        "base32" => ("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", 5, 8)
+        "base32hex" => ("0123456789ABCDEFGHIJKLMNOPQRSTUV", 5, 8)
+        _ => ("0123456789ABCDEF", 4, 2)
+    }
+    if text.len() % group != 0 { return .None }
+    let out: Vec<u8> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let bits: u64 = 0
+        let count: u64 = 0
+        while count < group && text.byte(from + count) != '=' {
+            let c = text.byte(from + count)
+            let letter = if width == 4 { std.text.ascii_upper(c) } else { c }
+            let value = letters.find(std.text.from_scalar(letter.to_u32())) ?? return .None
+            bits = bits << width | value
+            count += 1
+        }
+        for i in count..group {
+            if text.byte(from + i) != '=' { return .None }
+        }
+        let size = count * width.to_u64()
+        let spare = size % 8
+        // What is left over holds no whole letter and only zeros.
+        if count == 0 || spare >= width.to_u64() || bits & ((1 << spare) - 1) != 0 { return .None }
+        if count < group && width == 4 { return .None }
+        for i in 0..size / 8 { out.push((bits >> (size - 8 * (i + 1)) & 0xFF).to_u8()) }
+        from += group
+    }
+    .Some(move out)
+}
+
+/// Rust's words for the first fault in UTF-8 text.
+priv fn utf8_fault(b: Vec<u8>) -> Option<str> {
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c < 128 {
+            i += 1
+            continue
+        }
+        let len: u64 = if c >= 0xC2 && c <= 0xDF { 2 } else if c >= 0xE0 && c <= 0xEF { 3 } else if c >= 0xF0 && c <= 0xF4 { 4 } else { 0 }
+        if len == 0 { return .Some("invalid utf-8 sequence of 1 bytes from index $i") }
+        for k in 1..len {
+            if i + k >= b.len() { return .Some("incomplete utf-8 byte sequence from index $i") }
+            let x = b[i + k]
+            let lo: u8 = if k > 1 { 0x80 } else if c == 0xE0 { 0xA0 } else if c == 0xF0 { 0x90 } else { 0x80 }
+            let hi: u8 = if k > 1 { 0xBF } else if c == 0xED { 0x9F } else if c == 0xF4 { 0x8F } else { 0xBF }
+            if x < lo || x > hi { return .Some("invalid utf-8 sequence of $k bytes from index $i") }
+        }
+        i += len
+    }
+    .None
+}

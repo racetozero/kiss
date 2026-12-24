@@ -1,0 +1,572 @@
+/// Runs the checks of a compiled schema and words what fails.
+namespace schema
+
+/// One broken rule. `path` is a JSON pointer into the arguments, empty for the whole value.
+pub struct Failure {
+    path: str
+    message: str
+}
+
+priv struct Run {
+    failures: Vec<Failure>
+    limit: u64
+    path: str
+    /// Above 0 only the answer counts: nothing is worded, and the first failure ends the check.
+    quiet: u64
+    has_failed: bool
+    /// Tells values apart: every step into a member or element takes a new number.
+    value: u64
+    values: u64
+    /// The loops that are being followed, as node and value.
+    loops: Vec<(u32, u64)>
+    /// The same for collecting what was looked at.
+    marks: Vec<(u32, u64)>
+    /// The state of each pattern that was used, by pattern.
+    matchers: Map<u32, rx.EcmaMatcher>
+    depth: u64
+}
+
+/// Values nest at most 128 deep, but references can go on for as long as the schema is. A thread
+/// has 8 MiB of stack, which lasts for about twice this depth.
+priv const MAX_DEPTH: u64 = 600
+
+struct Compiled {
+    nodes: Vec<Node>
+    patterns: Vec<rx.EcmaRegex>
+    root: u32
+}
+
+/// The first `limit` failures of `value`.
+fn Compiled.failures(c: Compiled, value: core.Json, limit: u64) -> Vec<Failure> {
+    let r = Run {
+        failures: []
+        limit
+        path: ""
+        quiet: 0
+        has_failed: false
+        value: 0
+        values: 0
+        loops: []
+        marks: []
+        matchers: Map.new()
+        depth: 0
+    }
+    r.node(c, c.root, value)
+    move r.failures
+}
+
+priv fn Run.is_done(r: Run) -> bool { if r.quiet > 0 { r.has_failed } else { r.failures.len() >= r.limit } }
+
+/// Notes a failure, and answers whether it needs words.
+priv fn Run.fails(mut r: Run) -> bool {
+    if r.quiet > 0 {
+        r.has_failed = true
+        return false
+    }
+    r.failures.len() < r.limit
+}
+
+priv fn Run.say(mut r: Run, move message: str) { r.failures.push(Failure { path: r.path.clone(), message }) }
+
+priv fn Run.accepts(mut r: Run, c: Compiled, node: u32, v: core.Json) -> bool {
+    let before = r.has_failed
+    r.has_failed = false
+    r.quiet += 1
+    r.node(c, node, v)
+    r.quiet -= 1
+    let answer = !r.has_failed
+    r.has_failed = before
+    answer
+}
+
+/// Checks a member or an element.
+priv fn Run.inner(mut r: Run, c: Compiled, node: u32, v: core.Json, name: str) {
+    let outer = r.value
+    r.values += 1
+    r.value = r.values
+    if r.quiet > 0 {
+        r.node(c, node, v)
+    } else {
+        let path = r.path.clone()
+        r.path.push("/")
+        r.path.push(name.replace("~", "~0").replace("/", "~1"))
+        r.node(c, node, v)
+        r.path = move path
+    }
+    r.value = outer
+}
+
+priv fn Run.inner_accepts(mut r: Run, c: Compiled, node: u32, v: core.Json) -> bool {
+    let outer = r.value
+    r.values += 1
+    r.value = r.values
+    let answer = r.accepts(c, node, v)
+    r.value = outer
+    answer
+}
+
+priv fn Run.node(mut r: Run, c: Compiled, node: u32, v: core.Json) {
+    let i = node.to_u64()
+    if c.nodes[i].is_never {
+        if r.fails() { r.say("False schema does not allow ${v.dump()}") }
+        return
+    }
+    if r.depth >= MAX_DEPTH { return }
+    r.depth += 1
+    for check in c.nodes[i].checks {
+        if r.is_done() { break }
+        // A chain of references goes through here alone, and needs little stack for each step.
+        if check is .Ref(link) { r.link(c, link, v) } else { r.check(c, i, check, v) }
+    }
+    r.depth -= 1
+}
+
+priv fn Run.link(mut r: Run, c: Compiled, link: Link, v: core.Json) {
+    if !link.is_loop {
+        r.node(c, link.node, v)
+        return
+    }
+    let key = (link.node, r.value)
+    if r.loops.contains(key) { return }
+    r.loops.push(key)
+    r.node(c, link.node, v)
+    let _ = r.loops.try_pop()
+}
+
+priv fn Run.matches(mut r: Run, c: Compiled, pattern: u32, text: str) -> bool {
+    let re = c.patterns[pattern.to_u64()]
+    let m = r.matchers.remove(pattern) ?? re.matcher()
+    let answer = m.is_match(re, text) catch {
+        rx.TooHard {} => {
+            if r.fails() { r.say("Error executing regex: Max limit for backtracking count exceeded") }
+            true
+        }
+    }
+    r.matchers.insert(pattern, move m)
+    answer
+}
+
+priv fn has_type(v: core.Json, name: str, is_draft4: bool) -> bool {
+    match name {
+        "object" => v is .Object(_)
+        "array" => v is .Array(_)
+        "string" => v is .Str(_)
+        "number" => is_number(v)
+        "integer" => is_integer(v, is_draft4)
+        "boolean" => v is .Bool(_)
+        "null" => v is .Null
+        _ => false
+    }
+}
+
+priv fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    core.push_json_str(mut out, text)
+    out.into_str_lossy()
+}
+
+priv fn plural(n: u64) -> str { if n == 1 { "" } else { "s" } }
+
+/// `'a', 'b' were unexpected)`.
+priv fn unexpected(names: Vec<str>, quote: str) -> str {
+    let out = ""
+    for i in 0..names.len() {
+        if i > 0 { out.push(", ") }
+        out.push("$quote${names[i]}$quote")
+    }
+    out.push(if names.len() == 1 { " was unexpected)" } else { " were unexpected)" })
+    out
+}
+
+priv fn Run.missing(mut r: Run, o: core.JsonObject, names: Vec<str>) {
+    for n in names {
+        if r.is_done() { return }
+        if !o.contains(n) && r.fails() { r.say("${quoted(n)} is a required property") }
+    }
+}
+
+priv fn Run.check(mut r: Run, c: Compiled, at: u64, check: Check, v: core.Json) {
+    match check {
+        .Types { names, is_draft4 } => r.types(names, is_draft4, v)
+        .Const(expected) => if !equal(expected, v) && r.fails() { r.say("${expected.dump()} was expected") }
+        .Enum(options) => r.options(options, v)
+        .Bound { kind, limit } => r.bound(kind, limit, v)
+        .MultipleOf(of) => {
+            if is_number(v) && !is_multiple(v, of) && r.fails() {
+                r.say("${v.dump()} is not a multiple of ${show_f64(of.as_f64() ?? 0.0)}")
+            }
+        }
+        .Least { what, limit } => {
+            let .Some(size) = size_of(what, v) else { return }
+            if size < limit && r.fails() {
+                let less = if what == .Length { "is shorter than" } else { "has less than" }
+                r.say("${v.dump()} $less $limit ${unit(what, limit)}")
+            }
+        }
+        .Most { what, limit } => {
+            let .Some(size) = size_of(what, v) else { return }
+            if size > limit && r.fails() {
+                let more = if what == .Length { "is longer than" } else { "has more than" }
+                r.say("${v.dump()} $more $limit ${unit(what, limit)}")
+            }
+        }
+        .Required(names) => if v is .Object(o) { r.missing(o, names) }
+        .DependentRequired(rows) => {
+            let .Object(o) = v else { return }
+            for row in rows {
+                if o.contains(row.0) { r.missing(o, row.1) }
+            }
+        }
+        .Pattern { pattern, source } => {
+            let .Str(text) = v else { return }
+            if !r.matches(c, pattern, text) && r.fails() { r.say("${v.dump()} does not match \"$source\"") }
+        }
+        .Format { name, is_old } => {
+            let .Str(text) = v else { return }
+            if !has_format(text, name, is_old) && r.fails() { r.say("${v.dump()} is not a \"$name\"") }
+        }
+        .Content { encoding, media_type } => {
+            let .Str(text) = v else { return }
+            if content_failure(text, encoding, media_type) is .Some(message) && r.fails() {
+                r.say(message.replace("VALUE", v.dump()))
+            }
+        }
+        .Unique => {
+            let .Array(items) = v else { return }
+            if !is_unique(items) && r.fails() { r.say("${v.dump()} has non-unique elements") }
+        }
+        .Properties { names, nodes, required } => {
+            let .Object(o) = v else { return }
+            r.missing(o, required)
+            // The crate walks whichever side is shorter by its measure, which decides the order.
+            if names.len() < MAX_SMALL && o.len() > names.len() * 4 {
+                for n in names {
+                    if o.get(n) is .Some(member) && nodes.get_cloned(n) is .Some(node) { r.inner(c, node, member, n) }
+                }
+                return
+            }
+            for i in 0..o.len() {
+                if nodes.get_cloned(o.key_at(i)) is .Some(node) { r.inner(c, node, o.value_at(i), o.key_at(i)) }
+            }
+        }
+        .PatternProperties(rows) => {
+            let .Object(o) = v else { return }
+            for row in rows {
+                for i in 0..o.len() {
+                    if r.is_done() { return }
+                    let name = o.key_at(i).to_owned()
+                    if r.matches(c, row.pattern, name) { r.inner(c, row.node, o.value_at(i), name) }
+                }
+            }
+        }
+        .Closed { nodes, patterns, rest } => r.closed(c, nodes, patterns, rest, v)
+        .PropertyNames(node) => {
+            let .Object(o) = v else { return }
+            if c.nodes[node.to_u64()].is_never {
+                if !o.is_empty() && r.fails() { r.say("False schema does not allow ${v.dump()}") }
+                return
+            }
+            for i in 0..o.len() {
+                let name = core.Json.Str(o.key_at(i).to_owned())
+                let outer = r.value
+                r.values += 1
+                r.value = r.values
+                r.node(c, node, name)
+                r.value = outer
+            }
+        }
+        .Items { node, skip } => {
+            let .Array(items) = v else { return }
+            r.elements(c, node, items, skip)
+        }
+        .ArrayOf { node, least, most } => {
+            let .Array(items) = v else {
+                if r.fails() { r.say("${v.dump()} is not of type \"array\"") }
+                return
+            }
+            if least is .Some(limit) { r.check(c, at, .Least { what: .Items, limit }, v) }
+            if most is .Some(limit) { r.check(c, at, .Most { what: .Items, limit }, v) }
+            r.elements(c, node, items, 0)
+        }
+        .Tuple(nodes) => {
+            let .Array(items) = v else { return }
+            for i in 0..std.num.min(items.len(), nodes.len()) { r.inner(c, nodes[i], items[i], "$i") }
+        }
+        .NoItemsAfter(skip) => {
+            let .Array(items) = v else { return }
+            if items.len() <= skip || !r.fails() { return }
+            let extra: Vec<str> = []
+            for i in skip..items.len() { extra.push(items[i].dump()) }
+            r.say("Additional items are not allowed (${unexpected(extra, "")}")
+        }
+        .Contains { node, least, most } => r.contains(c, node, least, most, v)
+        .Dependent(rows) => {
+            let .Object(o) = v else { return }
+            for row in rows {
+                if o.contains(row.0) { r.node(c, row.1, v) }
+            }
+        }
+        .AllOf(nodes) => {
+            for n in nodes { r.node(c, n, v) }
+        }
+        .AnyOf(nodes) => {
+            for n in nodes {
+                if r.accepts(c, n, v) { return }
+            }
+            if r.fails() { r.say("${v.dump()} is not valid under any of the schemas listed in the 'anyOf' keyword") }
+        }
+        .OneOf(nodes) => {
+            let count: u64 = 0
+            for n in nodes {
+                if r.accepts(c, n, v) { count += 1 }
+                if count > 1 { break }
+            }
+            if count == 1 || !r.fails() { return }
+            r.say(if count == 0 {
+                "${v.dump()} is not valid under any of the schemas listed in the 'oneOf' keyword"
+            } else {
+                "${v.dump()} is valid under more than one of the schemas listed in the 'oneOf' keyword"
+            })
+        }
+        .Not { node, source } => {
+            if r.accepts(c, node, v) && r.fails() { r.say("${source.dump()} is not allowed for ${v.dump()}") }
+        }
+        .If { condition, then, otherwise } => {
+            let next = if r.accepts(c, condition, v) { then } else { otherwise }
+            if next is .Some(n) { r.node(c, n, v) }
+        }
+        .UnevaluatedProperties(node) => {
+            let .Object(o) = v else { return }
+            let seen: Vec<bool> = Vec.filled(o.len(), false)
+            r.mark_members(c, at.to_u32(), true, v, mut seen)
+            let extra: Vec<str> = []
+            for i in 0..o.len() {
+                if !seen[i] && !r.inner_accepts(c, node, o.value_at(i)) { extra.push(o.key_at(i).to_owned()) }
+            }
+            if !extra.is_empty() && r.fails() {
+                r.say("Unevaluated properties are not allowed (${unexpected(extra, "'")}")
+            }
+        }
+        .UnevaluatedItems(node) => {
+            let .Array(items) = v else { return }
+            let seen: Vec<bool> = Vec.filled(items.len(), false)
+            r.mark_items(c, at.to_u32(), true, v, mut seen)
+            let extra: Vec<str> = []
+            for i in 0..items.len() {
+                if !seen[i] && !r.inner_accepts(c, node, items[i]) { extra.push(items[i].dump()) }
+            }
+            if !extra.is_empty() && r.fails() { r.say("Unevaluated items are not allowed (${unexpected(extra, "'")}") }
+        }
+        .Ref(link) => r.link(c, link, v)
+    }
+}
+
+priv fn Run.elements(mut r: Run, c: Compiled, node: u32, items: Vec<core.Json>, skip: u64) {
+    for i in skip..items.len() {
+        if r.is_done() { return }
+        r.inner(c, node, items[i], "$i")
+    }
+}
+
+priv fn Run.types(mut r: Run, names: Vec<str>, is_draft4: bool, v: core.Json) {
+    for n in names {
+        if has_type(v, n, is_draft4) { return }
+    }
+    if !r.fails() { return }
+    if names.len() == 1 {
+        r.say("${v.dump()} is not of type \"${names[0]}\"")
+        return
+    }
+    let listed: Vec<str> = []
+    for n in ["null", "boolean", "integer", "number", "string", "array", "object"] {
+        if names.contains(n) { listed.push("\"$n\"") }
+    }
+    r.say("${v.dump()} is not of types ${std.text.join(listed, ", ")}")
+}
+
+priv fn Run.options(mut r: Run, options: Vec<core.Json>, v: core.Json) {
+    for o in options {
+        if equal(o, v) { return }
+    }
+    if !r.fails() { return }
+    let n = options.len()
+    if n == 0 {
+        r.say("Empty \"enum\" does not allow ${v.dump()}")
+        return
+    }
+    let out = "${v.dump()} is not one of "
+    let shown: u64 = if n > 3 { 2 } else { n }
+    for i in 0..shown {
+        if i > 0 { out.push(if i + 1 == n { " or " } else { ", " }) }
+        out.push(options[i].dump())
+    }
+    if n > shown { out.push(" or ${n - shown} other candidates") }
+    r.say(move out)
+}
+
+priv fn Run.bound(mut r: Run, kind: Bound, limit: core.Json, v: core.Json) {
+    if !is_number(v) { return }
+    let order = compare(v, limit)
+    let (is_ok, words) = match kind {
+        .Minimum => (order != .Less, "less than the minimum of")
+        .Maximum => (order != .Greater, "greater than the maximum of")
+        .ExclusiveMinimum => (order == .Greater, "less than or equal to the minimum of")
+        .ExclusiveMaximum => (order == .Less, "greater than or equal to the maximum of")
+    }
+    if !is_ok && r.fails() { r.say("${v.dump()} is $words ${limit.dump()}") }
+}
+
+priv fn size_of(what: Size, v: core.Json) -> Option<u64> {
+    match what {
+        .Length => {
+            let .Str(text) = v else { return .None }
+            let count: u64 = 0
+            for i in 0..text.len() {
+                if text.byte(i) & 0xC0 != 0x80 { count += 1 }
+            }
+            .Some(count)
+        }
+        .Items => if v is .Array(items) { .Some(items.len()) } else { .None }
+        .Properties => if v is .Object(o) { .Some(o.len()) } else { .None }
+    }
+}
+
+priv fn unit(what: Size, n: u64) -> str {
+    match what {
+        .Length => "character${plural(n)}"
+        .Items => "item${plural(n)}"
+        .Properties => if n == 1 { "property" } else { "properties" }
+    }
+}
+
+priv fn Run.closed(mut r: Run, c: Compiled, nodes: Map<str, u32>, patterns: Vec<Property>, rest: Option<u32>, v: core.Json) {
+    let .Object(o) = v else { return }
+    let extra: Vec<str> = []
+    for i in 0..o.len() {
+        if r.is_done() { return }
+        let name = o.key_at(i).to_owned()
+        let declared = nodes.get_cloned(name)
+        let is_known = declared is .Some(_)
+        if declared is .Some(node) { r.inner(c, node, o.value_at(i), name) }
+        for p in patterns {
+            if !r.matches(c, p.pattern, name) { continue }
+            is_known = true
+            r.inner(c, p.node, o.value_at(i), name)
+        }
+        if is_known { continue }
+        if rest is .Some(node) { r.inner(c, node, o.value_at(i), name) } else { extra.push(name.clone()) }
+    }
+    if !extra.is_empty() && r.fails() { r.say("Additional properties are not allowed (${unexpected(extra, "'")}") }
+}
+
+priv fn Run.contains(mut r: Run, c: Compiled, node: u32, least: Option<u64>, most: Option<u64>, v: core.Json) {
+    let .Array(items) = v else { return }
+    let count: u64 = 0
+    for item in items {
+        if !r.inner_accepts(c, node, item) { continue }
+        count += 1
+        if most is .Some(limit) && count > limit {
+            if r.fails() { r.say("${v.dump()} has more than $limit item${plural(limit)} valid under the given schema") }
+            return
+        }
+        if most is .None && count >= (least ?? 1) { return }
+    }
+    if least is .Some(limit) {
+        if count < limit && r.fails() {
+            r.say("${v.dump()} has less than $limit item${plural(limit)} valid under the given schema")
+        }
+        return
+    }
+    if count == 0 && r.fails() { r.say("None of ${v.dump()} are valid under the given schema") }
+}
+
+/// Marks the members of `v` that the schema at `node` looks at. `is_top` leaves its own
+/// `unevaluatedProperties` out.
+priv fn Run.mark_members(mut r: Run, c: Compiled, node: u32, is_top: bool, v: core.Json, mut seen: Vec<bool>) {
+    let .Some(reach) = c.nodes[node.to_u64()].reach else { return }
+    let .Object(o) = v else { return }
+    let key = (node, r.value)
+    if r.marks.contains(key) || r.depth >= MAX_DEPTH { return }
+    r.marks.push(key)
+    r.depth += 1
+    for link in reach.links {
+        if r.accepts_link(c, link, v) { r.mark_members(c, link.node, false, v, mut seen) }
+    }
+    for i in 0..o.len() {
+        if seen[i] { continue }
+        if reach.has_additional || reach.names.contains(o.key_at(i)) {
+            seen[i] = true
+            continue
+        }
+        for p in reach.patterns {
+            if r.matches(c, p, o.key_at(i).to_owned()) { seen[i] = true }
+        }
+    }
+    if !is_top && reach.unevaluated_properties is .Some(n) {
+        for i in 0..o.len() {
+            if !seen[i] && r.inner_accepts(c, n, o.value_at(i)) { seen[i] = true }
+        }
+    }
+    for row in reach.dependent {
+        if o.contains(row.0) && r.accepts(c, row.1, v) { r.mark_members(c, row.1, false, v, mut seen) }
+    }
+    for n in r.valid_branches(c, reach, v) { r.mark_members(c, n, false, v, mut seen) }
+    r.depth -= 1
+    let _ = r.marks.try_pop()
+}
+
+/// The same for the elements of an array.
+priv fn Run.mark_items(mut r: Run, c: Compiled, node: u32, is_top: bool, v: core.Json, mut seen: Vec<bool>) {
+    let .Some(reach) = c.nodes[node.to_u64()].reach else { return }
+    let .Array(items) = v else { return }
+    let key = (node, r.value)
+    if r.marks.contains(key) || r.depth >= MAX_DEPTH { return }
+    r.marks.push(key)
+    r.depth += 1
+    for link in reach.links {
+        if r.accepts_link(c, link, v) { r.mark_items(c, link.node, false, v, mut seen) }
+    }
+    for i in 0..items.len() {
+        if i < reach.items { seen[i] = true }
+        if seen[i] { continue }
+        if reach.contains is .Some(n) && r.inner_accepts(c, n, items[i]) { seen[i] = true }
+        if !is_top && reach.unevaluated_items is .Some(n) && r.inner_accepts(c, n, items[i]) { seen[i] = true }
+    }
+    for n in r.valid_branches(c, reach, v) { r.mark_items(c, n, false, v, mut seen) }
+    r.depth -= 1
+    let _ = r.marks.try_pop()
+}
+
+priv fn Run.accepts_link(mut r: Run, c: Compiled, link: Link, v: core.Json) -> bool {
+    let before = r.has_failed
+    r.has_failed = false
+    r.quiet += 1
+    r.link(c, link, v)
+    r.quiet -= 1
+    let answer = !r.has_failed
+    r.has_failed = before
+    answer
+}
+
+/// The schemas in `if`, `allOf`, `anyOf` and `oneOf` that hold for `v` and so look at its parts.
+priv fn Run.valid_branches(mut r: Run, c: Compiled, reach: Reach, v: core.Json) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if reach.condition is .Some(condition) {
+        let holds = r.accepts(c, condition, v)
+        if holds { out.push(condition) }
+        let next = if holds { reach.then } else { reach.otherwise }
+        if next is .Some(n) && r.accepts(c, n, v) { out.push(n) }
+    }
+    for n in reach.all_of {
+        if r.accepts(c, n, v) { out.push(n) }
+    }
+    for n in reach.any_of {
+        if r.accepts(c, n, v) { out.push(n) }
+    }
+    let only: Vec<u32> = []
+    for n in reach.one_of {
+        if r.accepts(c, n, v) { only.push(n) }
+    }
+    if only.len() == 1 { out.push(only[0]) }
+    out
+}

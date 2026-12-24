@@ -1,0 +1,785 @@
+/// Turns a schema into checks, in the order in which the crate `jsonschema` runs them.
+///
+/// Which keywords merge into one check, and when, decides the order of the errors. So the merges
+/// here are the crate's, also where they save nothing.
+namespace schema
+
+/// A step to another schema.
+@derive(Copy)
+struct Link {
+    node: u32
+    /// The target was still being built, so the link closes a loop. It is followed once for each
+    /// value.
+    is_loop: bool
+}
+
+@derive(Copy, Eq)
+enum Size {
+    Length
+    Items
+    Properties
+}
+
+@derive(Copy, Eq)
+enum Bound {
+    Minimum
+    Maximum
+    ExclusiveMinimum
+    ExclusiveMaximum
+}
+
+@derive(Copy)
+struct Property {
+    pattern: u32
+    node: u32
+}
+
+enum Check {
+    Types { names: Vec<str>, is_draft4: bool }
+    Const(core.Json)
+    Enum(Vec<core.Json>)
+    Bound { kind: Bound, limit: core.Json }
+    MultipleOf(core.Json)
+    Least { what: Size, limit: u64 }
+    Most { what: Size, limit: u64 }
+    Required(Vec<str>)
+    DependentRequired(Vec<(str, Vec<str>)>)
+    Pattern { pattern: u32, source: str }
+    Format { name: str, is_old: bool }
+    /// `contentEncoding` and `contentMediaType`; an empty one is not checked.
+    Content { encoding: str, media_type: str }
+    Unique
+    /// With the names of `required` when there are two, because the crate checks them together.
+    Properties { names: Vec<str>, nodes: Map<str, u32>, required: Vec<str> }
+    PatternProperties(Vec<Property>)
+    /// `additionalProperties` with its siblings `properties` and `patternProperties`. Without
+    /// `rest` no other member is allowed.
+    Closed { nodes: Map<str, u32>, patterns: Vec<Property>, rest: Option<u32> }
+    PropertyNames(u32)
+    /// `items` after the first `skip` elements.
+    Items { node: u32, skip: u64 }
+    /// `type: array` with `items`, `minItems` and `maxItems`.
+    ArrayOf { node: u32, least: Option<u64>, most: Option<u64> }
+    Tuple(Vec<u32>)
+    NoItemsAfter(u64)
+    Contains { node: u32, least: Option<u64>, most: Option<u64> }
+    /// Schemas for the whole object, each when a member is there.
+    Dependent(Vec<(str, u32)>)
+    AllOf(Vec<u32>)
+    AnyOf(Vec<u32>)
+    OneOf(Vec<u32>)
+    Not { node: u32, source: core.Json }
+    If { condition: u32, then: Option<u32>, otherwise: Option<u32> }
+    UnevaluatedProperties(u32)
+    UnevaluatedItems(u32)
+    Ref(Link)
+}
+
+/// What a schema says about which members and elements it has looked at.
+struct Reach {
+    names: Map<str, bool>
+    patterns: Vec<u32>
+    has_additional: bool
+    /// The first elements that it looks at.
+    items: u64
+    contains: Option<u32>
+    unevaluated_properties: Option<u32>
+    unevaluated_items: Option<u32>
+    links: Vec<Link>
+    dependent: Vec<(str, u32)>
+    condition: Option<u32>
+    then: Option<u32>
+    otherwise: Option<u32>
+    all_of: Vec<u32>
+    any_of: Vec<u32>
+    one_of: Vec<u32>
+}
+
+struct Node {
+    /// `false` as a schema.
+    is_never: bool
+    checks: Vec<Check>
+    reach: Option<Reach>
+}
+
+@derive(Copy)
+struct Vocabulary {
+    applicator: bool
+    unevaluated: bool
+    validation: bool
+    asserts_formats: bool
+}
+
+priv struct Context {
+    place: Place
+    draft: Draft
+    vocabulary: Vocabulary
+}
+
+/// A schema that a reference leads to while it is built.
+priv struct Pending {
+    at: u32
+    alias: str
+    scopes: Vec<u32>
+    node: u32
+}
+
+priv struct Deferred {
+    at: u32
+    alias: str
+    context: Context
+    node: u32
+    pending: Vec<Pending>
+}
+
+struct Compiler {
+    registry: Registry
+    nodes: Vec<Node>
+    patterns: Vec<rx.EcmaRegex>
+    priv pattern_ids: Map<str, u32>
+    priv known: Map<str, u32>
+    priv pending: Vec<Pending>
+    priv deferred: Vec<Deferred>
+    priv nested: u64
+    /// Where each node comes from.
+    priv origins: Vec<Option<Origin>>
+}
+
+/// The place of a schema and the rules that hold there.
+priv struct Origin {
+    at: u32
+    context: Context
+}
+
+/// References inside references inside ... are built later past this depth, to spare the stack.
+priv const MAX_NESTED: u64 = 8
+
+priv const NO_LIMIT: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+fn Compiler.new(move registry: Registry) -> Compiler {
+    Compiler {
+        registry
+        nodes: []
+        patterns: []
+        pattern_ids: Map.new()
+        known: Map.new()
+        pending: []
+        deferred: []
+        nested: 0
+        origins: []
+    }
+}
+
+/// Builds the document at `at`, whose address is `base`, and everything that it refers to.
+fn Compiler.root(mut c: Compiler, at: u32, draft: Draft, base: u32) -> u32 fails { BrokenSchema } {
+    let place = Place { base, scopes: [] }
+    // The address counts from itself, as in the crate, which matters for a relative one with `/`.
+    if c.registry.docs.id_of(at, draft) is .Some(id) { place.base = c.registry.resolve(base, id)? }
+    let vocabulary = c.vocabulary(place, at, draft)?
+    // References reach the root through itself.
+    let through = c.registry.enter(place, Target { at, draft, base: place.base, document: place.base, dynamic: .None })
+    let node = c.reserve()
+    c.pending.push(Pending { at, alias: "", scopes: through.scopes.clone(), node })
+    c.build(at, Context { place, draft, vocabulary }, node)?
+    c.pending.clear()
+    c.known.insert(key_of(at, "", through), node)
+    while c.deferred.try_remove(0) is .Some(next) {
+        let Deferred { at: there, alias, context, node: target, pending } = move next
+        c.pending = move pending
+        c.pending.push(Pending { at: there, alias, scopes: context.place.scopes.clone(), node: target })
+        c.build(there, context, target)?
+        c.pending.clear()
+    }
+    for i in 0..c.nodes.len() {
+        let asks = false
+        for check in c.nodes[i].checks {
+            if check is .UnevaluatedProperties(_) | .UnevaluatedItems(_) { asks = true }
+        }
+        if asks { c.find_reach(i.to_u32())? }
+    }
+    node
+}
+
+priv fn key_of(at: u32, alias: str, place: Place) -> str {
+    let key = "$at$alias ${place.base}"
+    for s in place.scopes { key.push(" $s") }
+    key
+}
+
+priv fn Compiler.reserve(mut c: Compiler) -> u32 {
+    c.nodes.push(Node { is_never: false, checks: [], reach: .None })
+    c.origins.push(.None)
+    c.nodes.len().to_u32() - 1
+}
+
+/// The keyword groups that are in force for the schema at `at`.
+priv fn Compiler.vocabulary(mut c: Compiler, place: Place, at: u32, draft: Draft) -> Vocabulary fails { BrokenSchema } {
+    let all = Vocabulary { applicator: true, unevaluated: true, validation: true, asserts_formats: draft.is_legacy() }
+    let source = at
+    if c.registry.docs.get(at, "$$schema") is .None {
+        if c.registry.resources.get_cloned(place.base) is .Some((root, _)) { source = root }
+    }
+    let .Some(dialect) = c.registry.docs.get_text(source, "$$schema") else { return all }
+    if Draft.of_uri(dialect) != .Unknown || draft.is_legacy() { return all }
+    let uri = absolute_uri(dialect) catch { BadUri {} => return all }
+    let end = uri.find("#") ?? uri.len()
+    let id = c.registry.uri(uri[..end].clone())
+    let .Some((meta, _)) = c.registry.resources.get_cloned(id) else { return all }
+    let listed = c.registry.docs.get(meta, "$$vocabulary") ?? return all
+    let .Members { keys, kids } = c.registry.docs.items[listed.to_u64()] else { return all }
+    let out = Vocabulary { applicator: false, unevaluated: false, validation: false, asserts_formats: false }
+    for i in 0..keys.len() {
+        let is_on = c.registry.docs.flag(kids[i]) == .Some(true)
+        let name = if (try keys[i].rfind("/vocab/")) is .Ok(cut) { keys[i][cut + 7..].clone() } else { "" }
+        let is_known = keys[i].starts_with("https://json-schema.org/draft/2020-12/vocab/")
+            || keys[i].starts_with("https://json-schema.org/draft/2019-09/vocab/")
+        if is_known && name == "format-assertion" { out.asserts_formats = true }
+        if !is_on { continue }
+        if !is_known { fail BrokenSchema {} }
+        match name {
+            "applicator" => out.applicator = true
+            "unevaluated" => out.unevaluated = true
+            "validation" => out.validation = true
+            "format" => out.asserts_formats = true
+            "core" | "meta-data" | "format-annotation" | "format-assertion" | "content" => {}
+            _ => fail BrokenSchema {}
+        }
+    }
+    out
+}
+
+/// Builds the schema at `at` that `outer` holds.
+priv fn Compiler.child(mut c: Compiler, outer: Context, at: u32) -> u32 fails { BrokenSchema } {
+    let draft = c.registry.docs.draft_of(at, outer.draft)
+    let place = c.registry.below(outer.place, at, draft)?
+    let key = key_of(at, "", place)
+    if c.known.get_cloned(key) is .Some(node) { return node }
+    let vocabulary = if draft == outer.draft { outer.vocabulary } else { c.vocabulary(place, at, draft)? }
+    let node = c.reserve()
+    c.build(at, Context { place, draft, vocabulary }, node)?
+    c.known.insert(move key, node)
+    node
+}
+
+/// The schema that a reference in the schema at `parent` leads to, or `.None` when it leads back
+/// to `parent` itself.
+priv fn Compiler.link(mut c: Compiler, from: Context, parent: u32, keyword: str, value: u32) -> Option<Link> fails { BrokenSchema } {
+    let reference = c.registry.docs.text(value) ?? fail BrokenSchema {}
+    if !reference.is_empty() { let _ = c.registry.resolve(from.place.base, reference)? }
+    let (target, place) = if keyword == "$$recursiveRef" {
+        let (found, entered) = c.registry.enter_recursive(from.place)?
+        if reference.starts_with("#/") { found.alias = reference[1..].clone() }
+        (move found, move entered)
+    } else {
+        if reference.is_empty() { return .None }
+        let found = c.registry.lookup(from.place.base, reference)?
+        if keyword == "$$dynamicRef" {
+            c.registry.enter_dynamic(from.place, found)?
+        } else {
+            let entered = c.registry.enter(from.place, found)
+            (move found, move entered)
+        }
+    }
+    if keyword != "$$recursiveRef" && target.at == parent && c.registry.docs.is_object(parent) { return .None }
+    let key = key_of(target.at, target.alias, place)
+    if c.known.get_cloned(key) is .Some(node) { return .Some(Link { node, is_loop: false }) }
+    for back in 0..c.pending.len() {
+        let i = c.pending.len() - 1 - back
+        if c.pending[i].at != target.at || c.pending[i].alias != target.alias { continue }
+        let outer = c.pending[i].scopes.clone()
+        if c.registry.binds_alike(place.scopes, outer)? { return .Some(Link { node: c.pending[i].node, is_loop: true }) }
+    }
+    let vocabulary = c.vocabulary(place, target.at, target.draft)?
+    let node = c.reserve()
+    let context = Context { place, draft: target.draft, vocabulary }
+    if c.nested >= MAX_NESTED {
+        c.known.insert(move key, node)
+        c.deferred.push(Deferred { at: target.at, alias: target.alias.clone(), context, node, pending: c.pending.clone() })
+        return .Some(Link { node, is_loop: false })
+    }
+    c.pending.push(Pending { at: target.at, alias: target.alias.clone(), scopes: context.place.scopes.clone(), node })
+    c.nested += 1
+    c.build(target.at, context, node)?
+    c.nested -= 1
+    let _ = c.pending.try_pop()
+    c.known.insert(move key, node)
+    .Some(Link { node, is_loop: false })
+}
+
+priv fn Compiler.pattern(mut c: Compiler, source: str) -> u32 fails { BrokenSchema } {
+    if c.pattern_ids.get_cloned(source) is .Some(id) { return id }
+    let re = rx.EcmaRegex.compile(source) catch { rx.NotARegex {} => fail BrokenSchema {} }
+    let id = c.patterns.len().to_u32()
+    c.patterns.push(move re)
+    c.pattern_ids.insert(source.clone(), id)
+    id
+}
+
+/// The members of an object, or a broken schema when it is not one.
+priv fn Compiler.members(c: Compiler, at: u32) -> Vec<(str, u32)> fails { BrokenSchema } {
+    let .Members { keys, kids } = c.registry.docs.items[at.to_u64()] else { fail BrokenSchema {} }
+    let out: Vec<(str, u32)> = []
+    for i in 0..keys.len() { out.push((keys[i].clone(), kids[i])) }
+    out
+}
+
+priv fn Compiler.list(c: Compiler, at: u32) -> Vec<u32> fails { BrokenSchema } {
+    if !(c.registry.docs.items[at.to_u64()] is .List(_)) { fail BrokenSchema {} }
+    c.registry.docs.elements(at)
+}
+
+priv fn Compiler.names(c: Compiler, at: u32) -> Vec<str> fails { BrokenSchema } {
+    let out: Vec<str> = []
+    for x in c.list(at)? { out.push(c.registry.docs.text(x) ?? fail BrokenSchema {}) }
+    out
+}
+
+priv fn Compiler.value(c: Compiler, at: u32) -> core.Json { c.registry.docs.to_json(at, []) }
+
+priv fn Compiler.size(c: Compiler, x: Context, at: u32) -> u64 fails { BrokenSchema } {
+    size_limit(c.value(at), x.draft == .D4) ?? fail BrokenSchema {}
+}
+
+priv fn Compiler.children(mut c: Compiler, x: Context, at: u32) -> Vec<u32> fails { BrokenSchema } {
+    let out: Vec<u32> = []
+    for k in c.list(at)? { out.push(c.child(x, k)?) }
+    out
+}
+
+priv fn Compiler.named_children(mut c: Compiler, x: Context, at: u32) -> (Vec<str>, Map<str, u32>) fails { BrokenSchema } {
+    let names: Vec<str> = []
+    let nodes: Map<str, u32> = Map.new()
+    for (name, k) in c.members(at)? {
+        nodes.insert(name.clone(), c.child(x, k)?)
+        names.push(name.clone())
+    }
+    (move names, move nodes)
+}
+
+priv fn Compiler.properties_by_pattern(mut c: Compiler, x: Context, at: u32) -> Vec<Property> fails { BrokenSchema } {
+    let out: Vec<Property> = []
+    for (source, k) in c.members(at)? {
+        let pattern = c.pattern(source)?
+        out.push(Property { pattern, node: c.child(x, k)? })
+    }
+    out
+}
+
+/// The keywords of one schema that the merges depend on.
+priv struct Siblings {
+    properties: Option<u32>
+    patterns: Option<u32>
+    additional: Option<u32>
+    /// `additionalProperties` is `false` or an object, and checks its siblings too.
+    absorbs: bool
+    /// The two names of `required` that `properties` checks.
+    required: Vec<str>
+    /// `required` has two items and leaves them to `properties`, even when they are not names.
+    gives_required: bool
+    is_array_shape: bool
+}
+
+priv const MAX_SMALL: u64 = 15
+
+priv fn Compiler.siblings(c: Compiler, at: u32, x: Context) -> Siblings {
+    let d = c.registry.docs
+    let s = Siblings {
+        properties: d.get(at, "properties")
+        patterns: d.get(at, "patternProperties")
+        additional: d.get(at, "additionalProperties")
+        absorbs: false
+        required: []
+        gives_required: false
+        is_array_shape: false
+    }
+    if s.additional is .Some(a) { s.absorbs = x.vocabulary.applicator && (d.flag(a) == .Some(false) || d.is_object(a)) }
+    let between = ["dependentRequired", "pattern", "format", "contentEncoding", "contentMediaType", "contentSchema", "uniqueItems"]
+    let has_between = false
+    for k in between {
+        if d.get(at, k) is .Some(_) { has_between = true }
+    }
+    if s.properties is .Some(p) && d.get(at, "required") is .Some(r) && !s.absorbs && s.patterns is .None && !has_between {
+        let count = if d.items[p.to_u64()] is .Members { keys, .. } { keys.len() } else { 0 }
+        if d.elements(r).len() == 2 && count < MAX_SMALL && d.is_object(p) && x.vocabulary.applicator && x.vocabulary.validation {
+            s.gives_required = true
+            s.required = c.names(r) catch { BrokenSchema {} => [] }
+        }
+    }
+    if d.get_text(at, "type") == .Some("array") && d.get(at, "items") is .Some(items) {
+        s.is_array_shape = (d.is_object(items) || d.flag(items) == .Some(false)) && x.vocabulary.applicator && x.vocabulary.validation
+        for k in ["prefixItems", "additionalItems", "contains", "unevaluatedItems", "uniqueItems"] {
+            if d.get(at, k) is .Some(_) { s.is_array_shape = false }
+        }
+        for k in ["minItems", "maxItems"] {
+            if d.get(at, k) is .Some(limit) && size_limit(c.value(limit), x.draft == .D4) is .None { s.is_array_shape = false }
+        }
+    }
+    s
+}
+
+priv fn Compiler.build(mut c: Compiler, at: u32, x: Context, node: u32) fails { BrokenSchema } {
+    c.origins[node.to_u64()] = .Some(Origin { at, context: x.clone() })
+    if c.registry.docs.flag(at) is .Some(accepts) {
+        c.nodes[node.to_u64()].is_never = !accepts
+        return
+    }
+    let members = c.members(at)?
+    if x.draft.is_legacy() && c.registry.docs.get(at, "$$ref") is .Some(reference) {
+        // In the old drafts a reference replaces what stands beside it.
+        if c.link(x, at, "$$ref", reference)? is .Some(link) { c.nodes[node.to_u64()].checks.push(.Ref(link)) }
+        return
+    }
+    let s = c.siblings(at, x)
+    let found: Vec<(u64, Check)> = []
+    for (keyword, value) in members {
+        if keyword == "$$ref" || (keyword == "$$recursiveRef" && x.draft == .D2019) || (keyword == "$$dynamicRef" && x.draft.is_2020()) {
+            if c.link(x, at, keyword, value)? is .Some(link) {
+                found.push((if keyword == "$$ref" { 70 } else { 71 }, .Ref(link)))
+            }
+            continue
+        }
+        let priority = priority_of(keyword, x)
+        if priority == 0 { continue }
+        if s.is_array_shape && (keyword == "type" || keyword == "minItems" || keyword == "maxItems") { continue }
+        if c.check(at, x, s, keyword, value)? is .Some(check) { found.push((priority, check.clone())) }
+    }
+    // Insertion keeps the order of equal priorities.
+    let checks: Vec<Check> = []
+    for priority in 1u64..100 {
+        for f in found {
+            if f.0 == priority { checks.push(f.1.clone()) }
+        }
+    }
+    c.nodes[node.to_u64()].checks = move checks
+}
+
+/// When a keyword is checked, or 0 when it says nothing in this draft.
+priv fn priority_of(keyword: str, x: Context) -> u64 {
+    let rank = x.draft.rank()
+    let is_new = rank > 7
+    let v = x.vocabulary
+    match keyword {
+        "type" => if v.validation { 1 } else { 0 }
+        "const" => if rank > 4 && v.validation { 5 } else { 0 }
+        "enum" => if v.validation { 6 } else { 0 }
+        "minimum" => if v.validation { 10 } else { 0 }
+        "maximum" => if v.validation { 11 } else { 0 }
+        "exclusiveMinimum" => if rank > 4 && v.validation { 12 } else { 0 }
+        "exclusiveMaximum" => if rank > 4 && v.validation { 13 } else { 0 }
+        "multipleOf" => if v.validation { 14 } else { 0 }
+        "minLength" => if v.validation { 20 } else { 0 }
+        "maxLength" => if v.validation { 21 } else { 0 }
+        "minItems" => if v.validation { 22 } else { 0 }
+        "maxItems" => if v.validation { 23 } else { 0 }
+        "minProperties" => if v.validation { 24 } else { 0 }
+        "maxProperties" => if v.validation { 25 } else { 0 }
+        "required" => if v.validation { 26 } else { 0 }
+        "dependentRequired" => if is_new && v.validation { 27 } else { 0 }
+        "pattern" => if v.validation { 30 } else { 0 }
+        "format" => 31
+        "contentEncoding" => if rank == 7 { 32 } else { 0 }
+        "contentMediaType" => if rank == 7 { 33 } else { 0 }
+        "uniqueItems" => if v.validation { 35 } else { 0 }
+        "properties" => if v.applicator { 40 } else { 0 }
+        "patternProperties" => if v.applicator { 41 } else { 0 }
+        "additionalProperties" => if v.applicator { 42 } else { 0 }
+        "propertyNames" => if rank > 4 && v.applicator { 43 } else { 0 }
+        "items" => if v.applicator { 44 } else { 0 }
+        "prefixItems" => if x.draft.is_2020() && v.applicator { 45 } else { 0 }
+        "additionalItems" => if v.applicator { 46 } else { 0 }
+        "contains" => if rank > 4 && v.applicator { 47 } else { 0 }
+        "dependencies" => if v.applicator { 48 } else { 0 }
+        "dependentSchemas" => if is_new && v.applicator { 49 } else { 0 }
+        "allOf" => if v.applicator { 50 } else { 0 }
+        "anyOf" => if v.applicator { 51 } else { 0 }
+        "oneOf" => if v.applicator { 52 } else { 0 }
+        "not" => if v.applicator { 53 } else { 0 }
+        "if" => if rank > 6 && v.applicator { 54 } else { 0 }
+        "unevaluatedProperties" => if is_new && has_unevaluated_keywords(x) { 60 } else { 0 }
+        "unevaluatedItems" => if is_new && has_unevaluated_keywords(x) { 61 } else { 0 }
+        _ => 0
+    }
+}
+
+priv fn has_unevaluated_keywords(x: Context) -> bool {
+    if x.draft == .D2019 { x.vocabulary.applicator } else { x.vocabulary.unevaluated }
+}
+
+/// The check for one keyword, or `.None` when a sibling does its work or nothing is to check.
+priv fn Compiler.check(mut c: Compiler, at: u32, x: Context, s: Siblings, keyword: str, value: u32) -> Option<Check> fails { BrokenSchema } {
+    let is_draft4 = x.draft == .D4
+    match keyword {
+        "type" => {
+            let names: Vec<str> = []
+            if c.registry.docs.text(value) is .Some(one) { names.push(one.clone()) } else { names = c.names(value)? }
+            for n in names {
+                if !(n is "null" | "boolean" | "integer" | "number" | "string" | "array" | "object") { fail BrokenSchema {} }
+            }
+            .Some(.Types { names, is_draft4 })
+        }
+        "const" => .Some(.Const(c.value(value)))
+        "enum" => {
+            let options: Vec<core.Json> = []
+            for k in c.list(value)? { options.push(c.value(k)) }
+            .Some(.Enum(move options))
+        }
+        "minimum" => .Some(.Bound { kind: if is_draft4 && c.is_set(at, "exclusiveMinimum") { .ExclusiveMinimum } else { .Minimum }, limit: c.number(value)? })
+        "maximum" => .Some(.Bound { kind: if is_draft4 && c.is_set(at, "exclusiveMaximum") { .ExclusiveMaximum } else { .Maximum }, limit: c.number(value)? })
+        "exclusiveMinimum" => .Some(.Bound { kind: .ExclusiveMinimum, limit: c.number(value)? })
+        "exclusiveMaximum" => .Some(.Bound { kind: .ExclusiveMaximum, limit: c.number(value)? })
+        "multipleOf" => .Some(.MultipleOf(c.number(value)?))
+        "minLength" => .Some(.Least { what: .Length, limit: c.size(x, value)? })
+        "maxLength" => .Some(.Most { what: .Length, limit: c.size(x, value)? })
+        "minItems" => .Some(.Least { what: .Items, limit: c.size(x, value)? })
+        "maxItems" => .Some(.Most { what: .Items, limit: c.size(x, value)? })
+        "minProperties" => .Some(.Least { what: .Properties, limit: c.size(x, value)? })
+        "maxProperties" => .Some(.Most { what: .Properties, limit: c.size(x, value)? })
+        "required" => if s.gives_required { .None } else { .Some(.Required(c.names(value)?)) }
+        "dependentRequired" => .Some(.DependentRequired(c.dependent_names(value)?))
+        "pattern" => {
+            let source = c.registry.docs.text(value) ?? fail BrokenSchema {}
+            .Some(.Pattern { pattern: c.pattern(source)?, source })
+        }
+        "format" => {
+            let name = c.registry.docs.text(value) ?? fail BrokenSchema {}
+            if !x.vocabulary.asserts_formats { return .None }
+            if !is_known_format(name, x.draft.rank()) {
+                // A dialect that asserts formats cannot leave one unchecked.
+                if !x.draft.is_legacy() { fail BrokenSchema {} }
+                return .None
+            }
+            .Some(.Format { name, is_old: x.draft.rank() < 7 })
+        }
+        "contentEncoding" => {
+            let encoding = c.registry.docs.text(value) ?? fail BrokenSchema {}
+            // With a media type that is known, that keyword checks both.
+            if c.registry.docs.get_text(at, "contentMediaType") == .Some("application/json") || !is_known_encoding(encoding) { return .None }
+            .Some(.Content { encoding, media_type: "" })
+        }
+        "contentMediaType" => {
+            let media_type = c.registry.docs.text(value) ?? fail BrokenSchema {}
+            if media_type != "application/json" { return .None }
+            let encoding = ""
+            if c.registry.docs.get(at, "contentEncoding") is .Some(e) {
+                encoding = c.registry.docs.text(e) ?? fail BrokenSchema {}
+                if !is_known_encoding(encoding) { return .None }
+            }
+            .Some(.Content { encoding, media_type })
+        }
+        "uniqueItems" => if c.registry.docs.flag(value) == .Some(true) { .Some(.Unique) } else { .None }
+        "properties" => {
+            if s.absorbs { return .None }
+            let (names, nodes) = c.named_children(x, value)?
+            .Some(.Properties { names, nodes, required: s.required.clone() })
+        }
+        "patternProperties" => {
+            if s.absorbs { return .None }
+            .Some(.PatternProperties(c.properties_by_pattern(x, value)?))
+        }
+        "additionalProperties" => c.closed(x, s, value)?
+        "propertyNames" => if c.is_schema(value) { .Some(.PropertyNames(c.child(x, value)?)) } else { .None }
+        "items" => c.items(at, x, s, value)?
+        "prefixItems" => .Some(.Tuple(c.children(x, value)?))
+        "additionalItems" => {
+            let items = c.registry.docs.get(at, "items") ?? return .None
+            if !(c.registry.docs.items[items.to_u64()] is .List(_)) { return .None }
+            let skip = c.registry.docs.elements(items).len()
+            if c.registry.docs.flag(value) is .Some(accepts) { return if accepts { .None } else { .Some(.NoItemsAfter(skip)) } }
+            .Some(.Items { node: c.child(x, value)?, skip })
+        }
+        "contains" => {
+            let least: Option<u64> = .None
+            let most: Option<u64> = .None
+            if !x.draft.is_legacy() && x.vocabulary.validation {
+                if c.registry.docs.get(at, "minContains") is .Some(k) { least = .Some(c.size(x, k)?) }
+                if c.registry.docs.get(at, "maxContains") is .Some(k) { most = .Some(c.size(x, k)?) }
+            }
+            .Some(.Contains { node: c.child(x, value)?, least, most })
+        }
+        "dependencies" => {
+            let out: Vec<(str, u32)> = []
+            for (name, k) in c.members(value)? {
+                if c.registry.docs.items[k.to_u64()] is .List(_) {
+                    let node = c.reserve()
+                    c.nodes[node.to_u64()].checks.push(.Required(c.names(k)?))
+                    out.push((name.clone(), node))
+                } else {
+                    out.push((name.clone(), c.child(x, k)?))
+                }
+            }
+            .Some(.Dependent(move out))
+        }
+        "dependentSchemas" => {
+            let out: Vec<(str, u32)> = []
+            for (name, k) in c.members(value)? { out.push((name.clone(), c.child(x, k)?)) }
+            .Some(.Dependent(move out))
+        }
+        "allOf" => .Some(.AllOf(c.children(x, value)?))
+        "anyOf" => .Some(.AnyOf(c.children(x, value)?))
+        "oneOf" => .Some(.OneOf(c.children(x, value)?))
+        "not" => .Some(.Not { node: c.child(x, value)?, source: c.value(value) })
+        "if" => {
+            let then = c.registry.docs.get(at, "then")
+            let otherwise = c.registry.docs.get(at, "else")
+            if then is .None && otherwise is .None { return .None }
+            let condition = c.child(x, value)?
+            .Some(.If { condition, then: c.optional_child(x, then)?, otherwise: c.optional_child(x, otherwise)? })
+        }
+        "unevaluatedProperties" => if c.registry.docs.flag(value) == .Some(true) { .None } else { .Some(.UnevaluatedProperties(c.child(x, value)?)) }
+        "unevaluatedItems" => if c.registry.docs.flag(value) == .Some(true) { .None } else { .Some(.UnevaluatedItems(c.child(x, value)?)) }
+        _ => .None
+    }
+}
+
+priv fn Compiler.optional_child(mut c: Compiler, x: Context, at: Option<u32>) -> Option<u32> fails { BrokenSchema } {
+    let k = at ?? return .None
+    .Some(c.child(x, k)?)
+}
+
+/// Whether the value is an object or `false`, which are the schemas that can refuse something. The
+/// meta-schema has not seen what only a reference finds, so anything can stand here.
+priv fn Compiler.is_schema(c: Compiler, at: u32) -> bool {
+    c.registry.docs.is_object(at) || c.registry.docs.flag(at) == .Some(false)
+}
+
+priv fn Compiler.is_set(c: Compiler, at: u32, keyword: str) -> bool {
+    let flag = c.registry.docs.get(at, keyword) ?? return false
+    c.registry.docs.flag(flag) == .Some(true)
+}
+
+priv fn Compiler.number(c: Compiler, at: u32) -> core.Json fails { BrokenSchema } {
+    let v = c.value(at)
+    if !is_number(v) { fail BrokenSchema {} }
+    v
+}
+
+priv fn Compiler.dependent_names(c: Compiler, at: u32) -> Vec<(str, Vec<str>)> fails { BrokenSchema } {
+    let out: Vec<(str, Vec<str>)> = []
+    for (name, k) in c.members(at)? {
+        let needed = c.names(k)?
+        for i in 0..needed.len() {
+            for j in 0..i {
+                if needed[i] == needed[j] { fail BrokenSchema {} }
+            }
+        }
+        out.push((name.clone(), move needed))
+    }
+    out
+}
+
+/// `additionalProperties`, with what it takes over from its siblings.
+priv fn Compiler.closed(mut c: Compiler, x: Context, s: Siblings, value: u32) -> Option<Check> fails { BrokenSchema } {
+    let patterns: Vec<Property> = []
+    if s.patterns is .Some(p) { patterns = c.properties_by_pattern(x, p)? }
+    let accepts = c.registry.docs.flag(value)
+    if accepts == .Some(true) { return .None }
+    // With patterns the crate builds the schema for the rest first, which decides where loops close.
+    let rest: Option<u32> = .None
+    if accepts is .None && !patterns.is_empty() { rest = .Some(c.child(x, value)?) }
+    let nodes: Map<str, u32> = Map.new()
+    if s.properties is .Some(p) { nodes = c.named_children(x, p)?.1 }
+    if accepts is .None { rest = .Some(c.child(x, value)?) }
+    .Some(.Closed { nodes, patterns, rest })
+}
+
+priv fn Compiler.items(mut c: Compiler, at: u32, x: Context, s: Siblings, value: u32) -> Option<Check> fails { BrokenSchema } {
+    if c.registry.docs.items[value.to_u64()] is .List(_) { return .Some(.Tuple(c.children(x, value)?)) }
+    if !c.is_schema(value) { return .None }
+    if s.is_array_shape {
+        let least: Option<u64> = .None
+        let most: Option<u64> = .None
+        if c.registry.docs.get(at, "minItems") is .Some(k) { least = .Some(c.size(x, k)?) }
+        if c.registry.docs.get(at, "maxItems") is .Some(k) { most = .Some(c.size(x, k)?) }
+        return .Some(.ArrayOf { node: c.child(x, value)?, least, most })
+    }
+    let skip: u64 = 0
+    if x.draft.is_2020() && c.registry.docs.get(at, "prefixItems") is .Some(p) { skip = c.registry.docs.elements(p).len() }
+    .Some(.Items { node: c.child(x, value)?, skip })
+}
+
+/// Finds out what the schema of `node` looks at, and every schema that speaks for the same value.
+/// Only `unevaluatedProperties` and `unevaluatedItems` ask.
+priv fn Compiler.find_reach(mut c: Compiler, node: u32) fails { BrokenSchema } {
+    let open: Vec<u32> = [node]
+    while open.try_pop() is .Some(n) { c.find_own_reach(n, mut open)? }
+}
+
+/// The same for the schema of `node` alone. The others go to `next`.
+priv fn Compiler.find_own_reach(mut c: Compiler, node: u32, mut next: Vec<u32>) fails { BrokenSchema } {
+    let i = node.to_u64()
+    if c.nodes[i].reach is .Some(_) { return }
+    let .Some(origin) = c.origins[i].clone() else { return }
+    let at = origin.at
+    let x = origin.context.clone()
+    if !c.registry.docs.is_object(at) { return }
+    let r = Reach {
+        names: Map.new()
+        patterns: []
+        has_additional: false
+        items: 0
+        contains: .None
+        unevaluated_properties: c.child_at(x, at, "unevaluatedProperties")?
+        unevaluated_items: c.child_at(x, at, "unevaluatedItems")?
+        links: []
+        dependent: []
+        condition: .None
+        then: .None
+        otherwise: .None
+        all_of: []
+        any_of: []
+        one_of: []
+    }
+    for check in c.nodes[i].checks {
+        if check is .Ref(link) { r.links.push(link) }
+    }
+    // Here every draft knows both.
+    for (keyword, is_native) in [("$$dynamicRef", x.draft.is_2020()), ("$$recursiveRef", x.draft == .D2019)] {
+        if is_native { continue }
+        if c.registry.docs.get(at, keyword) is .Some(k) && c.link(x, at, keyword, k)? is .Some(link) { r.links.push(link) }
+    }
+    if x.vocabulary.applicator { c.fill_reach(at, x, mut r)? }
+    for l in r.links { next.push(l.node) }
+    for d in r.dependent { next.push(d.1) }
+    for n in [r.condition, r.then, r.otherwise] {
+        if n is .Some(k) { next.push(k) }
+    }
+    for n in r.all_of { next.push(n) }
+    for n in r.any_of { next.push(n) }
+    for n in r.one_of { next.push(n) }
+    c.nodes[i].reach = .Some(move r)
+}
+
+priv fn Compiler.child_at(mut c: Compiler, x: Context, at: u32, keyword: str) -> Option<u32> fails { BrokenSchema } {
+    let k = c.registry.docs.get(at, keyword) ?? return .None
+    .Some(c.child(x, k)?)
+}
+
+priv fn Compiler.fill_reach(mut c: Compiler, at: u32, x: Context, mut r: Reach) fails { BrokenSchema } {
+    if c.registry.docs.get(at, "properties") is .Some(p) {
+        for (name, _) in c.members(p)? { r.names.insert(name.clone(), true) }
+    }
+    if c.registry.docs.get(at, "patternProperties") is .Some(p) {
+        for (source, _) in c.members(p)? { r.patterns.push(c.pattern(source)?) }
+    }
+    r.has_additional = c.registry.docs.get(at, "additionalProperties") is .Some(_)
+    if c.registry.docs.get(at, "items") is .Some(items) {
+        let is_list = c.registry.docs.items[items.to_u64()] is .List(_)
+        let is_open = !x.draft.is_2020() && is_list && c.registry.docs.get(at, "additionalItems") is .None
+        r.items = if is_open { c.registry.docs.elements(items).len() } else { NO_LIMIT }
+    }
+    if x.draft.is_2020() {
+        if c.registry.docs.get(at, "prefixItems") is .Some(p) { r.items = std.num.max(r.items, c.registry.docs.elements(p).len()) }
+        r.contains = c.child_at(x, at, "contains")?
+    }
+    if c.registry.docs.get(at, "dependentSchemas") is .Some(map) {
+        for (name, k) in c.members(map)? { r.dependent.push((name.clone(), c.child(x, k)?)) }
+    }
+    r.condition = c.child_at(x, at, "if")?
+    if r.condition is .Some(_) {
+        r.then = c.child_at(x, at, "then")?
+        r.otherwise = c.child_at(x, at, "else")?
+    }
+    if c.registry.docs.get(at, "allOf") is .Some(k) { r.all_of = c.children(x, k)? }
+    if c.registry.docs.get(at, "anyOf") is .Some(k) { r.any_of = c.children(x, k)? }
+    if c.registry.docs.get(at, "oneOf") is .Some(k) { r.one_of = c.children(x, k)? }
+}

@@ -1,0 +1,193 @@
+/// The edit tool's text logic: each old text must occur once, edits must not overlap, and the
+/// byte order mark and untouched line endings stay as they are.
+namespace textdiff
+
+pub struct Edit {
+    old_text: str
+    new_text: str
+}
+
+/// What the model reads when an edit cannot be applied.
+@derive(Eq)
+pub struct EditError { message: str }
+
+pub impl std.Show for EditError {
+    fn show(e: Self, mut out: str) { out.push(e.message) }
+}
+
+pub struct Edited {
+    /// The whole new file, with its byte order mark and line endings.
+    content: str
+    patch: str
+    first_changed_line: Option<u64>
+    /// How many blocks were replaced.
+    blocks: u64
+}
+
+/// A replacement in the text whose line breaks are all `\n`: its byte range and the edit.
+@derive(Copy)
+priv struct Found {
+    from: u64
+    to: u64
+    edit: u64
+}
+
+priv const BOM: str = "\u{feff}"
+
+/// Turns the argument shapes that models send into `edits`: a string that holds the array, and
+/// top-level `oldText` and `newText`.
+pub fn prepare_arguments(move args: core.Json) -> core.Json {
+    if args.get_str("edits") is .Some(text) {
+        if (try core.parse_json(text)) is .Ok(parsed) {
+            if parsed.is_array() { args.set("edits", parsed.clone()) }
+        }
+    }
+    let has_edits = if args.get("edits") is .Some(e) { e.count() > 0 && e.is_array() } else { false }
+    if !has_edits && args.get_str("oldText") is .Some(old) {
+        if args.get_str("newText") is .Some(new) {
+            let edit = core.Json.object()
+            edit.set_str("oldText", old)
+            edit.set_str("newText", new)
+            let list = core.Json.array()
+            list.push(move edit)
+            args.set("edits", move list)
+        }
+    }
+    let _ = args.remove("oldText")
+    let _ = args.remove("newText")
+    args
+}
+
+/// The edits in the tool arguments, in order. A missing text counts as empty.
+pub fn parse_edits(args: core.Json) -> Vec<Edit> fails { EditError } {
+    let edits: Vec<Edit> = []
+    if args.get("edits") is .Some(list) {
+        for i in 0..(if list.is_array() { list.count() } else { 0 }) {
+            let .Some(e) = list.at(i) else { continue }
+            edits.push(Edit {
+                old_text: (e.get_str("oldText") ?? "").to_owned()
+                new_text: (e.get_str("newText") ?? "").to_owned()
+            })
+        }
+    }
+    if args.get_str("oldText") is .Some(old) {
+        if args.get_str("newText") is .Some(new) {
+            edits.push(Edit { old_text: old.to_owned(), new_text: new.to_owned() })
+        }
+    }
+    if edits.is_empty() {
+        fail EditError { message: "Edit tool input is invalid. edits must contain at least one replacement." }
+    }
+    edits
+}
+
+/// Applies `edits` to the file text `raw`. All old texts are found in the original, not in the
+/// result of earlier edits. `path` names the file in the diff.
+pub fn apply(raw: str, edits: Vec<Edit>, path: str) -> Edited fails { EditError } {
+    let bom: u64 = if raw.starts_with(BOM) { BOM.len() } else { 0 }
+    let original = raw[bom..].clone()
+    let text = to_lf(original)
+    let wanted = [Edit { old_text: to_lf(e.old_text), new_text: to_lf(e.new_text) } for e in edits]
+    let found = find_all(text, wanted)?
+
+    let result = std.bytes.Bytes.with_capacity(text.len())
+    let bytes: [u8] = text
+    let cursor: u64 = 0
+    for f in found {
+        result.push_bytes(bytes[cursor..f.from])
+        result.push_str(wanted[f.edit].new_text)
+        cursor = f.to
+    }
+    result.push_bytes(bytes[cursor..])
+    let new_text = result.into_str_lossy()
+
+    let diff = unified(text, new_text, 3, path)
+    let content = raw[..bom].clone()
+    if !original.contains("\r") {
+        content.push(new_text)
+    } else {
+        content.push(splice(original, found, wanted))
+    }
+    Edited { content, patch: diff.patch, first_changed_line: diff.first_changed_line, blocks: edits.len() }
+}
+
+/// `text` with every CRLF and lone CR as LF.
+priv fn to_lf(text: str) -> str {
+    if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text.clone() }
+}
+
+/// Finds every edit in `text` and returns the ranges in text order.
+priv fn find_all(text: str, edits: Vec<Edit>) -> Vec<Found> fails { EditError } {
+    let found: Vec<Found> = []
+    for i in 0..edits.len() {
+        let old: view str = edits[i].old_text
+        if old.is_empty() { fail EditError { message: "edits[$i].oldText must not be empty" } }
+        let from = text.find(old) ?? fail EditError {
+            message: "edits[$i].oldText not found in file. Make sure it matches the file content exactly, including whitespace.\nSearched for:\n$old"
+        }
+        let to = from + old.len()
+        if (try text.find_from(old, to)).is_ok() {
+            fail EditError {
+                message: "edits[$i].oldText matches multiple locations in the file. Add surrounding context to make it unique.\nSearched for:\n$old"
+            }
+        }
+        for f in found {
+            if from < f.to && f.from < to {
+                fail EditError {
+                    message: "edits[$i] overlaps another edit. Merge overlapping changes into a single edit."
+                }
+            }
+        }
+        found.push(Found { from, to, edit: i })
+    }
+    found.sort_by { a, b => a.from.cmp(b.from) }
+    found
+}
+
+/// Applies replacements that were found in `to_lf(original)` to `original` itself. Text outside
+/// them keeps its bytes. New text gets the line ending of the line where its range starts.
+priv fn splice(original: str, found: Vec<Found>, edits: Vec<Edit>) -> str {
+    let bytes: [u8] = original
+    // Only CRLF changes the length. The LF of the n-th CRLF, at offset p, is at p - n in the
+    // normalized text.
+    let crlfs: Vec<u64> = []
+    let from: u64 = 0
+    while (try original.find_from("\r\n", from)) is .Ok(at) {
+        crlfs.push(at)
+        from = at + 2
+    }
+    let has_cr = original.contains("\r")
+    let out = std.bytes.Bytes.with_capacity(original.len())
+    let passed: u64 = 0
+    let cursor: u64 = 0
+    for f in found {
+        while passed < crlfs.len() && crlfs[passed] - passed < f.from { passed += 1 }
+        let start = f.from + passed
+        push_seam(mut out, bytes[cursor..start])
+        push_seam(mut out, with_ending(edits[f.edit].new_text, ending_at(bytes, start, has_cr)))
+        while passed < crlfs.len() && crlfs[passed] - passed < f.to { passed += 1 }
+        cursor = f.to + passed
+    }
+    push_seam(mut out, bytes[cursor..])
+    out.into_str_lossy()
+}
+
+/// Appends `part`. A CR before a seam and an LF after it would merge into one CRLF, so one more
+/// LF keeps them two line breaks.
+priv fn push_seam(mut out: std.bytes.Bytes, part: [u8]) {
+    if part.starts_with(b"\n") && !out.is_empty() && out.byte(out.len() - 1) == '\r' { out.push_byte('\n') }
+    out.push_bytes(part)
+}
+
+priv fn with_ending(text: str, ending: str) -> str {
+    if ending == "\n" { text.clone() } else { text.replace("\n", ending) }
+}
+
+/// The ending of the line that contains `at`, or of the line before for an unterminated last
+/// line. A lone CR counts only in a file without any LF.
+priv fn ending_at(text: [u8], at: u64, has_cr: bool) -> str {
+    let next = std.bytes.find_byte(text, at, text.len(), '\n')
+    let line_feed: Option<u64> = if next < text.len() { .Some(next) } else { text[..at].rfind_byte('\n') }
+    let .Some(i) = line_feed else { return if has_cr { "\r" } else { "\n" } }
+    if i > 0 && text[i - 1] == '\r' { "\r\n" } else { "\n" }
+}

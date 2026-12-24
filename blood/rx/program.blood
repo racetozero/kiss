@@ -1,0 +1,271 @@
+/// The byte automaton of a pattern, built back to front so that every node knows what follows it.
+namespace rx
+
+/// A step on one byte in `lo..=hi`.
+@derive(Copy, Eq)
+priv struct Edge {
+    lo: u8
+    hi: u8
+    to: u32
+}
+
+@derive(Copy)
+priv enum State {
+    Match
+    Split { a: u32, b: u32 }
+    Look { look: Look, next: u32 }
+    /// The edges `from..to` of the program, in byte order. No edges means no match.
+    Bytes { from: u32, to: u32 }
+}
+
+priv struct Program {
+    states: Vec<State>
+    edges: Vec<Edge>
+    start: u32
+}
+
+/// The edges of a class, ready to be copied. State 0 is the entry, and `NEXT` stands for whatever
+/// follows the class.
+priv struct Shape {
+    states: Vec<(u32, u32)>
+    edges: Vec<Edge>
+}
+
+priv const NEXT: u32 = 0xFFFF_FFFF
+
+/// The pattern needs more memory than the caller allows.
+@derive(Copy)
+priv struct TooBig {}
+
+priv struct Builder {
+    program: Program
+    /// Shapes of the class nodes that were met, by node.
+    shapes: Map<u32, Shape>
+    used: u64
+    limit: u64
+}
+
+priv fn build_program(trees: Trees, root: u32, limit: u64) -> Program fails { TooBig } {
+    let b = Builder {
+        program: Program { states: [], edges: [], start: 0 }
+        shapes: Map.new()
+        used: 0
+        limit
+    }
+    let last = b.state(.Match)?
+    b.program.start = b.node(trees, root, last)?
+    move b.program
+}
+
+/// Counts what `regex-automata` counts: 32 bytes for a state and 8 for a transition.
+priv fn Builder.charge(mut b: Builder, bytes: u64) fails { TooBig } {
+    b.used += bytes
+    if b.used > b.limit { fail TooBig {} }
+}
+
+priv fn Builder.state(mut b: Builder, s: State) -> u32 fails { TooBig } {
+    b.charge(32)?
+    b.program.states.push(s)
+    b.program.states.len().to_u32() - 1
+}
+
+/// Builds node `at` so that it goes on to `next`, and answers its entry.
+priv fn Builder.node(mut b: Builder, trees: Trees, at: u32, next: u32) -> u32 fails { TooBig } {
+    match trees.nodes[at.to_u64()] {
+        .Empty => next
+        .Look(look) => b.state(.Look { look, next })?
+        .Literal(bytes) => {
+            let to = next
+            let i = bytes.len()
+            while i > 0 {
+                i -= 1
+                b.charge(8)?
+                let from = b.program.edges.len().to_u32()
+                b.program.edges.push(Edge { lo: bytes[i], hi: bytes[i], to })
+                to = b.state(.Bytes { from, to: from + 1 })?
+            }
+            to
+        }
+        .Class(c) => {
+            if !b.shapes.contains(at) { b.shapes.insert(at, class_shape(c)) }
+            b.place(at, next)?
+        }
+        .Concat(parts) => {
+            let to = next
+            let i = parts.len()
+            while i > 0 {
+                i -= 1
+                to = b.node(trees, parts[i], to)?
+            }
+            to
+        }
+        .Alt(parts) => {
+            let i = parts.len() - 1
+            let to = b.node(trees, parts[i], next)?
+            while i > 0 {
+                i -= 1
+                let a = b.node(trees, parts[i], next)?
+                to = b.state(.Split { a, b: to })?
+            }
+            to
+        }
+        .Repeat { min, max, body } => {
+            let to = next
+            let left = min
+            if max is .Some(m) {
+                for _ in min..m {
+                    let a = b.node(trees, body, to)?
+                    to = b.state(.Split { a, b: next })?
+                }
+            } else {
+                let loop_at = b.state(.Split { a: next, b: next })?
+                let a = b.node(trees, body, loop_at)?
+                b.program.states[loop_at.to_u64()] = .Split { a, b: next }
+                // The loop already runs the body once when it is entered at the body.
+                to = if left > 0 { a } else { loop_at }
+                left = left.saturating_sub(1)
+            }
+            for _ in 0u32..left { to = b.node(trees, body, to)? }
+            to
+        }
+        // Only `translate_fancy` makes these, and its trees go to `Backtracker`.
+        .Capture { .. } | .Around { .. } | .Back { .. } => next
+    }
+}
+
+/// Copies the shape of class node `at` into the program.
+priv fn Builder.place(mut b: Builder, at: u32, next: u32) -> u32 fails { TooBig } {
+    let .Some(shape) = b.shapes.get_view(at) else { return next }
+    let first = b.program.states.len().to_u32()
+    let edge_base = b.program.edges.len().to_u32()
+    b.used += shape.states.len() * 32 + shape.edges.len() * 8
+    if b.used > b.limit { fail TooBig {} }
+    for s in shape.states { b.program.states.push(.Bytes { from: edge_base + s.0, to: edge_base + s.1 }) }
+    for e in shape.edges {
+        b.program.edges.push(Edge { lo: e.lo, hi: e.hi, to: if e.to == NEXT { next } else { first + e.to } })
+    }
+    first
+}
+
+/// A run of bytes for each byte of a UTF-8 sequence.
+@derive(Copy)
+priv struct Sequence {
+    lo: [u8; 4]
+    hi: [u8; 4]
+    len: u64
+}
+
+priv fn class_shape(c: Class) -> Shape {
+    let shape = Shape { states: [(0, 0)], edges: [] }
+    let entry: Vec<Edge> = []
+    if c.is_bytes {
+        for r in c.ranges { entry.push(Edge { lo: r.0.to_u8(), hi: r.1.to_u8(), to: NEXT }) }
+    } else {
+        let all: Vec<Sequence> = []
+        for r in c.ranges { push_sequences(mut all, r.0, r.1) }
+        let known: Map<Vec<u8>, u32> = Map.new()
+        entry = tail_edges(mut shape, mut known, all, 0)
+    }
+    for e in entry { shape.edges.push(e) }
+    let n = shape.edges.len().to_u32()
+    shape.states[0] = (n - entry.len().to_u32(), n)
+    shape
+}
+
+/// The edges for byte `depth` of `all`, which share their first `depth` bytes. Equal tails become
+/// one state, so `\w` needs about 300 states and not one for every range.
+priv fn tail_edges(mut shape: Shape, mut known: Map<Vec<u8>, u32>, all: [Sequence], depth: u64) -> Vec<Edge> {
+    let edges: Vec<Edge> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let lo = all[i].lo[depth]
+        let hi = all[i].hi[depth]
+        let j = i + 1
+        while j < all.len() && all[j].lo[depth] == lo && all[j].hi[depth] == hi && all[j].len > depth + 1 { j += 1 }
+        let to: u32 = NEXT
+        if all[i].len > depth + 1 {
+            let tail = tail_edges(mut shape, mut known, all[i..j], depth + 1)
+            let key = std.bytes.Bytes.new()
+            for e in tail {
+                key.push_byte(e.lo)
+                key.push_byte(e.hi)
+                key.push_u32_le(e.to)
+            }
+            let name = key.into_vec()
+            if known.lookup(name) is .Some(have) {
+                to = have
+            } else {
+                let from = shape.edges.len().to_u32()
+                for e in tail { shape.edges.push(e) }
+                to = shape.states.len().to_u32()
+                shape.states.push((from, from + tail.len().to_u32()))
+                known.insert(move name, to)
+            }
+        }
+        let last = edges.len()
+        if last > 0 && edges[last - 1].to == to && edges[last - 1].hi.to_u32() + 1 == lo.to_u32() {
+            edges[last - 1].hi = hi
+        } else {
+            edges.push(Edge { lo, hi, to })
+        }
+        i = j
+    }
+    edges
+}
+
+/// Splits a range of scalars into byte sequences, in order, as `regex-syntax`'s `Utf8Sequences`.
+priv fn push_sequences(mut out: Vec<Sequence>, from: u32, to: u32) {
+    if from > to { return }
+    if from < 0xE000 && to > 0xD7FF {
+        push_sequences(mut out, from, 0xD7FF)
+        push_sequences(mut out, 0xE000, to)
+        return
+    }
+    for top in [0x7Fu32, 0x7FF, 0xFFFF] {
+        if from <= top && top < to {
+            push_sequences(mut out, from, top)
+            push_sequences(mut out, top + 1, to)
+            return
+        }
+    }
+    if to > 0x7F {
+        // Every byte after the first that differs must run over its whole range.
+        for i in 1u32..4 {
+            let m: u32 = (1 << (6 * i)) - 1
+            if from & ~m != to & ~m {
+                if from & m != 0 {
+                    push_sequences(mut out, from, from | m)
+                    push_sequences(mut out, (from | m) + 1, to)
+                    return
+                }
+                if to & m != m {
+                    push_sequences(mut out, from, (to & ~m) - 1)
+                    push_sequences(mut out, to & ~m, to)
+                    return
+                }
+            }
+        }
+    }
+    let s = Sequence { lo: [0, 0, 0, 0], hi: [0, 0, 0, 0], len: 0 }
+    s.len = encode(from, mut s.lo)
+    let _ = encode(to, mut s.hi)
+    out.push(s)
+}
+
+priv fn encode(c: u32, mut out: [u8; 4]) -> u64 {
+    if c < 0x80 {
+        out[0] = c.to_u8()
+        return 1
+    }
+    let len: u64 = if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    let rest = c
+    let i = len - 1
+    while i > 0 {
+        out[i] = (0x80 | (rest & 63)).to_u8()
+        rest >>= 6
+        i -= 1
+    }
+    let lead: u32 = if len == 2 { 0xC0 } else if len == 3 { 0xE0 } else { 0xF0 }
+    out[0] = (lead | rest).to_u8()
+    len
+}

@@ -1,0 +1,347 @@
+/// URI references: which texts are one, and what they name beside a base (RFC 3986 and 3987).
+namespace schema
+
+/// The parts of a URI reference, still percent-encoded.
+struct Uri {
+    scheme: Option<str>
+    authority: Option<str>
+    path: str
+    query: Option<str>
+    fragment: Option<str>
+}
+
+/// The text is not a URI reference, or it names nothing beside its base.
+@derive(Copy)
+struct BadUri {}
+
+/// Which characters beside letters, digits and `-._~!$&'()*+,;=` a part may hold.
+priv const USERINFO: str = ":"
+priv const PATH: str = ":@/"
+priv const QUERY: str = ":@/?"
+
+/// Reads a reference. `is_iri` also lets characters above ASCII in.
+fn Uri.parse(text: str, is_iri: bool) -> Uri fails { BadUri } {
+    let uri = Uri { scheme: .None, authority: .None, path: "", query: .None, fragment: .None }
+    let at = scheme_length(text)
+    if at > 0 {
+        uri.scheme = .Some(text[..at].clone())
+        at += 1
+    }
+    if text.matches_at(at, "//") {
+        let from = at + 2
+        at = from
+        while at < text.len() && !(text.byte(at) is '/' | '?' | '#') { at += 1 }
+        let authority = text[from..at].clone()
+        if !is_authority(authority, is_iri) { fail BadUri {} }
+        uri.authority = .Some(move authority)
+    }
+    let from = at
+    while at < text.len() && !(text.byte(at) is '?' | '#') { at += 1 }
+    uri.path = text[from..at].clone()
+    if !has_only(uri.path, PATH, is_iri, false) { fail BadUri {} }
+    if uri.scheme is .None && uri.authority is .None {
+        // `a:b` would read as a scheme, so the first part of a relative path has no colon.
+        let end = uri.path.find("/") ?? uri.path.len()
+        if uri.path[..end].contains(":") { fail BadUri {} }
+    }
+    if at < text.len() && text.byte(at) == '?' {
+        let end = text.find_from("#", at) ?? text.len()
+        let query = text[at + 1..end].clone()
+        if !has_only(query, QUERY, is_iri, is_iri) { fail BadUri {} }
+        uri.query = .Some(move query)
+        at = end
+    }
+    if at < text.len() {
+        let fragment = text[at + 1..].clone()
+        if !has_only(fragment, QUERY, is_iri, false) { fail BadUri {} }
+        uri.fragment = .Some(move fragment)
+    }
+    uri
+}
+
+/// The length of the scheme before the first colon, or 0.
+priv fn scheme_length(text: str) -> u64 {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == ':' { return i }
+        let is_letter = (c | 32) >= 'a' && (c | 32) <= 'z'
+        if !is_letter && (i == 0 || !((c >= '0' && c <= '9') || c is '+' | '-' | '.')) { return 0 }
+    }
+    0
+}
+
+priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'f') }
+
+priv fn is_plain(c: u8) -> bool {
+    (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'z') || "-._~!$$&'()*+,;=".contains(std.text.from_scalar(c.to_u32()))
+}
+
+/// Whether `text` holds only plain characters, `%XX` and those in `more`.
+priv fn has_only(text: str, more: str, is_iri: bool, allows_private: bool) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '%' {
+            if i + 2 >= text.len() || !is_hex(text.byte(i + 1)) || !is_hex(text.byte(i + 2)) { return false }
+            i += 3
+        } else if c >= 128 {
+            let d = text.decode_char(i)
+            if !is_iri || !(is_iri_char(d.c) || (allows_private && is_private_char(d.c))) { return false }
+            i += d.len
+        } else {
+            if !is_plain(c) && !more.contains(std.text.from_scalar(c.to_u32())) { return false }
+            i += 1
+        }
+    }
+    true
+}
+
+priv fn is_iri_char(c: u32) -> bool {
+    (c >= 0xA0 && c <= 0xD7FF) || (c >= 0xF900 && c <= 0xFDCF) || (c >= 0xFDF0 && c <= 0xFFEF)
+        || (c >= 0x10000 && c <= 0xDFFFF && (c & 0xFFFF) <= 0xFFFD) || (c >= 0xE1000 && c <= 0xEFFFD)
+}
+
+priv fn is_private_char(c: u32) -> bool {
+    (c >= 0xE000 && c <= 0xF8FF) || (c >= 0xF0000 && (c & 0xFFFF) <= 0xFFFD)
+}
+
+/// Splits `user@host:port`. The user is empty when there is no `@`, and the port has its colon.
+priv fn split_authority(text: str) -> (str, str, str) {
+    let from: u64 = 0
+    if (try text.find("@")) is .Ok(at) { from = at + 1 }
+    let end = text.len()
+    let i = from
+    if text.matches_at(from, "[") { i = text.find_from("]", from) ?? text.len() }
+    while i < text.len() {
+        if text.byte(i) == ':' {
+            end = i
+            break
+        }
+        i += 1
+    }
+    (text[..from].clone(), text[from..end].clone(), text[end..].clone())
+}
+
+priv fn is_authority(text: str, is_iri: bool) -> bool {
+    let (user, host, port) = split_authority(text)
+    if !user.is_empty() && !has_only(user[..user.len() - 1], USERINFO, is_iri, false) { return false }
+    for i in 1..std.num.max(port.len(), 1u64) {
+        if port.byte(i) < '0' || port.byte(i) > '9' { return false }
+    }
+    if !host.starts_with("[") { return has_only(host, "", is_iri, false) }
+    if !host.ends_with("]") { return false }
+    let inner = host[1..host.len() - 1].clone()
+    if !(inner.starts_with("v") || inner.starts_with("V")) { return is_ipv6(inner) }
+    let dot = inner.find(".") ?? return false
+    if dot < 2 || dot + 1 == inner.len() { return false }
+    for i in 1..dot {
+        if !is_hex(inner.byte(i)) { return false }
+    }
+    !inner.contains("%") && has_only(inner[dot + 1..], ":", false, false)
+}
+
+@derive(Copy)
+enum UriKind {
+    Uri
+    UriReference
+    Iri
+    IriReference
+}
+
+fn is_uri(text: str, kind: UriKind) -> bool {
+    let uri = Uri.parse(text, kind is .Iri | .IriReference) catch { BadUri {} => return false }
+    kind is .UriReference | .IriReference || uri.scheme is .Some(_)
+}
+
+fn is_ipv4(text: str) -> bool {
+    let parts: u64 = 0
+    for part in text.split(".") {
+        parts += 1
+        if part.is_empty() || part.len() > 3 || (part.len() > 1 && part.byte(0) == '0') { return false }
+        let value: u32 = 0
+        for i in 0..part.len() {
+            let c = part.byte(i)
+            if c < '0' || c > '9' { return false }
+            value = value * 10 + (c - '0').to_u32()
+        }
+        if value > 255 { return false }
+    }
+    parts == 4
+}
+
+fn is_ipv6(text: str) -> bool {
+    let groups: u64 = 0
+    let has_gap = false
+    let at: u64 = 0
+    if text.starts_with("::") {
+        has_gap = true
+        at = 2
+    }
+    while at < text.len() {
+        let start = at
+        while at < text.len() && is_hex(text.byte(at)) { at += 1 }
+        if at < text.len() && text.byte(at) == '.' {
+            // The last two groups can be an IPv4 address.
+            if !is_ipv4(text[start..]) { return false }
+            groups += 2
+            at = text.len()
+            break
+        }
+        if at == start || at - start > 4 { return false }
+        groups += 1
+        if at == text.len() { break }
+        if text.byte(at) != ':' || at + 1 == text.len() { return false }
+        at += 1
+        if text.byte(at) == ':' {
+            if has_gap { return false }
+            has_gap = true
+            at += 1
+        }
+    }
+    if has_gap { groups < 8 } else { groups == 8 }
+}
+
+/// What `reference` names beside `base`, in normal form. The base is absolute.
+fn resolve_uri(base: str, reference: str) -> str fails { BadUri } {
+    if reference.starts_with("#") && base.ends_with(reference) { return base.clone() }
+    let b = Uri.parse(base, false)?
+    let r = Uri.parse(reference, false)?
+    if r.scheme is .Some(_) { return r.normal() }
+    let is_opaque = b.authority is .None && !b.path.starts_with("/")
+    if is_opaque && !reference.is_empty() && !reference.starts_with("#") { fail BadUri {} }
+    r.scheme = move b.scheme
+    if r.authority is .None {
+        r.authority = move b.authority
+        if r.path.is_empty() {
+            r.path = b.path.clone()
+            if r.query is .None { r.query = move b.query }
+        } else if !r.path.starts_with("/") {
+            let folder: str = "/"
+            if (try b.path.rfind("/")) is .Ok(at) { folder = b.path[..at + 1].clone() }
+            folder.push(r.path)
+            r.path = move folder
+        }
+    }
+    r.normal()
+}
+
+/// An `$id` or `$schema` as an absolute URI. A relative one hangs below the crate's own base.
+fn absolute_uri(text: str) -> str fails { BadUri } { resolve_uri(DEFAULT_BASE, text)? }
+
+const DEFAULT_BASE: str = "json-schema:///"
+
+/// The text of an absolute URI, so that equal URIs have equal texts.
+priv fn Uri.normal(u: Uri) -> str {
+    let out = ""
+    let scheme = std.text.ascii_lower_str(u.scheme ?? "")
+    out.push(scheme)
+    out.push(":")
+    if u.authority is .Some(authority) {
+        let (user, host, port) = split_authority(authority)
+        out.push("//")
+        out.push(decoded(user))
+        out.push(std.text.ascii_lower_str(decoded(host)))
+        let default = match scheme {
+            "http" | "ws" => ":80"
+            "https" | "wss" => ":443"
+            "ftp" => ":21"
+            _ => ":"
+        }
+        if port != ":" && port != default { out.push(port) }
+    }
+    let path = decoded(u.path)
+    if path.starts_with("/") { path = without_dots(path) }
+    if u.authority is .None && path.starts_with("//") { out.push("/.") }
+    out.push(path)
+    if u.query is .Some(query) {
+        out.push("?")
+        out.push(decoded(query))
+    }
+    if u.fragment is .Some(fragment) {
+        out.push("#")
+        out.push(decoded(fragment))
+    }
+    out
+}
+
+/// `text` with `%41` as `A` where the letter needs no encoding, and the other `%xx` in capitals.
+priv fn decoded(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c != '%' {
+            let d = text.decode_char(i)
+            out.push_scalar(d.c)
+            i += d.len
+            continue
+        }
+        let value = hex_digit(text.byte(i + 1)) * 16 + hex_digit(text.byte(i + 2))
+        let is_free = (value >= '0' && value <= '9') || ((value | 32) >= 'a' && (value | 32) <= 'z') || value is '-' | '.' | '_' | '~'
+        if is_free {
+            out.push_scalar(value.to_u32())
+        } else {
+            out.push("%")
+            out.push_scalar(std.text.ascii_upper(text.byte(i + 1)).to_u32())
+            out.push_scalar(std.text.ascii_upper(text.byte(i + 2)).to_u32())
+        }
+        i += 3
+    }
+    out
+}
+
+priv fn hex_digit(c: u8) -> u8 {
+    if c <= '9' { c - '0' } else { (c | 32) - 'a' + 10 }
+}
+
+/// An absolute path without its `.` and `..` parts.
+priv fn without_dots(path: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while from < path.len() {
+        let slash = path.find_from("/", from) ?? path.len()
+        let part = path[from..slash]
+        let end = std.num.min(slash + 1, path.len())
+        if part == ".." {
+            if out.len() > 1 {
+                let at = out[..out.len() - 1].rfind("/") ?? 0
+                out = out[..at + 1].clone()
+            }
+        } else if part != "." {
+            out.push(path[from..end])
+        }
+        from = end
+    }
+    out
+}
+
+test "references are read as RFC 3986 says" {
+    for good in ["", "a", "a/b:c", "//host", "http://u:p@h:80/p?q#f", "urn:a:b", "#a%20b", "?q", "http://[::1]:8/", "//[v1.a:b]"] {
+        assert is_uri(good, .UriReference)
+    }
+    for bad in ["a b", "a:b c", "1:b", ":a", "http://h:8a/", "%2", "#a#b", "http://[::1/", "<a>", "http://a@b@c/", "é"] {
+        assert !is_uri(bad, .UriReference)
+    }
+    assert is_uri("http://é/ß", .Iri)
+    assert !is_uri("a", .Uri)
+}
+
+test "references resolve beside their base" {
+    assert resolve_uri("http://a/b/c/d;p?q", "../g")? == "http://a/b/g"
+    assert resolve_uri("http://a/b/c/d;p?q", "g?y#s")? == "http://a/b/c/g?y#s"
+    assert resolve_uri("http://a/b/c/d;p?q", "")? == "http://a/b/c/d;p?q"
+    assert resolve_uri("http://a/b/c/d;p?q", "../../../g")? == "http://a/g"
+    assert resolve_uri("json-schema:///", "item.json")? == "json-schema:///item.json"
+    assert resolve_uri("http://a/b", "HTTP://A:80/%7eb/./c")? == "http://a/~b/c"
+    assert resolve_uri("urn:a:b", "#x")? == "urn:a:b#x"
+    let refused = try resolve_uri("urn:a:b", "c")
+    assert refused is .Err(_)
+}
+
+test "addresses" {
+    assert is_ipv4("1.2.3.4") && !is_ipv4("01.2.3.4") && !is_ipv4("1.2.3") && !is_ipv4("256.1.1.1")
+    for good in ["::", "::1", "1::", "1:2:3:4:5:6:7:8", "::ffff:1.2.3.4", "1:2:3:4:5:6:7::"] { assert is_ipv6(good) }
+    for bad in ["", ":", ":::", "1:2:3:4:5:6:7:8:9", "1::2::3", "12345::", "1:", "1:2:3:4:5:6:7:8::", "1.2.3.4"] {
+        assert !is_ipv6(bad)
+    }
+}
