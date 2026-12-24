@@ -74,15 +74,18 @@ pub struct Slot {
     /// Each secret value that the settings expand, with the text that stands for it.
     priv secrets: Vec<(str, str)>
     priv state: Mutex<State>
+    /// Ends the task of a connection, by its epoch.
+    priv stops: core.Stops
 }
 
 priv fn slot_new(name: str, entry: ServerEntry, secrets: Vec<(str, str)>) -> Slot {
     let state = State { pending: Vec.new_linear<Pending>(), waiters: Vec.new_linear<std.sync.Sink<()>>() }
-    Slot { name: name.clone(), entry: entry.clone(), secrets: secrets.clone(), state: Mutex.new(move state) }
+    Slot { name: name.clone(), entry: entry.clone(), secrets: secrets.clone(), state: Mutex.new(move state), stops: core.Stops.new() }
 }
 
 priv fn slot_release(move s: Slot) {
-    let Slot { state, .. } = move s
+    let Slot { state, stops, .. } = move s
+    stops.release()
     let State { pending, waiters, attempt, waker, .. } = Mutex.into_inner(move state)
     drop_pending(move pending)
     drop_waiters(move waiters)

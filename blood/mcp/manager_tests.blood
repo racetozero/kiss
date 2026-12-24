@@ -259,7 +259,7 @@ test "a stopped call and a late answer end with a notice to the server" {
             let late = show_call(try m.call_tool("demo", "hang", .Null))
             "$first; $stopped $is_told; $late; ${show_call(try m.call_tool("demo", "echo", .Null))}"
         }
-        assert got == "hi; error: MCP tool call cancelled true; error: MCP tool call timed out after 400 ms; hi"
+        assert got == "hi; error: MCP tool call cancelled true; error: MCP tool call timed out after 400 ms: deadline has elapsed; hi"
     }
 }
 

@@ -43,21 +43,25 @@ priv fn browser_new(is_deaf: bool, is_silent: bool) -> Browser needs { std.sys.N
     Browser { listener: move listener, port, seen: Mutex.new([]), is_deaf, is_silent, is_open: Atomic.new(false) }
 }
 
+/// Serves one connection after the other until a client leaves without a word.
 priv fn browser_run(w: Browser) needs { std.sys.Net } {
-    let got = try std.sys.Net.accept(w.listener)
-    let .Ok(fd) = move got else { return }
-    w.is_open.store(true, .SeqCst)
-    let _: Option<()> = try browser_serve(w, fd)
-    std.sys.Net.close_quiet(move fd)
-    w.is_open.store(false, .SeqCst)
+    loop {
+        let got = try std.sys.Net.accept(w.listener)
+        let .Ok(fd) = move got else { return }
+        w.is_open.store(true, .SeqCst)
+        let is_over: Option<bool> = try browser_serve(w, fd)
+        std.sys.Net.close_quiet(move fd)
+        w.is_open.store(false, .SeqCst)
+        if is_over == .Some(true) { return }
+    }
 }
 
-priv fn browser_serve(w: Browser, fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, net.WsError } {
+priv fn browser_serve(w: Browser, fd: std.os.Fd) -> bool needs { std.sys.Net } fails { std.sys.IoError, net.WsError } {
     let rx = std.bytes.Bytes.new()
-    while !std.text.from_utf8_lossy(rx).contains("\r\n\r\n") { if std.sys.Net.recv(fd, mut rx)? == 0 { return } }
+    while !std.text.from_utf8_lossy(rx).contains("\r\n\r\n") { if std.sys.Net.recv(fd, mut rx)? == 0 { return true } }
     if w.is_deaf {
         while std.sys.Net.recv(fd, mut rx)? > 0 {}
-        return
+        return false
     }
     let accept = net.ws_accept(net.header_in(std.text.from_utf8_lossy(rx), "sec-websocket-key"))
     std.sys.Net.send(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")?
@@ -73,13 +77,13 @@ priv fn browser_serve(w: Browser, fd: std.os.Fd) needs { std.sys.Net } fails { s
                 for reply in browser_replies(v, method) { codec.encode(.Text(reply.clone()), 0, mut out) }
                 std.sys.Net.send(fd, out)?
                 out.clear()
-                if method == "WebMCP.cancelInvocation" { return }
+                if method == "WebMCP.cancelInvocation" { return false }
             }
-            .Some(.Close { .. }) => return
+            .Some(.Close { .. }) => return false
             .Some(_) => {}
             .None => {
                 rx.clear()
-                if std.sys.Net.recv(fd, mut rx)? == 0 { return }
+                if std.sys.Net.recv(fd, mut rx)? == 0 { return false }
                 codec.feed(rx)
             }
         }
@@ -132,6 +136,7 @@ priv fn beside(b: Bridge, w: Browser, client: ai.Client, body: (Bridge, Browser)
         got = body(b, w)
         b.close()
         t.join_ok()
+        if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(w.port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
         server.join_ok()
     }
     got
@@ -256,10 +261,13 @@ test "a closed connection rejects requests without waiting for a timeout" {
         let from = std.perf.now_ns()
         let got = with_browser(false, false) { b, _w =>
             let first = connect_text(b)
+            // The next connection does not feel the end of the one before.
+            b.disconnect()
+            first = "$first ${connect_text(b)} ${b.is_connected()}"
             b.disconnect()
             "$first ${show(try b.call("https://example.com", "hang", core.Json.object()))}"
         }
-        assert got == "connected WebMCP is not connected. Run /webmcp before you use page tools."
+        assert got == "connected connected true WebMCP is not connected. Run /webmcp before you use page tools."
         assert std.perf.now_ns() - from < 5_000_000_000
     }
 }

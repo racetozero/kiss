@@ -453,6 +453,8 @@ def session_cases(r: random.Random) -> Iterator[Case]:
 
 def other_cases() -> Iterator[Case]:
     yield Case("unknown mode", ["--mode", "yaml"])
+    # The program must end although its background work waits for servers.
+    yield Case("unknown mode with servers", ["--mode", "yaml"], files({SERVERS: {"mcpServers": {"demo": demo()}}}))
     yield Case("lost directory", ["auth"], lost_directory=True)
     yield Case("lost directory version", ["--version"], lost_directory=True)
 

@@ -1,0 +1,18 @@
+/// Runs the steps of an oracle case against the packages `mcp` and `webmcp`, and prints one line for
+/// each step. `blood/oracle/rust-mcp` does the same with the Rust crates, and
+/// `blood/oracle/mcp_check.sh` compares the lines and the traffic at the servers.
+Package {
+    name: "oracle.mcp"
+    entry: "oracle.mcp.main"
+    caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "net", caps: [.Clock, .Random, .Net, .Scheduler, .Env], allow_ffi: true }
+        Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "agent", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "mcp", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "webmcp", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+    ]
+    // Lets a function other than `main` provide a layer that needs a C service.
+    ffi: Ffi {}
+}

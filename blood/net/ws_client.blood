@@ -48,6 +48,7 @@ priv fn dial(route: Route, url: str, limit_ms: u64) -> Conn needs { Io } fails {
 
 priv fn Ws.shake(mut w: Ws, url: str, headers: Headers, end: u64) needs { Io } fails { Error, UpgradeRefused } {
     let u = std.url.parse(url) ?? fail w.fault(.Request, "the URL is not valid")
+    if unsafe_header(headers) is .Some(name) { fail w.fault(.Request, "the header `$name` has a line break or another control character") }
     let nonce = std.sys.Random.bytes(16) ?? fail w.fault(.Request, "no random bytes")
     let key = core.base64(nonce, .Standard)
     let port = if u.port is .Some(p) { ":$p" } else { "" }

@@ -5,6 +5,8 @@
 namespace webmcp
 
 priv const CONNECT_MS: u64 = 75_000
+/// Nothing listens at the address. Connections to this computer have no other cause to fail.
+priv const REFUSED: str = "Connection refused (os error 61)"
 
 /// What follows the reply to a command.
 priv enum Then {
@@ -35,6 +37,11 @@ priv struct Work {
 }
 
 priv fn connection(b: Bridge, client: ai.Client, epoch: u64) needs { ai.Io } {
+    b.stops.run(epoch) { talk(b, client, epoch) }
+    let _ = b.jobs.try_send(.Done(epoch))
+}
+
+priv fn talk(b: Bridge, client: ai.Client, epoch: u64) needs { ai.Io } {
     let opened = try open_socket(b.config, client)
     match move opened {
         .Ok(made) => {
@@ -45,7 +52,6 @@ priv fn connection(b: Bridge, client: ai.Client, epoch: u64) needs { ai.Io } {
         }
         .Err(e) => finish(b, epoch, e.clone())
     }
-    let _ = b.jobs.try_send(.Done(epoch))
 }
 
 priv fn finish(b: Bridge, epoch: u64, why: ai.Error) {
@@ -318,7 +324,7 @@ priv fn open_socket(config: Config, client: ai.Client) -> net.Ws needs { ai.Io }
     let url = socket_url(config, client)?
     // The browser is on this computer or named by the user, so no proxy goes between.
     try { net.Ws.connect(net.Route.from_env(std.sys.EnvMap.empty()), url, net.Headers.new(), CONNECT_MS)? } catch {
-        net.Error { kind: .Connect, .. } => fail ai.Error { text: "connect to Chrome at $url", cause: "IO error: Connection refused (os error 61)" }
+        net.Error { kind: .Connect, .. } => fail ai.Error { text: "connect to Chrome at $url", cause: "IO error: $REFUSED: $REFUSED" }
         net.Error { detail, .. } => fail ai.Error { text: "connect to Chrome at $url", cause: detail }
         net.UpgradeRefused { status, .. } => fail ai.Error { text: "connect to Chrome at $url", cause: "HTTP error: ${ai.status_text(status)}" }
     }
@@ -361,14 +367,17 @@ priv fn url_from_port(client: ai.Client, port: u64) -> str needs { ai.Io } fails
         status = x.status
         while x.read(mut body)? {}
         client.pool.finish(move x)
-    } catch { net.Error { kind, url, detail } => fail ai.Error { text: "connect to Chrome remote debugging at $at", cause: "${net.Error { kind, url, detail }}" } }
+    } catch { net.Error { kind, url, detail } => {
+        let why = if kind is .Connect { "client error (Connect): tcp connect error: $REFUSED" } else { detail }
+        fail ai.Error { text: "connect to Chrome remote debugging at $at", cause: "${net.Error { kind, url, detail: why }}" }
+    } }
     if status >= 400 {
         let whose = if status < 500 { "client" } else { "server" }
         fail ai.Error { text: "Chrome remote debugging returned an error", cause: "HTTP status $whose error (${ai.status_text(status)}) for url ($at)" }
     }
     let v = core.parse_json_bytes(body) ?? .Null
     let .Some(text) = v.get_str("webSocketDebuggerUrl") else {
-        fail ai.Error { text: "read Chrome remote debugging version data", cause: "error decoding response body: missing field `webSocketDebuggerUrl`" }
+        fail ai.Error { text: "read Chrome remote debugging version data", cause: "error decoding response body for url ($at): missing field `webSocketDebuggerUrl` at line 1 column ${body.len()}" }
     }
     let own = text.to_owned()
     let u = std.url.parse(own) ?? { fail ai.Error { text: "Chrome returned an invalid browser WebSocket URL", cause: core.url_fault(own) } }

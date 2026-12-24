@@ -21,6 +21,8 @@ priv struct Link {
     /// The connection began without `initialize`.
     is_modern: bool
     live: Mutex<Live>
+    /// Ends the task of a POST or a stream, by its number.
+    stops: core.Stops
 }
 
 priv struct Live {
@@ -111,11 +113,12 @@ priv fn endpoint_of(m: Manager, client: ai.Client, s: Slot) -> Endpoint needs { 
 
 priv fn link_new(move at: Endpoint, mode: Mode) -> Link {
     let live = Live { version: if mode is .Discover { STATELESS_VERSION } else { "" } }
-    Link { at: move at, is_modern: mode is .Discover, live: Mutex.new(move live) }
+    Link { at: move at, is_modern: mode is .Discover, live: Mutex.new(move live), stops: core.Stops.new() }
 }
 
 priv fn link_release(move l: Link) {
-    let Link { live, .. } = move l
+    let Link { live, stops, .. } = move l
+    stops.release()
     let _ = Mutex.into_inner(move live)
 }
 
@@ -313,9 +316,10 @@ priv fn serve_link(client: ai.Client, s: Slot, l: Link, mut poller: std.sys.Poll
                 st.next_worker += 1
                 let own = LinkJob { worker: number, ..job.clone() }
                 l.live.with { mut v => v.jobs.push(own.clone()) }
+                l.stops.add(number)
                 workers.push_linear(LinkWorker {
                     number, work: job.work, id: job.id, message: job.message.clone(), is_streaming: false
-                    task: fork { link_work(client, s, l, number) }
+                    task: fork { link_task(client, s, l, number) }
                 })
             }
             queue.clear()
@@ -341,13 +345,14 @@ priv fn serve_link(client: ai.Client, s: Slot, l: Link, mut poller: std.sys.Poll
             events.clear()
             if (try std.sys.Poll.wait(mut poller, mut events, limit)).is_err() { break }
         }
-        Vec.drain_with(move workers) { move w => cancel_worker(move w) }
+        Vec.drain_with(move workers) { move w => cancel_worker(l, move w) }
     }
 }
 
-priv fn cancel_worker(move w: LinkWorker) needs { std.tasks.Tasks } {
-    let LinkWorker { task, .. } = move w
-    std.tasks.Task.cancel(move task)
+priv fn cancel_worker(l: Link, move w: LinkWorker) needs { std.tasks.Tasks } {
+    let LinkWorker { number, task, .. } = move w
+    l.stops.stop(number)
+    task.join_ok()
 }
 
 priv fn take_link_worker(mut workers: Vec<LinkWorker>, at: Option<u64>) -> Option<LinkWorker> {
@@ -375,7 +380,7 @@ priv fn take_event(s: Slot, l: Link, mut st: LinkState, mut workers: Vec<LinkWor
             st.refused.retain { j => j.id != .Some(id) }
             // An open stream is kept until the server has the notice.
             let at = workers.find_index { w => w.id == .Some(id) && w.work == .Ask && (l.is_modern || !w.is_streaming) }
-            if move take_link_worker(mut workers, at) is .Some(w) { cancel_worker(move w) }
+            if move take_link_worker(mut workers, at) is .Some(w) { cancel_worker(l, move w) }
             // To the stateless version, a closed stream says it all.
             if !l.is_modern && asked == era { st.controls.push(LinkJob { worker: 0, work: .Control, id: .Some(id), message: cancelled_notification(id) }) }
         }
@@ -418,7 +423,7 @@ priv fn finish_step(s: Slot, l: Link, mut st: LinkState, mut workers: Vec<LinkWo
     // The server knows now that nobody reads the stream of this request.
     if work == .Control && id is .Some(n) {
         let old = workers.find_index { x => x.id == .Some(n) && x.work == .Ask }
-        if move take_link_worker(mut workers, old) is .Some(x) { cancel_worker(move x) }
+        if move take_link_worker(mut workers, old) is .Some(x) { cancel_worker(l, move x) }
     }
 }
 
@@ -476,7 +481,7 @@ priv fn stop_posts(s: Slot, l: Link, mut st: LinkState, mut workers: Vec<LinkWor
         let at = workers.find_index { w => w.work == .Control || w.work == .Ask && !w.is_streaming }
         let .Some(w) = move take_link_worker(mut workers, at) else { return }
         not_sent(s, l, if w.work == .Ask { w.id } else { .None }, why)
-        cancel_worker(move w)
+        cancel_worker(l, move w)
     }
 }
 
@@ -509,7 +514,7 @@ priv fn renew_session(client: ai.Client, s: Slot, l: Link, mut st: LinkState, mu
         return false
     }
     // Nothing of the old session can arrive any more.
-    while move take_link_worker(mut workers, .Some(0)) is .Some(w) { cancel_worker(move w) }
+    while move take_link_worker(mut workers, .Some(0)) is .Some(w) { cancel_worker(l, move w) }
     let lost = s.state.with { mut own =>
         own.era += 1
         let ids: Vec<u64> = []
@@ -541,6 +546,10 @@ priv fn is_asked_later(s: Slot, id: u64) -> bool {
 priv fn report(s: Slot, l: Link, worker: u64, move step: LinkStep) {
     l.live.with { mut v => v.done.push(LinkDone { worker, step: move step }) }
     s.state.with { mut st => ring(st) }
+}
+
+priv fn link_task(client: ai.Client, s: Slot, l: Link, worker: u64) needs { Io } {
+    l.stops.run(worker) { link_work(client, s, l, worker) }
 }
 
 /// One POST with the stream that answers it, or the stream of the session.

@@ -17,6 +17,7 @@ Package {
         Dep { name: "cli", caps: [.Env, .Stdio, .Fs, .Clock, .Net, .Scheduler, .Random, .Process], allow_ffi: true }
         Dep { name: "parts", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio], allow_ffi: true }
         Dep { name: "mcp", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "webmcp", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
         Dep { name: "slash" }
         Dep { name: "filesearch", caps: [.Fs, .Env, .Scheduler, .Clock, .Stdio], allow_ffi: true }
         Dep { name: "image", source: .Blood }

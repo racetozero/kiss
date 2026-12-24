@@ -39,28 +39,6 @@ pub struct Run {
     pub resume_token: Option<str>
 }
 
-/// Runs a mode that has an agent session.
-priv fn run_mode(run: Run, move env: ai.Environment) -> u8 needs { Io, Console } fails { ai.Error } {
-    // A reader that closed standard output or a tool's input is an error for a mode, not its end.
-    std.sys.Process.ignore_sigpipe()
-    let c = ai.Client.new(move env)
-    defer c.release()
-    scope {
-        // Closes idle WebSockets and keeps the runs of Cursor alive that wait for a tool.
-        let upkeep = fork { c.upkeep() }
-        defer upkeep.cancel()
-        match run.args.mode {
-            _ if run.args.command is .Some(_) => run_acp(run, c)?
-            .Some(mode) => match mode {
-                "json" => run_json(run, c)?
-                "rpc" => run_rpc(run, c)?
-                _ => fail ai.Error.new("unknown mode: $mode (supported: json, rpc)")
-            }
-            .None => if run.args.print { run_print(run, c)? } else { run_interactive(run, c)? }
-        }
-    }
-}
-
 priv fn run_command(run: Run, move env: ai.Environment, command: cmdline.KissCommand) -> u8 needs { Io, Console } fails { ai.Error } {
     if command is .Acp { return run_mode(run, move env)? }
     if command is .CacheUsage { session, provider } {
