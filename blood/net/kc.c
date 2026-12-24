@@ -2,9 +2,13 @@
  * between exchanges, so a caller that reuses a `kc` reuses its connection. Nothing here blocks:
  * the caller waits on the sockets `kc_socks` lists and then calls `kc_step`. */
 #ifdef __linux__
-#define _GNU_SOURCE /* memmem, RTLD_DEFAULT */
+#define _GNU_SOURCE /* memmem */
 #endif
+#define CURL_DISABLE_TYPECHECK
 #include <curl/curl.h>
+#undef curl_easy_setopt
+#undef curl_easy_getinfo
+#undef curl_multi_setopt
 #include <dlfcn.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -36,13 +40,56 @@ struct kc_opts {
   int32_t http1, http2_only, websocket, has_body, stream_body;
 };
 
+/* libcurl and the libraries it brings cost 4 ms and 4 MB, and many runs never connect. So it loads
+ * with the first connection, and the names below call it through this table. */
+#define CURL_CALLS(X) \
+  X(curl_easy_cleanup) X(curl_easy_getinfo) X(curl_easy_init) X(curl_easy_pause) \
+  X(curl_easy_recv) X(curl_easy_send) X(curl_easy_setopt) X(curl_easy_strerror) \
+  X(curl_global_init) X(curl_multi_add_handle) X(curl_multi_cleanup) X(curl_multi_info_read) \
+  X(curl_multi_init) X(curl_multi_remove_handle) X(curl_multi_setopt) \
+  X(curl_multi_socket_action) X(curl_slist_append) X(curl_slist_free_all)
+#define FIELD(name) __typeof__(name) *name;
+#define LOAD(name) if (!(*(void **)&found.name = dlsym(so, #name))) return;
+struct curl_calls { CURL_CALLS(FIELD) };
+static struct curl_calls lib;
+
 static pthread_once_t once = PTHREAD_ONCE_INIT;
+static int loaded;
 static void init(void) {
-  curl_global_init(CURL_GLOBAL_DEFAULT);
+#ifdef __APPLE__
+  void *so = dlopen("/usr/lib/libcurl.4.dylib", RTLD_LAZY);
+#else
+  void *so = dlopen("libcurl.so.4", RTLD_LAZY);
+#endif
+  if (!so) return;
+  struct curl_calls found;
+  CURL_CALLS(LOAD)
+  lib = found;
+  loaded = 1;
+  lib.curl_global_init(CURL_GLOBAL_DEFAULT);
   /* `on_log` needs the frames of HTTP/2. curl 8.3 and later can show them. */
-  CURLcode (*trace)(const char *) = (CURLcode(*)(const char *))dlsym(RTLD_DEFAULT, "curl_global_trace");
+  CURLcode (*trace)(const char *) = (CURLcode(*)(const char *))dlsym(so, "curl_global_trace");
   if (trace) trace("http/2");
 }
+
+#define curl_easy_cleanup lib.curl_easy_cleanup
+#define curl_easy_getinfo lib.curl_easy_getinfo
+#define curl_easy_init lib.curl_easy_init
+#define curl_easy_pause lib.curl_easy_pause
+#define curl_easy_recv lib.curl_easy_recv
+#define curl_easy_send lib.curl_easy_send
+#define curl_easy_setopt lib.curl_easy_setopt
+#define curl_easy_strerror lib.curl_easy_strerror
+#define curl_global_init lib.curl_global_init
+#define curl_multi_add_handle lib.curl_multi_add_handle
+#define curl_multi_cleanup lib.curl_multi_cleanup
+#define curl_multi_info_read lib.curl_multi_info_read
+#define curl_multi_init lib.curl_multi_init
+#define curl_multi_remove_handle lib.curl_multi_remove_handle
+#define curl_multi_setopt lib.curl_multi_setopt
+#define curl_multi_socket_action lib.curl_multi_socket_action
+#define curl_slist_append lib.curl_slist_append
+#define curl_slist_free_all lib.curl_slist_free_all
 
 static int push(struct bytes *b, const char *p, size_t n) {
   if (b->from == b->len) b->from = b->len = 0;
@@ -131,7 +178,7 @@ static int on_timer(CURLM *m, long ms, void *u) {
 
 struct kc *kc_new(void) {
   pthread_once(&once, init);
-  struct kc *k = calloc(1, sizeof *k);
+  struct kc *k = loaded ? calloc(1, sizeof *k) : NULL;
   if (!k) return NULL;
   k->multi = curl_multi_init();
   k->code = -1;
@@ -342,12 +389,11 @@ int32_t kc_ws_fd(const struct kc *k) {
 
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
-#include <dlfcn.h>
 #include <stdio.h>
 
 /* Writes "host:port" of the proxy that System Settings names for "HTTP" or "HTTPS", and answers its
  * length, or 0. The frameworks load here, not at launch, because most runs never ask. */
-size_t kc_system_proxy(const char *kind, uint8_t *out, size_t n) {
+static size_t read_proxy(const char *kind, char *out, size_t n) {
   void *sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
   void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
   if (!sc || !cf) return 0;
@@ -382,6 +428,23 @@ size_t kc_system_proxy(const char *kind, uint8_t *out, size_t n) {
     memcpy(out, full, len);
   }
   release(all);
+  return len;
+}
+
+/* Both answers hold for the whole run, as in the Rust client. */
+static char proxies[2][272];
+static size_t proxy_len[2];
+static pthread_once_t proxy_once = PTHREAD_ONCE_INIT;
+static void read_proxies(void) {
+  proxy_len[0] = read_proxy("HTTP", proxies[0], sizeof proxies[0]);
+  proxy_len[1] = read_proxy("HTTPS", proxies[1], sizeof proxies[1]);
+}
+
+size_t kc_system_proxy(const char *kind, uint8_t *out, size_t n) {
+  pthread_once(&proxy_once, read_proxies);
+  int i = !strcmp(kind, "HTTPS");
+  size_t len = proxy_len[i] <= n ? proxy_len[i] : 0;
+  memcpy(out, proxies[i], len);
   return len;
 }
 #else

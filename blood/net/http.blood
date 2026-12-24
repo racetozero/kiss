@@ -115,7 +115,7 @@ priv fn origin_of(url: str) -> str {
 
 priv fn conn_open(origin: str) -> Conn needs { Io } fails { Error } {
     let .Some(kc) = Kc.new() else {
-        fail Error { kind: .Request, url: origin.clone(), detail: "curl could not start" }
+        fail Error { kind: .Request, url: origin.clone(), detail: "libcurl did not load. Install the curl library, version 7.85 or newer (libcurl.so.4 on Linux)" }
     }
     let poller = std.sys.Poll.open() ?? {
         Kc.free(kc)
