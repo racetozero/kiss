@@ -260,7 +260,13 @@ def main() -> None:
                 if case.lost_directory:
                     argv = ["/bin/sh", "-c", 'mkdir gone && cd gone && rmdir ../gone && exec "$@"', "sh", *argv]
                 stdout, stderr, code = run_terminal(argv, env, work, case.talk) if case.talk is not None else run_plain(argv, env, work, case.stdin)
-                time.sleep(0.3 if case.waits_for_calls else 0)
+                if case.waits_for_calls:
+                    # The browser can write its line after the program has ended.
+                    until = time.monotonic() + 10
+                    before = ""
+                    while time.monotonic() < until and not (before and calls.read_text() == before):
+                        before = calls.read_text()
+                        time.sleep(0.3)
                 files = tree(home) | {f"work/{k}": v for k, v in tree(work).items()} | {f"tmp/{k}": v for k, v in tree(temp).items()}
                 files["binary"] = "same" if binary.read_bytes() == program.read_bytes() else binary.read_bytes()[:200].decode(errors="replace")
                 files["calls"] = calls.read_text()

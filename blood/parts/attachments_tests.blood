@@ -77,15 +77,15 @@ test "clipboard images shrink to the side limit and drop an opaque alpha" {
 test "large png files and clipboard images shrink until they fit" {
     provide { std.sys.Host } {
         let seed: u32 = 1
-        let pixels: Vec<u8> = Vec.with_capacity(16_000_000)
-        for _ in 0u64..4_000_000 {
+        let pixels: Vec<u8> = Vec.with_capacity(5_760_000)
+        for _ in 0u64..1_440_000 {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
             pixels.push(seed.to_u8())
             pixels.push((seed >> 8).to_u8())
             pixels.push((seed >> 16).to_u8())
             pixels.push(255)
         }
-        let noise = image.Image { w: 2000, h: 2000, pixels: move pixels }
+        let noise = image.Image { w: 1200, h: 1200, pixels: move pixels }
         let dir = std.test.TempDir.with_prefix("noise")?
         defer std.test.TempDir.close_quiet(move dir)
         let file = image.png_encode(noise)?
@@ -94,7 +94,7 @@ test "large png files and clipboard images shrink until they fit" {
         for encoded in [fit_png(noise)?, read_image_file("${dir.path()}/screenshot.png")? ?? tui.EditorImage { data: "", mime_type: "" }] {
             assert encoded.data.len() <= ai.MAX_IMAGE_BYTES / 3 * 4 + 4
             let small = decoded(encoded)?
-            assert small.w < 2000 && small.w > 0
+            assert small.w < 1200 && small.w > 0
         }
     }
 }

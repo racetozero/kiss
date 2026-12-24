@@ -1,0 +1,21 @@
+[package]
+name = "parts-oracle"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+real-coding = { package = "kiss-coding", path = "../../../crates/kiss-coding" }
+kiss-workflow = { path = "../../../crates/kiss-workflow" }
+kiss-agent = { path = "../../../crates/kiss-agent" }
+kiss-ai = { package = "kiss-agent-ai", path = "../../../crates/kiss-ai" }
+kiss-tui = { path = "../../../crates/kiss-tui" }
+serde_json = { version = "1", features = ["preserve_order"] }
+tokio = { version = "1", features = ["full"] }
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+anyhow = "1"
+dirs = "6"
+
+[profile.release]
+debug = false
+
+[workspace]
