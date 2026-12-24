@@ -188,7 +188,6 @@ test "table after a paragraph is separated by a blank row" {
 priv const SMALL_GRAPH: str = "```Mermaid\ngraph LR\n  A --> B\n```"
 
 test "mermaid streaming mode renders terminal art" {
-    if BACKENDS_STUBBED { return }
     let text = mermaid_text(SMALL_GRAPH, true, .Streaming)
     assert text.contains("A")
     assert text.contains("B")
@@ -197,7 +196,6 @@ test "mermaid streaming mode renders terminal art" {
 
 test "mermaid final mode keeps source while streaming" {
     assert mermaid_text(SMALL_GRAPH, true, .Final).contains("graph LR")
-    if BACKENDS_STUBBED { return }
     assert !mermaid_text(SMALL_GRAPH, false, .Final).contains("graph LR")
 }
 
@@ -215,12 +213,10 @@ test "mermaid inputs that crashed older renderers render" {
     let class = mermaid_text("```mermaid\nclassDiagram\n  Животное <|-- Собака\n```", false, .Final)
     assert class.contains("Животное") && class.contains("Собака")
     assert !mermaid_text("```mermaid\nflowchart LR\n  A[/] --> B[\\]\n```", false, .Final).is_empty()
-    if BACKENDS_STUBBED { return }
     assert !class.contains("<|--")
 }
 
 test "mermaid top down flowcharts use compact layer gaps" {
-    if BACKENDS_STUBBED { return }
     let source = "flowchart TD\n  A[Read config] --> B[Parse]\n  B --> C{Valid?}\n  C -->|yes| D[Run]\n  C -->|no| E[Report error]"
     let text = mermaid_text("```mermaid\n$source\n```", false, .Final)
     assert text.contains("Report error")
@@ -229,7 +225,6 @@ test "mermaid top down flowcharts use compact layer gaps" {
 }
 
 test "mermaid wider than the terminal keeps source and explains" {
-    if BACKENDS_STUBBED { return }
     let source = "```mermaid\nsequenceDiagram\n  Alice->>Bob: Hello\n  Bob->>Carol: Hello\n  Carol->>Dave: Hello\n  Dave->>Erin: Hello\n```"
     let r = dark()
     let text = std.text.join(plain(r.render_with_state(source, 30, false, .Final)), "\n")
@@ -240,7 +235,6 @@ test "mermaid wider than the terminal keeps source and explains" {
 }
 
 test "mermaid flowchart wraps labels harder to fit the terminal" {
-    if BACKENDS_STUBBED { return }
     let source = "flowchart LR\n  A[First step with a long label] --> B[Second step with a long label] --> C[Third step with a long label] --> D[Fourth step with a long label]"
     let text = mermaid_text("```mermaid\n$source\n```", false, .Final)
     assert !text.contains("Mermaid diagram")
@@ -250,7 +244,6 @@ test "mermaid flowchart wraps labels harder to fit the terminal" {
 }
 
 test "mermaid sequence arrows the crate lacks become arrows it draws" {
-    if BACKENDS_STUBBED { return }
     let source = "sequenceDiagram\n  A-)B: async -) stays\n  B--)A: dashed async\n  A-xB: cross\n  B--xA: dashed cross\n  A<<->>B: both ways\n  Note over A: -x stays\n  A->>B: plain\n  web-xhr->>A: name with -x"
     let text = mermaid_text("```mermaid\n$source\n```", false, .Final)
     assert !text.contains("Mermaid diagram")
@@ -258,16 +251,10 @@ test "mermaid sequence arrows the crate lacks become arrows it draws" {
 }
 
 test "latex math renders as terminal unicode" {
-    if BACKENDS_STUBBED { return }
     let text = plain_text("Use $$x^2 + \\pi$$.\n\n$$$$\\frac{a}{b}$$$$")
     assert text.contains("x²+π")
     assert !text.contains("\\pi")
     assert text.contains("a") && text.contains("b") && text.contains("─")
-}
-
-test "math without a unicode form keeps its source" {
-    if !BACKENDS_STUBBED { return }
-    assert plain_text("Use $$x^2$$.\n\n$$$$\\frac{a}{b}$$$$") == "Use $$x^2$$.\n\n$$$$\\frac{a}{b}$$$$"
 }
 
 test "currency dollars followed by digits stay literal" {
@@ -278,13 +265,11 @@ test "currency dollars followed by digits stay literal" {
         ("| Cost |\n| --- |\n| $$0.01 per $$1 spent, then $$2 |", "$$0.01 per $$1 spent, then $$2"),
     ]
     for case in cases { assert std.text.join(plain_at(case.0, 200), "\n").contains(case.1) }
-    if BACKENDS_STUBBED { return }
     let math = plain_text("Use $$x^2$$ and $$\\pi$$.")
     assert math.contains("x²") && math.contains("π")
 }
 
 test "latex relational join symbols render as unicode" {
-    if BACKENDS_STUBBED { return }
     let text = plain_text("$$R \\bowtie S \\ltimes T \\rtimes U \\leftouterjoin V \\rightouterjoin W \\fullouterjoin X$$")
     for symbol in ["⋈", "⋉", "⋊", "⟕", "⟖", "⟗"] { assert text.contains(symbol) }
 }

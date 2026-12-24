@@ -109,7 +109,6 @@ pub fn bench_tui_table_render(mut b: std.perf.Bencher) -> u64 {
     sum
 }
 
-/// Meaningful once `highlight` is not a stub.
 pub fn bench_tui_markdown_syntax_rust_200(mut b: std.perf.Bencher) -> u64 {
     let markdown: str = "```rust\n"
     for i in 0u64..200 { markdown.push("fn item_$i() -> usize { $i }\n") }

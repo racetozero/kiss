@@ -2,7 +2,7 @@
 /// only the rows that changed. The counterpart of the Rust crate `kiss-tui`.
 Package {
     name: "tui"
-    deps: [Dep { name: "core" }]
+    deps: [Dep { name: "core" }, Dep { name: "highlight" }, Dep { name: "diagrams" }]
     caps: [.Fs, .Stdio, .Env]
     test_caps: [.Fs, .Stdio, .Env]
     ffi: Ffi { symbols: ["tcgetattr", "tcsetattr", "cfmakeraw", "getpid"] }
