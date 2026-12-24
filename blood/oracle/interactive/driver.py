@@ -63,9 +63,11 @@ def key_bytes(name: str) -> bytes:
 
 @dataclass
 class Steps(Reply):
-    """An answer in pieces. The script lets each piece after the first go with `Session.go`."""
+    """An answer in pieces. The script lets each piece after the first go with `Session.go`, unless
+    they come by themselves with a `pause` between them."""
 
     pieces: list[str] = field(default_factory=list)
+    pause: float | None = None
 
 
 class Provider:
@@ -99,7 +101,9 @@ class Provider:
                     self.end_headers()
                     self.wfile.write(reply.body.encode())
                     for i, piece in enumerate(reply.pieces if isinstance(reply, Steps) else []):
-                        if i > 0:
+                        if reply.pause is not None:
+                            time.sleep(reply.pause)
+                        elif i > 0:
                             provider.gate.acquire(timeout=60)
                         self.wfile.write(piece.encode())
                         self.wfile.flush()
