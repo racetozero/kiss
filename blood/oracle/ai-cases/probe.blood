@@ -1,0 +1,76 @@
+/// The programs that `rust-ai/src/tls.rs` runs against its servers.
+namespace oracle.ai
+
+/// Sends one request with each API of each provider to `endpoint`.
+fn probe(c: ai.Client, endpoint: str) needs { ai.Io, std.sys.Stdio } {
+    let r = ai.Registry.from_builtin(c)
+    let firsts: Vec<(str, str, u64)> = []
+    for i in 0..r.len() {
+        let m = r.model(i)
+        if !firsts.any({ f => f.0 == m.provider && f.1 == m.api }) { firsts.push((m.provider.clone(), m.api.clone(), i)) }
+    }
+    firsts.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let case: u64 = 0
+    for first in firsts {
+        let model = r.model(first.2)
+        let sockets = model.api == "openai-codex-responses" || model.api == "azure-openai-responses" || model.provider == "openai" && model.api == "openai-responses"
+        for websocket in [false, true] {
+            if websocket && !sockets { continue }
+            model.base_url = if model.provider == "cursor" { "$endpoint/proxy-case-$case" } else { endpoint.clone() }
+            model.id = "proxy-case-$case"
+            model.headers.set("x-kiss-proxy-case", "$case")
+            let key = if model.provider == "openai-codex" { "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoidGVzdC1hY2NvdW50In19.test" } else { "test-key" }
+            let options = ai.StreamOptions { credential: .Some(.ApiKey(key)), transport: if websocket { .WebSocket } else { .Sse }, max_tokens: .Some(16) }
+            let error = try { with_timeout(std.time.seconds(3)) { probe_once(c, model, options) } } catch { std.tasks.Timeout { .. } => "request timed out" }
+            line("{\"case\":$case,\"provider\":${quoted(model.provider)},\"api\":${quoted(model.api)},\"websocket\":$websocket,\"error\":${quoted(error)}}")
+            case += 1
+        }
+    }
+}
+
+fn probe_once(c: ai.Client, model: ai.Model, options: ai.StreamOptions) -> str needs { ai.Io } {
+    let reply = ai.stream(c, model, ai.Context { messages: [ai.Message.user("TLS proxy test", 0)] }, options, { _ => {} })
+    if reply.error_message is .Some(error) { error.clone() } else { ai.join_text(reply.content, "") }
+}
+
+/// Plays the turns of each Cursor case against `endpoint`, and prints what the user sees.
+fn cursor(c: ai.Client, path: str, endpoint: str) needs { ai.Io, std.sys.Stdio } fails { Broken } {
+    let number: u64 = 0
+    for row in read_file(path)?.lines() {
+        line("# $number")
+        play_cursor(c, core.parse_json(row) ?? .Null, "$endpoint/proxy-case-$number") ?? fail Broken { why: "bad case $number" }
+        number += 1
+    }
+}
+
+fn play_cursor(c: ai.Client, case: core.Json, base_url: str) needs { ai.Io, std.sys.Stdio } fails { ai.Error } {
+    let missing: core.Json = .Null
+    let model = ai.Model.from_json(case.get("model") ?? missing)?
+    model.base_url = base_url.clone()
+    let context = ai.Context {}
+    if case.get_str("system") is .Some(system) { context.system_prompt = .Some(system.to_owned()) }
+    if case.get("messages") is .Some(.Array(messages)) { for m in messages { context.messages.push(ai.Message.from_json(m)?) } }
+    if case.get("tools") is .Some(.Array(tools)) {
+        for t in tools {
+            context.tools.push(ai.ToolDef { name: (t.get_str("name") ?? "").to_owned(), description: (t.get_str("description") ?? "").to_owned(), parameters: (t.get("parameters") ?? missing).to_owned() })
+        }
+    }
+    let options = read_options(case.get("options") ?? missing)
+    let results: Vec<core.Json> = if case.get("results") is .Some(.Array(list)) { list.clone() } else { [] }
+    let turn: u64 = 0
+    loop {
+        let reply = ai.stream(c, model, context, options, { e => line(event_line(e)) })
+        let call: Option<ai.ToolCall> = .None
+        for block in reply.content { if block is .ToolCall(found) && call is .None { call = .Some(found.clone()) } }
+        let .Some(asked) = call else { return }
+        if turn >= results.len() { return }
+        context.messages.push(.Assistant(reply.clone()))
+        let result = results[turn].clone()
+        result.set_str("role", "toolResult")
+        result.set_str("toolCallId", asked.id)
+        result.set_str("toolName", asked.name)
+        result.set("timestamp", .Int(0))
+        context.messages.push(ai.Message.from_json(result)?)
+        turn += 1
+    }
+}

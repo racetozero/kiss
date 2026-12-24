@@ -16,12 +16,17 @@ pub struct Environment {
     /// The proxies and root certificates that the variables name. The program root may add the
     /// system's proxies with `route.add_system()` before it makes the client.
     pub route: net.Route
+    /// Whether KISS may look for the login of Claude Code in the macOS Keychain. The Keychain belongs
+    /// to the user, whatever `home` says, so an environment that was made by hand has no access.
+    pub keychain: bool = false
+    /// The directory that the tools run in, or `.None` for the directory of the process.
+    pub cwd: Option<str> = .None
 }
 
 pub fn Environment.read() -> Environment needs { std.sys.Env } {
     let vars = Map.new<str, str>()
     for pair in std.sys.Env.vars() { vars.insert(pair.0.clone(), pair.1.clone()) }
-    Environment { vars: move vars, home: std.sys.home_dir(), route: net.Route.from_env(std.sys.Env.snapshot()) }
+    Environment { vars: move vars, home: std.sys.home_dir(), route: net.Route.from_env(std.sys.Env.snapshot()), keychain: true }
 }
 
 /// An environment without variables, for tests.
@@ -55,23 +60,63 @@ pub struct Client {
     priv adds: Mutex<Vec<AddLock>>
     /// The providers whose OAuth token a request refreshes now.
     priv refreshing: Mutex<Set<str>>
+    /// The tokens that the client keeps itself, because no file holds them.
+    priv kept: Mutex<Map<str, ShortToken>>
+    /// Stands for the installation ID of Codex when this machine has none.
+    priv installation_id: Mutex<str>
+    /// The WebSockets of OpenAI Responses sessions.
+    priv sockets: Mutex<SocketCache>
+    /// The runs of Cursor that wait for the result of a tool.
+    priv cursor_runs: Mutex<CursorRuns>
+    /// Whether each Cursor server speaks HTTP/2.
+    priv cursor_http2: Mutex<Map<str, bool>>
+    /// Tells [[Client.upkeep]] that there is something new to look after.
+    priv upkeep_wake: std.sync.Channel<bool>
 }
 
 pub fn Client.new(move env: Environment) -> Client {
     let pool = net.Pool.with_route(env.route.clone())
     Client {
         env: move env, pool: move pool, auth_cache: Mutex.new(AuthCache {}), pool_cache: Mutex.new(PoolCache {}),
-        fitted: Mutex.new(Map.new()), threads: Mutex.new(ThreadSessions {}), adds: Mutex.new(Vec.new_linear<AddLock>()), refreshing: Mutex.new(Set.new()),
+        fitted: Mutex.new(Map.new()), threads: Mutex.new(ThreadSessions {}), adds: Mutex.new(Vec.new_linear<AddLock>()), refreshing: Mutex.new(Set.new()), kept: Mutex.new(Map.new()),
+        installation_id: Mutex.new(""), sockets: Mutex.new(new_socket_cache()), cursor_runs: Mutex.new(new_cursor_runs()), cursor_http2: Mutex.new(Map.new()), upkeep_wake: std.sync.Channel.new<bool>(1),
     }
 }
 
 pub fn Client.release(move c: Client) needs { Io } {
-    let Client { pool, auth_cache, pool_cache, fitted, threads, adds, refreshing, .. } = move c
+    let Client { pool, auth_cache, pool_cache, fitted, threads, adds, refreshing, kept, installation_id, sockets, cursor_runs, cursor_http2, upkeep_wake, .. } = move c
     pool.release()
     let _ = Mutex.into_inner(move auth_cache)
     let _ = Mutex.into_inner(move pool_cache)
     let _ = Mutex.into_inner(move fitted)
     let _ = Mutex.into_inner(move threads)
     let _ = Mutex.into_inner(move refreshing)
+    let _ = Mutex.into_inner(move kept)
+    let _ = Mutex.into_inner(move installation_id)
     Vec.drain_with(Mutex.into_inner(move adds)) { move lock => close_add_lock(move lock) }
+    let _ = Mutex.into_inner(move cursor_http2)
+    close_socket_cache(Mutex.into_inner(move sockets))
+    close_cursor_runs(Mutex.into_inner(move cursor_runs))
+    std.sync.Channel.release(move upkeep_wake)
+}
+
+priv fn wake_upkeep(c: Client) { let _ = c.upkeep_wake.try_send(true) }
+
+/// Looks after what outlives one request: it closes the WebSockets that nobody used for five
+/// minutes, and it keeps the Cursor runs alive that wait for a tool. The program root forks it once;
+/// it ends when its scope is cancelled. Without it an idle socket stays open until the next request
+/// of its session or [[Client.release]], and Cursor gives up on a tool that takes long.
+pub fn Client.upkeep(c: Client) needs { Io } {
+    while !std.tasks.scope_cancelled() {
+        let next = close_idle_sockets(c)
+        if tend_cursor_runs(c) is .Some(ns) { next = .Some(std.num.min(ns, next ?? ns)) }
+        if next is .Some(ns) {
+            let _ = try { with_timeout(std.time.nanos(ns)) { c.upkeep_wake.recv()? } } catch {
+                std.tasks.Timeout { .. } => false
+                std.sync.ChannelClosed { .. } => return
+            }
+        } else {
+            let _ = c.upkeep_wake.recv() ?? return
+        }
+    }
 }

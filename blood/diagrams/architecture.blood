@@ -1,0 +1,148 @@
+/// `architecture`: services in groups, drawn as a flowchart from top to bottom. From
+/// `parser/architecture.rs` and `render/architecture.rs` of `mermaid-text` 0.58.0.
+namespace diagrams
+
+/// `group ID(icon)[label]` or `service ID(icon)[label] in GROUP`. Icons are not drawn.
+priv struct Service {
+    id: str
+    label: str
+    group: str
+}
+
+priv fn parse_architecture(source: str) -> Graph fails { Refusal } {
+    let rows = statement_lines(source)
+    if rows.is_empty() { fail .Broken("missing `architecture-beta` or `architecture` header line") }
+    let head = first_word(rows[0])
+    if !head.eq_ignore_ascii_case("architecture-beta") && !head.eq_ignore_ascii_case("architecture") {
+        fail broken("expected `architecture-beta` or `architecture` header, got ", rows[0])
+    }
+    let groups: Vec<Service> = []
+    let services: Vec<Service> = []
+    let edges: Vec<(str, str)> = []
+    for i in 1..rows.len() {
+        let line: view str = rows[i]
+        if line.starts_with("accTitle") || line.starts_with("accDescr") { continue }
+        let word = first_word(line)
+        let rest = trim(cut(line, word.len(), line.len()))
+        if word.eq_ignore_ascii_case("group") {
+            groups.push(parse_service(rest)?)
+        } else if word.eq_ignore_ascii_case("service") {
+            services.push(parse_service(rest)?)
+        } else if word.eq_ignore_ascii_case("junction") {
+            continue
+        } else if line.contains(" -- ") {
+            edges.push(parse_port_edge(line)?)
+        } else if line.contains("-->") {
+            let at = line.find("-->") ?? 0
+            let (from, to) = (trim(cut(line, 0, at)), trim(cut(line, at + 3, line.len())))
+            if from.is_empty() { fail broken("empty source in simple edge: ", line) }
+            if to.is_empty() { fail broken("empty target in simple edge: ", line) }
+            edges.push((from.to_owned(), to.to_owned()))
+        } else {
+            fail broken("unrecognised architecture-beta line: ", line)
+        }
+    }
+
+    let g = Graph { direction: .Down }
+    let places: Map<str, u64> = Map.new()
+    let names: Map<str, u64> = Map.new()
+    for group in groups {
+        let at = g.subgraphs.len()
+        if !names.contains(group.id) { names.insert(group.id.clone(), at) }
+        g.mentions.push(names.lookup(group.id) ?? at)
+        g.subgraphs.push(Subgraph { id: group.id.clone(), label: group.label.clone() })
+        for s in services {
+            if s.group != group.id { continue }
+            let node = add_service(mut g, mut places, s)
+            if !g.subgraphs[at].nodes.contains(node) { g.subgraphs[at].nodes.push(node) }
+        }
+    }
+    for s in services { if s.group.is_empty() { let _ = add_service(mut g, mut places, s) } }
+    for (from, to) in edges {
+        let ends: [u64; 2] = [NONE, NONE]
+        for i in 0u64..2 {
+            let node = places.lookup(if i == 0 { from } else { to }) ?? NONE
+            if node != NONE {
+                ends[i] = node
+            } else if names.lookup(if i == 0 { from } else { to }) is .Some(group) && !g.subgraphs[group].nodes.is_empty() {
+                ends[i] = g.nodes.len() + group
+            }
+        }
+        if ends[0] == NONE || ends[1] == NONE {
+            // An edge to something that is not there is not drawn, but its other end counts as connected.
+            g.loose.push((ends[0], ends[1]))
+        } else {
+            g.edges.push(Edge { from: ends[0], to: ends[1], end: .Plain })
+        }
+    }
+    g
+}
+
+/// Adds a node for a service. A second one with the same id shares the place of the first.
+priv fn add_service(mut g: Graph, mut places: Map<str, u64>, s: Service) -> u64 {
+    if places.lookup(s.id) is .Some(at) {
+        g.nodes[at].relabeled.push(s.label.clone())
+        return at
+    }
+    places.insert(s.id.clone(), g.nodes.len())
+    g.nodes.push(Node { id: s.id.clone(), label: s.label.clone(), shape: .Rectangle })
+    g.nodes.len() - 1
+}
+
+priv fn parse_service(rest: view str) -> Service fails { Refusal } {
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '(' && rest.byte(end) != '[' && !is_ascii_space(rest.byte(end)) { end += 1 }
+    let id = trim(cut(rest, 0, end))
+    if id.is_empty() { fail broken("missing identifier in: ", rest) }
+    let after = trim_start(cut(rest, end, rest.len()))
+    if after.starts_with("(") && (try after.find(")")) is .Ok(close) { after = trim_start(cut(after, close + 1, after.len())) }
+    let label = ""
+    if after.starts_with("[") && (try after.find("]")) is .Ok(close) {
+        label = trim(cut(after, 1, close)).to_owned()
+        after = cut(after, close + 1, after.len())
+    }
+    let place = trim(after)
+    let group = if place.starts_with("in ") || place.starts_with("in\t") { first_word(trim(cut(place, 3, place.len()))).to_owned() } else { "" }
+    Service { id: id.to_owned(), label: if label.is_empty() { id.to_owned() } else { label }, group }
+}
+
+/// `ID:R -- L:ID`. The sides are read but do not change the drawing.
+priv fn parse_port_edge(line: view str) -> (str, str) fails { Refusal } {
+    let at = line.find(" -- ") ?? 0
+    let from = trim(cut(line, 0, at))
+    let colon = from.rfind(":") ?? NONE
+    if colon != NONE {
+        if bad_port(trim(cut(from, colon + 1, from.len()))) is .Some(port) {
+            fail .Broken("malformed source in port edge ${debug_text(line)}: unknown port ${debug_text(port)}: must be L, R, T, or B")
+        }
+        from = trim(cut(from, 0, colon))
+    }
+    let to = trim(cut(line, at + 4, line.len()))
+    if to.len() > 1 && to.byte(1) == ':' {
+        if bad_port(cut(to, 0, 1)) is .Some(port) {
+            fail .Broken("malformed target in port edge ${debug_text(line)}: unknown port ${debug_text(port)}: must be L, R, T, or B")
+        }
+        to = trim(cut(to, 2, to.len()))
+    }
+    if from.is_empty() { fail broken("empty source in port edge: ", line) }
+    if to.is_empty() { fail broken("empty target in port edge: ", line) }
+    (from.to_owned(), to.to_owned())
+}
+
+/// The name of a port that does not exist, in upper case.
+priv fn bad_port(name: view str) -> Option<str> {
+    let upper = std.text.upper(name)
+    if upper is "L" | "R" | "T" | "B" { .None } else { .Some(upper.clone()) }
+}
+
+priv fn draw_architecture(source: str, width: u64) -> str fails { Refusal } {
+    let g = parse_architecture(source)?
+    if g.nodes.is_empty() { return "" }
+    let plan = plan_layout(g)
+    let text = ""
+    for (layer_gap, node_gap) in [(2u64, 1u64), (1, 1), (1, 0)] {
+        text = draw_with_gaps(g, plan, layer_gap, node_gap)?
+        if widest_line(text) <= width { break }
+    }
+    text
+}

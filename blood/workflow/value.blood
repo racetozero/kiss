@@ -1,0 +1,486 @@
+/// Runtime values and the heap that owns them.
+///
+/// A [[Value]] is small and copies: text, arrays, objects and scopes are indexes into tables of the
+/// [[Heap]], and one heap belongs to one run. When the run ends the heap goes as a whole, so a
+/// function kept in the scope it captured leaks nothing. During the run [[Heap.sweep]] reuses the
+/// slots that no fiber can reach any more.
+namespace workflow
+
+/// A callable that the script did not define.
+@derive(Copy, Eq)
+pub enum Builtin {
+    Agent, Parallel, Pipeline, Phase, Log
+    MathMin, MathMax, MathFloor, MathCeil, MathAbs, MathRound
+    /// Rejected when called, to explain the determinism rule.
+    MathRandom
+    JsonStringify, JsonParse, ObjectKeys, ObjectValues, ObjectEntries, ArrayIsArray
+    NumberCast, StringCast, BooleanCast, ParseInt, ParseFloat, IsNaN
+    /// Rejected when called, to explain the determinism rule.
+    DateNow
+}
+
+pub fn Builtin.name(b: Builtin) -> view str {
+    match b {
+        .Agent => "agent"
+        .Parallel => "parallel"
+        .Pipeline => "pipeline"
+        .Phase => "phase"
+        .Log => "log"
+        .MathMin => "Math.min"
+        .MathMax => "Math.max"
+        .MathFloor => "Math.floor"
+        .MathCeil => "Math.ceil"
+        .MathAbs => "Math.abs"
+        .MathRound => "Math.round"
+        .MathRandom => "Math.random"
+        .JsonStringify => "JSON.stringify"
+        .JsonParse => "JSON.parse"
+        .ObjectKeys => "Object.keys"
+        .ObjectValues => "Object.values"
+        .ObjectEntries => "Object.entries"
+        .ArrayIsArray => "Array.isArray"
+        .NumberCast => "Number"
+        .StringCast => "String"
+        .BooleanCast => "Boolean"
+        .ParseInt => "parseInt"
+        .ParseFloat => "parseFloat"
+        .IsNaN => "isNaN"
+        .DateNow => "Date.now"
+    }
+}
+
+/// One value in a running script. Text, arrays and objects hold the index of their slot.
+@derive(Copy)
+pub enum Value {
+    Null
+    Bool(bool)
+    Number(f64)
+    Text(u32)
+    Array(u32)
+    Object(u32)
+    /// A script-defined arrow function together with the scope it captured.
+    Function { def: u32, scope: u32 }
+    Builtin(Builtin)
+    /// `Math`, `JSON`, `Object`, `Array` or `Date`: a name that only exists to be followed by a dot.
+    Namespace(Global)
+}
+
+/// The name of a value's kind, used in error messages.
+pub fn Value.kind(v: Value) -> view str {
+    match v {
+        .Null => "null"
+        .Bool(_) => "a boolean"
+        .Number(_) => "a number"
+        .Text(_) => "a string"
+        .Array(_) => "an array"
+        .Object(_) => "an object"
+        .Function { .. } | .Builtin(_) => "a function"
+        .Namespace(_) => "a built-in namespace"
+    }
+}
+
+pub fn Value.as_number(v: Value) -> Option<f64> { if v is .Number(x) { .Some(x) } else { .None } }
+
+/// A script failure before its source position is known. The instruction loop adds the position.
+pub struct Fault { pub message: str }
+
+/// One member of an object. The name is the slot of a text.
+@derive(Copy)
+pub struct Field { pub name: u32, pub value: Value }
+
+/// The end of a list of scopes, variables or fibers.
+pub const NONE: u32 = 4_294_967_295
+
+/// One lexical scope: a list of variables that starts at `first`, and the scope around it.
+@derive(Copy)
+priv struct Scope { parent: u32, first: u32 }
+
+/// One variable. A workflow scope holds a handful, so a linear search beats hashing.
+@derive(Copy)
+priv struct Var { name: u32, next: u32, value: Value }
+
+pub struct Heap {
+    pub texts: Vec<str>
+    pub arrays: Vec<Vec<Value>>
+    /// Members in insertion order. A workflow object holds a handful of fields, so a linear search
+    /// beats a hash map and keeps the order stable for `JSON.stringify` and `Object.keys`.
+    pub objects: Vec<Vec<Field>>
+    priv scopes: Vec<Scope>
+    priv vars: Vec<Var>
+    priv free: Slots
+    /// The first texts belong to the script and stay for the whole run.
+    priv fixed: u64
+    /// Rough count of the bytes allocated since the last sweep, and how many start the next one.
+    priv used: u64
+    priv limit: u64
+}
+
+/// One list of slot numbers for each table of the heap.
+priv struct Slots { texts: Vec<u32>, arrays: Vec<u32>, objects: Vec<u32>, scopes: Vec<u32>, vars: Vec<u32> }
+
+priv const FIRST_SWEEP: u64 = 16_777_216
+
+/// A heap whose first texts are the names of the script by symbol, then its literal texts.
+pub fn Heap.new(ast: Ast) -> Heap {
+    let texts: Vec<str> = Vec.with_capacity(ast.names.len() + ast.texts.len() + 64)
+    for i in 0..ast.names.len() { texts.push(ast.names.at(i.to_u32()).to_owned()) }
+    for t in ast.texts { texts.push(t.clone()) }
+    Heap {
+        fixed: texts.len(), texts: move texts, arrays: [], objects: [], scopes: [], vars: []
+        free: Slots { texts: [], arrays: [], objects: [], scopes: [], vars: [] }, used: 0, limit: FIRST_SWEEP
+    }
+}
+
+pub fn Heap.text(mut h: Heap, move text: str) -> Value {
+    h.used += 32 + text.len()
+    if h.free.texts.try_pop() is .Some(slot) {
+        h.texts[slot] = move text
+        return .Text(slot)
+    }
+    h.texts.push(move text)
+    .Text(h.texts.len().to_u32() - 1)
+}
+
+pub fn Heap.array(mut h: Heap, move items: Vec<Value>) -> Value {
+    h.used += 32 + items.len() * 16
+    if h.free.arrays.try_pop() is .Some(slot) {
+        h.arrays[slot] = move items
+        return .Array(slot)
+    }
+    h.arrays.push(move items)
+    .Array(h.arrays.len().to_u32() - 1)
+}
+
+pub fn Heap.object(mut h: Heap, move fields: Vec<Field>) -> Value {
+    h.used += 32 + fields.len() * 24
+    if h.free.objects.try_pop() is .Some(slot) {
+        h.objects[slot] = move fields
+        return .Object(slot)
+    }
+    h.objects.push(move fields)
+    .Object(h.objects.len().to_u32() - 1)
+}
+
+// ----- scopes ---------------------------------------------------------------
+
+pub fn Heap.scope(mut h: Heap, parent: u32) -> u32 {
+    h.used += 8
+    let made = Scope { parent, first: NONE }
+    if h.free.scopes.try_pop() is .Some(slot) {
+        h.scopes[slot] = made
+        return slot
+    }
+    h.scopes.push(made)
+    h.scopes.len().to_u32() - 1
+}
+
+@inline
+pub fn Heap.parent_of(h: Heap, scope: u32) -> u32 { h.scopes[scope].parent }
+
+pub fn Heap.declare(mut h: Heap, scope: u32, name: u32, value: Value) {
+    let at = h.scopes[scope].first
+    while at != NONE {
+        if h.vars[at].name == name {
+            h.vars[at].value = value
+            return
+        }
+        at = h.vars[at].next
+    }
+    h.used += 24
+    let made = Var { name, next: h.scopes[scope].first, value }
+    if h.free.vars.try_pop() is .Some(slot) {
+        h.vars[slot] = made
+        h.scopes[scope].first = slot
+    } else {
+        h.vars.push(made)
+        h.scopes[scope].first = h.vars.len().to_u32() - 1
+    }
+}
+
+/// The variable `name` as `scope` sees it, or [[NONE]].
+priv fn Heap.find(h: Heap, scope: u32, name: u32) -> u32 {
+    let s = scope
+    while s != NONE {
+        let at = h.scopes[s].first
+        while at != NONE {
+            if h.vars[at].name == name { return at }
+            at = h.vars[at].next
+        }
+        s = h.scopes[s].parent
+    }
+    NONE
+}
+
+pub fn Heap.lookup(h: Heap, scope: u32, name: u32) -> Option<Value> {
+    let at = h.find(scope, name)
+    if at == NONE { .None } else { .Some(h.vars[at].value) }
+}
+
+/// Assigns to an existing variable. Answers false when the name is unknown.
+pub fn Heap.assign(mut h: Heap, scope: u32, name: u32, value: Value) -> bool {
+    let at = h.find(scope, name)
+    if at == NONE { return false }
+    h.vars[at].value = value
+    true
+}
+
+// ----- objects --------------------------------------------------------------
+
+/// The member `name` of object `slot`, or null.
+pub fn Heap.field(h: Heap, slot: u32, name: str) -> Value {
+    for f in h.objects[slot] { if h.texts[f.name] == name { return f.value } }
+    .Null
+}
+
+/// Sets a member. `name` is the slot of a text.
+pub fn Heap.set_field(mut h: Heap, slot: u32, name: u32, value: Value) {
+    for i in 0..h.objects[slot].len() {
+        if h.texts[h.objects[slot][i].name] == h.texts[name] {
+            h.objects[slot][i].value = value
+            return
+        }
+    }
+    h.used += 24
+    h.objects[slot].push(Field { name, value })
+}
+
+// ----- conversions ----------------------------------------------------------
+
+/// JavaScript truthiness, which the script's `if`, `&&` and `||` follow.
+pub fn Heap.truthy(h: Heap, v: Value) -> bool {
+    match v {
+        .Null => false
+        .Bool(b) => b
+        .Number(x) => x != 0.0 && !x.is_nan()
+        .Text(t) => h.texts[t].len() > 0
+        _ => true
+    }
+}
+
+pub fn Heap.to_number(h: Heap, v: Value) -> f64 {
+    match v {
+        .Number(x) => x
+        .Bool(b) => if b { 1.0 } else { 0.0 }
+        .Null => 0.0
+        .Text(t) => std.num.parse_f64(trim(h.texts[t])) ?? std.f64.NAN
+        _ => std.f64.NAN
+    }
+}
+
+/// Strict equality, matching `===`. Containers compare by identity.
+pub fn Heap.same(h: Heap, a: Value, b: Value) -> bool {
+    match a {
+        .Null => b is .Null
+        .Bool(x) => if b is .Bool(y) { x == y } else { false }
+        .Number(x) => if b is .Number(y) { x == y } else { false }
+        .Text(x) => if b is .Text(y) { x == y || h.texts[x] == h.texts[y] } else { false }
+        .Array(x) => if b is .Array(y) { x == y } else { false }
+        .Object(x) => if b is .Object(y) { x == y } else { false }
+        .Builtin(x) => if b is .Builtin(y) { x == y } else { false }
+        .Function { .. } | .Namespace(_) => false
+    }
+}
+
+/// The deepest value that can become text or JSON. An array that holds itself has no end.
+priv const MAX_NESTING: u32 = 1000
+
+priv fn too_deep() -> Fault {
+    Fault { message: "this value nests more than 1000 levels deep or contains itself, so it cannot be turned into text or JSON; build a flatter value" }
+}
+
+/// Appends the form used by `String(value)`, template interpolation, and `+` with a string.
+pub fn Heap.show_into(h: Heap, v: Value, mut out: str) fails { Fault } { h.show_at(v, 0, mut out)? }
+
+priv fn Heap.show_at(h: Heap, v: Value, depth: u32, mut out: str) fails { Fault } {
+    match v {
+        .Null => out.push("null")
+        .Bool(b) => out.push(if b { "true" } else { "false" })
+        .Number(x) => push_number(mut out, x)
+        .Text(t) => out.push(h.texts[t])
+        .Array(a) => {
+            if depth == MAX_NESTING { fail too_deep() }
+            for i in 0..h.arrays[a].len() {
+                if i > 0 { out.push(",") }
+                h.show_at(h.arrays[a][i], depth + 1, mut out)?
+            }
+        }
+        .Object(_) => out.push("[object Object]")
+        .Function { .. } => out.push("[function]")
+        .Builtin(b) => out.push("[function ${b.name()}]")
+        .Namespace(_) => out.push("[namespace]")
+    }
+}
+
+pub fn Heap.show(h: Heap, v: Value) -> str fails { Fault } {
+    let out = ""
+    h.show_into(v, mut out)?
+    out
+}
+
+/// The value as JSON, for an agent request or the result of the run.
+///
+/// A function has no JSON form and becomes null, which is also what an agent that failed returns,
+/// so a script sees one empty value either way.
+pub fn Heap.to_json(h: Heap, v: Value) -> core.Json fails { Fault } { h.json_at(v, 0)? }
+
+priv fn Heap.json_at(h: Heap, v: Value, depth: u32) -> core.Json fails { Fault } {
+    if v is .Array(_) | .Object(_) && depth == MAX_NESTING { fail too_deep() }
+    match v {
+        .Bool(b) => .Bool(b)
+        .Number(x) => number_to_json(x)
+        .Text(t) => .Str(h.texts[t].clone())
+        .Array(a) => {
+            let items: Vec<core.Json> = Vec.with_capacity(h.arrays[a].len())
+            for item in h.arrays[a] { items.push(h.json_at(item, depth + 1)?) }
+            .Array(move items)
+        }
+        .Object(o) => {
+            let out = core.JsonObject.new()
+            for f in h.objects[o] { out.set(h.texts[f.name], h.json_at(f.value, depth + 1)?) }
+            .Object(move out)
+        }
+        _ => .Null
+    }
+}
+
+/// Every number in a script is a 64-bit float, but a count that reaches an agent's prompt or a
+/// saved result reads as `2` rather than `2.0`, so a whole number is written as an integer.
+priv fn number_to_json(x: f64) -> core.Json {
+    if x == std.f64.trunc(x) && x >= -9223372036854775808.0 && x < 9223372036854775808.0 { return .Int(x.to_i64()) }
+    core.Json.from_f64(x)
+}
+
+pub fn Heap.from_json(mut h: Heap, v: core.Json) -> Value {
+    match v {
+        .Null => .Null
+        .Bool(b) => .Bool(b)
+        .Int(n) => .Number(n.to_f64())
+        .UInt(n) => .Number(n.to_f64())
+        .Float(x) => .Number(x)
+        .Str(s) => h.text(s.clone())
+        .Array(xs) => {
+            let items: Vec<Value> = Vec.with_capacity(xs.len())
+            for x in xs { items.push(h.from_json(x)) }
+            h.array(move items)
+        }
+        .Object(o) => {
+            let fields: Vec<Field> = Vec.with_capacity(o.len())
+            for i in 0..o.len() {
+                let .Text(name) = h.text(o.key_at(i).to_owned()) else { continue }
+                fields.push(Field { name, value: h.from_json(o.value_at(i)) })
+            }
+            h.object(move fields)
+        }
+    }
+}
+
+// ----- reuse of dead slots --------------------------------------------------
+
+/// Marks for one sweep: which slots are reachable, and which containers are still to be read.
+pub struct Marks {
+    priv texts: Vec<bool>
+    priv arrays: Vec<bool>
+    priv objects: Vec<bool>
+    priv scopes: Vec<bool>
+    priv todo: Vec<Value>
+}
+
+@inline
+pub fn Heap.wants_sweep(h: Heap) -> bool { h.used > h.limit }
+
+pub fn Heap.marks(h: Heap) -> Marks {
+    Marks {
+        texts: Vec.filled(h.texts.len(), false), arrays: Vec.filled(h.arrays.len(), false)
+        objects: Vec.filled(h.objects.len(), false), scopes: Vec.filled(h.scopes.len(), false), todo: []
+    }
+}
+
+pub fn Marks.value(mut m: Marks, v: Value) {
+    match v {
+        .Text(t) => { m.texts[t] = true }
+        .Array(a) => if !m.arrays[a] {
+            m.arrays[a] = true
+            m.todo.push(v)
+        }
+        .Object(o) => if !m.objects[o] {
+            m.objects[o] = true
+            m.todo.push(v)
+        }
+        .Function { scope, .. } => m.scope(scope)
+        _ => {}
+    }
+}
+
+pub fn Marks.scope(mut m: Marks, scope: u32) {
+    if scope == NONE || m.scopes[scope] { return }
+    m.scopes[scope] = true
+    m.todo.push(.Function { def: 0, scope })
+}
+
+/// Follows every marked container, then frees the slots that stayed unmarked. The next sweep comes
+/// after as much new data as this one kept, so sweeping stays a small part of the work.
+pub fn Heap.sweep(mut h: Heap, move m: Marks) {
+    while m.todo.try_pop() is .Some(next) {
+        match next {
+            .Array(a) => for x in h.arrays[a] { m.value(x) }
+            .Object(o) => for f in h.objects[o] {
+                m.texts[f.name] = true
+                m.value(f.value)
+            }
+            .Function { scope, .. } => {
+                m.scope(h.scopes[scope].parent)
+                let at = h.scopes[scope].first
+                while at != NONE {
+                    m.value(h.vars[at].value)
+                    at = h.vars[at].next
+                }
+            }
+            _ => {}
+        }
+    }
+    let kept: u64 = 0
+    let free = Slots { texts: [], arrays: [], objects: [], scopes: [], vars: [] }
+    for i in h.fixed..h.texts.len() {
+        if m.texts[i] {
+            kept += 32 + h.texts[i].len()
+        } else {
+            h.texts[i] = ""
+            free.texts.push(i.to_u32())
+        }
+    }
+    for i in 0..h.arrays.len() {
+        if m.arrays[i] {
+            kept += 32 + h.arrays[i].len() * 16
+        } else {
+            h.arrays[i] = []
+            free.arrays.push(i.to_u32())
+        }
+    }
+    for i in 0..h.objects.len() {
+        if m.objects[i] {
+            kept += 32 + h.objects[i].len() * 24
+        } else {
+            h.objects[i] = []
+            free.objects.push(i.to_u32())
+        }
+    }
+    // Variables have no mark of their own: those of a live scope are live.
+    let live: Vec<bool> = Vec.filled(h.vars.len(), false)
+    for i in 0..h.scopes.len() {
+        if !m.scopes[i] {
+            free.scopes.push(i.to_u32())
+            continue
+        }
+        kept += 8
+        let at = h.scopes[i].first
+        while at != NONE {
+            live[at] = true
+            kept += 24
+            at = h.vars[at].next
+        }
+    }
+    for i in 0..live.len() { if !live[i] { free.vars.push(i.to_u32()) } }
+    h.free = move free
+    h.used = 0
+    h.limit = if kept > FIRST_SWEEP { kept } else { FIRST_SWEEP }
+}

@@ -1,0 +1,147 @@
+/// The events of a run, and the JSON objects that every surface of kiss publishes for them: the
+/// `--mode json` and `--mode rpc` streams and the SDK. One encoder keeps them the same.
+namespace agent
+
+/// An event borrows what it shows from the loop, so a receiver that keeps something copies it.
+@derive(Copy)
+pub enum Event {
+    AgentStart
+    /// The messages that this run added.
+    AgentEnd([AgentMessage])
+    TurnStart
+    /// Each of `tool_results` is an `AgentMessage.ToolResult`.
+    TurnEnd { message: view AgentMessage, tool_results: [AgentMessage] }
+    MessageStart(view AgentMessage)
+    /// A piece of the assistant message that streams now.
+    MessageUpdate(ai.Event)
+    MessageEnd(view AgentMessage)
+    ToolExecutionStart { id: view str, name: view str, args: view core.Json }
+    ToolExecutionUpdate { id: view str, name: view str, args: view core.Json, partial: view ToolResult }
+    ToolExecutionEnd { id: view str, name: view str, result: view ToolResult }
+}
+
+/// Appends the object of one streaming event.
+pub fn write_stream_event(e: ai.Event, mut out: std.bytes.Bytes) {
+    match e {
+        .Start(_) => out.push_str("{\"type\":\"start\"}")
+        .TextStart(i) => push_indexed(mut out, "text_start", i, "}")
+        .TextDelta { index, delta } => push_piece(mut out, "text_delta", index, "delta", delta)
+        .TextEnd { index, content } => push_piece(mut out, "text_end", index, "content", content)
+        .ThinkingStart(i) => push_indexed(mut out, "thinking_start", i, "}")
+        .ThinkingDelta { index, delta } => push_piece(mut out, "thinking_delta", index, "delta", delta)
+        .ThinkingEnd { index, content } => push_piece(mut out, "thinking_end", index, "content", content)
+        .ToolCallStart { index, call } => {
+            push_indexed(mut out, "toolcall_start", index, "")
+            ai.push_text(mut out, ",", "id", call.id)
+            ai.push_text(mut out, ",", "toolName", call.name)
+            out.push_byte('}')
+        }
+        .ToolCallDelta { index, delta } => push_piece(mut out, "toolcall_delta", index, "delta", delta)
+        .ToolCallEnd { index, call } => {
+            push_indexed(mut out, "toolcall_end", index, ",\"toolCall\":")
+            call.write_json(mut out)
+            out.push_byte('}')
+        }
+        .Done { reason, message } => push_terminal(mut out, "done", reason, "message", message)
+        .Error { reason, message } => push_terminal(mut out, "error", reason, "error", message)
+    }
+}
+
+priv fn push_indexed(mut out: std.bytes.Bytes, kind: str, index: u64, rest: str) {
+    out.push_str("{\"type\":\"")
+    out.push_str(kind)
+    out.push_str("\",\"contentIndex\":")
+    out.push_u64(index)
+    out.push_str(rest)
+}
+
+priv fn push_piece(mut out: std.bytes.Bytes, kind: str, index: u64, key: str, text: str) {
+    push_indexed(mut out, kind, index, "")
+    ai.push_text(mut out, ",", key, text)
+    out.push_byte('}')
+}
+
+priv fn push_terminal(mut out: std.bytes.Bytes, kind: str, reason: ai.StopReason, key: str, message: ai.AssistantMessage) {
+    ai.push_text(mut out, "{", "type", kind)
+    ai.push_text(mut out, ",", "reason", reason.as_str())
+    out.push_str(",\"")
+    out.push_str(key)
+    out.push_str("\":")
+    message.write_json(mut out)
+    out.push_byte('}')
+}
+
+/// Appends the object of one event of the loop.
+pub fn Event.write_json(e: Event, mut out: std.bytes.Bytes) {
+    match e {
+        .AgentStart => out.push_str("{\"type\":\"agent_start\"")
+        .AgentEnd(messages) => {
+            out.push_str("{\"type\":\"agent_end\",\"messages\":[")
+            for i in 0..messages.len() {
+                if i > 0 { out.push_byte(',') }
+                messages[i].write_json(mut out)
+            }
+            out.push_byte(']')
+        }
+        .TurnStart => out.push_str("{\"type\":\"turn_start\"")
+        .TurnEnd { message, tool_results } => {
+            out.push_str("{\"type\":\"turn_end\",\"message\":")
+            message.write_json(mut out)
+            out.push_str(",\"toolResults\":[")
+            for i in 0..tool_results.len() {
+                if i > 0 { out.push_byte(',') }
+                if tool_results[i] is .ToolResult(r) { r.write_json(mut out) }
+            }
+            out.push_byte(']')
+        }
+        .MessageStart(message) => {
+            out.push_str("{\"type\":\"message_start\",\"message\":")
+            message.write_json(mut out)
+        }
+        .MessageUpdate(event) => {
+            out.push_str("{\"type\":\"message_update\",\"assistantMessageEvent\":")
+            write_stream_event(event, mut out)
+        }
+        .MessageEnd(message) => {
+            out.push_str("{\"type\":\"message_end\",\"message\":")
+            message.write_json(mut out)
+        }
+        .ToolExecutionStart { id, name, args } => push_call(mut out, "tool_execution_start", id, name, args)
+        .ToolExecutionUpdate { id, name, args, partial } => {
+            push_call(mut out, "tool_execution_update", id, name, args)
+            out.push_str(",\"partialResult\":")
+            push_result(mut out, partial)
+        }
+        .ToolExecutionEnd { id, name, result } => {
+            push_named(mut out, "tool_execution_end", id, name)
+            out.push_str(",\"result\":")
+            push_result(mut out, result)
+            out.push_str(if result.is_error { ",\"isError\":true" } else { ",\"isError\":false" })
+        }
+    }
+    out.push_byte('}')
+}
+
+priv fn push_named(mut out: std.bytes.Bytes, kind: str, id: str, name: str) {
+    ai.push_text(mut out, "{", "type", kind)
+    ai.push_text(mut out, ",", "toolCallId", id)
+    ai.push_text(mut out, ",", "toolName", name)
+}
+
+priv fn push_call(mut out: std.bytes.Bytes, kind: str, id: str, name: str, args: core.Json) {
+    push_named(mut out, kind, id, name)
+    out.push_str(",\"args\":")
+    args.dump_into(mut out)
+}
+
+priv fn push_result(mut out: std.bytes.Bytes, r: ToolResult) {
+    out.push_str("{\"content\":")
+    ai.write_blocks(r.content, mut out)
+    out.push_str(",\"details\":")
+    r.details.dump_into(mut out)
+    out.push_byte('}')
+}
+
+/// Published once a prompt has finished for good: no run, no automatic compaction and no queued
+/// message remains. A client learns from it that the agent is idle again.
+pub const AGENT_SETTLED: str = "{\"type\":\"agent_settled\"}"

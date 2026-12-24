@@ -1,0 +1,13 @@
+[package]
+name = "workflow-oracle"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+kiss-workflow = { path = "../../../crates/kiss-workflow" }
+async-trait = "0.1"
+serde_json = { version = "=1.0.154", features = ["preserve_order"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }
+tokio-util = "0.7"
+
+[workspace]

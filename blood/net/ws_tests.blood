@@ -152,16 +152,16 @@ test "a streamed body goes out while the reply comes in, and another task can wa
 }
 
 /// Answers the head at once, then echoes the second chunk of the request's body.
-priv fn duplex_server(s: ScriptServer) needs { std.sys.Net } {
-    try {
-        let fd = std.sys.Net.accept(s.listener)?
-        defer std.sys.Net.close_quiet(move fd)
-        let rx = std.bytes.Bytes.new()
-        while !std.text.from_utf8_lossy(rx).contains("first") { if std.sys.Net.recv(fd, mut rx)? == 0 { return } }
-        std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nready\r\n")?
-        while !std.text.from_utf8_lossy(rx).contains("more") { if std.sys.Net.recv(fd, mut rx)? == 0 { return } }
-        std.sys.Net.send(fd, "8\r\ngot:more\r\n0\r\n\r\n")?
-    } catch { std.sys.IoError { .. } => {} }
+priv fn duplex_server(s: ScriptServer) needs { std.sys.Net } { serve_duplex(s) ?? () }
+
+priv fn serve_duplex(s: ScriptServer) needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(s.listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    let rx = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(rx).contains("first") { if std.sys.Net.recv(fd, mut rx)? == 0 { return } }
+    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nready\r\n")?
+    while !std.text.from_utf8_lossy(rx).contains("more") { if std.sys.Net.recv(fd, mut rx)? == 0 { return } }
+    std.sys.Net.send(fd, "8\r\ngot:more\r\n0\r\n\r\n")?
 }
 
 priv fn wake_soon(w: std.sys.Waker) needs { std.tasks.Tasks } {

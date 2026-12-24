@@ -1,0 +1,440 @@
+/// The adapter for ConverseStream of Amazon Bedrock.
+namespace ai
+
+priv const BEDROCK_EXCEPTIONS: [str; 9] = [
+    "AccessDeniedException", "InternalServerException", "ModelErrorException", "ModelNotReadyException", "ModelTimeoutException",
+    "ResourceNotFoundException", "ServiceUnavailableException", "ThrottlingException", "ValidationException",
+]
+
+priv fn stream_bedrock(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
+    let b = Builder.new(model)
+    let area = bedrock_region(client, model)
+    let body = try { bedrock_request(client, model, context, options)? } catch { e => return b.fail("Bedrock request setup failed: ${e.full()}", false, model, emit) }
+    let text = std.bytes.Bytes.new()
+    aws_dump(body, mut text)
+    let call = AwsCall {
+        method: "POST", url: "${bedrock_endpoint(client, model, area)}/model/${aws_encoded(model.id)}/converse-stream"
+        headers: [("content-type", "application/json")], body: text.into_str() ?? "", service: "bedrock", area: area.clone(), exceptions: BEDROCK_EXCEPTIONS.to_vec()
+    }
+    let profile = client.provider_env("amazon-bedrock", "AWS_PROFILE")
+    try {
+        if prefers_bearer(client) {
+            let token = (try client.env.vars.get("AWS_BEARER_TOKEN_BEDROCK")).ok()
+            if options.credential is .Some(credential) && !credential.value().is_empty() { token = .Some(credential.value().to_owned()) }
+            if token is .None { token = .Some(aws_bearer(client, profile)?) }
+            call.headers.push(("authorization", "Bearer ${token ?? ""}"))
+        } else {
+            call.keys = .Some(aws_keys(client, area, profile)?)
+        }
+    } catch { f => {
+        if f.problem is .Aborted { return b.fail("Request aborted", true, model, emit) }
+        return b.fail("Bedrock request failed: dispatch failure: other: ${key_fault_text(f)}", false, model, emit)
+    } }
+    let x = try { aws_open(client, call)? } catch {
+        f => return b.fail(if f.aborted { "Request aborted" } else { "Bedrock request failed: ${f.text}" }, f.aborted, model, emit)
+    }
+    let state = BedrockState {}
+    let flow = read_bedrock(mut x, mut b, mut state, emit)
+    client.pool.finish(move x)
+    if flow is .Failed(why) { return b.fail("Bedrock stream failed: $why", false, model, emit) }
+    if flow is .Aborted { return b.fail("Request aborted", true, model, emit) }
+    match state.stop_reason {
+        .Some(.Error) => {
+            let raw = (b.message.raw_stop_reason ?? "").clone()
+            b.fail("Bedrock stopped with: $raw", false, model, emit)
+        }
+        .Some(reason) => b.finish(reason, model, emit)
+        .None => b.fail(stream_error("the Bedrock response ended without a stop reason"), false, model, emit)
+    }
+}
+
+/// Whether a bearer token goes before keys. As in the AWS SDK, that takes a setting: the token
+/// variable of Bedrock, or a preference in the environment or in the profile. Without one, a saved
+/// API key is not used, and the keys of the credential chain sign the request.
+priv fn prefers_bearer(c: Client) -> bool needs { std.sys.Fs } {
+    if c.env.vars.contains("AWS_BEARER_TOKEN_BEDROCK") { return true }
+    let order = (c.env.filled("AWS_AUTH_SCHEME_PREFERENCE") ?? "").to_owned()
+    if order.is_empty() {
+        let files = read_aws_profiles(c) ?? AwsProfiles {}
+        let name = c.provider_env("amazon-bedrock", "AWS_PROFILE") ?? "default"
+        if files.profiles.get(name) is .Some(p) { order = (p.get("auth_scheme_preference") ?? "").to_owned() }
+    }
+    for scheme in order.split(",") {
+        if trim(scheme) == "httpBearerAuth" { return true }
+        if trim(scheme) == "sigv4" { return false }
+    }
+    false
+}
+
+priv struct BedrockState {
+    /// Bedrock's index of each open block, our index, and what the block is.
+    blocks: Vec<(i64, u64, BlockKind)> = []
+    stop_reason: Option<StopReason> = .None
+}
+
+priv fn read_bedrock(mut x: net.Exchange, mut b: Builder, mut state: BedrockState, emit: Event -> ()) -> Flow needs { Io } {
+    let buffer = std.bytes.Bytes.new()
+    let at: u64 = 0
+    loop {
+        let open = try { x.read(mut buffer)? } catch { e => return if e.kind is .Cancelled { .Aborted } else { .Failed("dispatch failure: $e") } }
+        while true {
+            let frame = try { next_aws_frame(mut buffer, mut at)? } catch { e => return .Failed("response error: ${e.text}") }
+            let .Some(f) = frame else { break }
+            if bedrock_frame(f, mut b, mut state, emit) is .Failed(why) { return .Failed(why) }
+        }
+        if !open {
+            // The SDK takes the 12 bytes of a prelude out of its buffer, so alone they do not count.
+            if buffer.len() > 0 && buffer.len() != 12 { return .Failed("response error: unexpected end of stream") }
+            return .Done
+        }
+    }
+}
+
+/// `response error: failed to unmarshall message: ...`
+priv fn bad_frame(why: str) -> Flow { .Failed("response error: failed to unmarshall message: $why") }
+
+priv fn bedrock_frame(f: AwsFrame, mut b: Builder, mut state: BedrockState, emit: Event -> ()) -> Flow {
+    let .Some(kind) = frame_header(f, ":message-type") else { return bad_frame("expected response to include :message-type header, but it was missing") }
+    let body = std.text.from_utf8_lossy(f.payload)
+    if kind == "exception" {
+        let .Some(raw) = frame_header(f, ":exception-type") else { return bad_frame("expected response to include :exception-type header, but it was missing") }
+        return .Failed(bedrock_exception(raw.to_owned(), body))
+    }
+    if kind != "event" { return bad_frame("unrecognized `:message-type`: $kind") }
+    let .Some(raw) = frame_header(f, ":event-type") else { return bad_frame("expected response to include :event-type header, but it was missing") }
+    let shape = match raw {
+        "messageStart" => "MessageStart"
+        "contentBlockStart" => "ContentBlockStart"
+        "contentBlockDelta" => "ContentBlockDelta"
+        "contentBlockStop" => "ContentBlockStop"
+        "messageStop" => "MessageStop"
+        "metadata" => "Metadata"
+        _ => return .Continue
+    }
+    let v = core.parse_json(body) ?? { return bad_frame("failed to unmarshall $shape: invalid input: unexpected end of input in object") }
+    if !v.is_object() { return bad_frame("failed to unmarshall $shape: type mismatch: expected object") }
+    try { bedrock_event(raw.to_owned(), v, mut b, mut state, emit)? } catch { e => return bad_frame("failed to unmarshall $shape: ${e.text}") }
+    .Continue
+}
+
+/// The text of an exception in the stream. Only these five have a form of their own there.
+priv fn bedrock_exception(raw: str, body: str) -> str {
+    let name = match raw {
+        "throttlingException" => "ThrottlingException"
+        "validationException" => "ValidationException"
+        "modelStreamErrorException" => "ModelStreamErrorException"
+        "internalServerException" => "InternalServerException"
+        "serviceUnavailableException" => "ServiceUnavailableException"
+        _ => ""
+    }
+    let e = aws_json_error("", body)
+    if e.broken.starts_with("invalid input") { return "service error: unhandled error: ${e.broken}" }
+    if name.is_empty() { return "service error: unhandled error: ${if e.message is .Some(m) { "Error { message: ${rust_quoted(m)} }" } else { "Error" }}" }
+    if !e.mistyped.is_empty() { return "response error: failed to unmarshall message: failed to unmarshall $raw: ${e.mistyped}" }
+    let message = if (core.parse_json(body) ?? .Null).get_str("message") is .Some(m) { ": $m" } else { "" }
+    "service error: $name$message"
+}
+
+/// The name of the one member that a union has.
+priv fn union_member(v: core.Json) -> str fails { Error } {
+    let .Object(members) = v else { fail Error { text: "type mismatch: expected object" } }
+    if members.len() == 0 { fail Error { text: "expected a union variant" } }
+    if members.len() > 1 { fail Error { text: "invalid input: encountered mixed variants in union" } }
+    members.key_at(0).to_owned()
+}
+
+/// The text at `key`, or `""` when there is none.
+priv fn union_text(v: core.Json, key: str) -> view str from { v } fails { Error } {
+    let .Some(x) = v.get(key) else { return "" }
+    match x {
+        .Str(text) => text
+        .Null => ""
+        _ => fail Error { text: "type mismatch: expected string" }
+    }
+}
+
+priv fn as_union_text(v: core.Json) -> view str from { v } fails { Error } { if v is .Str(text) { text } else { fail Error { text: "type mismatch: expected string" } } }
+
+priv fn block_index(v: core.Json) -> i64 { if v.get("contentBlockIndex") is .Some(n) { n.as_i64() ?? 0 } else { 0 } }
+
+priv fn bedrock_event(kind: str, v: core.Json, mut b: Builder, mut state: BedrockState, emit: Event -> ()) fails { Error } {
+    let index = block_index(v)
+    match kind {
+        "messageStart" => b.start(emit)
+        "contentBlockStart" => {
+            let .Some(start) = v.get("start") else { return }
+            let _ = union_member(start)?
+            let .Some(tool) = start.get("toolUse") else { return }
+            let at = b.begin_tool_call(union_text(tool, "toolUseId")?, union_text(tool, "name")?, emit)
+            state.blocks.retain { known => known.0 != index }
+            state.blocks.push((index, at, .ToolUse))
+        }
+        "contentBlockDelta" => {
+            let .Some(delta) = v.get("delta") else { return }
+            bedrock_delta(index, delta, mut b, mut state, emit)?
+        }
+        "contentBlockStop" => {
+            for i in 0..state.blocks.len() {
+                let (theirs, ours, block) = state.blocks[i]
+                if theirs != index { continue }
+                match block {
+                    .Text => b.end_text(ours, emit)
+                    .Thinking => b.end_thinking(ours, emit)
+                    .ToolUse => b.end_tool_call(ours, .None, emit)
+                }
+                state.blocks.retain { known => known.0 != index }
+                break
+            }
+        }
+        "messageStop" => {
+            let .Some(raw) = v.get("stopReason") else { fail Error { text: "stop_reason was missing: stop_reason was not specified but it is required when building MessageStopEvent" } }
+            let reason = as_union_text(raw)?
+            b.message.raw_stop_reason = .Some(reason.to_owned())
+            state.stop_reason = .Some(bedrock_stop_reason(reason))
+        }
+        "metadata" => { if v.get("usage") is .Some(usage) { bedrock_usage(usage, mut b.message.usage) } }
+        _ => {}
+    }
+}
+
+priv fn positive(v: Option<view core.Json>) -> u64 { if v is .Some(n) { n.as_u64() ?? 0 } else { 0 } }
+
+priv fn bedrock_usage(usage: core.Json, mut out: Usage) {
+    out.input = positive(usage.get("inputTokens"))
+    out.output = positive(usage.get("outputTokens"))
+    out.cache_read_available = given(usage, "cacheReadInputTokens") is .Some(_) || given(usage, "cacheWriteInputTokens") is .Some(_)
+    out.cache_read = positive(usage.get("cacheReadInputTokens"))
+    out.cache_write = positive(usage.get("cacheWriteInputTokens"))
+    out.cache_write_1h = 0
+    if usage.get("cacheDetails") is .Some(.Array(details)) {
+        for detail in details { if (detail.get_str("ttl") ?? "") == "1h" { out.cache_write_1h += positive(detail.get("inputTokens")) } }
+    }
+}
+
+priv fn bedrock_delta(index: i64, delta: core.Json, mut b: Builder, mut state: BedrockState, emit: Event -> ()) fails { Error } {
+    let kind = union_member(delta)?
+    let value = delta.get(kind) ?? delta
+    let open = for known in state.blocks { if known.0 == index { break Option<(u64, BlockKind)>.Some((known.1, known.2)) } } else { Option<(u64, BlockKind)>.None }
+    match kind {
+        "text" => {
+            let text = as_union_text(value)?
+            let at = if open is .Some(block) { block.0 } else {
+                let fresh = b.begin_text(emit)
+                state.blocks.push((index, fresh, .Text))
+                fresh
+            }
+            b.append_text(at, text, emit)
+        }
+        "toolUse" => {
+            let input = union_text(value, "input")?
+            if open is .Some(block) && block.1 is .ToolUse && value.get("input") is .Some(_) { b.append_tool_args(block.0, input, emit) }
+        }
+        "reasoningContent" => {
+            let part = union_member(value)?
+            let inner = value.get(part) ?? value
+            let at = if open is .Some(block) { block.0 } else {
+                let fresh = b.begin_thinking(emit)
+                state.blocks.push((index, fresh, .Thinking))
+                fresh
+            }
+            match part {
+                "text" => b.append_thinking(at, as_union_text(inner)?, emit)
+                "signature" => b.set_thinking_signature(at, as_union_text(inner)?)
+                "redactedContent" => b.set_thinking_signature(at, "redacted:${as_union_text(inner)?}")
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn bedrock_stop_reason(reason: str) -> StopReason {
+    match reason {
+        "end_turn" | "stop_sequence" => .Stop
+        "max_tokens" | "model_context_window_exceeded" => .Length
+        "tool_use" => .ToolUse
+        _ => .Error
+    }
+}
+
+/// The region: from the model's ARN, the settings, or the address in the catalog.
+priv fn bedrock_region(c: Client, model: Model) -> str needs { std.sys.Fs } {
+    if arn_region(model.id) is .Some(area) { return area }
+    if c.provider_env("amazon-bedrock", "AWS_REGION") is .Some(area) { return area }
+    if c.provider_env("amazon-bedrock", "AWS_DEFAULT_REGION") is .Some(area) { return area }
+    endpoint_region(model.base_url) ?? "us-east-1"
+}
+
+priv fn arn_region(id: str) -> Option<str> {
+    let parts = id.split(":")
+    if parts.len() > 3 && parts[0] == "arn" && parts[2] == "bedrock" { .Some(parts[3].clone()) } else { .None }
+}
+
+priv fn endpoint_region(base_url: str) -> Option<str> {
+    let url = std.url.parse(base_url) ?? { return .None }
+    for lead in ["bedrock-runtime.", "bedrock-runtime-fips."] {
+        for tail in [".amazonaws.com", ".amazonaws.com.cn"] {
+            if url.host.starts_with(lead) && url.host.ends_with(tail) && url.host.len() >= lead.len() + tail.len() { return .Some(url.host[lead.len()..url.host.len() - tail.len()].clone()) }
+        }
+    }
+    .None
+}
+
+/// The address of the catalog, unless the user chose a region or a profile and the address is only
+/// the standard one of some region.
+priv fn bedrock_endpoint(c: Client, model: Model, area: str) -> str needs { std.sys.Fs } {
+    let chosen = c.provider_env("amazon-bedrock", "AWS_REGION") is .Some(_) || c.provider_env("amazon-bedrock", "AWS_DEFAULT_REGION") is .Some(_)
+        || c.provider_env("amazon-bedrock", "AWS_PROFILE") is .Some(_)
+    if endpoint_region(model.base_url) is .None || !chosen { return without_end_slashes(model.base_url) }
+    let fips = if (c.env.vars.get_view("AWS_USE_FIPS_ENDPOINT") ?? "").eq_ignore_ascii_case("true") { "-fips" } else { "" }
+    aws_endpoint(c.env, "BEDROCK_RUNTIME", "https://bedrock-runtime$fips.$area.${aws_domain(area)}")
+}
+
+priv fn bedrock_text(text: str) -> core.Json { member("text", core.Json.str(if trim(text).is_empty() { "<empty>" } else { text })) }
+
+priv fn bedrock_messages(c: Client, model: Model, context: Context) -> Vec<core.Json> fails { Error } {
+    let replay = model.compat.supports_reasoning_replay ?? true
+    let messages: Vec<(str, Vec<core.Json>)> = []
+    for message in context.messages {
+        let content: Vec<core.Json> = []
+        let role = "user"
+        match message {
+            .User(user) => match user.content {
+                .Text(t) => content.push(bedrock_text(t))
+                .Blocks(blocks) => bedrock_user_blocks(c, blocks, mut content)?
+            }
+            .Assistant(a) => {
+                role = "assistant"
+                for block in a.content {
+                    match block {
+                        .Text(t) => { if !trim(t.text).is_empty() { content.push(member("text", core.Json.str(t.text))) } }
+                        .Thinking(t) => { if replay { bedrock_reasoning(t, mut content) } }
+                        .ToolCall(call) => {
+                            let tool = member("toolUseId", core.Json.str(anthropic_tool_id(call.id)))
+                            tool.set_str("name", call.name)
+                            tool.set("input", call.arguments.clone())
+                            content.push(member("toolUse", move tool))
+                        }
+                        .Image(_) => {}
+                    }
+                }
+                if content.len() == 0 { continue }
+            }
+            .ToolResult(r) => {
+                let text = result_text(r.content, "[image attached]")
+                let result = member("toolUseId", core.Json.str(anthropic_tool_id(r.tool_call_id)))
+                result.set("content", .Array([member("text", core.Json.str(if text.is_empty() { "<empty>" } else { text }))]))
+                result.set_str("status", if r.is_error { "error" } else { "success" })
+                content.push(member("toolResult", move result))
+            }
+        }
+        // Bedrock wants the roles to alternate.
+        let n = messages.len()
+        if n > 0 && messages[n - 1].0 == role { messages[n - 1].1.append_move(move content) } else { messages.push((role, move content)) }
+    }
+    let out: Vec<core.Json> = []
+    for m in messages {
+        let v = member("role", core.Json.str(m.0))
+        v.set("content", .Array(m.1.clone()))
+        out.push(move v)
+    }
+    out
+}
+
+priv fn bedrock_reasoning(t: ThinkingContent, mut content: Vec<core.Json>) {
+    if t.redacted {
+        let .Some(signature) = t.signature else { return }
+        if !signature.starts_with("redacted:") { return }
+        let raw = std.enc.base64_decode_vec(signature[9..], .Standard) ?? { return }
+        content.push(member("reasoningContent", member("redactedContent", core.Json.str(core.base64(raw, .Standard)))))
+    } else if !trim(t.thinking).is_empty() {
+        let text = member("text", core.Json.str(t.thinking))
+        if t.signature is .Some(signature) { text.set_str("signature", signature) }
+        content.push(member("reasoningContent", member("reasoningText", move text)))
+    }
+}
+
+priv fn bedrock_user_blocks(c: Client, blocks: Vec<ContentBlock>, mut out: Vec<core.Json>) fails { Error } {
+    let from = out.len()
+    for block in blocks {
+        match block {
+            .Text(t) => { if !trim(t.text).is_empty() { out.push(member("text", core.Json.str(t.text))) } }
+            .Image(i) => {
+                // A session from before images were scaled on entry can hold one that Bedrock refuses.
+                let fitted = c.fit_base64_image(i.data)
+                let data = if fitted is .Some(f) { f.0.clone() } else { i.data.clone() }
+                let raw = std.enc.base64_decode_vec(data, .Standard) ?? fail Error { text: "decode Bedrock image", cause: "the image is not valid base64" }
+                let image = member("format", core.Json.str(match if fitted is .Some(f) { f.1.clone() } else { i.mime_type.clone() } {
+                    "image/jpeg" => "jpeg"
+                    "image/gif" => "gif"
+                    "image/webp" => "webp"
+                    _ => "png"
+                }))
+                image.set("source", member("bytes", core.Json.str(core.base64(raw, .Standard))))
+                out.push(member("image", move image))
+            }
+            _ => {}
+        }
+    }
+    if out.len() == from { out.push(bedrock_text("")) }
+}
+
+/// What makes the model think, in the form of its family. Claude takes a budget, GPT an effort, and
+/// other families the effort that the catalog maps the level to.
+priv fn bedrock_reasoning_fields(model: Model, level: ThinkingLevel, max_tokens: u64) -> Option<core.Json> {
+    if !model.reasoning { return .None }
+    let id = std.text.ascii_lower_str(model.id)
+    let mapped: Option<str> = if model.thinking_level_map.get(level.as_str()) is .Some(entry) { entry.to_owned() } else { .None }
+    if !id.contains("claude") && !std.text.ascii_lower_str(model.name).contains("claude") && !id.contains("gpt-") {
+        // Converse does not check the value, so only mapped ones go out. Off goes out too: without
+        // a value Kimi K3.1 thinks as much as it can.
+        return if mapped is .Some(effort) { .Some(member("reasoning_effort", core.Json.str(effort))) } else { .None }
+    }
+    if level is .Off { return .None }
+    if id.contains("gpt-oss") {
+        return .Some(member("reasoning_effort", core.Json.str(match level {
+            .Medium => "medium"
+            .High | .Xhigh | .Max => "high"
+            _ => "low"
+        })))
+    }
+    if id.contains("gpt-") {
+        let effort = mapped ?? (match level {
+            .Off | .Minimal | .Low => "low"
+            other => other.as_str()
+        })
+        return .Some(member("reasoning", member("effort", core.Json.str(effort))))
+    }
+    let .Some(budget) = thinking_budget(level, max_tokens) else { return .None }
+    let thinking = typed("enabled")
+    thinking.set("budget_tokens", core.Json.from_u64(budget))
+    .Some(member("thinking", move thinking))
+}
+
+priv fn bedrock_request(c: Client, model: Model, context: Context, options: StreamOptions) -> core.Json fails { Error } {
+    let max_tokens = request_max_tokens(model, context, options)
+    if max_tokens > 2_147_483_647 { fail Error { text: "out of range integral type conversion attempted" } }
+    let body = member("messages", .Array(bedrock_messages(c, model, context)?))
+    if context.system_prompt is .Some(system) && !trim(system).is_empty() { body.set("system", .Array([member("text", core.Json.str(system))])) }
+    let config = member("maxTokens", core.Json.from_u64(max_tokens))
+    if options.temperature is .Some(t) {
+        // The SDK holds an f32 and writes its shortest digits.
+        let digits = ""
+        digits.push_f32_shortest(t.to_f32())
+        config.set("temperature", core.Json.from_f64(std.num.parse_f64(digits) ?? t))
+    }
+    body.set("inferenceConfig", move config)
+    if context.tools.len() > 0 {
+        let tools = core.Json.array()
+        for t in context.tools {
+            let tool = member("name", core.Json.str(t.name))
+            tool.set_str("description", t.description)
+            tool.set("inputSchema", member("json", t.parameters.clone()))
+            tools.push(member("toolSpec", move tool))
+        }
+        body.set("toolConfig", member("tools", move tools))
+    }
+    if bedrock_reasoning_fields(model, options.reasoning, max_tokens) is .Some(fields) { body.set("additionalModelRequestFields", fields.clone()) }
+    if options.fast_mode { body.set("serviceTier", typed("priority")) }
+    body
+}

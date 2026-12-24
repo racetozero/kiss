@@ -1,0 +1,34 @@
+namespace coding
+
+test "jsonl target uses portable session format" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let m = memory_session()
+            m.export("$dir/portable.jsonl", .None)?
+            let reopened = SessionManager.open_in("$dir/portable.jsonl", dir, .Hold)?
+            assert reopened.session_id() == m.session_id()
+        })?
+    }
+}
+
+test "html export keeps messages a compaction retained" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let m = memory_session()
+            let _ = m.append_message(user("summarized away"))
+            let _ = m.append_compaction("the summary", 100, [user("kept after compaction")], .None, .None)
+            m.export("$dir/session.html", .None)?
+            let html = read_back("$dir/session.html")
+            assert html.contains("the summary") && html.contains("kept after compaction") && !html.contains("summarized away")
+        })?
+    }
+}
+
+test "html export shows the system prompt and tools" {
+    provide { Io } {
+        let html = memory_session().to_html(.Some(SystemContext { prompt: "You are <kiss>", tools: [("read", "Read a file")] }))
+        assert html.contains("system prompt and tools")
+        assert html.contains("You are &lt;kiss&gt;")
+        assert html.contains("- read: Read a file")
+    }
+}

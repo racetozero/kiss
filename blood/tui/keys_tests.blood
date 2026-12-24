@@ -1,0 +1,199 @@
+namespace tui
+
+priv fn decode_all(bytes: [u8]) -> Vec<InputEvent> {
+    let d = InputDecoder.new()
+    let out: Vec<InputEvent> = []
+    d.feed(bytes, mut out)
+    out
+}
+
+priv fn pressed(key: Key) -> InputEvent { .Key(KeyEvent { key }) }
+
+/// The character that an event types, or `?`.
+priv fn char_of(event: InputEvent) -> u32 {
+    let .Key(k) = event else { return '?' }
+    let .Char(c) = k.key else { return '?' }
+    c
+}
+
+/// The key of a spec that the test knows to be valid.
+priv fn key_of(spec: str) -> KeyEvent { KeyEvent.parse(spec) ?? KeyEvent { key: .F(99) } }
+
+test "focus reports survive fragmentation without becoming cancel or editor input" {
+    let wire: [u8; 6] = b"\x1b[I\x1b[O"
+    for split in 0..=6 {
+        let decoder = InputDecoder.new()
+        let events: Vec<InputEvent> = []
+        decoder.feed(wire[0..split], mut events)
+        decoder.feed(wire[split..], mut events)
+        assert events == [InputEvent.Focus(true), .Focus(false)]
+        assert decoder.escape_deadline() is .None
+    }
+    let decoder = InputDecoder.new()
+    let events: Vec<InputEvent> = []
+    for i in 0..6 { decoder.feed(wire[i..i + 1], mut events) }
+    assert events == [InputEvent.Focus(true), .Focus(false)]
+    events.clear()
+    decoder.feed(b"\x1b", mut events)
+    assert events.is_empty()
+    assert decoder.escape_deadline() is .Some(_)
+    decoder.flush_escape(mut events)
+    decoder.flush_escape(mut events)
+    assert events == [pressed(.Escape)]
+    assert decoder.escape_deadline() is .None
+    assert decode_all(b"\x1b[200~\x1b[I\x1b[201~") == [InputEvent.Paste("\u{1b}[I")]
+}
+
+test "function keys decode and private use keys are not text" {
+    let cases: [(str, u8, bool); 11] = [
+        ("\u{1b}OP", 1, false), ("\u{1b}[1;2P", 1, true), ("\u{1b}[1;2S", 4, true), ("\u{1b}[13~", 3, false), ("\u{1b}[15~", 5, false),
+        ("\u{1b}[17~", 6, false), ("\u{1b}[21;2~", 10, true), ("\u{1b}[23~", 11, false), ("\u{1b}[24~", 12, false),
+        ("\u{1b}[57376u", 13, false), ("\u{1b}[57398;2u", 35, true),
+    ]
+    for case in cases { assert decode_all(case.0) == [InputEvent.Key(KeyEvent { key: .F(case.1), shift: case.2 })] }
+    // Left Shift and keypad Insert are private-use code points.
+    assert decode_all(b"\x1b[57441u").is_empty()
+    assert decode_all(b"\x1b[57425u").is_empty()
+    assert decode_all(b"\x1b[57414u") == [pressed(.Enter)]
+}
+
+test "kitty keypad keys type their characters and move" {
+    let typed: str = ""
+    for code in 57399u64..=57416 {
+        if code == 57414 { continue }
+        for event in decode_all("\u{1b}[${code}u") {
+            typed.push_scalar(char_of(event))
+        }
+    }
+    assert typed == "0123456789./*-+=,"
+    let moved: Vec<InputEvent> = []
+    for code in 57417u64..=57426 {
+        if code != 57425 { moved.append_move(decode_all("\u{1b}[${code}u")) }
+    }
+    assert moved == [
+        pressed(.Left), pressed(.Right), pressed(.Up), pressed(.Down), pressed(.PageUp), pressed(.PageDown), pressed(.Home), pressed(.End),
+        pressed(.Delete),
+    ]
+    // A key release is not typed again.
+    let released = decode_all(b"\x1b[57400;1:3u")
+    assert released.len() == 1 && released[0] is .KeyRelease(_)
+}
+
+test "control bytes are shortcuts and never text" {
+    assert decode_all(b"\x00") == [InputEvent.Key(KeyEvent.with_ctrl(' '))]
+    assert decode_all(b"\x1c") == [InputEvent.Key(KeyEvent.with_ctrl('\\'))]
+    assert decode_all(b"\x1d") == [InputEvent.Key(KeyEvent.with_ctrl(']'))]
+    assert decode_all(b"\x1e") == [InputEvent.Key(KeyEvent.with_ctrl('^'))]
+    assert decode_all(b"\x1f") == [InputEvent.Key(KeyEvent.with_ctrl('_'))]
+    // C1 control codes typed as UTF-8 or reported by Kitty.
+    assert decode_all("\u{85}").is_empty()
+    assert decode_all(b"\x1b[133u").is_empty()
+}
+
+test "two escapes in one read are two presses" {
+    let decoder = InputDecoder.new()
+    let out: Vec<InputEvent> = []
+    decoder.feed(b"\x1b\x1b", mut out)
+    decoder.flush_escape(mut out)
+    assert out == [pressed(.Escape), pressed(.Escape)]
+    // Alt+Left from terminals that prefix the sequence with ESC.
+    assert decode_all(b"\x1b\x1b[D") == [InputEvent.Key(KeyEvent { key: .Left, alt: true })]
+}
+
+test "application keypad and modified ss3 keys decode" {
+    let typed: str = ""
+    for code in "pqrstuvwxyjklmnoX".chars() {
+        for event in decode_all("\u{1b}O${std.text.from_scalar(code)}") {
+            typed.push_scalar(char_of(event))
+        }
+    }
+    assert typed == "0123456789*+,-./="
+    assert decode_all(b"\x1bO5P") == [InputEvent.Key(KeyEvent { key: .F(1), ctrl: true })]
+}
+
+test "plain chars and ctrl" {
+    assert decode_all(b"a") == [InputEvent.Key(KeyEvent.char('a'))]
+    assert decode_all(b"\x03") == [InputEvent.Key(KeyEvent.with_ctrl('c'))]
+    assert decode_all(b"\r") == [pressed(.Enter)]
+    assert decode_all(b"\n") == [InputEvent.Key(KeyEvent { key: .Enter, shift: true })]
+}
+
+test "arrows and modified" {
+    assert decode_all(b"\x1b[A") == [pressed(.Up)]
+    // Alt+Enter as an ESC prefix.
+    assert decode_all(b"\x1b\r") == [InputEvent.Key(KeyEvent { key: .Enter, alt: true })]
+    assert decode_all(b"\x1b[1;5C") == [InputEvent.Key(KeyEvent { key: .Right, ctrl: true })]
+    // Enhanced keyboard protocol: Shift+Enter and Alt+Enter.
+    assert decode_all(b"\x1b[13;2u") == [InputEvent.Key(KeyEvent { key: .Enter, shift: true })]
+    assert decode_all(b"\x1b[13;3u") == [InputEvent.Key(KeyEvent { key: .Enter, alt: true })]
+    // xterm modifyOtherKeys encoding.
+    assert decode_all(b"\x1b[27;2;13~") == [InputEvent.Key(KeyEvent { key: .Enter, shift: true })]
+    // A shifted character is text; Shift+Backspace is not.
+    assert decode_all(b"\x1b[27;2;34~") == [InputEvent.Key(KeyEvent { key: .Char('"'), shift: true })]
+    assert decode_all(b"\x1b[27;2;127~") == [InputEvent.Key(KeyEvent { key: .Backspace, shift: true })]
+    assert decode_all(b"\x1b[27;1;155~").is_empty()
+}
+
+test "bracketed paste" {
+    assert decode_all(b"\x1b[200~hello\nworld\x1b[201~") == [InputEvent.Paste("hello\nworld")]
+}
+
+test "utf8 multibyte" {
+    assert decode_all("é") == [InputEvent.Key(KeyEvent.char(0xE9))]
+}
+
+test "spec parsing" {
+    assert KeyEvent.parse("ctrl+x") == .Some(KeyEvent.with_ctrl('x'))
+    assert KeyEvent.parse("alt+enter") == .Some(KeyEvent { key: .Enter, alt: true })
+    assert KeyEvent.parse("shift+tab") == .Some(KeyEvent { key: .BackTab })
+}
+
+test "terminal backtab matches shift tab spec" {
+    assert decode_all(b"\x1b[Z") == [InputEvent.Key(key_of("shift+tab"))]
+}
+
+test "kitty protocol normalizes tab and enter keys" {
+    assert decode_all(b"\x1b[9;2u") == [InputEvent.Key(key_of("shift+tab"))]
+    assert decode_all(b"\x1b[13u") == [InputEvent.Key(key_of("enter"))]
+    assert decode_all(b"\x1b[57414u") == [InputEvent.Key(key_of("enter"))]
+    assert decode_all(b"\x1bOM") == [InputEvent.Key(key_of("enter"))]
+}
+
+test "kitty protocol reports presses repeats and releases" {
+    let down = key_of("down")
+    assert decode_all(b"\x1b[1;1:1B\x1b[1;1:2B\x1b[1;1:2B\x1b[1;1:3B") == [
+        InputEvent.Key(down), .KeyRepeat(down), .KeyRepeat(down), .KeyRelease(down),
+    ]
+    let cases: [(str, str); 5] = [
+        ("\u{1b}[1;1:2A", "up"), ("\u{1b}[1;1:2C", "right"), ("\u{1b}[1;1:2D", "left"), ("\u{1b}[1;5:2A", "ctrl+up"), ("\u{1b}[97;1:2u", "a"),
+    ]
+    for case in cases { assert decode_all(case.0) == [InputEvent.KeyRepeat(key_of(case.1))] }
+    assert decode_all(b"\x1b[32;1:3u") == [InputEvent.KeyRelease(KeyEvent.char(' '))]
+    assert decode_all(b"\x1b[32;1:2u") == [InputEvent.KeyRepeat(KeyEvent.char(' '))]
+    assert decode_all(b"\x1b[9;2:1u") == [InputEvent.Key(key_of("shift+tab"))]
+}
+
+test "an invalid byte is dropped and later input still decodes" {
+    let decoder = InputDecoder.new()
+    let events: Vec<InputEvent> = []
+    decoder.feed(b"\xe1", mut events)
+    decoder.feed(b"bc", mut events)
+    decoder.feed(b"\x03", mut events)
+    assert events == [InputEvent.Key(KeyEvent.char('b')), .Key(KeyEvent.char('c')), .Key(KeyEvent.with_ctrl('c'))]
+    assert decode_all(b"\x80x") == [InputEvent.Key(KeyEvent.char('x'))]
+    assert decode_all(b"\xe1\x03") == [InputEvent.Key(KeyEvent.with_ctrl('c'))]
+}
+
+test "a partial escape prefix times out as an alt key" {
+    let decoder = InputDecoder.new()
+    let events: Vec<InputEvent> = []
+    decoder.feed(b"\x1b[", mut events)
+    assert events.is_empty()
+    assert decoder.escape_deadline() is .Some(_)
+    decoder.flush_escape(mut events)
+    decoder.feed(b"a", mut events)
+    assert events == [InputEvent.Key(key_of("alt+[")), .Key(KeyEvent.char('a'))]
+    let paste = InputDecoder.new()
+    paste.feed(b"\x1b[200~partial", mut events)
+    assert paste.escape_deadline() is .None
+}

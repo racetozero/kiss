@@ -1,0 +1,415 @@
+/// Turns the syntax tree into a flat list of instructions for a stack machine.
+///
+/// The evaluator must be able to leave a branch in the middle of an expression, because `agent()`
+/// waits, and to come back later. With instructions the whole state of a branch is a position and
+/// two small stacks, so a waiting branch needs no thread and no native stack.
+namespace workflow
+
+/// Instructions take their operands from the value stack and push their result. Those marked
+/// "node" also count one evaluation step, as every tree node does when it is entered.
+@derive(Copy)
+pub enum Op {
+    /// Node: a node whose parts follow.
+    Step
+    /// Node: a statement. Also the point where a stopped run ends and dead slots are reused.
+    Statement
+    /// Node: a literal.
+    Const(Value)
+    Push(Value)
+    Pop
+    /// Node: a variable or a global.
+    Name(u32)
+    /// Node: a function value over the current scope.
+    Function(u32)
+
+    /// Starts the text of a template; the next two add to it.
+    Text
+    AddText(u32)
+    AddValue
+
+    /// Takes this many items.
+    Array(u32)
+    /// Takes the values of a field list.
+    Object(Span)
+    Member(u32)
+    Index
+    /// Refuses a method that a namespace lacks, before the arguments run.
+    CheckMethod(u32)
+    Method { name: u32, args: u32 }
+    Call(u32)
+    Unary(UnOp)
+    Binary(BinOp)
+    /// `new Date` or another constructor.
+    New { date: bool }
+
+    Jump(u32)
+    /// Takes the condition.
+    JumpUnless(u32)
+    /// Keeps the left value and jumps when it decides the result, or drops it.
+    Decide { op: LogOp, end: u32 }
+
+    Declare(u32)
+    SetName(u32)
+    SetMember(u32)
+    SetIndex
+
+    Enter
+    /// Leaves this many scopes.
+    Leave(u32)
+    /// Replaces a list by a copy and a position.
+    LoopStart
+    /// Enters a scope that holds the next item, or jumps at the end.
+    LoopNext { name: u32, end: u32 }
+    LoopEnd
+
+    Return
+}
+
+pub struct Code {
+    pub ops: Vec<Op>
+    /// The source position each instruction reports, in step with `ops`.
+    pub pos: Vec<Pos>
+    /// Where each function starts, by function number.
+    pub entries: Vec<u32>
+}
+
+/// Where `break` and `continue` go in the innermost loop.
+@derive(Copy)
+priv struct Loop {
+    /// Where `continue` jumps.
+    next: u32
+    /// How many scopes were open around the loop body's own.
+    scopes: u32
+}
+
+priv struct Compiler {
+    code: Code
+    /// Expressions whose first part is being compiled, outermost first.
+    spine: Vec<u32>
+    loops: Vec<Loop>
+    /// Jumps that wait for the end of their loop, with the loop's nesting.
+    breaks: Vec<(u64, u64)>
+    /// Scopes entered since the start of the function.
+    scopes: u32
+}
+
+pub fn compile(ast: Ast, body: Span) -> Code {
+    let n = ast.exprs.len() + ast.stmts.len()
+    let c = Compiler {
+        code: Code { ops: Vec.with_capacity(n * 2), pos: Vec.with_capacity(n * 2), entries: [] }
+        spine: [], loops: [], breaks: [], scopes: 0
+    }
+    c.block(ast, body)
+    c.finish_block()
+    for f in ast.functions {
+        c.code.entries.push(c.here())
+        match f.body {
+            .Expr(e) => {
+                c.expr(ast, e)
+                c.emit(.Return, Pos {})
+            }
+            .Block(span) => {
+                c.block(ast, span)
+                c.finish_block()
+            }
+        }
+    }
+    let Compiler { code, .. } = move c
+    code
+}
+
+@inline
+priv fn Compiler.emit(mut c: Compiler, op: Op, pos: Pos) {
+    c.code.ops.push(op)
+    c.code.pos.push(pos)
+}
+
+@inline
+priv fn Compiler.here(c: Compiler) -> u32 { c.code.ops.len().to_u32() }
+
+/// Points the jump at `at` to the next instruction.
+priv fn Compiler.land(mut c: Compiler, at: u64) {
+    let to = c.here()
+    c.code.ops[at] = match c.code.ops[at] {
+        .JumpUnless(_) => .JumpUnless(to)
+        .Decide { op, .. } => .Decide { op, end: to }
+        .LoopNext { name, .. } => .LoopNext { name, end: to }
+        _ => .Jump(to)
+    }
+}
+
+/// A body that ends without `return` gives null.
+priv fn Compiler.finish_block(mut c: Compiler) {
+    c.emit(.Push(.Null), Pos {})
+    c.emit(.Return, Pos {})
+}
+
+// ----- statements -----------------------------------------------------------
+
+/// The parser's nesting limit bounds the recursion.
+priv fn Compiler.block(mut c: Compiler, ast: Ast, span: Span) {
+    for id in ast.list(span) { c.stmt(ast, ast.stmts[id], ast.stmt_pos[id]) }
+}
+
+/// A block in a scope of its own. Without a declaration nobody can see that scope, so it is left out.
+priv fn Compiler.scoped(mut c: Compiler, ast: Ast, span: Span) {
+    let declares = for id in ast.list(span) { if ast.stmts[id] is .Declare { .. } { break true } } else { false }
+    if !declares { return c.block(ast, span) }
+    c.emit(.Enter, Pos {})
+    c.scopes += 1
+    c.block(ast, span)
+    c.scopes -= 1
+    c.emit(.Leave(1), Pos {})
+}
+
+priv fn Compiler.stmt(mut c: Compiler, ast: Ast, stmt: Stmt, pos: Pos) {
+    c.emit(.Statement, pos)
+    match stmt {
+        .Declare { name, value } => {
+            c.expr(ast, value)
+            c.emit(.Declare(name), pos)
+        }
+        .Assign { target, value } => {
+            c.expr(ast, value)
+            let at = ast.expr_pos[target]
+            match ast.exprs[target] {
+                .Member { object, name } => {
+                    c.expr(ast, object)
+                    c.emit(.SetMember(name), at)
+                }
+                .Index { object, index } => {
+                    c.expr(ast, object)
+                    c.expr(ast, index)
+                    c.emit(.SetIndex, at)
+                }
+                .Name(name) => c.emit(.SetName(name), at)
+                // The parser accepts no other target.
+                _ => {}
+            }
+        }
+        .Expr(e) => {
+            c.expr(ast, e)
+            c.emit(.Pop, pos)
+        }
+        .If { cond, consequent, alternate } => {
+            c.expr(ast, cond)
+            let skip = c.code.ops.len()
+            c.emit(.JumpUnless(0), pos)
+            c.scoped(ast, consequent)
+            if alternate.len == 0 { return c.land(skip) }
+            let end = c.code.ops.len()
+            c.emit(.Jump(0), pos)
+            c.land(skip)
+            c.scoped(ast, alternate)
+            c.land(end)
+        }
+        .ForOf { name, iterable, body } => {
+            c.expr(ast, iterable)
+            c.emit(.LoopStart, pos)
+            let next = c.here()
+            c.emit(.LoopNext { name, end: 0 }, pos)
+            c.loops.push(Loop { next, scopes: c.scopes })
+            c.scopes += 1
+            c.block(ast, body)
+            c.scopes -= 1
+            c.emit(.Leave(1), pos)
+            c.emit(.Jump(next), pos)
+            c.land(next.to_u64())
+            c.end_loop()
+            c.emit(.LoopEnd, pos)
+        }
+        .While { cond, body } => {
+            let next = c.here()
+            c.expr(ast, cond)
+            let done = c.code.ops.len()
+            c.emit(.JumpUnless(0), pos)
+            c.emit(.Step, pos)
+            c.loops.push(Loop { next, scopes: c.scopes })
+            c.scoped(ast, body)
+            c.emit(.Jump(next), pos)
+            c.land(done)
+            c.end_loop()
+        }
+        .Return(value) => {
+            if value is .Some(e) { c.expr(ast, e) } else { c.emit(.Push(.Null), pos) }
+            c.emit(.Return, pos)
+        }
+        .Break | .Continue => {
+            let Some(at) = c.loops.get_view(c.loops.len().wrapping_sub(1)) else {
+                // Outside a loop both end the function, as a `return` without a value.
+                return c.finish_block()
+            }
+            let leave = c.scopes - at.scopes
+            let next = at.next
+            if leave > 0 { c.emit(.Leave(leave), pos) }
+            if stmt is .Break { c.breaks.push((c.loops.len(), c.code.ops.len())) }
+            c.emit(.Jump(next), pos)
+        }
+    }
+}
+
+/// Sends the innermost loop's `break`s here.
+priv fn Compiler.end_loop(mut c: Compiler) {
+    let depth = c.loops.len()
+    while c.breaks.len() > 0 && c.breaks[c.breaks.len() - 1].0 == depth {
+        let last = c.breaks.len() - 1
+        c.land(c.breaks[last].1)
+        c.breaks.truncate(last)
+    }
+    c.loops.truncate(depth - 1)
+}
+
+// ----- expressions ----------------------------------------------------------
+
+/// Compiles one expression.
+///
+/// A long chain such as `a + b + c` nests in its first part without limit, so the way down that
+/// side is a loop over `spine`. Every other part is bounded by the parser's nesting limit.
+priv fn Compiler.expr(mut c: Compiler, ast: Ast, e: u32) {
+    let from = c.spine.len()
+    let at = e
+    while true {
+        let pos = ast.expr_pos[at]
+        match ast.exprs[at] {
+            .Null => {
+                c.emit(.Const(.Null), pos)
+                break
+            }
+            .Bool(b) => {
+                c.emit(.Const(.Bool(b)), pos)
+                break
+            }
+            .Number(x) => {
+                c.emit(.Const(.Number(x)), pos)
+                break
+            }
+            .Text(t) => {
+                c.emit(.Const(.Text(text_slot(ast, t))), pos)
+                break
+            }
+            .Name(name) => {
+                c.emit(.Name(name), pos)
+                break
+            }
+            .Arrow(f) => {
+                c.emit(.Function(f), pos)
+                break
+            }
+            .Template(span) => {
+                c.emit(.Step, pos)
+                c.emit(.Text, pos)
+                let parts = ast.list(span)
+                for i in 0..parts.len() / 2 {
+                    if parts[i * 2] == CHUNK {
+                        c.emit(.AddText(text_slot(ast, parts[i * 2 + 1])), pos)
+                    } else {
+                        c.expr(ast, parts[i * 2 + 1])
+                        c.emit(.AddValue, pos)
+                    }
+                }
+                break
+            }
+            .Array(span) => {
+                c.emit(.Step, pos)
+                for item in ast.list(span) { c.expr(ast, item) }
+                c.emit(.Array(span.len), pos)
+                break
+            }
+            .Object(span) => {
+                c.emit(.Step, pos)
+                let fields = ast.list(span)
+                for i in 0..fields.len() / 2 { c.expr(ast, fields[i * 2 + 1]) }
+                c.emit(.Object(span), pos)
+                break
+            }
+            .New(callee) => {
+                c.emit(.Step, pos)
+                let name = if ast.exprs[callee] is .Call { callee: made, .. } { made } else { callee }
+                c.emit(.New { date: if ast.exprs[name] is .Name(symbol) { ast.names.at(symbol) == "Date" } else { false } }, pos)
+                break
+            }
+            .Await(x) => {
+                // Every call already resolves before it returns, so `await` reads as documentation.
+                c.emit(.Step, pos)
+                at = x
+            }
+            .Unary { operand, .. } => {
+                c.descend(at, pos)
+                at = operand
+            }
+            .Member { object, .. } | .Index { object, .. } => {
+                c.descend(at, pos)
+                at = object
+            }
+            .Binary { left, .. } | .Logical { left, .. } => {
+                c.descend(at, pos)
+                at = left
+            }
+            .Conditional { cond, .. } => {
+                c.descend(at, pos)
+                at = cond
+            }
+            .Call { callee, .. } => {
+                c.descend(at, pos)
+                // A call on a member is a method call: the receiver is evaluated and the member is
+                // never looked up as a value.
+                at = if ast.exprs[callee] is .Member { object, .. } { object } else { callee }
+            }
+        }
+    }
+    while c.spine.len() > from {
+        let last = c.spine.len() - 1
+        let id = c.spine[last]
+        c.spine.truncate(last)
+        c.after_first(ast, id)
+    }
+}
+
+priv fn Compiler.descend(mut c: Compiler, e: u32, pos: Pos) {
+    c.emit(.Step, pos)
+    c.spine.push(e)
+}
+
+/// The slot of a literal text: texts follow the names in [[Heap.new]].
+priv fn text_slot(ast: Ast, t: u32) -> u32 { ast.names.len().to_u32() + t }
+
+/// Compiles what comes after the first part of expression `e`.
+priv fn Compiler.after_first(mut c: Compiler, ast: Ast, e: u32) {
+    let pos = ast.expr_pos[e]
+    match ast.exprs[e] {
+        .Unary { op, .. } => c.emit(.Unary(op), pos)
+        .Member { name, .. } => c.emit(.Member(name), pos)
+        .Index { index, .. } => {
+            c.expr(ast, index)
+            c.emit(.Index, pos)
+        }
+        .Binary { op, right, .. } => {
+            c.expr(ast, right)
+            c.emit(.Binary(op), pos)
+        }
+        .Logical { op, right, .. } => {
+            let skip = c.code.ops.len()
+            c.emit(.Decide { op, end: 0 }, pos)
+            c.expr(ast, right)
+            c.land(skip)
+        }
+        .Conditional { consequent, alternate, .. } => {
+            let skip = c.code.ops.len()
+            c.emit(.JumpUnless(0), pos)
+            c.expr(ast, consequent)
+            let end = c.code.ops.len()
+            c.emit(.Jump(0), pos)
+            c.land(skip)
+            c.expr(ast, alternate)
+            c.land(end)
+        }
+        .Call { callee, args } => {
+            let method = if ast.exprs[callee] is .Member { name, .. } { Option<u32>.Some(name) } else { Option<u32>.None }
+            if method is .Some(name) { c.emit(.CheckMethod(name), pos) }
+            for arg in ast.list(args) { c.expr(ast, arg) }
+            c.emit(if method is .Some(name) { .Method { name, args: args.len } } else { .Call(args.len) }, pos)
+        }
+        // Every other kind is compiled whole on the way down.
+        _ => {}
+    }
+}

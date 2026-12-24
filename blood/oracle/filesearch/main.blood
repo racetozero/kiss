@@ -1,0 +1,106 @@
+namespace oracle.files
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.sys.FsSys } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let command = args.get_cloned(0) ?? ""
+    let root = args.get_cloned(1) ?? ""
+    let git = filesearch.GitConfig.from_env(std.sys.Env.snapshot(), std.sys.cwd()?)
+    let out = std.bytes.Bytes.new()
+    provide { std.tasks.PoolTasks } {
+        match command {
+            "walk" => {
+                let x = index_of(root, git, filesearch.IndexSize {})
+                for i in 0..x.len() {
+                    out.push_bytes(x.path(i))
+                    if x.is_directory(i) { out.push_byte('/') }
+                    out.push_byte('\n')
+                }
+            }
+            "search" => {
+                let x = index_of(root, git, filesearch.IndexSize {})
+                for line in input_lines()? {
+                    let (values, matched) = x.search_now(query(line), .None)
+                    out.push_str("== $line ${matched.len()}\n")
+                    for v in values { out.push_str("${v.path} ${v.is_directory}\n") }
+                }
+            }
+            "query" => for line in input_lines()? {
+                let parts = line.split("\x1f")
+                let home: Option<str> = if parts[1].len() > 0 { .Some(parts[1].clone()) } else { .None }
+                match filesearch.FileSearchQuery.from_prefix(parts[0], home, parts[2]) {
+                    .None => out.push_str("none\n")
+                    .Some(q) => out.push_str("${q.prefix}|${q.root}|${q.query}|${q.display_base}|${q.quoted}\n")
+                }
+            }
+            "bench" => bench(std.num.parse_u64(root) ?? 0, mut out)
+            "walk-bench" => {
+                let size = index_of(root, git, filesearch.IndexSize {}).size()
+                out.push_str("entries ${size.entries}\n")
+                let time = median_us { => index_of(root, git, size).len() }
+                out.push_str("walk_us $time\n")
+            }
+            _ => std.sys.Stdio.eprintln("use: walk ROOT | search ROOT | query | bench COUNT | walk-bench ROOT")
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+priv fn index_of(root: str, git: filesearch.GitConfig, size: filesearch.IndexSize) -> filesearch.FileIndex needs { std.os.Libc, std.sys.Fs } {
+    filesearch.build_index(root, git, size, { => false }) ?? filesearch.FileIndex.from_paths([], false)
+}
+
+priv fn input_lines() -> Vec<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    (input.to_str() ?? "").lines()
+}
+
+priv fn query(text: str) -> filesearch.FileSearchQuery {
+    filesearch.FileSearchQuery { prefix: "@$text", root: "/synthetic", query: text.clone(), display_base: "", quoted: false }
+}
+
+/// The median of 15 runs in microseconds, after three warm ones.
+@inline
+priv fn median_us(work: () -> u64) -> u64 {
+    let times: Vec<u64> = []
+    for i in 0..18u64 {
+        let started = std.perf.now_ns()
+        let _ = work().black_box()
+        if i >= 3 { times.push(std.perf.now_ns() - started) }
+    }
+    times.sort()
+    times[7] / 1000
+}
+
+priv fn bench(count: u64, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } {
+    let started = std.perf.now_ns()
+    let entries: Vec<(str, bool)> = []
+    for i in 0..count {
+        let path = "src/module_"
+        std.text.push_u64_pad_start(mut path, i / 100, 6, std.text.Char('0'))
+        path.push("/component_")
+        std.text.push_u64_pad_start(mut path, i, 6, std.text.Char('0'))
+        path.push("_handler.rs")
+        entries.push((path, false))
+    }
+    let x = filesearch.FileIndex.from_paths(entries, false)
+    entries = []
+    out.push_str("build_us ${(std.perf.now_ns() - started) / 1000}\n")
+    let three = median_us { =>
+        let total: u64 = 0
+        for text in ["handler", "module42", "component999"] { total += x.search_now(query(text), .None).0.len() }
+        total
+    }
+    out.push_str("three_queries_us $three\n")
+    let prefix = median_us { =>
+        let total: u64 = 0
+        let candidates: Option<Vec<u32>> = .None
+        for text in ["c", "component9", "component99", "component999"] {
+            let (values, matched) = x.search_now(query(text), candidates)
+            candidates = if matched.len() * 4 < x.len() * 3 { .Some(move matched) } else { .None }
+            total += values.len()
+        }
+        total
+    }
+    out.push_str("prefix_queries_us $prefix\n")
+}

@@ -1,0 +1,436 @@
+/// The adapter for the Google Interactions API on the Google AI Ultra plan:
+/// `POST <baseUrl>/interactions:createPerUserQuota` with an OAuth access token.
+///
+/// Google keeps no state: each request sends the whole conversation as typed steps, and the reply
+/// is a stream of step events that `interaction.completed` ends.
+namespace ai
+
+/// The signature that Google documents for a function call that the model did not sign.
+priv const SKIP_THOUGHT_SIGNATURE: str = "skip_thought_signature_validator"
+
+/// Session retry treats an error with one of these texts as final.
+pub const ALLOWANCE_MARKER: str = "Monthly Google AI Ultra allowance reached"
+pub const NOT_ON_PLAN_MARKER: str = "is not available on the Google AI Ultra plan"
+
+priv fn stream_google_interactions(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
+    let b = Builder.new(model)
+    let .Some(credential) = options.credential else {
+        return b.fail("no sign-in for provider ${model.provider}. Run `kiss login ${model.provider}` or `/login ${model.provider}`", false, model, emit)
+    }
+    let headers = net.Headers.new()
+    headers.push("accept", "text/event-stream")
+    headers.push("content-type", "application/json")
+    headers.push("authorization", "Bearer ${credential.value()}")
+    for h in model.headers.entries { headers.push(h.0, h.1) }
+    apply_provider_headers(mut headers, model, context, options)
+    let body = interactions_request(model, context, options).dump()
+
+    let x = try { post_json(client, "${without_end_slashes(model.base_url)}/interactions:createPerUserQuota", headers, body)? } catch {
+        e => return b.fail(e.text, e.aborted, model, emit)
+    }
+    if x.status < 200 || x.status > 299 {
+        let status = x.status
+        let seconds: Option<u64> = if header_number(x.headers, "retry-after") is .Some(n) { .Some(std.f64.ceil(n).to_u64()) } else { .None }
+        return b.fail(interactions_error(status, seconds, refused_body(client, move x), model.id), false, model, emit)
+    }
+    b.start(emit)
+    let state = StepState {}
+    let flow = read_steps(mut x, mut b, mut state, emit)
+    client.pool.finish(move x)
+    if flow is .Failed(why) { return b.fail(why, false, model, emit) }
+    if flow is .Aborted { return b.fail("Request aborted", true, model, emit) }
+    // A reply that closes earlier is an interrupted turn, not a short answer.
+    let .Some(status) = state.status else { return b.fail(stream_error("Google ended the response before interaction.completed"), false, model, emit) }
+    b.message.raw_stop_reason = .Some(status.clone())
+    match status {
+        "completed" => b.finish(.Stop, model, emit)
+        "requires_action" => b.finish(.ToolUse, model, emit)
+        "incomplete" => b.finish(.Length, model, emit)
+        _ => b.fail("Google ended the interaction with status $status", false, model, emit)
+    }
+}
+
+priv struct StepState {
+    /// Set by `interaction.completed`.
+    status: Option<str> = .None
+    /// Google's index of each open step, and our content index.
+    blocks: Vec<(u64, u64)> = []
+}
+
+priv fn read_steps(mut x: net.Exchange, mut b: Builder, mut state: StepState, emit: Event -> ()) -> Flow needs { Io } {
+    read_sse(mut x) { p, e => step_event(p.data(e), mut b, mut state, emit) }
+}
+
+/// Reads one event. Google sends `[DONE]` after the end, which is no JSON and is skipped.
+priv fn step_event(data: [u8], mut b: Builder, mut state: StepState, emit: Event -> ()) -> Flow {
+    let event = core.parse_json(std.text.from_utf8_lossy(data)) ?? { return .Continue }
+    let nothing: core.Json = .Null
+    let index = event.get_u64("index") ?? 0
+    match event.get_str("event_type") ?? "" {
+        "step.start" => {
+            let step = event.get("step") ?? nothing
+            let ours = match step.get_str("type") ?? "" {
+                "thought" => {
+                    let at = b.begin_thinking(emit)
+                    if step.get_str("signature") is .Some(signature) { b.set_thinking_signature(at, signature) }
+                    at
+                }
+                "model_output" => b.begin_text(emit)
+                "function_call" => b.begin_tool_call(step.get_str("id") ?? "", step.get_str("name") ?? "", emit)
+                // Steps of Google's own tools are not requested and not shown.
+                _ => return .Continue
+            }
+            state.blocks.retain { known => known.0 != index }
+            state.blocks.push((index, ours))
+        }
+        "step.delta" => {
+            let ours = for known in state.blocks { if known.0 == index { break known.1 } } else { return .Continue }
+            step_delta(ours, event.get("delta") ?? nothing, mut b, emit)
+        }
+        "step.stop" => {
+            let ours = for known in state.blocks { if known.0 == index { break known.1 } } else { return .Continue }
+            state.blocks.retain { known => known.0 != index }
+            match b.message.content[ours] {
+                .Text(_) => b.end_text(ours, emit)
+                .Thinking(_) => b.end_thinking(ours, emit)
+                .ToolCall(_) => b.end_tool_call(ours, .None, emit)
+                .Image(_) => {}
+            }
+        }
+        "interaction.completed" => {
+            let interaction = event.get("interaction") ?? nothing
+            if b.message.response_id is .None && interaction.get_str("id") is .Some(id) { b.message.response_id = .Some(id.to_owned()) }
+            let usage = interaction.get("usage") ?? nothing
+            if usage.is_object() {
+                let cached = usage.get_u64("total_cached_tokens") ?? 0
+                let thought = usage.get_u64("total_thought_tokens") ?? 0
+                b.message.usage.input = less(usage.get_u64("total_input_tokens") ?? 0, cached)
+                b.message.usage.cache_read = cached
+                b.message.usage.cache_read_available = usage.get("total_cached_tokens") is .Some(_)
+                b.message.usage.output = (usage.get_u64("total_output_tokens") ?? 0) + thought
+                b.message.usage.reasoning = if thought > 0 { .Some(thought) } else { .None }
+                b.message.usage.total_tokens = usage.get_u64("total_tokens") ?? 0
+            }
+            state.status = .Some((interaction.get_str("status") ?? "").to_owned())
+            return .Done
+        }
+        "error" => {
+            let error = event.get("error") ?? nothing
+            return .Failed((error.get_str("message") ?? "Google stream error").to_owned())
+        }
+        _ => {}
+    }
+    .Continue
+}
+
+/// A delta counts only when it fits the block that its step opened.
+priv fn step_delta(index: u64, delta: core.Json, mut b: Builder, emit: Event -> ()) {
+    let is_text = b.message.content[index] is .Text(_)
+    let is_call = b.message.content[index] is .ToolCall(_)
+    let signature: Option<str> = .None
+    let is_thinking = false
+    if b.message.content[index] is .Thinking(t) {
+        is_thinking = true
+        signature = t.signature.clone()
+    }
+    match delta.get_str("type") ?? "" {
+        "text" if is_text => b.append_text(index, delta.get_str("text") ?? "", emit)
+        "thought_summary" if is_thinking => {
+            if delta.get("content") is .Some(content) && some_text(content, "text") is .Some(text) { b.append_thinking(index, text, emit) }
+        }
+        "thought_signature" if is_thinking => b.set_thinking_signature(index, "${signature ?? ""}${delta.get_str("signature") ?? ""}")
+        "arguments_delta" if is_call => {
+            if delta.get_str("arguments") is .Some(arguments) { b.append_tool_args(index, arguments, emit) }
+        }
+        _ => {}
+    }
+}
+
+priv fn interactions_request(model: Model, context: Context, options: StreamOptions) -> core.Json {
+    let config = member("max_output_tokens", core.Json.from_u64(request_max_tokens(model, context, options)))
+    if model.reasoning {
+        // Gemini 4 cannot turn thinking off, so the level is the nearest one that the model has.
+        let level = model.map_thinking_level(options.reasoning)
+        if !(level is .Off) {
+            config.set_str("thinking_level", level.as_str())
+            config.set_str("thinking_summaries", "auto")
+        }
+    }
+    if context.tools.len() > 0 && options.tool_choice is .Some(choice) {
+        config.set_str("tool_choice", match choice {
+            .Auto => "auto"
+            .None => "none"
+            _ => "any"
+        })
+    }
+    let body = member("model", core.Json.str(model.id))
+    body.set("store", .Bool(false))
+    body.set("stream", .Bool(true))
+    body.set("generation_config", move config)
+    body.set("input", .Array(interaction_steps(context.messages)))
+    if context.system_prompt is .Some(system) && !system.is_empty() { body.set_str("system_instruction", system) }
+    if context.tools.len() > 0 {
+        let tools = core.Json.array()
+        for t in context.tools {
+            let tool = typed("function")
+            tool.set_str("name", t.name)
+            tool.set_str("description", t.description)
+            tool.set("parameters", t.parameters.clone())
+            tools.push(move tool)
+        }
+        body.set("tools", move tools)
+    }
+    body
+}
+
+/// Text and images as Google takes them; nothing for other blocks.
+priv fn push_interaction_part(block: ContentBlock, mut parts: Vec<core.Json>) {
+    match block {
+        .Text(t) => parts.push(text_part(t.text))
+        .Image(i) => {
+            let part = typed("image")
+            part.set_str("mime_type", i.mime_type)
+            part.set_str("data", i.data)
+            parts.push(move part)
+        }
+        _ => {}
+    }
+}
+
+/// The conversation as steps. The thinking of other models is already gone, so a signed thought
+/// goes only to the model that wrote it.
+priv fn interaction_steps(messages: Vec<Message>) -> Vec<core.Json> {
+    let steps: Vec<core.Json> = []
+    for message in messages {
+        match message {
+            .User(user) => {
+                let content: Vec<core.Json> = []
+                match user.content {
+                    .Text(t) => content.push(text_part(t))
+                    .Blocks(blocks) => { for block in blocks { push_interaction_part(block, mut content) } }
+                }
+                if content.len() > 0 {
+                    let step = typed("user_input")
+                    step.set("content", .Array(move content))
+                    steps.push(move step)
+                }
+            }
+            .Assistant(a) => push_assistant_steps(a, mut steps)
+            .ToolResult(r) => {
+                let images: Vec<core.Json> = []
+                for block in r.content { if block is .Image(_) { push_interaction_part(block, mut images) } }
+                let text = result_text(r.content, "")
+                let step = typed("function_result")
+                step.set_str("call_id", r.tool_call_id)
+                step.set_str("name", r.tool_name)
+                if images.len() == 0 {
+                    step.set_str("result", text)
+                } else {
+                    if !text.is_empty() { images.insert(0, text_part(text)) ?? () }
+                    step.set("result", .Array(move images))
+                }
+                if r.is_error { step.set("is_error", .Bool(true)) }
+                steps.push(move step)
+            }
+        }
+    }
+    steps
+}
+
+priv fn push_assistant_steps(a: AssistantMessage, mut steps: Vec<core.Json>) {
+    let signed = false
+    for block in a.content {
+        match block {
+            .Thinking(t) => {
+                let step = typed("thought")
+                if t.signature is .Some(signature) {
+                    step.set_str("signature", signature)
+                    signed = true
+                }
+                if !trim(t.thinking).is_empty() { step.set("summary", .Array([text_part(t.thinking)])) }
+                steps.push(move step)
+            }
+            .Text(t) => {
+                if t.text.is_empty() { continue }
+                let n = steps.len()
+                if n > 0 && (steps[n - 1].get_str("type") ?? "") == "model_output" {
+                    let content = (steps[n - 1].get("content") ?? steps[n - 1]).to_owned()
+                    content.push(text_part(t.text))
+                    steps[n - 1].set("content", move content)
+                } else {
+                    let step = typed("model_output")
+                    step.set("content", .Array([text_part(t.text)]))
+                    steps.push(move step)
+                }
+            }
+            .ToolCall(call) => {
+                // Gemini refuses a function call of the current turn without a signed thought
+                // before it, for example after a switch from another model.
+                if !signed {
+                    let skip = typed("thought")
+                    skip.set_str("signature", SKIP_THOUGHT_SIGNATURE)
+                    steps.push(move skip)
+                    signed = true
+                }
+                let step = typed("function_call")
+                step.set_str("id", call.id)
+                step.set_str("name", call.name)
+                step.set("arguments", call.arguments.clone())
+                steps.push(move step)
+            }
+            .Image(_) => {}
+        }
+    }
+}
+
+/// Google sends a short default Retry-After, such as 30 s, when it knows no reset time.
+priv const MIN_RESET_SECONDS: u64 = 300
+priv const PLAN_GUIDE: str = "Learn more: https://ai.dev/connect"
+
+priv struct GoogleError {
+    message: str
+    /// `ErrorInfo.reason`, such as `ACCESS_TOKEN_SCOPE_INSUFFICIENT`.
+    reason: str = ""
+    /// There is a violated quota.
+    quota: bool = false
+    /// The violated quota is an allowance of a day, a week or a month.
+    allowance: bool = false
+    limit: Option<f64> = .None
+}
+
+/// Reads the body of an error: an object, an array of `google.rpc.Status`, or an `error` event.
+priv fn google_error(body: str) -> GoogleError {
+    let trimmed = trim(body).to_owned()
+    let text = ""
+    if trimmed.starts_with("{") || trimmed.starts_with("[") {
+        text = trimmed.clone()
+    } else {
+        for line in trimmed.lines() {
+            if line.starts_with("data:") {
+                text = trim(line[5..]).to_owned()
+                break
+            }
+        }
+    }
+    let nothing: core.Json = .Null
+    let parsed = core.parse_json(text) ?? .Null
+    let whole: view core.Json = parsed
+    let first = if parsed.is_array() { parsed.at(0) ?? nothing } else { whole }
+    let error = first.get("error") ?? nothing
+    let .Some(message) = error.get_str("message") else { return GoogleError { message: trimmed } }
+    let out = GoogleError { message: message.to_owned() }
+    let .Some(.Array(details)) = error.get("details") else { return out }
+    for detail in details {
+        if (detail.get_str("@type") ?? "").ends_with("google.rpc.ErrorInfo") {
+            out.reason = (detail.get_str("reason") ?? "").to_owned()
+            break
+        }
+    }
+    for detail in details {
+        if !(detail.get_str("@type") ?? "").ends_with("google.rpc.QuotaFailure") { continue }
+        if detail.get("violations") is .Some(.Array(violations)) && violations.len() > 0 {
+            let at = for i in 0..violations.len() { if is_allowance(violations[i]) { break i } } else { 0 }
+            out.quota = true
+            out.allowance = is_allowance(violations[at])
+            if violations[at].get("quotaValue") is .Some(value) {
+                // An int64 is a text in Google's JSON.
+                out.limit = if value is .Str(t) { (try std.num.parse_f64(trim(t))).ok() } else { value.as_f64() }
+            }
+        }
+        break
+    }
+    out
+}
+
+priv fn is_allowance(violation: core.Json) -> bool {
+    let id = violation.get_str("quotaId") ?? ""
+    id.contains("Month") || id.contains("Per30Days") || id.contains("Week") || id.contains("PerDay")
+}
+
+/// `12d 4h`, `5h 18m` or `7m`, rounded up to whole minutes.
+priv fn duration_text(seconds: u64) -> str {
+    let total = (seconds + 59) / 60
+    let (days, hours, minutes) = (total / 1440, total % 1440 / 60, total % 60)
+    if days > 0 { "${days}d ${hours}h" } else if hours > 0 { "${hours}h ${minutes}m" } else { "${minutes}m" }
+}
+
+/// `reached (your monthly|today's) ...(allowance|limit)` in one line.
+priv fn is_allowance_message(low: str) -> bool {
+    for start in ["reached your monthly ", "reached today's "] {
+        let from: u64 = 0
+        while (try low.find_from(start, from)).ok() is .Some(at) {
+            from = at + start.len()
+            let end = (try low.find_from("\n", from)).ok() ?? low.len()
+            let rest = low[from..end].clone()
+            if rest.contains("allowance") || rest.contains("limit") { return true }
+        }
+    }
+    false
+}
+
+/// `rate limit exceeded[ for model NAME] ([limit: N ]tokens per month)` and its forms. Answers the
+/// limit, or `""` when the text names none.
+priv fn plan_limit(low: str) -> Option<str> {
+    let from: u64 = 0
+    while (try low.find_from("rate limit exceeded", from)).ok() is .Some(at) {
+        from = at + 19
+        let rest = low[from..].clone()
+        if rest.starts_with(" for model ") {
+            let end: u64 = 11
+            while end < rest.len() && !std.text.is_whitespace(std.text.decode_char(rest, end).c) { end += std.text.decode_char(rest, end).len }
+            if end > 11 { rest = rest[end..].clone() }
+        }
+        if !rest.starts_with(" (") { continue }
+        rest = rest[2..].clone()
+        let limit = ""
+        if rest.starts_with("limit: ") {
+            let end: u64 = 7
+            while end < rest.len() && std.text.is_ascii_digit(rest.byte(end)) { end += 1 }
+            if end == 7 || end == rest.len() || rest.byte(end) != ' ' { continue }
+            limit = rest[7..end].clone()
+            rest = rest[end + 1..].clone()
+        }
+        for unit in ["tokens", "requests", "usage", "allowance"] {
+            if rest.starts_with("$unit per month)") || rest.starts_with("$unit per day)") { return .Some(limit) }
+        }
+    }
+    .None
+}
+
+/// Google's message, and a hint where it does not say what to do. A limit for each minute stays
+/// retryable. The monthly allowance and a model outside the plan get a marker that ends the retry.
+priv fn interactions_error(status: u16, retry_after: Option<u64>, body: str, model_id: str) -> str {
+    let error = google_error(body)
+    let low = std.text.ascii_lower_str(error.message)
+    let not_on_plan = "$model_id $NOT_ON_PLAN_MARKER. Choose another model with /model."
+    let hint = ""
+    if status == 429 {
+        let reset: Option<u64> = if retry_after is .Some(s) && s >= MIN_RESET_SECONDS { .Some(s) } else { .None }
+        let allowance_message = is_allowance_message(low)
+        let plan = plan_limit(low)
+        // A text about an upgrade without a time is Google's answer for a model outside the plan.
+        let upgrade_only = error.message.contains("Please upgrade your tier") && !error.message.contains("Please retry in") && retry_after is .None
+        let zero = error.quota && error.limit == .Some(0.0)
+        if (plan ?? "") == "0" || !allowance_message && (zero || upgrade_only) {
+            hint = not_on_plan
+        } else if allowance_message {
+            hint = if reset is .Some(s) { "Resets in ${duration_text(s)}. $PLAN_GUIDE" } else { PLAN_GUIDE.clone() }
+        } else if plan is .Some(_) || error.allowance || reset is .Some(_) {
+            let resets = if reset is .Some(s) { " (resets in ${duration_text(s)})" } else { "" }
+            hint = "$ALLOWANCE_MARKER$resets. Use a Gemini API key (`kiss login google`) until then. $PLAN_GUIDE"
+        }
+    } else if status == 400 && (low.contains("not supported for per-user quota") || low.contains("isn't supported for this request") || low.contains("aren't supported for this request")) {
+        hint = not_on_plan
+    } else if status == 401 || status == 403 && (error.reason == "ACCESS_TOKEN_SCOPE_INSUFFICIENT" || low.contains("insufficient authentication scopes")) {
+        hint = "Run `kiss login google-ai-ultra` or `/login google-ai-ultra` to sign in again."
+    } else if status == 403 && (error.reason == "SERVICE_DISABLED" || low.contains("oauth client is not authorized")) {
+        hint = "Google has turned off the Google AI Ultra plan for this sign-in client. Use a Gemini API key (`kiss login google`) meanwhile."
+    } else if status == 402 || status == 403 {
+        hint = "Your Google account does not have an eligible Google AI Ultra plan. Upgrade at https://ai.dev/ultra, or use a Gemini API key (`kiss login google`)."
+    }
+    let text = truncate_err(error.message)
+    let space = if text.is_empty() || hint.is_empty() { "" } else { " " }
+    // Account failover reads the time from this form.
+    let retry = if status == 429 && retry_after is .Some(s) { " (retry-after: ${s}s)" } else { "" }
+    "HTTP $status: $text$space$hint$retry"
+}

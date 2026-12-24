@@ -1,0 +1,101 @@
+/// Reading a file line by line through one buffer that every line shares.
+namespace coding
+
+/// How much one read asks for. Longer lines make the buffer grow.
+priv const READ_CHUNK: u64 = 256 * 1024
+
+priv struct LineReader {
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where the next line starts in `buf`.
+    from: u64 = 0
+    /// Up to where `buf` is known to have no line break.
+    seen: u64 = 0
+    /// The offset of `buf` in the file.
+    base: u64 = 0
+    ended: bool = false
+}
+
+/// A line as a part of the buffer, without its line break.
+@derive(Copy)
+priv struct Line {
+    from: u64
+    to: u64
+    /// Whether a line break follows.
+    whole: bool
+}
+
+/// Starts with another file and keeps the buffer.
+priv fn line_reader_reset(mut r: LineReader) {
+    r.buf.clear()
+    r.from = 0
+    r.seen = 0
+    r.base = 0
+    r.ended = false
+}
+
+/// The next line, or `.None` at the end of the file. The view of the last line ends with this call.
+priv fn next_line(mut r: LineReader, fd: std.os.Fd) -> Option<Line> needs { std.sys.Fs } fails { ai.Error } {
+    while true {
+        let len = r.buf.len()
+        let at = std.bytes.find_byte(r.buf.view_of(), r.seen, len, '\n')
+        if at < len {
+            let line = Line { from: r.from, to: at, whole: true }
+            r.from = at + 1
+            r.seen = at + 1
+            return .Some(line)
+        }
+        if r.ended {
+            if r.from == len { return .None }
+            let line = Line { from: r.from, to: len, whole: false }
+            r.from = len
+            r.seen = len
+            return .Some(line)
+        }
+        if r.from > 0 {
+            r.buf.consume(r.from)
+            r.base += r.from
+            r.from = 0
+        }
+        let have = r.buf.len()
+        r.seen = have
+        // A long line doubles the reads, so its bytes do not move for every chunk.
+        let want = if have > READ_CHUNK { have } else { READ_CHUNK }
+        let got = std.sys.Fs.read_at(fd, r.base + have, want, mut r.buf) catch { e => fail io_error(e) }
+        if got < want { r.ended = true }
+    }
+    .None
+}
+
+/// The bytes of a line and of its line break.
+priv fn line_with_break(r: LineReader, line: Line) -> [u8] {
+    r.buf.view_range(line.from, if line.whole { line.to + 1 } else { line.to })
+}
+
+/// Whether a line has only white space, as Rust's `trim` sees it.
+priv fn is_blank_line(bytes: [u8]) -> bool {
+    if bytes.len() == 0 { return true }
+    let c = bytes[0]
+    // Nearly every line starts with a brace.
+    if c > 32 && c < 0x80 { return false }
+    let text = std.text.from_utf8_slice(bytes) ?? return false
+    ai.trim(text).is_empty()
+}
+
+/// Which version of a file a path leads to. Any write changes it.
+@derive(Copy, Eq)
+priv struct FileVersion {
+    len: u64
+    modified: i64
+    changed: i64
+    device: u64
+    inode: u64
+}
+
+priv fn version_of(st: std.sys.Stat) -> FileVersion {
+    FileVersion { len: st.len, modified: st.modified.ns, changed: st.changed.ns, device: st.dev, inode: st.inode }
+}
+
+priv fn file_version(path: str) -> Option<FileVersion> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None
+    .Some(version_of(st))
+}

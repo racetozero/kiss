@@ -1,0 +1,77 @@
+/// Which model a session uses when the caller does not name one.
+namespace coding
+
+/// What the caller asked for.
+pub struct ModelRequest {
+    pub pattern: Option<str> = .None
+    pub provider: Option<str> = .None
+    /// The caller has an API key for this run.
+    pub api_key_given: bool = false
+    /// Take over the login of another tool when no saved one works. The command line does; a library
+    /// must not write the user's credential file by itself.
+    pub import_external_credentials: bool = false
+}
+
+pub struct ChosenModel {
+    pub model: ai.Model
+    /// The level that the pattern named.
+    pub thinking: Option<ai.ThinkingLevel> = .None
+}
+
+/// The model for a session: the pattern of the request, or else the default of the settings, the
+/// default of the provider, or the first model of the catalog with a credential. `.None` means that
+/// no model can be used, and the caller says how to change that.
+pub fn choose_model(client: ai.Client, request: ModelRequest, settings: Settings, registry: ai.Registry) -> Option<ChosenModel> needs { ai.Io } fails { ai.Error } {
+    if request.pattern is .Some(pattern) {
+        let .Some(found) = registry.resolve(client, pattern, request.provider) else { fail ai.Error.new("no model matches pattern '$pattern'") }
+        return .Some(ChosenModel { model: found.model.clone(), thinking: found.thinking })
+    }
+    if settings.default_provider is .Some(_) && settings.default_model is .Some(model) {
+        if registry.resolve(client, model, settings.default_provider) is .Some(found) {
+            return .Some(ChosenModel { model: found.model.clone(), thinking: found.thinking })
+        }
+    }
+    let provider = if request.provider is .Some(_) { request.provider.clone() } else { settings.default_provider.clone() }
+    if provider is .Some(p) && registry.provider_default(client, p) is .Some(model) { return .Some(ChosenModel { model: model.clone() }) }
+    if request.api_key_given && registry.provider_default(client, request.provider ?? "anthropic") is .Some(model) {
+        return .Some(ChosenModel { model: model.clone() })
+    }
+    // Models of one provider stand together, so each answer is kept for the next one.
+    let last = ""
+    let last_signed_in = false
+    for i in 0..registry.len() {
+        if registry.provider(i) != last {
+            last = registry.provider(i).to_owned()
+            last_signed_in = registry.signed_in(client, last)
+        }
+        if last_signed_in { return .Some(ChosenModel { model: registry.model(i) }) }
+    }
+    if !request.import_external_credentials { return .None }
+    // To look into the other tools can ask the keychain of macOS, so it happens only here, and once
+    // for each credential.
+    let checked = Set.new<str>()
+    for i in 0..registry.len() {
+        let provider_id = registry.provider(i).to_owned()
+        let owner = registry.credential_provider(provider_id)
+        if !checked.insert(owner.clone()) { continue }
+        if client.resolve_api_key(owner, registry.declared_keys) is .Some(_) && registry.signed_in(client, provider_id) {
+            return .Some(ChosenModel { model: registry.model(i) })
+        }
+    }
+    .None
+}
+
+/// The model and the thinking level that a session starts with, from what [[choose_model]] gave. A
+/// resumed session keeps the model that it used last unless the request names a model or a
+/// provider, and keeps its level unless `thinking` or the pattern names one.
+pub fn model_for_session(client: ai.Client, request: ModelRequest, thinking: Option<ai.ThinkingLevel>, move chosen: ChosenModel, m: SessionManager, settings: Settings, registry: ai.Registry) -> (ai.Model, ai.ThinkingLevel) needs { std.sys.Fs } {
+    let (saved_model, saved_thinking) = m.session_settings()
+    let model = chosen.model.clone()
+    if request.pattern is .None && request.provider is .None && saved_model is .Some(saved) {
+        if registry.resolve(client, saved.1, .Some(saved.0.clone())) is .Some(found) { model = found.model.clone() }
+    }
+    let default: Option<ai.ThinkingLevel> = if settings.default_thinking_level is .Some(name) { ai.ThinkingLevel.parse(name) } else { .None }
+    let level = thinking ?? chosen.thinking ?? saved_thinking ?? default ?? .Off
+    let clamped = model.clamp_thinking_level(level)
+    (model, clamped)
+}

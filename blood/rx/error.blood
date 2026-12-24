@@ -1,0 +1,94 @@
+/// The error text of `regex-syntax`: the pattern, carets under the wrong part, and the reason.
+namespace rx
+
+/// Why a pattern was refused, in the words of the Rust crate.
+@derive(Eq)
+pub struct Error { message: str }
+
+pub impl std.Show for Error {
+    fn show(e: Self, mut out: str) { out.push(e.message) }
+}
+
+/// A place in the pattern. Lines and columns count from 1, and a column is a character.
+@derive(Copy, Eq)
+priv struct Pos {
+    at: u64
+    line: u64
+    column: u64
+}
+
+@derive(Copy, Eq)
+priv struct Span {
+    from: Pos
+    to: Pos
+}
+
+/// A refusal before it is laid out. `other` is a second place, such as the first of two equal names.
+struct Fault {
+    why: str
+    span: Span
+    other: Option<Span>
+}
+
+priv fn repeat(c: str, n: u64) -> str { c.repeat(n) }
+
+/// The lines of `text` as Rust's `str::lines` splits them.
+priv fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") { out.push(line.clone()) }
+    if text.is_empty() || text.ends_with("\n") { let _ = out.try_pop() }
+    for i in 0..out.len() {
+        let is_last = i + 1 == out.len() && !text.ends_with("\n")
+        if !is_last && out[i].ends_with("\r") { out[i] = out[i][..out[i].len() - 1].clone() }
+    }
+    out
+}
+
+fn Fault.message(f: Fault, pattern: str) -> str {
+    let lines = lines_of(pattern)
+    let is_multi = pattern.contains("\n")
+    let count = lines.len() + if pattern.ends_with("\n") { 1 } else { 0 }
+    let width: u64 = if count <= 1 { 0 } else { "$count".len() }
+    let spans: Vec<Span> = [f.span]
+    if f.other is .Some(s) {
+        if s.from.at < f.span.from.at { spans = [s, f.span] } else { spans.push(s) }
+    }
+
+    let out = "regex parse error:\n"
+    let divider = repeat("~", 79)
+    if is_multi { out.push("$divider\n") }
+    for i in 0..lines.len() {
+        if width > 0 {
+            let number = "${i + 1}"
+            out.push(repeat(" ", width - number.len()))
+            out.push("$number: ")
+        } else {
+            out.push("    ")
+        }
+        out.push(lines[i])
+        out.push("\n")
+        let notes = ""
+        let column: u64 = 0
+        for s in spans {
+            if s.from.line != s.to.line || s.from.line != i + 1 { continue }
+            if notes.is_empty() { notes.push(repeat(" ", if width == 0 { 4 } else { 2 + width })) }
+            if s.from.column - 1 > column {
+                notes.push(repeat(" ", s.from.column - 1 - column))
+                column = s.from.column - 1
+            }
+            let len = std.num.max(1u64, s.to.column.saturating_sub(s.from.column))
+            notes.push(repeat("^", len))
+            column += len
+        }
+        if !notes.is_empty() { out.push("$notes\n") }
+    }
+    if is_multi {
+        out.push("$divider\n")
+        for s in spans {
+            if s.from.line == s.to.line { continue }
+            out.push("on line ${s.from.line} (column ${s.from.column}) through line ${s.to.line} (column ${s.to.column - 1})\n")
+        }
+    }
+    out.push("error: ${f.why}")
+    out
+}

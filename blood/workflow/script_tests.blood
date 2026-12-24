@@ -1,0 +1,131 @@
+namespace workflow
+
+priv const AUDIT: str = r#"
+export const meta = {
+  name: 'audit-routes',
+  description: 'Audit every tool file for missing path checks',
+  phases: [{ title: 'Discover' }, { title: 'Audit' }],
+}
+
+phase('Discover')
+const found = await agent('List every .rs file under crates/kiss-coding/src/tools.', {
+  schema: {
+    type: 'object',
+    required: ['files'],
+    properties: { files: { type: 'array', items: { type: 'string' } } },
+  },
+})
+
+phase('Audit')
+const audits = await pipeline(found.files, file =>
+  agent(`Audit ${file} for missing path checks.`, { label: file }),
+)
+
+return audits.filter(Boolean)
+"#
+
+/// The first parse error of `source`, or an empty message when there is none.
+priv fn parse_error(source: str) -> Diagnostic {
+    try {
+        let _ = Script.parse(source)?
+        Diagnostic { line: 0, column: 0, message: "" }
+    } catch { e => e }
+}
+
+priv fn help_of(e: Diagnostic) -> view str { if e.help is .Some(help) { help } else { "" } }
+
+test "the reference script parses" {
+    let script = Script.parse(AUDIT)?
+    assert script.meta.name == "audit-routes"
+    assert script.meta.description == "Audit every tool file for missing path checks"
+    assert script.phases == ["Discover", "Audit"]
+}
+
+test "a data dependent fan out reports an unknown agent count" {
+    // One agent is certain. The pipeline over a list fetched at run time is not, so the total is
+    // deliberately not guessed.
+    assert Script.parse(AUDIT)?.estimated_agents == .None
+}
+
+test "a fixed fan out reports an exact agent count" {
+    let script = Script.parse(r#"
+export const meta = { name: 'three', description: 'Three fixed agents' }
+const results = await parallel([
+  () => agent('one'),
+  () => agent('two'),
+  () => agent('three'),
+])
+return results
+"#)?
+    assert script.estimated_agents == .Some(3)
+}
+
+test "a sequential script reports its exact count" {
+    let script = Script.parse(r#"
+export const meta = { name: 'two', description: 'Two agents in order' }
+const first = await agent('one')
+const second = await agent(`two after ${first}`)
+return [first, second]
+"#)?
+    assert script.estimated_agents == .Some(2)
+}
+
+test "a loop that starts agents is unbounded" {
+    let script = Script.parse(r#"
+export const meta = { name: 'loop', description: 'One agent per item' }
+const out = []
+for (const item of args) {
+  out.push(await agent(`check ${item}`))
+}
+return out
+"#)?
+    assert script.estimated_agents == .None
+}
+
+test "phase titles not declared in meta are still listed" {
+    let script = Script.parse(r#"
+export const meta = { name: 'p', description: 'Phases', phases: [{ title: 'First' }] }
+phase('First')
+const a = await agent('a')
+phase('Second')
+const b = await agent('b')
+return [a, b]
+"#)?
+    assert script.phases == ["First", "Second"]
+}
+
+test "a missing meta block explains what to write" {
+    let e = parse_error("const a = await agent('x')\nreturn a\n")
+    assert e.message.contains("no `meta` block")
+    assert help_of(e).contains("export const meta")
+}
+
+test "meta must hold only literals" {
+    let e = parse_error("export const meta = { name: 'x', description: makeDescription() }\nreturn 1\n")
+    assert e.message.contains("only literal values")
+}
+
+test "meta requires a name and a description" {
+    assert parse_error("export const meta = { name: 'x' }\nreturn 1\n").message.contains("`description`")
+    assert parse_error("export const meta = { description: 'x' }\nreturn 1\n").message.contains("`name`")
+}
+
+test "unsupported syntax names a supported alternative" {
+    let e = parse_error("export const meta = { name: 'x', description: 'y' }\nfor (let i = 0; i < 3; i++) {}\n")
+    assert e.line == 2
+    assert e.message.contains("for (const item of list)")
+    assert help_of(e).contains("pipeline(list, item => agent(...))")
+    let imported = parse_error("export const meta = { name: 'x', description: 'y' }\nimport fs from 'fs'\n")
+    assert imported.message.contains("`import` is not supported")
+    assert help_of(imported).contains("loads no modules")
+}
+
+test "deep nesting is rejected rather than overflowing the stack" {
+    let source = "export const meta = { name: 'x', description: 'y' }\nconst a = ${"(".repeat(200)}1${")".repeat(200)}"
+    assert parse_error(source).message.contains("nests too deeply")
+}
+
+test "a long run of prefix operators needs no stack" {
+    let script = Script.parse("export const meta = { name: 'x', description: 'y' }\nreturn ${"!".repeat(200000)}1")?
+    assert script.estimated_agents == .Some(0)
+}

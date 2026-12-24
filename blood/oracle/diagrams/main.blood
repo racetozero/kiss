@@ -1,0 +1,78 @@
+namespace oracle.diagrams
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let out = std.bytes.Bytes.new()
+    if args.len() > 0 && args[0] == "chars" {
+        characters(mut out)
+        std.sys.Stdio.write_out(out)?
+        return
+    }
+    let rounds: u64 = if args.len() > 1 && args[0] == "bench" { std.num.parse_u64(args[1]) ?? 1 } else { 1 }
+    let today: Option<i64> = if std.sys.Env.var("TODAY") is .Some(day) { .Some(std.num.parse_i64(day) ?? 0) } else { .None }
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    let text = input.to_str() ?? ""
+    let start = std.perf.now_ns()
+    for _ in 0..rounds {
+        out.clear()
+        for case in text.split("\0") {
+            if case.is_empty() { continue }
+            render(case, today, mut out)
+            out.push_byte('\0')
+        }
+    }
+    if args.len() > 1 {
+        out.clear()
+        out.push_str("${(std.perf.now_ns() - start) / rounds / 1000} us per round\n")
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+fn render(case: str, today: Option<i64>, mut out: std.bytes.Bytes) {
+    let line = case.find("\n") ?? 0
+    let head: view str = case[..line]
+    let source = case[line + 1..].clone()
+    let space = head.find(" ") ?? 0
+    let arg = std.num.parse_u64(head[space + 1..]) ?? 0
+    match head[..space] {
+        "width" => out.push_u64(diagrams.str_width(source))
+        "latex" => {
+            if diagrams.latex(source, arg == 1) is .Some(text) {
+                out.push_str("ok\n")
+                out.push_str(text)
+            } else {
+                out.push_str("none")
+            }
+        }
+        "mermaid" => {
+            match diagrams.draw_mermaid(source, arg, true, today) {
+                .Drawn(text) if text.is_empty() => out.push_str("blank")
+                .Drawn(text) => {
+                    out.push_str("ok\n")
+                    out.push_str(text)
+                }
+                .TooWide(needed) => out.push_str("wide $needed")
+                .Failed(message) => out.push_str("error $message")
+            }
+        }
+        _ => out.push_str("unknown case kind")
+    }
+}
+
+fn characters(mut out: std.bytes.Bytes) {
+    for n in 0u32..0x110000 {
+        let .Some(c) = std.text.Char.check(n) else { continue }
+        let flags = 0u64
+        if std.text.is_whitespace(c) { flags += 1 }
+        if std.text.is_alphanumeric(c) { flags += 2 }
+        if c < 32 || c >= 127 && c < 160 { flags += 4 }
+        let low: u32 = std.text.lower_char(c)
+        let width = diagrams.char_width(c)
+        if flags == 0 && low == c && width is .Some(1) { continue }
+        out.push_str(std.text.fmt_hex_u64(c.to_u64(), 1))
+        out.push_str(if width is .Some(w) { " $w $flags " } else { " - $flags " })
+        if low != c { out.push_str(std.text.from_scalar(low)) }
+        out.push_byte('\n')
+    }
+}

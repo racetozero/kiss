@@ -24,46 +24,42 @@ priv struct PageCache {
     age: u64 = 0
 }
 
-priv fn PageCache.fresh(c: PageCache, key: str) -> Option<core.Json> {
+/// The kept result of `key`. An old one counts only with `also_old`.
+priv fn cache_find(c: PageCache, key: str, also_old: bool) -> Option<core.Json> {
     let now = std.perf.now_ns()
-    for k in c.list { if k.key == key && k.expires > now { return .Some(k.value.clone()) } }
+    for k in c.list { if k.key == key && (also_old || k.expires > now) { return .Some(k.value.clone()) } }
     .None
 }
 
-priv fn PageCache.stale(c: PageCache, key: str) -> Option<core.Json> {
-    for k in c.list { if k.key == key { return .Some(k.value.clone()) } }
-    .None
-}
+priv fn cache_forget(mut c: PageCache, key: str) { c.list.retain { k => k.key != key } }
 
-priv fn PageCache.forget(mut c: PageCache, key: str) { c.list.retain { k => k.key != key } }
-
-priv fn PageCache.forget_all(mut c: PageCache, prefix: str) {
+priv fn cache_forget_all(mut c: PageCache, prefix: str) {
     c.age += 1
     c.list.retain { k => !k.key.starts_with(prefix) }
 }
 
 /// Keeps `value` for as long as it says. `age` is that of the cache when the request went out.
-priv fn PageCache.keep(mut c: PageCache, key: str, value: core.Json, age: u64) {
+priv fn cache_keep(mut c: PageCache, key: str, value: core.Json, age: u64) {
     let ttl = std.num.min(value.get_u64("ttlMs") ?? 0, MAX_TTL_MS)
     if ttl == 0 || age != c.age { return }
-    c.forget(key)
+    cache_forget(mut c, key)
     if c.list.len() >= MAX_CACHED { let _ = try c.list.remove(0) }
     c.list.push(Kept { key: key.clone(), value: value.clone(), expires: std.perf.now_ns() + ttl * 1_000_000 })
 }
 
 /// The key of one page of a list, or of a resource.
-priv fn page_key(method: str, cursor: core.Json) -> str { "$method:${cursor.dump()}" }
+priv fn page_key(method: str, which: core.Json) -> str { "$method:${which.dump()}" }
 
 /// Removes what a notice of the server makes invalid.
-priv fn PageCache.notice(mut c: PageCache, method: str, params: core.Json) {
+priv fn cache_notice(mut c: PageCache, method: str, params: core.Json) {
     match method {
-        "notifications/tools/list_changed" => c.forget_all("tools/list:")
-        "notifications/prompts/list_changed" => c.forget_all("prompts/list:")
+        "notifications/tools/list_changed" => cache_forget_all(mut c, "tools/list:")
+        "notifications/prompts/list_changed" => cache_forget_all(mut c, "prompts/list:")
         "notifications/resources/list_changed" => {
-            c.forget_all("resources/list:")
-            c.forget_all("resources/templates/list:")
+            cache_forget_all(mut c, "resources/list:")
+            cache_forget_all(mut c, "resources/templates/list:")
         }
-        "notifications/resources/updated" => if params.get("uri") is .Some(uri) && uri.is_str() { c.forget_all(page_key("resources/read", uri)) }
+        "notifications/resources/updated" => if params.get("uri") is .Some(uri) && uri.is_str() { cache_forget_all(mut c, page_key("resources/read", uri)) }
         _ => {}
     }
 }

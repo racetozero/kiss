@@ -1,0 +1,276 @@
+/// Remote compaction (version 2) of OpenAI Responses. It returns the opaque history that later
+/// OpenAI turns can replay; the local summary for every other provider belongs to a higher layer.
+namespace ai
+
+priv const COMPACTION_FEATURE: str = "remote_compaction_v2"
+priv const FEATURES_HEADER: str = "x-codex-beta-features"
+priv const RETAINED_USER_TOKENS: u64 = 20_000
+
+/// What OpenAI's remote compaction puts in the place of the history.
+pub struct RemoteCompaction {
+    pub replacement_history: Vec<core.Json>
+    pub usage: Option<Usage>
+}
+
+/// Names the model for which a compaction is valid.
+pub fn Model.compaction_key(m: Model) -> str { "${m.provider}:${m.api}:${m.id}" }
+
+/// Whether the provider can compact a conversation itself: only on OpenAI's own servers.
+pub fn supports_remote_compaction(model: Model) -> bool {
+    match model.api {
+        "openai-responses" if model.provider == "openai" => official_host(model, "api.openai.com")
+        "openai-codex-responses" if model.provider == "openai-codex" => official_host(model, "chatgpt.com")
+        _ => false
+    }
+}
+
+priv fn official_host(model: Model, expected: str) -> bool {
+    if trim(model.base_url).is_empty() { return true }
+    let url = std.url.parse(model.base_url) ?? return false
+    url.host == expected
+}
+
+/// The details that a session stores with the compaction.
+pub fn RemoteCompaction.details(r: RemoteCompaction, model: Model) -> core.Json {
+    let remote = member("version", .Int(2))
+    remote.set_str("provider", "openai-responses-compaction")
+    remote.set_str("implementation", "responses_compaction_v2")
+    remote.set_str("modelKey", model.compaction_key())
+    remote.set("replacementHistory", .Array(r.replacement_history.clone()))
+    if r.usage is .Some(usage) {
+        let text = std.bytes.Bytes.new()
+        usage.write_json(mut text)
+        remote.set("usage", core.parse_json(text.into_str() ?? "") ?? .Null)
+    }
+    member("remoteCompaction", move remote)
+}
+
+pub fn compact_remotely(client: Client, model: Model, context: Context, options: StreamOptions) -> RemoteCompaction needs { Io } fails { Error } {
+    if !supports_remote_compaction(model) { fail Error { text: "remote compaction is not supported for this model" } }
+    let secret = if options.credential is .Some(c) { c.value().to_owned() } else { "" }
+    compact_at(client, model, context, options, responses_url(client.env, model, provider_base_url(model, secret))?)?
+}
+
+/// What the reply gave so far.
+priv struct CompactionReply {
+    items: Vec<core.Json> = []
+    usage: Option<core.Json> = .None
+    completed: bool = false
+    problem: Option<Error> = .None
+}
+
+priv fn compact_at(client: Client, model: Model, context: Context, options: StreamOptions, url: str) -> RemoteCompaction needs { Io } fails { Error } {
+    let .Some(credential) = options.credential else { fail Error { text: "OpenAI remote compaction needs an API key" } }
+    let secret = credential.value().to_owned()
+    let body = compaction_request(model, context, options)
+    let req = net.Request.post(url, std.bytes.of_str(body.dump()))
+    req.headers = compaction_headers(client, model, options, secret)?
+    let x = try { client.pool.open(move req)? } catch {
+        net.Error { kind: .Cancelled, .. } => fail Error { text: "OpenAI remote compaction was cancelled" }
+        e => fail transport_error(e)
+    }
+    if x.status < 200 || x.status > 299 {
+        let status = status_text(x.status)
+        fail Error { text: "OpenAI remote compaction failed ($status): ${truncate_err(refused_body(client, move x))}" }
+    }
+    let reply = CompactionReply {}
+    let flow = read_compaction(mut x, mut reply)
+    client.pool.finish(move x)
+    match flow {
+        .Aborted => fail Error { text: "OpenAI remote compaction was cancelled" }
+        .Failed(why) => fail Error { text: if why.starts_with("stream error: ") { why[14..].clone() } else { why.clone() } }
+        _ => {}
+    }
+    if reply.problem is .Some(e) { fail e.clone() }
+    if !reply.completed { fail Error { text: "OpenAI remote compaction stream ended before response.completed" } }
+    if reply.items.len() != 1 { fail Error { text: "OpenAI remote compaction expected exactly one compaction item, got ${reply.items.len()}" } }
+    let usage: Option<Usage> = .None
+    if reply.usage is .Some(counts) {
+        let u = Usage {}
+        responses_usage(counts, mut u)
+        finalize_cost(mut u, model)
+        usage = .Some(move u)
+    }
+    let input = body.get("input") ?? body
+    let sent = input.as_array() ?? fail Error { text: "OpenAI remote compaction sent no input" }
+    RemoteCompaction { replacement_history: replacement_history(sent[..sent.len() - 1], reply.items[0])?, usage: move usage }
+}
+
+/// A failed request in reqwest's words, with curl's reason as the cause.
+priv fn transport_error(e: net.Error) -> Error {
+    let detail = e.detail.clone()
+    let short = net.Error { kind: e.kind, url: e.url.clone(), detail: "" }
+    Error { text: "$short", cause: detail }
+}
+
+priv fn read_compaction(mut x: net.Exchange, mut reply: CompactionReply) -> Flow needs { Io } {
+    read_sse(mut x) { p, e =>
+        try { compaction_event(std.text.from_utf8_lossy(p.data(e)), mut reply)? } catch { why => {
+            reply.problem = .Some(why.clone())
+        } }
+        if reply.problem is .Some(_) { .Done } else { .Continue }
+    }
+}
+
+priv fn compaction_headers(client: Client, model: Model, options: StreamOptions, secret: str) -> net.Headers needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let headers = net.Headers.new()
+    headers.push("content-type", "application/json")
+    headers.push("accept", "text/event-stream")
+    headers.push(FEATURES_HEADER, compaction_features(model))
+    headers.push("authorization", "Bearer $secret")
+    for h in model.headers.entries { if !h.0.eq_ignore_ascii_case(FEATURES_HEADER) { headers.push(h.0, h.1) } }
+    headers.push("x-codex-installation-id", codex_installation_id(client))
+    if options.session_id is .Some(session) {
+        headers.push("session_id", session)
+        headers.push("x-codex-window-id", "$session:0")
+    }
+    if model.api == "openai-codex-responses" {
+        let .Some(account) = jwt_account_id(secret) else { fail Error { text: "OpenAI Codex access token has no account ID" } }
+        headers.push("chatgpt-account-id", account)
+        headers.push("originator", "kiss")
+        headers.push("user-agent", "kiss/$KISS_VERSION")
+        headers.push("OpenAI-Beta", "responses=experimental")
+        if options.session_id is .Some(session) {
+            headers.push("session-id", session)
+            headers.push("x-client-request-id", session)
+        }
+    }
+    headers
+}
+
+/// The installation ID of Codex on this machine, or one that lasts as long as the client.
+priv fn codex_installation_id(c: Client) -> str needs { std.sys.Fs, std.sys.Random } {
+    let root = if c.env.var("CODEX_HOME") is .Some(dir) { dir.to_owned() } else if c.env.home is .Some(home) { "$home/.codex" } else { "" }
+    if !root.is_empty() {
+        let text = std.sys.Fs.read_text("$root/installation_id") ?? ""
+        if parse_uuid(trim(text).to_owned()) is .Some(id) { return id }
+    }
+    let fresh = (std.Uuid.v4() ?? std.Uuid.nil()).text()
+    c.installation_id.with { mut id =>
+        if id.is_empty() { id = fresh.clone() }
+        id.clone()
+    }
+}
+
+/// The normal form of a UUID in any form that Rust's `uuid` crate reads: with or without hyphens, in
+/// braces, or as a URN.
+priv fn parse_uuid(text: str) -> Option<str> {
+    let bare = if text.starts_with("urn:uuid:") { text[9..].clone() } else if text.starts_with("{") && text.ends_with("}") { text[1..text.len() - 1].clone() } else { text.clone() }
+    if bare.len() == 32 && !bare.contains("-") {
+        for b in std.bytes.of_str(bare) { if !std.text.is_ascii_hexdigit(b) { return .None } }
+        bare = "${bare[..8]}-${bare[8..12]}-${bare[12..16]}-${bare[16..20]}-${bare[20..]}"
+    }
+    if (try std.Uuid.parse(bare)).ok() is .Some(id) { .Some(id.text()) } else { .None }
+}
+
+priv fn compaction_request(model: Model, context: Context, options: StreamOptions) -> core.Json {
+    let body = responses_request(model, context, options)
+    let input = (body.get("input") ?? body).to_owned()
+    input.push(typed("compaction_trigger"))
+    body.set("input", move input)
+    body.set("stream", .Bool(true))
+    body.set("store", .Bool(false))
+    body.set("parallel_tool_calls", .Bool(true))
+    body.set_str("tool_choice", "auto")
+    body.set("include", .Array([core.Json.str("reasoning.encrypted_content")]))
+    if body.get("tools") is .None { body.set("tools", core.Json.array()) }
+    let _ = body.remove("max_output_tokens")
+    let _ = body.remove("temperature")
+    body
+}
+
+priv fn compaction_features(model: Model) -> str {
+    let features: Vec<str> = []
+    for h in model.headers.entries {
+        if h.0.eq_ignore_ascii_case(FEATURES_HEADER) {
+            for part in h.1.split(",") { if !trim(part).is_empty() { features.push(trim(part).to_owned()) } }
+            break
+        }
+    }
+    if !features.contains(COMPACTION_FEATURE) { features.push(COMPACTION_FEATURE.clone()) }
+    std.text.join(features, ",")
+}
+
+priv fn compaction_event(data: str, mut reply: CompactionReply) fails { Error } {
+    if data == "[DONE]" || trim(data).is_empty() { return }
+    let v = try { core.parse_json(data)? } catch { e => fail Error { text: "parse OpenAI remote compaction SSE event", cause: "$e" } }
+    let nothing: core.Json = .Null
+    match v.get_str("type") ?? "" {
+        "error" => fail Error { text: "OpenAI remote compaction failed: ${v.get_str("message") ?? "unknown Responses error"}" }
+        "response.failed" => {
+            let error = (v.get("response") ?? nothing).get("error") ?? nothing
+            fail Error { text: "OpenAI remote compaction failed: ${error.get_str("message") ?? "Responses request failed"}" }
+        }
+        "response.output_item.done" => {
+            let item = v.get("item") ?? nothing
+            if (item.get_str("type") ?? "") == "compaction" { reply.items.push(item.to_owned()) }
+        }
+        "response.completed" => {
+            reply.completed = true
+            let usage = (v.get("response") ?? nothing).get("usage") ?? nothing
+            if !usage.is_null() { reply.usage = .Some(usage.to_owned()) }
+        }
+        _ => {}
+    }
+}
+
+/// The newest user messages, up to a token budget, and the compaction item after them.
+priv fn replacement_history(input: [core.Json], item: core.Json) -> Vec<core.Json> fails { Error } {
+    if (item.get_str("type") ?? "") != "compaction" { fail Error { text: "OpenAI remote compaction did not return a compaction item" } }
+    let left = RETAINED_USER_TOKENS
+    let kept: Vec<core.Json> = []
+    let i = input.len()
+    while i > 0 && left > 0 {
+        i -= 1
+        let is_user = (input[i].get_str("type") ?? "") == "message" && (input[i].get_str("role") ?? "") == "user"
+        let content = if input[i].get("content") is .Some(c) { c.count() } else { 0 }
+        if !is_user || content == 0 { continue }
+        let tokens = message_text_tokens(input[i])
+        if tokens <= left {
+            kept.push(input[i].clone())
+            left -= tokens
+        } else if cut_message(input[i], left * 4) is .Some(short) {
+            kept.push(short.clone())
+            left = 0
+        }
+    }
+    kept.reverse()
+    kept.push(item.clone())
+    kept
+}
+
+/// About four bytes of text for each token.
+priv fn message_text_tokens(item: core.Json) -> u64 {
+    let bytes: u64 = 0
+    if item.get("content") is .Some(.Array(parts)) {
+        for part in parts { bytes += (part.get_str("text") ?? "").len() }
+    }
+    std.num.max((bytes + 3) / 4, 1)
+}
+
+/// The message with at most `limit` characters of text. Images stay.
+priv fn cut_message(item: core.Json, limit: u64) -> Option<core.Json> {
+    let left = limit
+    let content: Vec<core.Json> = []
+    let .Some(.Array(parts)) = item.get("content") else { return .None }
+    for part in parts {
+        if (part.get_str("type") ?? "") == "input_image" {
+            content.push(part.clone())
+            continue
+        }
+        let .Some(text) = part.get_str("text") else { continue }
+        if left == 0 || text.is_empty() { continue }
+        let end: u64 = 0
+        while end < text.len() && left > 0 {
+            end += std.text.decode_char(text, end).len
+            left -= 1
+        }
+        let short = part.clone()
+        short.set_str("text", text[..end])
+        content.push(move short)
+    }
+    if content.len() == 0 { return .None }
+    let out = item.clone()
+    out.set("content", .Array(move content))
+    .Some(out)
+}

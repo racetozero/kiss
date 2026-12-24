@@ -138,7 +138,7 @@ priv fn deliver(s: Slot, move m: Incoming, asked_by: Option<u64>, shared: bool) 
     match m {
         .Response { id, result } => if own_id(id) is .Some(n) { settle(s, n, .Result(result.clone())) }
         .Error { id, error } => if id is .Some(given) && own_id(given) is .Some(n) { settle(s, n, .Refused(error.clone())) }
-        .Notification { method, params } => s.state.with { mut st => st.cache.notice(method, params) }
+        .Notification { method, params } => s.state.with { mut st => cache_notice(mut st.cache, method, params) }
         .Request { id, method, params } => s.state.with { mut st =>
             let related = if shared { st.pending.len() > 0 } else {
                 if asked_by is .Some(n) { st.pending.find_index({ p => p.id == n }) is .Some(_) } else { false }
@@ -181,19 +181,21 @@ priv fn CallFault.text(f: CallFault) -> str {
 /// `std.perf.now_ns`. A caller that stops waiting tells the server so.
 priv fn ask(s: Slot, epoch: u64, method: str, params: core.Json, end: u64) -> core.Json fails { CallFault } {
     let inbox = std.sync.Channel.new<Reply>(1)
-    let sent = s.state.with { mut st =>
-        if st.epoch != epoch || st.phase != .Open { Option<u64>.None } else {
-            let id = st.next_id
+    let id: u64 = 0
+    let is_sent = s.state.with { mut st =>
+        let is_open = st.epoch == epoch && st.phase == .Open
+        if is_open {
+            id = st.next_id
             let token = st.next_token
             st.next_id += 1
             st.next_token += 1
             st.pending.push_linear(Pending { id, sink: inbox.sink() })
             let message = request(id, token, method, params, st.version)
             post(mut st, .Ask { id, message })
-            .Some(id)
         }
+        is_open
     }
-    let .Some(id) = sent else {
+    if !is_sent {
         std.sync.Channel.release(move inbox)
         fail .Closed
     }

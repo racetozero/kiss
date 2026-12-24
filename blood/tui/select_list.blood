@@ -1,0 +1,200 @@
+/// Filterable, scrollable selection list (model picker, session picker, settings, tree view).
+namespace tui
+
+pub struct SelectItem {
+    pub label: str
+    pub detail: Option<str> = .None
+    /// Opaque payload index for the caller.
+    pub value: u64
+}
+
+pub struct SelectList {
+    pub items: Vec<SelectItem>
+    priv filter: str = ""
+    pub selected: u64 = 0
+    pub max_visible: u64 = 10
+    pub title: str
+    /// Puts the secondary detail on its own indented line.
+    pub detail_below: bool = false
+    priv theme: Theme
+    /// The positions of the items that match the filter, best match first, unless `stale`.
+    priv filtered: Vec<u64>
+    priv stale: bool = true
+}
+
+pub fn SelectList.new(title: str, move items: Vec<SelectItem>, move theme: Theme) -> SelectList {
+    SelectList { title: title.clone(), items: move items, theme: move theme, filtered: [] }
+}
+
+priv fn SelectList.find_matches(l: SelectList) -> Vec<u64> {
+    if l.filter.is_empty() { return [i for i in 0..l.items.len()] }
+    let ranking = Ranking.new(l.filter)
+    for item in l.items { ranking.add(item.label) }
+    ranking.finish()
+}
+
+/// The positions of the items that match the filter, best match first.
+pub fn SelectList.filtered_indices(mut l: SelectList) -> [u64] {
+    if l.stale {
+        l.filtered = l.find_matches()
+        l.stale = false
+    }
+    l.filtered.view_of()
+}
+
+/// Moves the selection by `delta` and wraps around at both ends.
+pub fn SelectList.move_selection(mut l: SelectList, delta: i64) {
+    let count = l.filtered_indices().len().to_i64()
+    if count == 0 { return }
+    l.selected = (((l.selected.to_i64() + delta) % count + count) % count).to_u64()
+}
+
+pub fn SelectList.filter(l: SelectList) -> view str { l.filter }
+
+/// Edits the filter with a key, as a one-line text field. Returns whether the key was an edit.
+pub fn SelectList.edit_filter(mut l: SelectList, key: KeyEvent) -> bool {
+    let filter = l.filter.clone()
+    if !edit_single_line(mut filter, key) { return false }
+    l.set_filter(filter)
+    true
+}
+
+pub fn SelectList.set_filter(mut l: SelectList, filter: str) {
+    l.filter = filter.clone()
+    l.selected = 0
+    l.stale = true
+}
+
+/// Selects the visible item with this opaque value. Useful after a caller builds the labels again
+/// and keeps the same logical choices; it also works with a filter.
+pub fn SelectList.select_value(mut l: SelectList, value: u64) -> bool {
+    let count = l.filtered_indices().len()
+    for i in 0..count {
+        if l.items[l.filtered[i]].value == value {
+            l.selected = i
+            return true
+        }
+    }
+    false
+}
+
+pub fn SelectList.current(mut l: SelectList) -> Option<view SelectItem> {
+    let count = l.filtered_indices().len()
+    if l.selected >= count { return .None }
+    l.items.get_view(l.filtered[l.selected])
+}
+
+/// The first visible position, with the selection near the middle, and how many are visible.
+priv fn SelectList.window(l: SelectList, count: u64) -> (u64, u64) {
+    let visible = std.num.min(l.max_visible, count)
+    let start = if l.selected > visible / 2 { l.selected - visible / 2 } else { 0 }
+    (std.num.min(start, count - visible), visible)
+}
+
+/// A compact row is one terminal row. A newline from a skill description (YAML `>` or `|`) would
+/// move the cursor to another row, and the renderer would then write later rows in the wrong place.
+priv fn push_one_line(mut out: str, text: str) {
+    let b: [u8] = text
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        let next = at + utf8_size(b[at])
+        if is_control(decode(b, at)) {
+            out.push(text[from..at])
+            out.push(" ")
+            from = next
+        }
+        at = next
+    }
+    out.push(text[from..])
+}
+
+/// Renders only selectable rows, for completion menus where the editor already shows the filter.
+pub fn SelectList.render_compact(mut l: SelectList, width: u64, label_prefix: str) -> Vec<str> {
+    let count = l.filtered_indices().len()
+    if count == 0 { return [l.theme.fg("dim", "  No matching commands")] }
+    let window = l.window(count)
+    let widest: u64 = 0
+    for index in l.filtered { widest = std.num.max(widest, display_width("$label_prefix${l.items[index].label}")) }
+    // Use the row width for long primary labels. File completion puts the base name here and the
+    // full path in the detail.
+    let primary_width = std.num.min(std.num.max(widest + 2, 12), std.num.max(width, 1))
+    let out: Vec<str> = []
+    for at in window.0..window.0 + window.1 {
+        let item = l.items[l.filtered[at]]
+        let label: str = ""
+        push_one_line(mut label, label_prefix)
+        push_one_line(mut label, item.label)
+        let row: str = if at == l.selected { "→ " } else { "  " }
+        row.push(truncate_to_width(label, if primary_width > 2 { primary_width - 2 } else { 0 }))
+        if width > 40 {
+            if item.detail is .Some(detail) {
+                let used = display_width(row)
+                let padding = if primary_width + 2 > used { primary_width + 2 - used } else { 1 }
+                if width > used + padding + 10 {
+                    push_spaces(mut row, padding)
+                    let plain: str = ""
+                    push_one_line(mut plain, detail)
+                    row.push(l.theme.fg("muted", truncate_to_width(plain, width - used - padding)))
+                }
+            }
+        }
+        if display_width(row) > width { row = truncate_to_width(strip_ansi(row), width) }
+        if at == l.selected { row = l.theme.fg("accent", row) }
+        out.push(move row)
+    }
+    out
+}
+
+/// `(selected/total)` when the compact rows do not show every match. Callers put it on their own
+/// status row, so the menu height is stable.
+pub fn SelectList.position_label(mut l: SelectList) -> Option<str> {
+    let count = l.filtered_indices().len()
+    if count <= l.max_visible { return .None }
+    .Some("(${l.selected + 1}/$count)")
+}
+
+/// The list as lines that are at most `width` cells wide.
+pub fn SelectList.render(mut l: SelectList, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in wrap_text(l.title, width) { out.push(l.theme.fg("accent", l.theme.bold(line))) }
+    if !l.filter.is_empty() {
+        for line in wrap_text("filter: ${l.filter}", width) { out.push(l.theme.fg("muted", line)) }
+    }
+    let count = l.filtered_indices().len()
+    if count == 0 {
+        out.push(l.theme.fg("dim", "(no matches)"))
+        return out
+    }
+    let window = l.window(count)
+    let background = l.theme.color("selectedBg").bg_code()
+    for at in window.0..window.0 + window.1 {
+        let item = l.items[l.filtered[at]]
+        let label = item.label.clone()
+        if !l.detail_below {
+            if item.detail is .Some(detail) {
+                label.push("  ")
+                label.push(detail)
+            }
+        }
+        let rows = wrap_text(label, if width > 3 { width - 2 } else { 1 })
+        let details = rows.len()
+        if l.detail_below {
+            if item.detail is .Some(detail) { wrap_text_into(detail, if width > 5 { width - 4 } else { 1 }, mut rows) }
+        }
+        for i in 0..rows.len() {
+            let row: str = if i == 0 && at == l.selected { "→ " } else { "  " }
+            if i >= details { row.push("  ") }
+            row.push(rows[i])
+            if at == l.selected {
+                out.push("$background${fit_to_width(row, width)}\u{1b}[49m")
+            } else if i >= details {
+                out.push(l.theme.fg("muted", row))
+            } else {
+                out.push(move row)
+            }
+        }
+    }
+    if l.position_label() is .Some(position) { out.push(l.theme.fg("dim", position)) }
+    out
+}

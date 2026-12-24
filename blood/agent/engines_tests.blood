@@ -1,0 +1,77 @@
+/// The Rust tests that need the packages `schema` and `textdiff`.
+namespace agent
+
+test "invalid arguments rejected by schema" {
+    provide { Io } {
+        // An object cannot be coerced to the string that the schema requires.
+        let s = script([answer_call("echo", r#"{"value":{"text":42}}"#, .ToolUse), answer("ok", .Stop)], Settings {})
+        let results = results_of(run_script(s, "go", fake_config()))
+        let calls = s.calls.load(.SeqCst)
+        let _ = close_script(move s)
+        assert calls == 0
+        assert results[0].is_error
+        assert ai.join_text(results[0].content, "") == "Invalid tool arguments: /value: {\"text\":42} is not of type \"string\""
+    }
+}
+
+test "normal calls to the file and shell tools are valid" {
+    let t = tools_in("/")
+    for (name, args) in [
+        ("read", r#"{"path":"src/lib.rs","offset":10,"limit":200}"#), ("bash", r#"{"command":"ls","timeout":30}"#)
+        ("edit", r#"{"path":"a.rs","edits":[{"oldText":"a","newText":"b"}]}"#), ("write", r#"{"path":"a.rs","content":"text"}"#)
+    ] {
+        let .Some(spec) = t.spec(name) else { fail ai.Error.new("no tool $name") }
+        validate_arguments(spec.def.parameters, json(args))?
+    }
+}
+
+/// Edits a file that holds `before`, and returns the file after it, or the error.
+priv fn edited(dir: str, before: str, args: str) -> str needs { Io } {
+    put("$dir/f.txt", before)
+    let r = use_tool(dir, "edit", args)
+    if r.is_error { r.output_text() } else { get("$dir/f.txt") }
+}
+
+test "applies multiple edits" {
+    provide { Io, std.sys.SystemEnv } {
+        in_temp_dir({ dir =>
+            assert edited(dir, "alpha\nbeta\ngamma\n", r#"{"path":"f.txt","edits":[{"oldText":"alpha","newText":"ALPHA"},{"oldText":"gamma","newText":"GAMMA"}]}"#) == "ALPHA\nbeta\nGAMMA\n"
+        })?
+    }
+}
+
+test "edits that do not fit fail" {
+    provide { Io, std.sys.SystemEnv } {
+        in_temp_dir({ dir =>
+            // The Rust tests are `ambiguous_match_fails`, `missing_match_fails` and `overlapping_edits_fail`.
+            assert edited(dir, "dup\ndup\n", r#"{"path":"f.txt","edits":[{"oldText":"dup","newText":"x"}]}"#).contains("multiple locations")
+            assert edited(dir, "content\n", r#"{"path":"f.txt","edits":[{"oldText":"absent","newText":"x"}]}"#).contains("not found")
+            assert edited(dir, "one two three\n", r#"{"path":"f.txt","edits":[{"oldText":"one two","newText":"a"},{"oldText":"two three","newText":"b"}]}"#).contains("overlaps")
+        })?
+    }
+}
+
+test "crlf and bom preserved" {
+    provide { Io, std.sys.SystemEnv } {
+        in_temp_dir({ dir =>
+            assert edited(dir, "\u{feff}a\r\nb\r\n", r#"{"path":"f.txt","edits":[{"oldText":"b","newText":"B"}]}"#) == "\u{feff}a\r\nB\r\n"
+        })?
+    }
+}
+
+test "untouched lines keep mixed and lone cr line endings" {
+    provide { Io, std.sys.SystemEnv } {
+        in_temp_dir({ dir =>
+            assert edited(dir, "a\r\nb\nc\r\nd\n", r#"{"path":"f.txt","edits":[{"oldText":"c","newText":"C1\nC2"}]}"#) == "a\r\nb\nC1\r\nC2\r\nd\n"
+            assert edited(dir, "x\ry\rz\r", r#"{"path":"f.txt","edits":[{"oldText":"y\nz","newText":"Y\nZ"}]}"#) == "x\rY\rZ\r"
+        })?
+    }
+}
+
+test "legacy argument shape" {
+    provide { Io, std.sys.SystemEnv } {
+        in_temp_dir({ dir =>
+            assert edited(dir, "old\n", r#"{"path":"f.txt","oldText":"old","newText":"new"}"#) == "new\n"
+        })?
+    }
+}

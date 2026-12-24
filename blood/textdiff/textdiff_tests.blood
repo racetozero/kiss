@@ -1,0 +1,95 @@
+namespace textdiff
+
+/// Runs one edit call the way the tool does and answers the new file text or the error.
+priv fn run(raw: str, args_text: str) -> str {
+    try {
+        let args = prepare_arguments(core.parse_json(args_text)?)
+        apply(raw, parse_edits(args)?, "f.txt")?.content
+    } catch {
+        EditError { message } => "error: $message"
+        e => "bad test arguments: $e"
+    }
+}
+
+test "applies multiple edits" {
+    let out = run("alpha\nbeta\ngamma\n", r#"{"path": "f.txt", "edits": [
+        {"oldText": "alpha", "newText": "ALPHA"},
+        {"oldText": "gamma", "newText": "GAMMA"}
+    ]}"#)
+    assert out == "ALPHA\nbeta\nGAMMA\n"
+}
+
+test "ambiguous match fails" {
+    let out = run("dup\ndup\n", r#"{"edits": [{"oldText": "dup", "newText": "x"}]}"#)
+    assert out == "error: edits[0].oldText matches multiple locations in the file. Add surrounding context to make it unique.\nSearched for:\ndup"
+}
+
+test "missing match fails" {
+    let out = run("content\n", r#"{"edits": [{"oldText": "absent", "newText": "x"}]}"#)
+    assert out == "error: edits[0].oldText not found in file. Make sure it matches the file content exactly, including whitespace.\nSearched for:\nabsent"
+}
+
+test "overlapping edits fail" {
+    let out = run("one two three\n", r#"{"edits": [
+        {"oldText": "one two", "newText": "a"},
+        {"oldText": "two three", "newText": "b"}
+    ]}"#)
+    assert out == "error: edits[1] overlaps another edit. Merge overlapping changes into a single edit."
+}
+
+test "crlf and bom preserved" {
+    let out = run("\u{feff}a\r\nb\r\n", r#"{"edits": [{"oldText": "b", "newText": "B"}]}"#)
+    assert out == "\u{feff}a\r\nB\r\n"
+}
+
+test "untouched lines keep mixed and lone cr line endings" {
+    let mixed = run("a\r\nb\nc\r\nd\n", r#"{"edits": [{"oldText": "c", "newText": "C1\nC2"}]}"#)
+    assert mixed == "a\r\nb\nC1\r\nC2\r\nd\n"
+    let lone = run("x\ry\rz\r", r#"{"edits": [{"oldText": "y\nz", "newText": "Y\nZ"}]}"#)
+    assert lone == "x\rY\rZ\r"
+}
+
+test "legacy argument shape" {
+    assert run("old\n", r#"{"path": "f.txt", "oldText": "old", "newText": "new"}"#) == "new\n"
+    assert run("old\n", r#"{"edits": "[{\"oldText\": \"old\", \"newText\": \"new\"}]"}"#) == "new\n"
+}
+
+test "empty old text and an empty list are refused" {
+    assert run("a", r#"{"edits": [{"newText": "x"}]}"#) == "error: edits[0].oldText must not be empty"
+    assert run("a", r#"{"edits": []}"#)
+        == "error: Edit tool input is invalid. edits must contain at least one replacement."
+}
+
+test "the diff names the first changed line and marks a missing newline" {
+    let d = unified("a\nb\nc", "a\nB\nc\nd", 3, "f")
+    assert d.first_changed_line == .Some(2)
+    assert d.patch == "--- a/f\n+++ b/f\n@@ -1,3 +1,4 @@\n a\n-b\n-c\n\\ No newline at end of file\n+B\n+c\n+d\n\\ No newline at end of file\n"
+}
+
+test "an unchanged text has no diff" {
+    let d = unified("same\ntext\n", "same\ntext\n", 3, "f")
+    assert d.patch == "" && d.first_changed_line is .None
+    assert unified("", "", 3, "f").patch == ""
+}
+
+test "distant changes become separate hunks" {
+    let old = std.text.join(["line $i" for i in 0u64..40], "\n")
+    let new = old.replace("line 5\n", "five\n").replace("line 30\n", "")
+    let d = unified(old, new, 3, "f")
+    assert d.patch.count("@@ -") == 2
+    assert d.patch.contains("@@ -3,7 +3,7 @@\n")
+    assert d.patch.contains("@@ -28,7 +28,6 @@\n")
+}
+
+test "ops cover both texts in order" {
+    let old = std.text.join(["${i * 7 % 13}" for i in 0u64..900], "\n")
+    let new = std.text.join(["${i * 5 % 17}" for i in 0u64..700], "\n")
+    let old_at: u64 = 0
+    let new_at: u64 = 0
+    for op in diff_lines(old, new) {
+        assert op.old_at == old_at && op.new_at == new_at
+        old_at += op.old_len
+        new_at += op.new_len
+    }
+    assert old_at == 900 && new_at == 700
+}

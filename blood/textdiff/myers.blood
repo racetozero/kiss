@@ -1,0 +1,501 @@
+/// The Myers line diff of `similar` 3.2.1: divide and conquer on the middle snake, with the
+/// record reduction, the anchors, the exact small-side fallback and the cost limits that decide
+/// which of several equally good diffs comes out. Lines are compared by number.
+namespace textdiff
+
+/// A pair of half-open line ranges.
+@derive(Copy)
+priv struct Area {
+    old_from: u64
+    old_to: u64
+    new_from: u64
+    new_to: u64
+}
+
+/// Whether the cost limits may stop the search early in this part of the problem.
+@derive(Copy, Eq)
+priv enum Mode {
+    Heuristic
+    Raw
+}
+
+@derive(Copy)
+priv struct Split {
+    old_at: u64
+    new_at: u64
+    left: Mode
+    right: Mode
+}
+
+/// A split point that the cost limits propose, relative to the area.
+@derive(Copy)
+priv struct Guess {
+    old_at: u64
+    new_at: u64
+    progress: u64
+    forward: bool
+}
+
+priv const SMALL_SIDE_MAX: u64 = 64
+priv const SMALL_SIDE_MIN_LARGE: u64 = 512
+priv const SMALL_SIDE_MAX_WORK: u64 = 64_000_000
+priv const MIN_COST: u64 = 256
+priv const MIN_SNAKE: u64 = 20
+priv const PROGRESS_FACTOR: u64 = 4
+priv const ANCHOR_MAX_SKIP: u64 = 4
+priv const ANCHOR_MIN_COMMON: u64 = 96
+
+priv const SCAN_MIN_LEN: u64 = 512
+priv const SCAN_PROBE: u64 = 8
+priv const RUN_WINDOW: u64 = 100
+priv const RUN_RATIO: u64 = 4
+priv const MAX_FREQUENCY: u64 = 1024
+
+priv fn old_len(b: Area) -> u64 { b.old_to - b.old_from }
+priv fn new_len(b: Area) -> u64 { b.new_to - b.new_from }
+
+priv fn isqrt(n: u64) -> u64 {
+    let root: u64 = 0
+    let bit: u64 = 1 << 31
+    while bit > 0 {
+        let next = root | bit
+        if next * next <= n { root = next }
+        bit >>= 1
+    }
+    root
+}
+
+priv fn cost_bound(a: u64, b: u64) -> u64 { (a + b + 1) / 2 + 1 }
+
+/// The furthest-reaching points for each diagonal; diagonal `k` lives at `k + offset`.
+priv struct Work {
+    ahead: Vec<u64>
+    back: Vec<u64>
+    offset: i64
+}
+
+priv fn diff_ops(old: [u32], new: [u32]) -> Vec<Op> {
+    let out: Vec<Op> = []
+    let b = Area { old_from: 0, old_to: old.len(), new_from: 0, new_to: new.len() }
+    let prefix = common_prefix(old, 0, b.old_to, new, 0, b.new_to)
+    b.old_from += prefix
+    b.new_from += prefix
+    let suffix = common_suffix(old, b.old_from, b.old_to, new, b.new_from, b.new_to)
+    b.old_to -= suffix
+    b.new_to -= suffix
+    if prefix > 0 { out.push(equal(0, 0, prefix)) }
+    if !(is_worth_reducing(old, new, b) && diff_reduced(old, new, b, mut out)) { solve(old, new, b, mut out) }
+    if suffix > 0 { out.push(equal(b.old_to, b.new_to, suffix)) }
+    out
+}
+
+/// Diffs an area whose ends already differ.
+priv fn solve(old: [u32], new: [u32], b: Area, mut out: Vec<Op>) {
+    if old_len(b) == 0 && new_len(b) == 0 { return }
+    if old_len(b) == 0 {
+        out.push(insert(b.old_from, b.new_from, new_len(b)))
+    } else if new_len(b) == 0 {
+        out.push(delete(b.old_from, old_len(b), b.new_from))
+    } else {
+        let bound = cost_bound(old_len(b), new_len(b))
+        let work = Work {
+            ahead: Vec.filled(bound * 2, 0u64)
+            back: Vec.filled(bound * 2, 0u64)
+            offset: bound.to_i64()
+        }
+        conquer(old, new, b, .Heuristic, mut work, mut out)
+    }
+}
+
+priv fn conquer(old: [u32], new: [u32], whole: Area, mode: Mode, mut work: Work, mut out: Vec<Op>) {
+    let b = whole
+    let prefix = common_prefix(old, b.old_from, b.old_to, new, b.new_from, b.new_to)
+    if prefix > 0 { out.push(equal(b.old_from, b.new_from, prefix)) }
+    b.old_from += prefix
+    b.new_from += prefix
+    let suffix = common_suffix(old, b.old_from, b.old_to, new, b.new_from, b.new_to)
+    b.old_to -= suffix
+    b.new_to -= suffix
+    while old_len(b) > 0 && new_len(b) > 0 {
+        if !take_front_anchor(old, new, mut b, mut out) { break }
+    }
+    if old_len(b) == 0 || new_len(b) == 0 {
+        if old_len(b) > 0 { out.push(delete(b.old_from, old_len(b), b.new_from)) }
+        if new_len(b) > 0 { out.push(insert(b.old_from, b.new_from, new_len(b))) }
+    } else if is_lopsided(b) {
+        solve_exactly(old, new, b, mut out)
+    } else if middle_snake(old, new, b, mode, mut work) is .Some(s) {
+        let left = Area { old_from: b.old_from, old_to: s.old_at, new_from: b.new_from, new_to: s.new_at }
+        let right = Area { old_from: s.old_at, old_to: b.old_to, new_from: s.new_at, new_to: b.new_to }
+        conquer(old, new, left, s.left, mut work, mut out)
+        conquer(old, new, right, s.right, mut work, mut out)
+    } else {
+        out.push(delete(b.old_from, old_len(b), b.new_from))
+        out.push(insert(b.old_from, b.new_from, new_len(b)))
+    }
+    if suffix > 0 { out.push(equal(whole.old_to - suffix, whole.new_to - suffix, suffix)) }
+}
+
+/// When one side is much longer, a few skipped lines at its front may line up a long equal run.
+/// Emits the skip and the run, and answers whether it found one.
+priv fn take_front_anchor(old: [u32], new: [u32], mut b: Area, mut out: Vec<Op>) -> bool {
+    let ol = old_len(b)
+    let nl = new_len(b)
+    if ol <= ANCHOR_MIN_COMMON || nl <= ANCHOR_MIN_COMMON { return false }
+    if std.num.max(ol, nl) < std.num.min(ol, nl) * 2 { return false }
+    // Only the longer side skips. Of equally long runs, the shortest skip wins.
+    let best: u64 = 0
+    let best_skip: u64 = 0
+    for skip in 1..=ANCHOR_MAX_SKIP {
+        let old_at = if ol > nl { b.old_from + skip } else { b.old_from }
+        let new_at = if ol > nl { b.new_from } else { b.new_from + skip }
+        let common = common_prefix(old, old_at, b.old_to, new, new_at, b.new_to)
+        if common < ANCHOR_MIN_COMMON { continue }
+        let is_long = common >= ANCHOR_MIN_COMMON * 8
+        if is_long || common > best {
+            best = common
+            best_skip = skip
+        }
+        if is_long { break }
+    }
+    if best == 0 { return false }
+    if ol > nl {
+        out.push(delete(b.old_from, best_skip, b.new_from))
+        b.old_from += best_skip
+    } else {
+        out.push(insert(b.old_from, b.new_from, best_skip))
+        b.new_from += best_skip
+    }
+    out.push(equal(b.old_from, b.new_from, best))
+    b.old_from += best
+    b.new_from += best
+    true
+}
+
+priv fn is_lopsided(b: Area) -> bool {
+    let small = std.num.min(old_len(b), new_len(b))
+    let large = std.num.max(old_len(b), new_len(b))
+    small <= SMALL_SIDE_MAX && large >= SMALL_SIDE_MIN_LARGE && large <= SMALL_SIDE_MAX_WORK / small
+}
+
+/// A longest common subsequence by table. The short side has at most 64 lines, so a cell is a byte.
+priv fn solve_exactly(old: [u32], new: [u32], b: Area, mut out: Vec<Op>) {
+    let old_is_short = old_len(b) <= new_len(b)
+    let rows: [u32] = if old_is_short { old[b.old_from..b.old_to] } else { new[b.new_from..b.new_to] }
+    let cols: [u32] = if old_is_short { new[b.new_from..b.new_to] } else { old[b.old_from..b.old_to] }
+    let n = rows.len()
+    let m = cols.len()
+    let width = m + 1
+    let table: Vec<u8> = Vec.filled((n + 1) * width, 0u8)
+    let i = n
+    while i > 0 {
+        i -= 1
+        let row = i * width
+        let j = m
+        while j > 0 {
+            j -= 1
+            table[row + j] = if rows[i] == cols[j] {
+                table[row + width + j + 1] + 1
+            } else {
+                std.num.max(table[row + width + j], table[row + j + 1])
+            }
+        }
+    }
+    i = 0
+    let j: u64 = 0
+    while i < n && j < m {
+        let i0 = i
+        let j0 = j
+        if is_on_path(rows, cols, table, i, j) {
+            while i < n && j < m && is_on_path(rows, cols, table, i, j) {
+                i += 1
+                j += 1
+            }
+        } else if table[(i + 1) * width + j] >= table[i * width + j + 1] {
+            while i < n && !is_on_path(rows, cols, table, i, j)
+                && table[(i + 1) * width + j] >= table[i * width + j + 1] {
+                i += 1
+            }
+        } else {
+            while j < m && !is_on_path(rows, cols, table, i, j)
+                && table[(i + 1) * width + j] < table[i * width + j + 1] {
+                j += 1
+            }
+        }
+        emit_step(b, old_is_short, i0, i, j0, j, mut out)
+    }
+    // The loop ends at the end of one side, so at most one of these is not empty.
+    emit_step(b, old_is_short, i, n, j, j, mut out)
+    emit_step(b, old_is_short, i, i, j, m, mut out)
+}
+
+priv fn is_on_path(rows: [u32], cols: [u32], table: Vec<u8>, i: u64, j: u64) -> bool {
+    let width = cols.len() + 1
+    rows[i] == cols[j] && table[i * width + j] == table[(i + 1) * width + j + 1] + 1
+}
+
+priv fn emit_step(b: Area, old_is_short: bool, i0: u64, i: u64, j0: u64, j: u64, mut out: Vec<Op>) {
+    let old_at = b.old_from + if old_is_short { i0 } else { j0 }
+    let new_at = b.new_from + if old_is_short { j0 } else { i0 }
+    let old_run = if old_is_short { i - i0 } else { j - j0 }
+    let new_run = if old_is_short { j - j0 } else { i - i0 }
+    if old_run > 0 && new_run > 0 {
+        out.push(equal(old_at, new_at, old_run))
+    } else if old_run > 0 {
+        out.push(delete(old_at, old_run, new_at))
+    } else if new_run > 0 {
+        out.push(insert(old_at, new_at, new_run))
+    }
+}
+
+/// Whether a point relative to the area is neither its first nor its last corner.
+priv fn is_interior(old_at: u64, new_at: u64, n: u64, m: u64) -> bool {
+    old_at <= n && new_at <= m && (old_at != 0 || new_at != 0) && (old_at != n || new_at != m)
+}
+
+/// Pulls a point on diagonal `k` back into the area.
+priv fn clamp_point(x: u64, k: i64, n: u64, m: u64) -> Option<(u64, u64)> {
+    let far = m.to_i64() + k
+    if far < 0 { return .None }
+    let lo: u64 = if k > 0 { k.to_u64() } else { 0 }
+    let hi = std.num.min(n, far.to_u64())
+    if lo > hi { return .None }
+    let at = std.num.clamp(x, lo, hi)
+    .Some((at, (at.to_i64() - k).to_u64()))
+}
+
+priv fn better(have: Option<Guess>, new: Guess) -> Option<Guess> {
+    if have is .Some(h) && h.progress >= new.progress { have } else { .Some(new) }
+}
+
+priv fn at_guess(b: Area, g: Guess) -> Option<Split> {
+    .Some(Split {
+        old_at: b.old_from + g.old_at
+        new_at: b.new_from + g.new_at
+        left: if g.forward { .Raw } else { .Heuristic }
+        right: if g.forward { .Heuristic } else { .Raw }
+    })
+}
+
+/// Finds a point on a shortest edit path, or a good guess once the search costs too much.
+priv fn middle_snake(old: [u32], new: [u32], b: Area, mode: Mode, mut work: Work) -> Option<Split> {
+    let n = old_len(b)
+    let m = new_len(b)
+    let delta = n.to_i64() - m.to_i64()
+    let odd = delta & 1 == 1
+    let offset = work.offset
+    work.ahead[(offset + 1).to_u64()] = 0
+    work.back[(offset + 1).to_u64()] = 0
+    let limit = std.num.max(isqrt(n + m), MIN_COST)
+    let bound = cost_bound(n, m).to_i64()
+    let d: i64 = 0
+    while d < bound {
+        let good: Option<Guess> = .None
+        let ahead: Option<Guess> = .None
+        let behind: Option<Guess> = .None
+        let cost = d.to_u64()
+        let over = mode == .Heuristic && cost >= limit
+        let long = mode == .Heuristic && cost > MIN_COST
+
+        let k = d
+        while k >= 0 - d {
+            let at = (k + offset).to_u64()
+            let down = k == 0 - d || (k != d && work.ahead[at - 1] < work.ahead[at + 1])
+            let x0 = if down { work.ahead[at + 1] } else { work.ahead[at - 1] + 1 }
+            let y0 = (x0.to_i64() - k).to_u64()
+            let snake: u64 = if x0 < n && y0 < m {
+                common_prefix(old, b.old_from + x0, b.old_to, new, b.new_from + y0, b.new_to)
+            } else {
+                0
+            }
+            let x = x0 + snake
+            let y = y0 + snake
+            work.ahead[at] = x
+            if odd {
+                let kd = k - delta
+                if kd < d && kd > 0 - d && x + work.back[(offset - kd).to_u64()] >= n {
+                    return .Some(Split { old_at: b.old_from + x0, new_at: b.new_from + y0, left: .Raw, right: .Raw })
+                }
+            }
+            if over && clamp_point(x, k, n, m) is .Some(p) {
+                if is_interior(p.0, p.1, n, m) {
+                    ahead = better(ahead, Guess { old_at: p.0, new_at: p.1, progress: p.0 + p.1, forward: true })
+                }
+            }
+            if long && snake >= MIN_SNAKE && x < n && y < m && is_interior(x0, y0, n, m) {
+                let useful = (x + y).saturating_sub(distance(k))
+                if useful > PROGRESS_FACTOR * cost {
+                    good = better(good, Guess { old_at: x0, new_at: y0, progress: useful, forward: true })
+                }
+            }
+            k -= 2
+        }
+
+        k = d
+        while k >= 0 - d {
+            let at = (k + offset).to_u64()
+            let down = k == 0 - d || (k != d && work.back[at - 1] < work.back[at + 1])
+            let x0 = if down { work.back[at + 1] } else { work.back[at - 1] + 1 }
+            let y0 = (x0.to_i64() - k).to_u64()
+            let snake: u64 = if x0 < n && y0 < m {
+                common_suffix(old, b.old_from, b.old_to - x0, new, b.new_from, b.new_to - y0)
+            } else {
+                0
+            }
+            let x = x0 + snake
+            let y = y0 + snake
+            work.back[at] = x
+            if !odd {
+                let kd = k - delta
+                if kd <= d && kd >= 0 - d && x + work.ahead[(offset - kd).to_u64()] >= n {
+                    return .Some(Split { old_at: b.old_to - x, new_at: b.new_to - y, left: .Raw, right: .Raw })
+                }
+            }
+            if over && clamp_point(x, k, n, m) is .Some(p) {
+                if is_interior(n - p.0, m - p.1, n, m) {
+                    behind = better(behind, Guess { old_at: n - p.0, new_at: m - p.1, progress: p.0 + p.1, forward: false })
+                }
+            }
+            if long && snake >= MIN_SNAKE && x < n && y < m {
+                let useful = (x + y).saturating_sub(distance(k))
+                if useful > PROGRESS_FACTOR * cost {
+                    good = better(good, Guess { old_at: n - x, new_at: m - y, progress: useful, forward: false })
+                }
+            }
+            k -= 2
+        }
+
+        if good is .Some(g) { return at_guess(b, g) }
+        if over {
+            if ahead is .Some(f) {
+                if behind is .Some(r) && f.progress <= r.progress { return at_guess(b, r) }
+                return at_guess(b, f)
+            }
+            if behind is .Some(r) { return at_guess(b, r) }
+            return .None
+        }
+        d += 1
+    }
+    .None
+}
+
+priv fn distance(k: i64) -> u64 { if k < 0 { (0 - k).to_u64() } else { k.to_u64() } }
+
+/// Whether the two sides look unrelated at both ends, so that lines with no partner are likely.
+priv fn is_worth_reducing(old: [u32], new: [u32], b: Area) -> bool {
+    if old_len(b) < SCAN_MIN_LEN || new_len(b) < SCAN_MIN_LEN { return false }
+    let old_first = old[b.old_from]
+    let new_first = new[b.new_from]
+    let old_last = old[b.old_to - 1]
+    let new_last = new[b.new_to - 1]
+    if old_first == new_first || old_last == new_last { return false }
+    for skip in 1..=SCAN_PROBE {
+        if new[b.new_from + skip] == old_first || new_first == old[b.old_from + skip] { return false }
+        if new[b.new_to - 1 - skip] == old_last || new_last == old[b.old_to - 1 - skip] { return false }
+    }
+    true
+}
+
+@derive(Copy, Eq)
+priv enum Fate {
+    Discard
+    Keep
+    Investigate
+}
+
+/// Decides for each line of `ids` whether it can help the diff, from how often it is in `other`.
+priv fn fates_of(ids: [u32], other: [u32], names: u64) -> Vec<Fate> {
+    let seen: Vec<u64> = Vec.filled(names, 0u64)
+    for id in other { seen[id.to_u64()] += 1 }
+    let limit = std.num.clamp(isqrt(ids.len()), 1u64, MAX_FREQUENCY)
+    let out: Vec<Fate> = Vec.with_capacity(ids.len())
+    for id in ids {
+        let n = seen[id.to_u64()]
+        out.push(if n == 0 { .Discard } else if n < limit { .Keep } else { .Investigate })
+    }
+    out
+}
+
+/// A frequent line is dropped only when lines without a partner surround it.
+priv fn is_kept(fates: Vec<Fate>, at: u64) -> bool {
+    if fates[at] == .Discard { return false }
+    if fates[at] == .Keep { return true }
+    let discards: u64 = 0
+    let investigates: u64 = 1
+    for side in 0u64..2 {
+        let found: u64 = 0
+        for step in 1..=RUN_WINDOW {
+            if side == 0 && step > at { break }
+            let i = if side == 0 { at - step } else { at + step }
+            if i >= fates.len() || fates[i] == .Keep { break }
+            if fates[i] == .Discard { found += 1 } else { investigates += 1 }
+        }
+        if found == 0 { return true }
+        discards += found
+    }
+    investigates * RUN_RATIO >= investigates + discards
+}
+
+/// Diffs the area without the lines that cannot help. Answers `false`, and emits nothing, when
+/// every line can.
+priv fn diff_reduced(old: [u32], new: [u32], b: Area, mut out: Vec<Op>) -> bool {
+    let names: u64 = 0
+    for id in old { names = std.num.max(names, id.to_u64() + 1) }
+    for id in new { names = std.num.max(names, id.to_u64() + 1) }
+    let old_part: [u32] = old[b.old_from..b.old_to]
+    let new_part: [u32] = new[b.new_from..b.new_to]
+    let old_fates = fates_of(old_part, new_part, names)
+    let new_fates = fates_of(new_part, old_part, names)
+    let old_at = [b.old_from + i for i in 0..old_part.len() if is_kept(old_fates, i)]
+    let new_at = [b.new_from + i for i in 0..new_part.len() if is_kept(new_fates, i)]
+    if old_at.len() == old_part.len() && new_at.len() == new_part.len() { return false }
+    let old_kept = [old[i] for i in old_at]
+    let new_kept = [new[i] for i in new_at]
+
+    let found: Vec<Op> = []
+    let r = Area { old_from: 0, old_to: old_kept.len(), new_from: 0, new_to: new_kept.len() }
+    let prefix = common_prefix(old_kept, 0, r.old_to, new_kept, 0, r.new_to)
+    r.old_from += prefix
+    r.new_from += prefix
+    let suffix = common_suffix(old_kept, r.old_from, r.old_to, new_kept, r.new_from, r.new_to)
+    r.old_to -= suffix
+    r.new_to -= suffix
+    if prefix > 0 { found.push(equal(0, 0, prefix)) }
+    solve(old_kept, new_kept, r, mut found)
+    if suffix > 0 { found.push(equal(r.old_to, r.new_to, suffix)) }
+
+    // Only equal runs carry over; every gap between them is a change in the full text.
+    let old_cursor = b.old_from
+    let new_cursor = b.new_from
+    for op in found {
+        if op.tag != .Equal { continue }
+        let i: u64 = 0
+        while i < op.old_len {
+            let o = old_at[op.old_at + i]
+            let w = new_at[op.new_at + i]
+            fill_gap(mut old_cursor, mut new_cursor, o, w, mut out)
+            let run: u64 = 1
+            while i + run < op.old_len && old_at[op.old_at + i + run] == o + run
+                && new_at[op.new_at + i + run] == w + run {
+                run += 1
+            }
+            out.push(equal(o, w, run))
+            old_cursor = o + run
+            new_cursor = w + run
+            i += run
+        }
+    }
+    fill_gap(mut old_cursor, mut new_cursor, b.old_to, b.new_to, mut out)
+    true
+}
+
+priv fn fill_gap(mut old_cursor: u64, mut new_cursor: u64, old_to: u64, new_to: u64, mut out: Vec<Op>) {
+    if old_cursor < old_to {
+        out.push(delete(old_cursor, old_to - old_cursor, new_cursor))
+        old_cursor = old_to
+    }
+    if new_cursor < new_to {
+        out.push(insert(old_cursor, new_cursor, new_to - new_cursor))
+        new_cursor = new_to
+    }
+}

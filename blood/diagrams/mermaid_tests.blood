@@ -1,0 +1,114 @@
+namespace diagrams
+
+/// The result as the oracle programs print it.
+priv fn shown(source: str, width: u64) -> str {
+    match draw_mermaid(source, width, true, .None) {
+        .Drawn(text) => if text.is_empty() { "blank" } else { "ok\n$text" }
+        .TooWide(needed) => "wide $needed"
+        .Failed(message) => "error $message"
+    }
+}
+
+test "golden sources of every kind draw as the crate draws them" {
+    let cases = std.text.split_views(GOLDEN, "\n#####\n")
+    assert cases.len() == GOLDEN_COUNT
+    for case in cases {
+        let split = case.find("\n=====\n") ?? 0
+        let source = case[..split].clone()
+        let want = case[split + 7..].clone()
+        assert shown(source, 80) == want
+    }
+}
+
+test "mermaid inputs that crashed older renderers render" {
+    let class = mermaid("classDiagram\n  Животное <|-- Собака", 78) ?? ""
+    assert class.contains("Животное") && class.contains("Собака")
+    assert !class.contains("<|--")
+    assert mermaid("flowchart LR\n  A[/] --> B[\\]", 78) is .Some(_)
+}
+
+test "mermaid top down flowcharts use compact layer gaps" {
+    let text = mermaid("flowchart TD\n  A[Read config] --> B[Parse]\n  B --> C{Valid?}\n  C -->|yes| D[Run]\n  C -->|no| E[Report error]", 78) ?? ""
+    assert text.contains("Report error")
+    // With its own gaps the crate needs 37 lines.
+    assert lines(text).len() < 37
+}
+
+test "mermaid wider than the terminal says how wide it is" {
+    let source = "sequenceDiagram\n  Alice->>Bob: Hello\n  Bob->>Carol: Hello\n  Carol->>Dave: Hello\n  Dave->>Erin: Hello"
+    assert shown(source, 30) == "wide 77"
+    assert mermaid(source, 76) is .None
+    assert mermaid(source, 77) is .Some(_)
+}
+
+test "mermaid flowchart wraps labels harder to fit the terminal" {
+    let source = "flowchart LR\n  A[First step with a long label] --> B[Second step with a long label] --> C[Third step with a long label] --> D[Fourth step with a long label]"
+    let text = mermaid(source, 78) ?? ""
+    assert text.contains("Fourth")
+    assert widest_line(text) <= 78
+    // A source that is still arriving does not get the extra attempts.
+    assert draw_mermaid(source, 78, false, .None) is .TooWide(_)
+}
+
+test "mermaid sequence arrows the crate lacks become arrows it draws" {
+    let source = "sequenceDiagram\n  A-)B: async -) stays\n  B--)A: dashed async\n  A-xB: cross\n  B--xA: dashed cross\n  A<<->>B: both ways\n  Note over A: -x stays\n  A->>B: plain\n  web-xhr->>A: name with -x"
+    assert known_arrows(source) == "sequenceDiagram\n  A->>B: async -) stays\n  B-->>A: dashed async\n  A->>B: cross\n  B-->>A: dashed cross\n  A->>B: both ways\n  Note over A: -x stays\n  A->>B: plain\n  web-xhr->>A: name with -x"
+    assert (mermaid(source, 78) ?? "").contains("async -) stays")
+}
+
+test "errors name the problem" {
+    assert shown("", 80) == "error empty or blank input"
+    assert shown("this is not mermaid", 80) == "error unsupported diagram type: 'this'"
+    assert shown("graph XX", 80) == "error parse error: unknown direction 'XX'"
+}
+
+test "a gantt task without a start begins today" {
+    let source = "gantt\nx: 3d"
+    assert shown(source, 80).starts_with("error parse error: gantt: the first task needs a start date")
+    let .Drawn(text) = draw_mermaid(source, 80, true, .Some(20_811)) else { assert false }
+    assert text.starts_with("Gantt (2026-12-24 → 2026-12-26, 3 days)")
+}
+
+test "hostile sources end without a trap" {
+    let nested = std.text.repeat("subgraph s\n", 5000)
+    let deep = ""
+    let states = "stateDiagram-v2\n"
+    for i in 0u64..300 {
+        deep.push("subgraph s$i\n")
+        states.push("state s$i {\n")
+    }
+    // Every level holds the next one twice, so a plain walk would take 2^40 steps.
+    let doubled = ""
+    for i in 0u64..40 { doubled.push("subgraph d$i\nsubgraph d${i + 1}\nend\nsubgraph d${i + 1}\nend\nend\n") }
+    let sources = [
+        "graph TD\n$nested",
+        "graph TD\n$deep",
+        "graph TD\n${doubled}subgraph d40\nx\nend",
+        states,
+        "graph LR\nA[${std.text.repeat("x", 20_000)}]",
+        "block-beta\ncolumns 18446744073709551615\na:18446744073709551615 b",
+        "packet-beta\n0-4294967295: x",
+        "gantt\nx: 0001-01-01, 9223372036854775807w",
+        "sequenceDiagram\nautonumber 4294967295\nA->>B: x\nA->>B: y",
+        "xychart-beta\ny-axis nan --> nan\nbar [1]",
+        "xychart-beta\ny-axis -1e308 --> 1e308\nbar [1e308, inf, nan]",
+        "sankey-beta\na,b,1e308\na,c,1e308",
+        "pie\n\"a\" : 1e308\n\"b\" : 1e308"
+    ]
+    for source in sources {
+        for width in [0u64, 80, 18_446_744_073_709_551_615] { assert !shown(source, width).is_empty() }
+    }
+}
+
+test "deeply nested subgraphs fit on the stack of a task" {
+    let source = "graph TD\n"
+    for i in 0u64..60 { source.push("subgraph s$i\nn$i\n") }
+    let done = false
+    provide { std.tasks.PoolTasks } {
+        scope {
+            let t = fork { draw_mermaid(source, 80, true, .None) is .TooWide(_) }
+            done = t.join_ok()
+        }
+    }
+    assert done
+}
