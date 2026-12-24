@@ -18,6 +18,7 @@ pub shareable extern service Kc {
     priv fn new() -> Option<std.ffi.MutPtr<u8>> = "kc_new"
     priv fn free(k: std.ffi.MutPtr<u8>) = "kc_free"
     priv fn end(k: std.ffi.MutPtr<u8>) = "kc_end"
+    priv fn pin(k: std.ffi.MutPtr<u8>, entry: std.ffi.CStr) = "kc_pin"
     priv fn begin(k: std.ffi.MutPtr<u8>, url: std.ffi.CStr, method: std.ffi.CStr, headers: std.ffi.CStr, proxy: std.ffi.CStr, ca_file: std.ffi.CStr, ca_dir: std.ffi.CStr, body: [u8], o: KcOpts) -> i32 = "kc_begin"
     priv fn step(k: std.ffi.MutPtr<u8>, fd: i32, mask: i32) = "kc_step"
     priv fn code(k: std.ffi.MutPtr<u8>) -> i32 = "kc_code"

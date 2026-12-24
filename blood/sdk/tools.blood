@@ -9,11 +9,12 @@ pub const ALL_TOOLS: [str; 8] = ["read", "write", "edit", "bash", "grep", "find"
 
 /// The tools with these names, in this order. A name that this build does not know is ignored, so
 /// that a configuration for a newer build still works.
-pub fn build_tools(names: Vec<str>, kit: coding.Toolkit, mcp: Option<McpHost>) -> Vec<coding.SessionTool> {
+/// The name `mcp` belongs in the list only when `servers` has a server.
+pub fn build_tools(names: Vec<str>, kit: coding.Toolkit, servers: mcp.Manager) -> Vec<coding.SessionTool> {
     let out: Vec<coding.SessionTool> = []
     for name in names {
         if name == "mcp" {
-            if mcp is .Some(host) { out.push(coding.SessionTool.host(host.spec())) }
+            out.push(coding.SessionTool.host(servers.spec()))
         } else if kit.tool(name) is .Some(tool) {
             out.push(tool.clone())
         }

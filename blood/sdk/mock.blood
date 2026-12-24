@@ -1,0 +1,178 @@
+/// A scripted language model on the loopback interface, for tests and demonstrations. A prompt goes
+/// through real HTTP, a real stream and real tools, and needs no key and no network.
+///
+/// It speaks as much HTTP as the request for OpenAI "chat completions" needs, and writes a
+/// `models.json` that names it. A session whose `models_file` is that file and whose model is
+/// `mock/mock-1` talks to it and to nothing else.
+namespace sdk
+
+/// A piece of a scripted answer.
+pub enum MockTurn {
+    Text(str)
+    ToolCall { id: str, name: str, arguments: core.Json }
+}
+
+/// The answers, one for each request. The last one repeats.
+pub struct MockScript { pub turns: Vec<Vec<MockTurn>> = [] }
+
+/// Answers every request with the same text.
+pub fn MockScript.text(text: str) -> MockScript { MockScript { turns: [[.Text(text.clone())]] } }
+
+/// Reads the script of the bindings: a list of answers, each a list of `{"text": ...}` or
+/// `{"toolCall": {"id"?, "name", "arguments"?}}`.
+pub fn MockScript.from_json(v: core.Json) -> MockScript fails { ai.Error } {
+    let .Some(answers) = v.as_array() else { fail ai.Error.new("the script must be a list of turns") }
+    let script = MockScript {}
+    for answer in answers {
+        let .Some(pieces) = answer.as_array() else { fail ai.Error.new("each turn must be a list of pieces") }
+        let turn: Vec<MockTurn> = []
+        for piece in pieces {
+            if piece.get_str("text") is .Some(text) {
+                turn.push(.Text(text.to_owned()))
+            } else if piece.get("toolCall") is .Some(call) {
+                let .Some(name) = call.get_str("name") else { fail ai.Error.new("a toolCall needs a name") }
+                let arguments = if call.get("arguments") is .Some(given) { given.to_owned() } else { core.Json.object() }
+                turn.push(.ToolCall { id: if call.get_str("id") is .Some(id) { id.to_owned() } else { "call_1" }, name: name.to_owned(), arguments })
+            } else {
+                fail ai.Error.new("each piece must have a 'text' or 'toolCall' key")
+            }
+        }
+        script.turns.push(move turn)
+    }
+    script
+}
+
+/// The running provider.
+pub struct MockProvider {
+    pub port: u16
+    /// The `models.json` that names this provider.
+    pub catalog_path: str
+    priv listener: std.os.Fd
+    priv script: MockScript
+    /// The bodies of the requests in their order.
+    priv requests: Mutex<Vec<core.Json>>
+    priv calls: Atomic<u64>
+    priv stopped: Atomic<u64>
+}
+
+/// The most requests at one time.
+priv const MOCK_TASKS: u64 = 8
+
+/// Listens, and writes the catalog into `directory`. [[MockProvider.serve]] then answers.
+pub fn MockProvider.start(directory: str, move script: MockScript) -> MockProvider needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    coding.create_dir_all(directory)?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    errdefer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let catalog_path = coding.join(directory, "models.json")
+    // The key lets a session find a credential without any file of the user.
+    let catalog = core.parse_json(r#"{"providers":{"mock":{"name":"Mock","baseUrl":"","api":"openai-completions","apiKey":"mock-key","compat":{"supportsUsageInStreaming":false,"supportsDeveloperRole":false,"supportsReasoningEffort":false},"models":[{"id":"mock-1","name":"Mock 1","contextWindow":128000,"maxTokens":4096}]}}}"#) ?? core.Json.Null
+    let text = catalog.dump_pretty().replace("\"baseUrl\": \"\"", "\"baseUrl\": \"http://127.0.0.1:$port/v1\"")
+    coding.write_file(catalog_path, text)?
+    MockProvider { port, catalog_path, listener, script, requests: Mutex.new([]), calls: Atomic.new(0), stopped: Atomic.new(0) }
+}
+
+/// The body of every request so far.
+pub fn MockProvider.requests(p: MockProvider) -> Vec<core.Json> { p.requests.with { mut r => r.clone() } }
+
+/// Answers requests until [[MockProvider.stop]].
+pub fn MockProvider.serve(p: MockProvider) needs { std.sys.Net, std.tasks.Tasks } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..MOCK_TASKS { tasks.push_linear(fork { answer_all(p) }) }
+        tasks.drain_with { move t => t.join_ok() }
+    }
+}
+
+/// Ends [[MockProvider.serve]]. Only a client wakes a task that waits for one, so this is one, and
+/// each task that ends wakes the next.
+pub fn MockProvider.stop(p: MockProvider) needs { std.sys.Net } {
+    p.stopped.store(1, .Release)
+    if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(p.port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+pub fn MockProvider.release(move p: MockProvider) needs { std.sys.Net } {
+    let MockProvider { listener, requests, .. } = move p
+    std.sys.Net.close_quiet(move listener)
+    let _ = Mutex.into_inner(move requests)
+}
+
+priv fn answer_all(p: MockProvider) needs { std.sys.Net } {
+    while p.stopped.load(.Acquire) == 0 {
+        let accepted = try std.sys.Net.accept(p.listener)
+        let .Ok(fd) = move accepted else { break }
+        if p.stopped.load(.Acquire) == 0 { answer_one(p, fd, p.calls.fetch_add(1, .Relaxed)) ?? () }
+        std.sys.Net.close_quiet(move fd)
+    }
+    p.stop()
+}
+
+/// Reads one request and streams the answer number `index`.
+priv fn answer_one(p: MockProvider, fd: std.os.Fd, index: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let head = std.bytes.find(rx, 0, 0, b"\r\n\r\n")
+    let length: u64 = 0
+    loop {
+        if std.sys.Net.recv(fd, mut rx)? == 0 { return }
+        head = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n")
+        if head < rx.len() { break }
+    }
+    for line in std.text.from_utf8_lossy(rx.view_range(0, head)).lower().lines() {
+        if line.starts_with("content-length:") { length = std.num.parse_u64(line[15..].trim()) ?? 0 }
+    }
+    while rx.len() < head + 4 + length { if std.sys.Net.recv(fd, mut rx)? == 0 { break } }
+    if move (try core.parse_json_bytes(rx.view_range(head + 4, rx.len()))) is .Ok(body) { p.requests.with { mut r => r.push(body.clone()) } }
+
+    std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n")?
+    let calls: u64 = 0
+    if !p.script.turns.is_empty() {
+        for piece in p.script.turns[std.num.min(index, p.script.turns.len() - 1)] {
+            match piece {
+                // Several pieces, so that a reader has a stream to put together.
+                .Text(text) => for chunk in split_text(text, 4) {
+                    let out = std.bytes.Bytes.new()
+                    out.push_str("data: {\"id\":\"mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":")
+                    core.push_json_str(mut out, chunk)
+                    out.push_str("}}]}\n\n")
+                    std.sys.Net.send(fd, out)?
+                }
+                .ToolCall { id, name, arguments } => {
+                    let out = std.bytes.Bytes.new()
+                    out.push_str("data: {\"id\":\"mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":$calls,\"id\":")
+                    core.push_json_str(mut out, id)
+                    out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                    core.push_json_str(mut out, name)
+                    out.push_str(",\"arguments\":")
+                    core.push_json_str(mut out, arguments.dump())
+                    out.push_str("}}]}}]}\n\n")
+                    std.sys.Net.send(fd, out)?
+                    calls += 1
+                }
+            }
+        }
+    }
+    let finish = if calls > 0 { "tool_calls" } else { "stop" }
+    std.sys.Net.send(fd, "data: {\"id\":\"mock\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"$finish\"}],\"usage\":{\"prompt_tokens\":10,\"prompt_tokens_details\":{\"cached_tokens\":4},\"completion_tokens\":5,\"total_tokens\":15}}\n\ndata: [DONE]\n\n")?
+}
+
+/// Splits text into at most `count` parts of whole characters.
+priv fn split_text(text: str, count: u64) -> Vec<str> {
+    if text.is_empty() { return [""] }
+    let total: u64 = 0
+    for _ in text.chars() { total += 1 }
+    let size = (total + count - 1) / count
+    let out: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    let taken: u64 = 0
+    while at < text.len() {
+        at += std.text.scalar_len(text.byte(at))
+        taken += 1
+        if taken == size || at == text.len() {
+            out.push(text[from..at].clone())
+            from = at
+            taken = 0
+        }
+    }
+    out
+}

@@ -1,0 +1,48 @@
+namespace sdk
+
+priv fn put(h: Shared<Hub>, text: str) {
+    h.with { hub => publish(hub, { mut out =>
+        out.push_str(text)
+        true
+    }) }
+}
+
+test "a closed subscription cannot resume after it reports the end" {
+    let hub = new_hub(4)
+    let events = subscribe(hub)
+    put(hub, "before_close")
+    hub.with { h => close_hub(h) }
+    let first = events.recv()
+    let second = events.recv()
+    put(hub, "late_completion")
+    let third = events.recv()
+    let fourth = events.try_recv()
+    events.release()
+    release_hub(move hub)
+    assert first == .Some("before_close")
+    assert second == .None
+    // An ended subscription must stay ended.
+    assert third == .None
+    assert fourth == .None
+}
+
+test "a slow subscriber learns how many events it missed" {
+    // Three becomes four.
+    let hub = new_hub(3)
+    let slow = subscribe(hub)
+    let fast = subscribe(hub)
+    let got: Vec<str> = []
+    for i in 0u64..6 {
+        put(hub, "$i")
+        got.push(fast.try_recv() ?? "-")
+    }
+    let late: Vec<str> = []
+    while slow.try_recv() is .Some(text) { late.push(text.clone()) }
+    slow.release()
+    fast.release()
+    let kept = hub.with { h => h.state.with { mut s => s.events.len() } }
+    release_hub(move hub)
+    assert got == ["0", "1", "2", "3", "4", "5"]
+    assert late == ["{\"type\":\"event_lag\",\"skipped\":2}", "2", "3", "4", "5"]
+    assert kept == 0
+}

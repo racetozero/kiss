@@ -1,0 +1,219 @@
+/// The HTTP headers of a request: the ones that the settings name, and the ones that repeat parts of
+/// the message for servers of the stateless version (SEP-2243).
+namespace mcp
+
+/// The characters of a header name.
+priv fn is_token(text: str) -> bool {
+    let b: [u8] = text
+    for c in b {
+        let is_mark = c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+        if !is_alnum(c) && !is_mark { return false }
+    }
+    b.len() > 0
+}
+
+priv fn is_header_value(text: str) -> bool {
+    let b: [u8] = text
+    for c in b { if c < 32 && c != '\t' || c == 127 { return false } }
+    true
+}
+
+/// The headers of the settings with their references expanded, each name once.
+priv fn custom_headers(env: ai.Environment, server: ServerEntry) -> Vec<(str, str)> fails { ai.Error } {
+    let out: Vec<(str, str)> = []
+    for pair in server.headers.entries {
+        if !is_token(pair.0) { fail ai.Error { text: "invalid HTTP header name" } }
+        let value = expand_env(env, pair.1)
+        if !is_header_value(value) { fail ai.Error { text: "failed to parse header value" } }
+        put_header(mut out, pair.0, value)
+    }
+    out
+}
+
+/// Sets a header, in place of one with the same name.
+priv fn put_header(mut list: Vec<(str, str)>, name: str, value: str) {
+    let low = name.lower()
+    for i in 0..list.len() {
+        if list[i].0 == low {
+            list[i].1 = value.clone()
+            return
+        }
+    }
+    list.push((low, value.clone()))
+}
+
+/// A header that the transport sets itself, so that the settings may not.
+priv fn reserved_header(list: Vec<(str, str)>) -> Option<str> {
+    for h in list { if h.0 is "accept" | "mcp-session-id" | "last-event-id" { return .Some(h.0.clone()) } }
+    .None
+}
+
+/// Adds what a server of `version` wants to see in the headers. `schema` is that of the called tool.
+priv fn add_message_headers(mut list: Vec<(str, str)>, message: core.Json, version: str, schema: Option<core.Json>) {
+    if is_header_value(version) { put_header(mut list, "mcp-protocol-version", version) }
+    if version < STATELESS_VERSION { return }
+    let .Some(method) = message.get_str("method") else { return }
+    if is_header_value(method.to_owned()) { put_header(mut list, "mcp-method", method.to_owned()) }
+    let .Some(params) = message.get("params") else { return }
+    let key = match method {
+        "tools/call" | "prompts/get" => "name"
+        "resources/read" => "uri"
+        _ => return
+    }
+    if params.get_str(key) is .Some(name) { put_header(mut list, "mcp-name", header_text(name.to_owned())) }
+    if method != "tools/call" { return }
+    let .Some(tool) = schema else { return }
+    let .Some(args) = params.get("arguments") else { return }
+    for a in header_annotations(tool) {
+        let value = args.to_owned()
+        let is_found = true
+        for part in a.path {
+            let inner: core.Json = if value.get(part) is .Some(x) { x.to_owned() } else {
+                is_found = false
+                .Null
+            }
+            value = move inner
+        }
+        let text = match value {
+            .Str(s) => s.clone()
+            .Null | .Array(_) | .Object(_) => continue
+            _ => value.dump()
+        }
+        if is_found && a.header.is_str() && is_token(a.header.text().to_owned()) { put_header(mut list, "mcp-param-${a.header.text()}", header_text(text)) }
+    }
+}
+
+/// `text` as a header value. What a header cannot hold goes out as base64 in a marked form.
+priv fn header_text(text: str) -> str {
+    let b: [u8] = text
+    if b.len() == 0 { return "" }
+    let edge = b[0] == ' ' || b[0] == '\t' || b[b.len() - 1] == ' ' || b[b.len() - 1] == '\t'
+    let odd = b.any { c => c < 32 || c > 126 }
+    if edge || odd || text.starts_with("=?base64?") && text.ends_with("?=") { "=?base64?${core.base64(b, .Standard)}?=" } else { text.clone() }
+}
+
+/// A property of a tool's input that also goes into a header.
+priv struct HeaderAnnotation {
+    path: Vec<str>
+    schema: core.Json
+    header: core.Json
+}
+
+priv fn header_annotations(schema: core.Json) -> Vec<HeaderAnnotation> {
+    let out: Vec<HeaderAnnotation> = []
+    collect_annotations(schema, [], mut out)
+    out
+}
+
+priv fn collect_annotations(schema: core.Json, path: Vec<str>, mut out: Vec<HeaderAnnotation>) {
+    let .Some(.Object(properties)) = schema.get("properties") else { return }
+    for i in 0..properties.len() {
+        let own = path.clone()
+        own.push(properties.key_at(i).to_owned())
+        let one = properties.value_at(i)
+        if one.get("x-mcp-header") is .Some(header) { out.push(HeaderAnnotation { path: own.clone(), schema: one.to_owned(), header: header.to_owned() }) }
+        collect_annotations(one, own, mut out)
+    }
+}
+
+/// Whether every annotation of a tool's input can become a header. `rmcp` hides a tool whose
+/// annotations are wrong.
+priv fn has_good_headers(schema: core.Json) -> bool {
+    if has_stray_annotation(schema, true) || schema.get("x-mcp-header") is .Some(_) { return false }
+    let seen: Vec<str> = []
+    for a in header_annotations(schema) {
+        let name = a.header.text().to_owned()
+        if !is_token(name) || seen.contains(name.lower()) { return false }
+        seen.push(name.lower())
+        if !((a.schema.get_str("type") ?? "") is "string" | "integer" | "boolean") { return false }
+    }
+    true
+}
+
+/// Finds an annotation that is not on a path of `properties` from the root.
+priv fn has_stray_annotation(schema: core.Json, is_on_path: bool) -> bool {
+    match schema {
+        .Array(items) => items.any { x => has_stray_annotation(x, false) }
+        .Object(o) => {
+            for i in 0..o.len() {
+                let x = o.value_at(i)
+                let is_stray = match o.key_at(i) {
+                    "x-mcp-header" => !is_on_path
+                    "properties" => any_member(x, is_on_path)
+                    "$$defs" | "definitions" | "dependencies" | "dependentSchemas" | "patternProperties" => any_member(x, false)
+                    "default" | "const" | "enum" | "examples" | "dependentRequired" => false
+                    _ => has_stray_annotation(x, false)
+                }
+                if is_stray { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn any_member(map: core.Json, is_on_path: bool) -> bool {
+    let .Object(o) = map else { return false }
+    for i in 0..o.len() { if has_stray_annotation(o.value_at(i), is_on_path) { return true } }
+    false
+}
+
+/// The `scope` that a sign-in challenge names is not used, so only the header itself is kept.
+priv fn is_media_type(value: str, wanted: str) -> bool {
+    let end = value.find(";") ?? value.len()
+    value[..end].trim().eq_ignore_ascii_case(wanted)
+}
+
+/// A status as Rust's `http` crate prints it.
+priv fn status_text(status: u16) -> str {
+    let reason = match status {
+        200 => "OK"
+        201 => "Created"
+        300 => "Multiple Choices"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        402 => "Payment Required"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        406 => "Not Acceptable"
+        407 => "Proxy Authentication Required"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        410 => "Gone"
+        411 => "Length Required"
+        412 => "Precondition Failed"
+        413 => "Payload Too Large"
+        414 => "URI Too Long"
+        415 => "Unsupported Media Type"
+        417 => "Expectation Failed"
+        418 => "I'm a teapot"
+        421 => "Misdirected Request"
+        422 => "Unprocessable Entity"
+        423 => "Locked"
+        424 => "Failed Dependency"
+        425 => "Too Early"
+        426 => "Upgrade Required"
+        428 => "Precondition Required"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        451 => "Unavailable For Legal Reasons"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
+        507 => "Insufficient Storage"
+        508 => "Loop Detected"
+        511 => "Network Authentication Required"
+        _ => "<unknown status code>"
+    }
+    "$status $reason"
+}

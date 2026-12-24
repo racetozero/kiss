@@ -1,0 +1,204 @@
+/// The JSON form of the configuration. The order of the members matters: the hash of an entry's text
+/// is the key of its cached tool list, and both builds share the cache.
+namespace mcp
+
+pub fn Config.to_json(c: Config) -> core.Json {
+    let servers = core.Json.object()
+    for pair in c.servers.entries { servers.set(pair.0, pair.1.to_json()) }
+    let v = core.Json.object()
+    v.set("mcpServers", move servers)
+    for pair in c.extra.entries { v.set(pair.0, pair.1.clone()) }
+    v
+}
+
+pub fn Config.from_json(v: core.Json) -> Config fails { ai.Error } {
+    let .Object(members) = v else { fail ai.wrong_type(v, "struct McpConfig") }
+    let c = Config {}
+    for i in 0..members.len() {
+        let key = members.key_at(i).to_owned()
+        let value = members.value_at(i)
+        if key != "mcpServers" {
+            c.extra.set(key, value.to_owned())
+            continue
+        }
+        let .Object(servers) = value else { fail ai.wrong_type(value, "a map") }
+        for k in 0..servers.len() { c.servers.set(servers.key_at(k), ServerEntry.from_json(servers.value_at(k))?) }
+    }
+    c
+}
+
+priv fn set_text(mut v: core.Json, key: str, value: Option<str>) {
+    if value is .Some(text) { v.set_str(key, text) }
+}
+
+priv fn text_list(items: Vec<str>) -> core.Json { .Array([core.Json.str(s) for s in items]) }
+
+priv fn text_map(d: ai.Dict<str>) -> core.Json {
+    let v = core.Json.object()
+    for pair in d.entries { v.set_str(pair.0, pair.1) }
+    v
+}
+
+pub fn ServerEntry.to_json(s: ServerEntry) -> core.Json {
+    let v = core.Json.object()
+    set_text(mut v, "description", s.description)
+    set_text(mut v, "command", s.command)
+    if s.args.len() > 0 { v.set("args", text_list(s.args)) }
+    if s.env.len() > 0 { v.set("env", text_map(s.env)) }
+    set_text(mut v, "cwd", s.cwd)
+    set_text(mut v, "url", s.url)
+    if s.headers.len() > 0 { v.set("headers", text_map(s.headers)) }
+    if s.auth is .Some(auth) {
+        v.set("auth", match auth {
+            .Mode(.OAuth) => core.Json.str("oauth")
+            .Mode(.Bearer) => core.Json.str("bearer")
+            .Disabled(b) => .Bool(b)
+            .Provider(provider) => {
+                let inner = core.Json.object()
+                inner.set_str("provider", provider)
+                inner
+            }
+        })
+    }
+    set_text(mut v, "bearerToken", s.bearer_token)
+    set_text(mut v, "bearerTokenEnv", s.bearer_token_env)
+    if s.oauth is .Some(oauth) { v.set("oauth", oauth.to_json()) }
+    set_text(mut v, "lifecycle", s.lifecycle)
+    set_text(mut v, "protocol", s.protocol)
+    if s.idle_timeout is .Some(n) { v.set("idleTimeout", core.Json.from_u64(n)) }
+    if s.request_timeout_ms is .Some(n) { v.set("requestTimeoutMs", core.Json.from_u64(n)) }
+    if s.include_tools.len() > 0 { v.set("includeTools", text_list(s.include_tools)) }
+    if s.exclude_tools.len() > 0 { v.set("excludeTools", text_list(s.exclude_tools)) }
+    v.set("disabled", .Bool(s.disabled))
+    for pair in s.extra.entries { v.set(pair.0, pair.1.clone()) }
+    v
+}
+
+pub fn ServerEntry.from_json(v: core.Json) -> ServerEntry fails { ai.Error } {
+    let .Object(members) = v else { fail ai.wrong_type(v, "struct ServerEntry") }
+    let s = ServerEntry {}
+    for i in 0..members.len() {
+        let x = members.value_at(i)
+        match members.key_at(i) {
+            "description" => { s.description = maybe_text(x)? }
+            "command" => { s.command = maybe_text(x)? }
+            "args" => { s.args = as_text_list(x)? }
+            "env" => { s.env = as_text_map(x)? }
+            "cwd" => { s.cwd = maybe_text(x)? }
+            "url" => { s.url = maybe_text(x)? }
+            "headers" => { s.headers = as_text_map(x)? }
+            "auth" => { s.auth = as_auth(x)? }
+            "bearerToken" => { s.bearer_token = maybe_text(x)? }
+            "bearerTokenEnv" => { s.bearer_token_env = maybe_text(x)? }
+            "oauth" => { if !x.is_null() { s.oauth = .Some(OAuthConfig.from_json(x)?) } }
+            "lifecycle" => { s.lifecycle = maybe_text(x)? }
+            "protocol" => { s.protocol = maybe_text(x)? }
+            "idleTimeout" => { if !x.is_null() { s.idle_timeout = .Some(ai.as_count(x)?) } }
+            "requestTimeoutMs" => { if !x.is_null() { s.request_timeout_ms = .Some(ai.as_count(x)?) } }
+            "includeTools" => { s.include_tools = as_text_list(x)? }
+            "excludeTools" => { s.exclude_tools = as_text_list(x)? }
+            "disabled" => { s.disabled = ai.as_flag(x)? }
+            _ => s.extra.set(members.key_at(i), x.to_owned())
+        }
+    }
+    s
+}
+
+/// Every member is written, also the ones that are not set.
+priv fn OAuthConfig.to_json(o: OAuthConfig) -> core.Json {
+    let v = core.Json.object()
+    v.set_str("grantType", if o.grant_type is .ClientCredentials { "client_credentials" } else { "authorization_code" })
+    v.set("clientId", text_or_null(o.client_id))
+    v.set("clientSecret", text_or_null(o.client_secret))
+    v.set("scope", text_or_null(o.scope))
+    v.set("authorizationParams", text_map(o.authorization_params))
+    v.set("redirectUri", text_or_null(o.redirect_uri))
+    v.set("clientName", text_or_null(o.client_name))
+    v.set("clientUri", text_or_null(o.client_uri))
+    v.set("logoUri", text_or_null(o.logo_uri))
+    v.set("skipIssuerMetadataValidation", .Bool(o.skip_issuer_metadata_validation))
+    v.set_str("clientRegistration", match o.client_registration {
+        .Auto => "auto"
+        .Dcr => "dcr"
+        .Cimd => "cimd"
+    })
+    v.set("clientMetadataUrl", text_or_null(o.client_metadata_url))
+    v.set("authServerMetadataUrl", text_or_null(o.auth_server_metadata_url))
+    for pair in o.extra.entries { v.set(pair.0, pair.1.clone()) }
+    v
+}
+
+priv fn OAuthConfig.from_json(v: core.Json) -> OAuthConfig fails { ai.Error } {
+    let .Object(members) = v else { fail ai.wrong_type(v, "struct OAuthConfig") }
+    let o = OAuthConfig {}
+    for i in 0..members.len() {
+        let x = members.value_at(i)
+        match members.key_at(i) {
+            "grantType" => {
+                o.grant_type = match variant(x, "OAuthGrantType")? {
+                    "authorization_code" => .AuthorizationCode
+                    "client_credentials" => .ClientCredentials
+                    other => fail ai.Error { text: "unknown variant `$other`, expected `authorization_code` or `client_credentials`" }
+                }
+            }
+            "clientId" => { o.client_id = maybe_text(x)? }
+            "clientSecret" => { o.client_secret = maybe_text(x)? }
+            "scope" => { o.scope = maybe_text(x)? }
+            "authorizationParams" => { o.authorization_params = as_text_map(x)? }
+            "redirectUri" => { o.redirect_uri = maybe_text(x)? }
+            "clientName" => { o.client_name = maybe_text(x)? }
+            "clientUri" => { o.client_uri = maybe_text(x)? }
+            "logoUri" => { o.logo_uri = maybe_text(x)? }
+            "skipIssuerMetadataValidation" => { o.skip_issuer_metadata_validation = ai.as_flag(x)? }
+            "clientRegistration" => {
+                o.client_registration = match variant(x, "ClientRegistration")? {
+                    "auto" => .Auto
+                    "dcr" => .Dcr
+                    "cimd" => .Cimd
+                    other => fail ai.Error { text: "unknown variant `$other`, expected one of `auto`, `dcr`, `cimd`" }
+                }
+            }
+            "clientMetadataUrl" => { o.client_metadata_url = maybe_text(x)? }
+            "authServerMetadataUrl" => { o.auth_server_metadata_url = maybe_text(x)? }
+            _ => o.extra.set(members.key_at(i), x.to_owned())
+        }
+    }
+    o
+}
+
+priv fn variant(x: core.Json, owner: str) -> str fails { ai.Error } {
+    if x is .Str(s) { s.clone() } else { fail ai.wrong_type(x, "enum $owner") }
+}
+
+priv fn text_or_null(s: Option<str>) -> core.Json { if s is .Some(text) { core.Json.str(text) } else { .Null } }
+
+priv fn maybe_text(x: core.Json) -> Option<str> fails { ai.Error } {
+    if x.is_null() { .None } else { .Some(ai.as_text(x)?) }
+}
+
+priv fn as_text_list(x: core.Json) -> Vec<str> fails { ai.Error } {
+    let .Array(items) = x else { fail ai.wrong_type(x, "a sequence") }
+    let out: Vec<str> = []
+    for item in items { out.push(ai.as_text(item)?) }
+    out
+}
+
+priv fn as_text_map(x: core.Json) -> ai.Dict<str> fails { ai.Error } {
+    let .Object(members) = x else { fail ai.wrong_type(x, "a map") }
+    let out: ai.Dict<str> = ai.Dict { entries: [] }
+    for i in 0..members.len() { out.set(members.key_at(i), ai.as_text(members.value_at(i))?) }
+    out
+}
+
+priv fn as_auth(x: core.Json) -> Option<AuthSetting> fails { ai.Error } {
+    match x {
+        .Null => .None
+        .Bool(b) => .Some(.Disabled(b))
+        .Str(s) if s == "oauth" => .Some(.Mode(.OAuth))
+        .Str(s) if s == "bearer" => .Some(.Mode(.Bearer))
+        _ => {
+            let .Some(provider) = x.get_str("provider") else { fail ai.Error { text: "data did not match any variant of untagged enum AuthSetting" } }
+            .Some(.Provider(provider.to_owned()))
+        }
+    }
+}

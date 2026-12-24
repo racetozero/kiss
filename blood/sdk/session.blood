@@ -1,0 +1,645 @@
+/// [[Session]]: one conversation with the agent, for a program that embeds KISS.
+///
+/// ```blood
+/// let s = sdk.Session.create(env, sdk.SessionOptions { cwd, model: .Some("anthropic/claude-opus-5-5") })?
+/// s.live() {
+///     let _ = s.prompt("List the files here")
+///     let answer = s.execute(.GetLastAssistantText)
+/// }
+/// s.release()
+/// ```
+///
+/// [[Session.execute]] answers every [[Command]] of the protocol. The RPC server and the bindings
+/// for other languages call it too, so all of them behave the same. The methods beside it are for
+/// callers that want types.
+namespace sdk
+
+pub struct Session {
+    /// The parts below, for what the SDK does not offer.
+    pub engine: coding.Engine
+    pub agent: coding.AgentSession
+    pub servers: mcp.Manager
+    priv env: ai.Environment
+    priv hub: Shared<Hub>
+    priv lifecycle: Mutex<Lifecycle>
+    /// Accepted runs for the task that [[Session.live]] starts.
+    priv runs: std.sync.Channel<coding.SessionRun>
+}
+
+priv struct Lifecycle {
+    is_closed: bool = false
+    next_shell: u64 = 0
+    /// The shell commands of the user that run now.
+    shells: Vec<ActiveShell>
+}
+
+priv struct ActiveShell { id: u64, cancel: core.Cancel }
+
+/// What a prompt can carry.
+pub struct PromptArgs {
+    pub message: str
+    pub images: Vec<ImageInput> = []
+    /// Needed while the agent works.
+    pub streaming_behavior: Option<StreamingBehavior> = .None
+}
+
+/// What an interface shows about a session.
+pub struct SessionState {
+    pub model: ai.Model
+    pub thinking_level: ai.ThinkingLevel
+    pub is_streaming: bool
+    pub session_file: Option<str>
+    pub session_id: str
+    pub session_name: Option<str>
+    pub message_count: u64
+    pub tools: Vec<str>
+}
+
+/// The events of the session for its subscribers. The end of a run that this package started
+/// becomes `agent_settled`; the end of any other run is no event.
+priv layer SessionEvents(s: Session, settles: bool): coding.Frontend needs { std.sys.Stdio } {
+    fn event(e: coding.SessionEvent) {
+        s.hub.with { h => publish(h, { mut out => e.write_json(mut out) }) }
+        if settles && e is .PromptEnd { .. } { publish_text(s, agent.AGENT_SETTLED) }
+    }
+
+    fn warning(text: str) { std.sys.Stdio.eprintln("warning: $text") }
+}
+
+priv fn publish_text(s: Session, text: str) {
+    s.hub.with { h => publish(h, { mut out =>
+        out.push_str(text)
+        true
+    }) }
+}
+
+/// Starts a session. `env` is the environment of the process.
+pub fn Session.create(env: ai.Environment, options: SessionOptions) -> Session needs { Io } fails { ai.Error } {
+    let BuiltSession { engine, agent: session, servers } = options.build(env)?
+    Session {
+        engine, agent: session, servers, env: env.clone(), hub: new_hub(options.event_capacity)
+        lifecycle: Mutex.new(Lifecycle { shells: Vec.new_linear<ActiveShell>() }), runs: std.sync.Channel.unbounded<coding.SessionRun>()
+    }
+}
+
+/// Gives everything back. [[Session.live]] must have returned.
+pub fn Session.release(move s: Session) needs { Io } {
+    let Session { engine, agent: session, servers, hub, lifecycle, runs, .. } = move s
+    std.sync.Channel.close_drain(move runs) { move run => provide { coding.Frontend.Silent } { run.drop(session) } }
+    let Lifecycle { shells, .. } = Mutex.into_inner(move lifecycle)
+    shells.drain_with { move shell => release_shell(move shell) }
+    release_hub(move hub)
+    BuiltSession.release(BuiltSession { engine, agent: session, servers })
+}
+
+/// Runs `body` with everything that goes on in the background: accepted prompts, child agents, MCP
+/// servers. It ends all of that before it returns. Prompts and commands work only inside.
+pub fn Session.live(s: Session, body: () -> ()) needs { Io, agent.Tools } {
+    provide { coding.Provider.Live(s.engine.client), mcp.Tools(s.servers, s.engine.client), SessionEvents(s, false) } {
+        live_session(s.engine, s.agent, s.servers) {
+            scope {
+                let runner = fork { serve_runs(s) }
+                body()
+                s.agent.shut_down()
+                std.sync.Channel.close(s.runs)
+                runner.join_ok()
+            }
+        }
+    }
+}
+
+/// Runs the accepted prompts one after the other. There is never more than one, because each has
+/// the session from the moment when it was accepted.
+priv fn serve_runs(s: Session) needs { Io, coding.Provider, agent.Tools } {
+    provide { SessionEvents(s, true) } {
+        while (try s.runs.recv()).ok() is .Some(run) { run.run(s.agent, s.engine) }
+    }
+}
+
+/// A subscriber gets every event from now on. Give it back with [[EventStream.release]].
+pub fn Session.events(s: Session) -> EventStream { subscribe(s.hub) }
+
+priv const CLOSED: str = "this session is closed and cannot accept work. Create a new session"
+
+priv fn check_open(l: Lifecycle) fails { ai.Error } { if l.is_closed { fail ai.Error.new(CLOSED) } }
+
+// ----- prompts --------------------------------------------------------------
+
+/// Sends a prompt and waits for the end of the whole run.
+pub fn Session.prompt(s: Session, message: str) needs { Io, agent.Tools } fails { ai.Error } { s.prompt_with(PromptArgs { message: message.clone() })? }
+
+/// [[Session.prompt]] with images, or with a behavior for a busy agent. It returns at once when the
+/// message went into a queue.
+pub fn Session.prompt_with(s: Session, args: PromptArgs) needs { Io, agent.Tools } fails { ai.Error } {
+    let accepted = accept_prompt(s, args)?
+    let .Some(run) = move accepted else { return }
+    provide { coding.Provider.Live(s.engine.client), mcp.Tools(s.servers, s.engine.client), SessionEvents(s, true) } { run.run(s.agent, s.engine) }
+}
+
+/// Sends a prompt and returns at once. The event `agent_settled` tells the end of the run. The
+/// answer is false when the message went into a queue.
+pub fn Session.submit(s: Session, args: PromptArgs) -> bool needs { Io } fails { ai.Error } {
+    let accepted = accept_prompt(s, args)?
+    let .Some(run) = move accepted else { return false }
+    if move s.runs.try_send(move run) is .Err(back) {
+        // The session shuts down.
+        match move back { .Full { item } | .Closed { item } => provide { SessionEvents(s, false) } { item.drop(s.agent) } }
+    }
+    true
+}
+
+/// Decides whether a prompt starts a run or waits in a queue, which answers `.None`.
+priv fn accept_prompt(s: Session, args: PromptArgs) -> Option<coding.SessionRun> needs { Io } fails { ai.Error } {
+    if is_blank(args) {
+        s.lifecycle.with { mut l => check_open(l)? }
+        fail ai.Error.new("prompt message is empty")
+    }
+    let message = user_message(args)
+    let mode = s.agent.prompt_mode_for(args.message)
+    // The lock keeps [[Session.close]] out until the session has the prompt.
+    let accepted = s.lifecycle.with { mut l =>
+        check_open(l)?
+        if args.streaming_behavior is .Some(b) {
+            provide { SessionEvents(s, false) } { s.agent.start_or_queue([message.clone()], mode, if b is .Steer { .Steering } else { .FollowUp }) }
+        } else {
+            s.agent.start([message.clone()], mode)
+        }
+    }
+    let .Some(run) = move accepted else {
+        if args.streaming_behavior is .None { fail ai.Error.new("agent is streaming: pass streamingBehavior \"steer\" or \"followUp\"") }
+        return .None
+    }
+    .Some(run)
+}
+
+priv fn is_blank(args: PromptArgs) -> bool { ai.trim(args.message).is_empty() && args.images.is_empty() }
+
+/// Gives the agent a message after the tool calls of the current turn.
+pub fn Session.steer(s: Session, args: PromptArgs) needs { Io } fails { ai.Error } { queue(s, args, .Steering, "steering message is empty")? }
+
+/// Gives the agent a message when it would stop.
+pub fn Session.follow_up(s: Session, args: PromptArgs) needs { Io } fails { ai.Error } { queue(s, args, .FollowUp, "follow-up message is empty")? }
+
+priv fn queue(s: Session, args: PromptArgs, kind: coding.QueueKind, empty: str) needs { Io } fails { ai.Error } {
+    s.lifecycle.with { mut l => check_open(l)? }
+    if is_blank(args) { fail ai.Error.new(empty) }
+    let message = user_message(args)
+    provide { SessionEvents(s, false) } { if kind is .Steering { s.agent.queue_steering(move message) } else { s.agent.queue_follow_up(move message) } }
+}
+
+/// The message of a prompt, with its images as blocks after the text.
+priv fn user_message(args: PromptArgs) -> agent.AgentMessage needs { std.sys.Clock } {
+    if args.images.is_empty() { return agent.AgentMessage.user(args.message) }
+    let blocks: Vec<ai.ContentBlock> = []
+    if !args.message.is_empty() { blocks.push(ai.ContentBlock.text(args.message)) }
+    for image in args.images { blocks.push(.Image(ai.ImageContent { data: image.data.clone(), mime_type: image.mime_type.clone() })) }
+    .User(ai.UserMessage { content: .Blocks(blocks), timestamp: ai.now_ms() })
+}
+
+/// Ends the active run and the shell commands of the user.
+pub fn Session.abort(s: Session) {
+    s.agent.abort()
+    s.abort_bash()
+}
+
+/// Waits until no run is active.
+pub fn Session.wait_idle(s: Session) { s.agent.wait_idle() }
+
+/// Ends the active work and refuses new work. Subscribers still get the events that wait for them,
+/// and then their streams end.
+pub fn Session.close(s: Session) {
+    s.lifecycle.with { mut l =>
+        cancel_shells(l)
+        l.is_closed = true
+        s.hub.with { h => close_hub(h) }
+    }
+    s.agent.abort()
+}
+
+// ----- state ----------------------------------------------------------------
+
+pub fn Session.state(s: Session) -> SessionState {
+    let (file, id, name, count) = s.agent.manager.with { mut m => (owned(m.session_file()), m.session_id().to_owned(), m.session_name(), m.context_message_count()) }
+    SessionState {
+        model: s.agent.model(), thinking_level: s.agent.thinking_level(), is_streaming: s.agent.is_running()
+        session_file: move file, session_id: move id, session_name: move name, message_count: count, tools: s.agent.available_tool_names()
+    }
+}
+
+priv fn owned(text: Option<view str>) -> Option<str> { if text is .Some(t) { .Some(t.to_owned()) } else { .None } }
+
+/// The active conversation, as the model sees it.
+pub fn Session.messages(s: Session) -> Vec<agent.AgentMessage> needs { std.sys.Clock } { s.agent.manager.with { mut m => m.context_messages() } }
+
+/// Replaces old history with a summary that the model writes.
+pub fn Session.compact(s: Session, custom_instructions: Option<str>) needs { Io, agent.Tools } fails { ai.Error } {
+    s.lifecycle.with { mut l => check_open(l)? }
+    provide { coding.Provider.Live(s.engine.client), mcp.Tools(s.servers, s.engine.client), SessionEvents(s, false) } { s.agent.compact(s.engine, custom_instructions)? }
+}
+
+pub fn Session.set_model(s: Session, provider: str, model_id: str) -> ai.Model needs { Io } fails { ai.Error } {
+    let .Some(found) = s.engine.registry.resolve(s.engine.client, model_id, .Some(provider.clone())) else { fail ai.Error.new("model not found: $provider/$model_id") }
+    provide { SessionEvents(s, false) } { s.agent.set_model(found.model.clone()) }
+    found.model.clone()
+}
+
+/// Sets the effort. A level that the model does not know is refused, not replaced.
+pub fn Session.set_thinking_level(s: Session, level: ai.ThinkingLevel) needs { Io } fails { ai.Error } {
+    let model = s.agent.model()
+    if !model.supported_thinking_levels().contains(level) { fail ai.Error.new("model ${model.provider}/${model.id} does not support thinking level ${level.as_str()}") }
+    provide { SessionEvents(s, false) } { s.agent.set_thinking_level(level) }
+}
+
+// ----- shell commands of the user -------------------------------------------
+
+/// Runs a shell command and puts it into the conversation. The model reads it with the next prompt,
+/// as after `!` in the terminal. The updates of its output carry `request_id`.
+pub fn Session.bash(s: Session, command: str, request_id: Option<str>) -> BashResult needs { Io } fails { ai.Error } {
+    let cancel = core.Cancel.new()
+    defer core.Cancel.release(move cancel)
+    let id = s.lifecycle.with { mut l =>
+        check_open(l)?
+        l.next_shell += 1
+        l.shells.push_linear(ActiveShell { id: l.next_shell, cancel: cancel.share() })
+        l.next_shell
+    }
+    let (session_id, cwd) = s.agent.manager.with { mut m => (m.session_id().to_owned(), m.cwd().to_owned()) }
+    let done = try run_user_shell(s.env, s.agent.settings(), command, cwd, cancel, { piece => publish_shell_update(s, request_id, piece) })
+    forget_shell(s, id)
+    let result = match done {
+        .Ok(r) => r.clone()
+        .Err(error) => fail error.clone()
+    }
+    provide { SessionEvents(s, false) } {
+        s.agent.record_user_shell(session_id, .BashExecution(agent.BashExecution {
+            command: command.clone(), output: result.output.clone(), exit_code: if result.exit_code is .Some(code) { .Some(code.to_i32()) } else { .None }
+            cancelled: result.cancelled, truncated: result.truncated, full_output_path: result.full_output_path.clone(), exclude_from_context: false, timestamp: ai.now_ms()
+        }))
+    }
+    result
+}
+
+priv fn publish_shell_update(s: Session, id: Option<str>, delta: str) {
+    s.hub.with { h => publish(h, { mut out =>
+        shell_update(id, delta, mut out)
+        true
+    }) }
+}
+
+/// The event for new output of a shell command of the user. `tool_execution_update` is the one for
+/// commands of the model.
+priv fn shell_update(id: Option<str>, delta: str, mut out: std.bytes.Bytes) {
+    ai.push_text(mut out, "{", "type", "bash_execution_update")
+    ai.push_opt(mut out, "id", id)
+    ai.push_text(mut out, ",", "delta", delta)
+    out.push_byte('}')
+}
+
+/// Ends the shell commands that run now.
+pub fn Session.abort_bash(s: Session) { s.lifecycle.with { mut l => cancel_shells(l) } }
+
+priv fn cancel_shells(l: Lifecycle) { for i in 0..l.shells.len_linear() { l.shells[i].cancel.cancel() } }
+
+priv fn forget_shell(s: Session, id: u64) {
+    s.lifecycle.with { mut l =>
+        for i in 0..l.shells.len_linear() {
+            if l.shells[i].id != id { continue }
+            if move l.shells.try_remove(i) is .Some(shell) { release_shell(move shell) }
+            return
+        }
+    }
+}
+
+priv fn release_shell(move shell: ActiveShell) {
+    let ActiveShell { cancel, .. } = move shell
+    core.Cancel.release(move cancel)
+}
+
+// ----- the dispatcher -------------------------------------------------------
+
+/// Answers one command. Every fault is in the response.
+pub fn Session.execute(s: Session, command: Command) -> Response needs { Io, agent.Tools } { s.execute_with_id(command, .None) }
+
+/// [[Session.execute]] for a request with an id. Events that belong to the command carry it too.
+pub fn Session.execute_with_id(s: Session, command: Command, id: Option<str>) -> Response needs { Io, agent.Tools } {
+    let name = command.name()
+    let response = try {
+        if command.changes_session() { s.lifecycle.with { mut l => check_open(l)? } }
+        Response { command: name, success: true, data: answer(s, command, id)? }
+    } catch { error => Response.err(name, error.full()) }
+    response.id = id.clone()
+    response
+}
+
+/// The payload of the answer, or `.None` for a command that has none.
+priv fn answer(s: Session, command: Command, id: Option<str>) -> Option<str> needs { Io, agent.Tools } fails { ai.Error } {
+    match command {
+        .Prompt { message, images, streaming_behavior } => {
+            let started = s.submit(PromptArgs { message: message.clone(), images: images.clone(), streaming_behavior })?
+            .Some(if started { "{\"disposition\":\"started\"}" } else { QUEUED })
+        }
+        .Steer { message, images } => {
+            s.steer(PromptArgs { message: message.clone(), images: images.clone() })?
+            .Some(QUEUED)
+        }
+        .FollowUp { message, images } => {
+            s.follow_up(PromptArgs { message: message.clone(), images: images.clone() })?
+            .Some(QUEUED)
+        }
+        .Abort => {
+            s.abort()
+            s.wait_idle()
+            .None
+        }
+        .ClearQueue => {
+            let messages = provide { SessionEvents(s, false) } { s.agent.reclaim_queued() }
+            .Some(list_of("messages", [if m is .User(u) { u.content.as_text() } else { m.role() } for m in messages]))
+        }
+        .NewSession => {
+            provide { SessionEvents(s, false) } { s.agent.new_session(s.engine)? }
+            .Some(NOT_CANCELLED)
+        }
+        .GetState => .Some(state_json(s))
+        .GetMessages => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\"messages\":")
+            coding.write_messages(s.messages(), mut out)
+            out.push_byte('}')
+            .Some(out.into_str() ?? "")
+        }
+        .GetEntries { since } => .Some(s.agent.manager.with { mut m => entries_json(mut m, since)? })
+        .GetTree => .Some(s.agent.manager.with { mut m => tree_json(mut m)? })
+        .GetLastAssistantText => .Some(last_text_json(s))
+        .GetSessionStats => .Some(stats_json(s))
+        .SetSessionName { name } => {
+            let failed = s.agent.manager.with { mut m =>
+                let _ = m.append_session_info(name)
+                m.take_save_error()
+            }
+            if failed is .Some(why) { fail ai.Error.new(why) }
+            .None
+        }
+        .SetModel { provider, model_id } => .Some(model_json(s.set_model(provider, model_id)?))
+        .GetAvailableModels { search } => .Some(models_json(s, search ?? ""))
+        .SetThinkingLevel { level } => {
+            let .Some(known) = ai.ThinkingLevel.parse(level) else { fail ai.Error.new("unknown thinking level '$level'") }
+            s.set_thinking_level(known)?
+            .None
+        }
+        .GetAvailableThinkingLevels => .Some(list_of("levels", [level.as_str() for level in s.agent.model().supported_thinking_levels()]))
+        .SetSteeringMode { mode } => {
+            let settings = s.agent.settings()
+            settings.steering_mode = mode
+            s.agent.update_settings(move settings)
+            .None
+        }
+        .SetFollowUpMode { mode } => {
+            let settings = s.agent.settings()
+            settings.follow_up_mode = mode
+            s.agent.update_settings(move settings)
+            .None
+        }
+        .Compact { custom_instructions } => {
+            s.compact(custom_instructions)?
+            let (used, window) = s.agent.context_usage()
+            .Some("{\"contextTokens\":$used,\"contextWindow\":$window}")
+        }
+        .SetAutoCompaction { enabled } => {
+            let settings = s.agent.settings()
+            settings.compaction.enabled = enabled
+            s.agent.update_settings(move settings)
+            .None
+        }
+        .SetAutoRetry { enabled } => {
+            let settings = s.agent.settings()
+            settings.retry.enabled = enabled
+            s.agent.update_settings(move settings)
+            .None
+        }
+        .Bash { command: line } => .Some(s.bash(line, id)?.dump())
+        .AbortBash => {
+            s.abort_bash()
+            .None
+        }
+        .GetTools => {
+            let names = [core.Json.str(name).dump() for name in s.agent.available_tool_names()]
+            .Some(if names.is_empty() { "{\"tools\":[]}" } else { "{\"tools\":[{\"name\":${std.text.join(names, "},{\"name\":")}}]}" })
+        }
+        .ExportHtml { output_path } => .Some(export_html(s, output_path)?)
+        .SwitchSession { session_path } => {
+            let dir = s.agent.manager.with { mut m => m.session_dir().to_owned() }
+            let next: Option<coding.SessionManager> = .Some(coding.SessionManager.open_in(session_path, dir, .Page)?)
+            provide { SessionEvents(s, false) } {
+                s.agent.replace_manager(s.engine, { mut _current =>
+                    let .Some(opened) = std.mem.replace(mut next, .None) else { return .Err(ai.Error.new("the session was opened already")) }
+                    .Ok(move opened)
+                })?
+            }
+            .Some(NOT_CANCELLED)
+        }
+        .Fork { entry_id } => {
+            let cancel = core.Cancel.new()
+            defer core.Cancel.release(move cancel)
+            let done = provide { coding.Provider.Live(s.engine.client), SessionEvents(s, false) } { s.agent.navigate_tree(s.engine, entry_id, false, .None, cancel)? }
+            .Some("{\"text\":${text_or_null(done.editor_text)},\"cancelled\":${done.cancelled}}")
+        }
+        .GetForkMessages => .Some(s.agent.manager.with { mut m => fork_messages_json(mut m)? })
+        .Ping => .Some("{\"pong\":true}")
+    }
+}
+
+priv const QUEUED: str = "{\"disposition\":\"queued\"}"
+priv const NOT_CANCELLED: str = "{\"cancelled\":false}"
+
+priv fn text_or_null(text: Option<str>) -> str { if text is .Some(t) { core.Json.str(t).dump() } else { "null" } }
+
+/// An object with one member, a list of texts.
+priv fn list_of(key: str, texts: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"$key\":")
+    push_texts(mut out, texts)
+    out.push_byte('}')
+    out.into_str() ?? ""
+}
+
+priv fn push_texts(mut out: std.bytes.Bytes, texts: Vec<str>) {
+    out.push_byte('[')
+    for i in 0..texts.len() {
+        if i > 0 { out.push_byte(',') }
+        core.push_json_str(mut out, texts[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn state_json(s: Session) -> str {
+    let st = s.state()
+    let settings = s.agent.settings()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    st.model.write_json(mut out)
+    ai.push_text(mut out, ",", "thinkingLevel", st.thinking_level.as_str())
+    out.push_str(",\"isStreaming\":${st.is_streaming},\"sessionFile\":${text_or_null(st.session_file)}")
+    ai.push_text(mut out, ",", "sessionId", st.session_id)
+    out.push_str(",\"sessionName\":${text_or_null(st.session_name)},\"messageCount\":${st.message_count},\"tools\":")
+    push_texts(mut out, st.tools)
+    ai.push_text(mut out, ",", "steeringMode", settings.steering_mode.as_str())
+    ai.push_text(mut out, ",", "followUpMode", settings.follow_up_mode.as_str())
+    out.push_str(",\"autoCompactionEnabled\":${settings.compaction.enabled},\"autoRetryEnabled\":${settings.retry.enabled}}")
+    out.into_str() ?? ""
+}
+
+priv fn model_json(m: ai.Model) -> str {
+    let out = std.bytes.Bytes.new()
+    m.write_json(mut out)
+    out.into_str() ?? ""
+}
+
+priv fn models_json(s: Session, search: str) -> str {
+    let needle = search.lower()
+    let registry = s.engine.registry
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"models\":[")
+    let is_first = true
+    for i in 0..registry.len() {
+        if !needle.is_empty() && !"${registry.provider(i)}/${registry.id(i)}".lower().contains(needle) { continue }
+        if !is_first { out.push_byte(',') }
+        is_first = false
+        registry.model(i).write_json(mut out)
+    }
+    out.push_str("]}")
+    out.into_str() ?? ""
+}
+
+priv fn last_text_json(s: Session) -> str needs { std.sys.Clock } {
+    let last: Option<str> = .None
+    s.agent.manager.with { mut m => m.each_context_message { message =>
+        if message is .Assistant(a) {
+            let text = a.text()
+            if !text.is_empty() { last = .Some(move text) }
+        }
+    } }
+    "{\"text\":${text_or_null(last)}}"
+}
+
+priv fn entries_json(mut m: coding.SessionManager, since: Option<str>) -> str needs { Io } fails { ai.Error } {
+    let from: u64 = 0
+    if since is .Some(cursor) {
+        let .Some(at) = m.position(cursor) else { fail ai.Error.new("no entry matches cursor '$cursor'") }
+        from = at + 1
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"entries\":[")
+    for i in from..m.entry_count() {
+        if i > from { out.push_byte(',') }
+        m.with_entry(i) { e => e.write_json(mut out) }?
+    }
+    out.push_str("],\"leafId\":${text_or_null(owned(m.leaf_id()))}}")
+    out.into_str() ?? ""
+}
+
+/// The entries as nodes `{entry, label, children}`. A long conversation is as deep as it is long,
+/// so the walk keeps its own stack: for each open node the children that are still to come, the
+/// next one last.
+priv fn tree_json(mut m: coding.SessionManager) -> str needs { Io } fails { ai.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"tree\":[")
+    let roots = m.children(.None)
+    roots.reverse()
+    let open: Vec<Vec<u64>> = [move roots]
+    let is_first = true
+    while !open.is_empty() {
+        let top = open.len() - 1
+        let .Some(i) = open[top].try_pop() else {
+            open.truncate(top)
+            out.push_str(if top > 0 { "]}" } else { "]" })
+            is_first = false
+            continue
+        }
+        if !is_first { out.push_byte(',') }
+        out.push_str("{\"entry\":")
+        m.with_entry(i) { e => e.write_json(mut out) }?
+        let id = m.info(i).id.to_owned()
+        out.push_str(",\"label\":${text_or_null(m.label_of(id))},\"children\":[")
+        let children = m.children(.Some(id))
+        children.reverse()
+        open.push(move children)
+        is_first = true
+    }
+    out.push_str(",\"leafId\":${text_or_null(owned(m.leaf_id()))}}")
+    out.into_str() ?? ""
+}
+
+/// The messages of the user on the active branch, from which a client can start another one.
+priv fn fork_messages_json(mut m: coding.SessionManager) -> str needs { Io } fails { ai.Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"messages\":[")
+    let is_first = true
+    for i in m.branch_positions(.None) {
+        if !(m.info(i).kind is .Message) { continue }
+        m.with_entry(i) { e =>
+            if e.body is .Message(.User(user)) {
+                ai.push_text(mut out, if is_first { "{" } else { ",{" }, "entryId", e.id)
+                ai.push_text(mut out, ",", "text", user.content.as_text())
+                out.push_byte('}')
+                is_first = false
+            }
+        }?
+    }
+    out.push_str("]}")
+    out.into_str() ?? ""
+}
+
+priv fn stats_json(s: Session) -> str needs { std.sys.Clock } {
+    let user: u64 = 0
+    let assistant: u64 = 0
+    let calls: u64 = 0
+    let results: u64 = 0
+    let total: u64 = 0
+    let (file, id) = s.agent.manager.with { mut m =>
+        m.each_context_message { message =>
+            total += 1
+            match message {
+                .User(_) => { user += 1 }
+                .Assistant(a) => {
+                    assistant += 1
+                    for block in a.content { if block is .ToolCall(_) { calls += 1 } }
+                }
+                .ToolResult(_) => { results += 1 }
+                _ => {}
+            }
+        }
+        (owned(m.session_file()), m.session_id().to_owned())
+    }
+    let t = s.agent.totals()
+    let (used, window) = s.agent.context_usage()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"sessionFile\":${text_or_null(file)}")
+    ai.push_text(mut out, ",", "sessionId", id)
+    out.push_str(",\"userMessages\":$user,\"assistantMessages\":$assistant,\"toolCalls\":$calls,\"toolResults\":$results,\"totalMessages\":$total")
+    out.push_str(",\"tokens\":{\"input\":${t.input},\"output\":${t.output},\"cacheRead\":${t.cache_read},\"cacheWrite\":${t.cache_write},\"cacheWrite1h\":${t.cache_write_1h},\"cacheReadAvailable\":${t.cache_read_available},\"total\":${t.total_tokens}},\"cost\":")
+    core.push_f64(mut out, t.cost.total)
+    let percent = if window == 0 { 0 } else { used.saturating_mul(100) / window }
+    out.push_str(",\"contextUsage\":{\"tokens\":$used,\"contextWindow\":$window,\"percent\":$percent}}")
+    out.into_str() ?? ""
+}
+
+/// Writes the conversation as a page. Without a path it goes beside the session file, or into the
+/// working directory.
+priv fn export_html(s: Session, output_path: Option<str>) -> str needs { Io } fails { ai.Error } {
+    let system = s.agent.system_context()
+    let (path, page) = s.agent.manager.with { mut m =>
+        let path = output_path ?? if m.session_file() is .Some(file) { with_html_extension(file.to_owned()) } else { coding.join(m.cwd().to_owned(), "kiss-session.html") }
+        (path.clone(), m.to_html(.Some(system)))
+    }
+    try {
+        coding.create_dir_all(coding.parent(path) ?? "")?
+        coding.write_file(path, page)?
+    } catch { e => fail coding.io_error(e).context("export $path") }
+    "{\"path\":${core.Json.str(path).dump()}}"
+}
+
+/// `Path::with_extension("html")`.
+priv fn with_html_extension(path: str) -> str {
+    let .Some(name) = coding.file_name(path) else { return path.clone() }
+    coding.join((coding.parent(path) ?? "").to_owned(), "${coding.split_name(name).0}.html")
+}
