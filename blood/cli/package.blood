@@ -2,6 +2,7 @@
 /// and the kiss arguments as data with a typed result.
 Package {
     name: "cli"
-    caps: [.Env, .Stdio, .Fs]
-    test_caps: [.Env, .Stdio, .Fs]
+    deps: [Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }]
+    caps: [.Env, .Stdio, .Fs, .Clock, .Net, .Scheduler, .Random, .Process]
+    test_caps: [.Env, .Stdio, .Fs, .Clock, .Net, .Scheduler, .Random, .Process]
 }

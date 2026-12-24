@@ -1,0 +1,370 @@
+namespace parts
+
+/// A program that notes its arguments, in place of one of a terminal host.
+priv struct HostLog { binary: str, log: str }
+
+priv fn host_log(dir: str, name: str, behavior: str) -> HostLog needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let out = HostLog { binary: "$dir/$name.sh", log: "$dir/$name.log" }
+    std.sys.write_text(out.binary, "#!/bin/sh\nprintf '%s\\0' \"$$@\" __END__ >> '${out.log}'\n$behavior\n")?
+    let chmod = std.sys.command("/bin/chmod")
+    std.sys.arg(mut chmod, "755")
+    std.sys.arg(mut chmod, out.binary)
+    let _ = std.sys.Process.run(chmod)?
+    out
+}
+
+priv fn calls_of(h: HostLog) -> Vec<Vec<str>> needs { std.sys.Fs } {
+    let out: Vec<Vec<str>> = []
+    let call: Vec<str> = []
+    for word in std.text.from_utf8_lossy(std.sys.Fs.read(h.log) ?? []).split("\0") {
+        if word == "__END__" { out.push(std.mem.replace(mut call, [])) } else { call.push(word.clone()) }
+    }
+    out
+}
+
+/// Leaves the hosts time to do something that they must not do.
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(ms)) ?? () }
+
+/// The calls as soon as they are what the test waits for, or after five seconds.
+@inline
+priv fn wait_calls(h: HostLog, is_right: Vec<Vec<str>> -> bool) -> Vec<Vec<str>> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let end = std.sys.Clock.now() + 5_000_000_000
+    while true {
+        let calls = calls_of(h)
+        if is_right(calls) || std.sys.Clock.now() > end { return calls }
+        std.tasks.sleep(std.time.millis(10)) ?? ()
+    }
+    []
+}
+
+priv fn has_word(call: Vec<str>, word: str) -> bool { call.any { a => a == word } }
+priv fn any_with(calls: Vec<Vec<str>>, word: str) -> bool { calls.any { call => has_word(call, word) } }
+priv fn count_with(calls: Vec<Vec<str>>, word: str) -> u64 {
+    let n: u64 = 0
+    for call in calls { if has_word(call, word) { n += 1 } }
+    n
+}
+priv fn has_pair(call: Vec<str>, first: str, second: str) -> bool { for i in 1..call.len() { if call[i - 1] == first && call[i] == second { break true } } else { false } }
+priv fn starts(call: Vec<str>, words: [str]) -> bool { for i in 0..words.len() { if i >= call.len() || call[i] != words[i] { break false } } else { true } }
+priv fn last_starts(calls: Vec<Vec<str>>, words: [str]) -> bool { calls.len() > 0 && starts(calls[calls.len() - 1], words) }
+
+priv fn saved_session(dir: str) -> coding.SessionManager needs { coding.Io } {
+    let m = coding.SessionManager.create(dir, "$dir/sessions")
+    let _ = m.append_message(agent.AgentMessage.user("saved conversation"))
+    m
+}
+
+priv fn facts(m: coding.SessionManager) -> SessionFacts {
+    let file: Option<str> = if m.session_file() is .Some(path) { .Some(path.to_owned()) } else { .None }
+    SessionFacts { file, entry_count: m.entry_count(), id: m.session_id().to_owned(), cwd: m.cwd().to_owned(), model: "provider/model", thinking: "off" }
+}
+
+priv fn args_of(words: [str]) -> cmdline.Args fails { cmdline.Stop } {
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(b"kiss")]
+    for w in words { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
+    cmdline.Args.parse(move argv, 100)?
+}
+
+priv fn herdr(h: HostLog, pane: str) -> TerminalHost { .Herdr { binary: h.binary.clone(), pane: pane.clone(), socket: "${h.binary}.sock" } }
+
+/// The tests in this file need the same services.
+bundle HostTest = { HostIo, std.sys.SystemEnv }
+
+test "native hosts deliver state resume and cleanup" {
+    provide { HostTest } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let one = host_log(dir.path(), "herdr", "")?
+        let two = host_log(dir.path(), "cmux", "")?
+        let args = args_of(["--api-key", "private-key", "--tools", "read,bash", "--system-prompt", "literal $$(echo unsafe) and `echo unsafe`", "private-prompt"])?
+        let m = saved_session(dir.path())
+        let file = (m.session_file() ?? "").to_owned()
+        let hosts = hosts_of([herdr(one, "pane-17"), .Cmux { binary: two.binary.clone(), workspace: "workspace-9", surface: "surface-3" }], "/")
+        let blocked = tui.ProgramStatus.Blocked { kind: .Permission, message: "Workflow approval required" }
+        let checks: Vec<(str, bool)> = []
+        scope {
+            let running = fork { hosts.run() }
+            hosts.update(.Idle, facts(m), args)
+            let first = wait_calls(one) { calls => any_with(calls, "idle") }
+            let second = wait_calls(two) { calls => any_with(calls, "set-status") }
+            checks.push(("report", starts(first[0], ["pane", "report-agent", "pane-17"]) && has_pair(first[0], "--source", "kiss") && has_pair(first[0], "--session", file)))
+            checks.push(("literal", has_word(first[0], "literal $$(echo unsafe) and `echo unsafe`")))
+            checks.push(("binding", second.any { call => starts(call, ["surface", "resume", "set"]) && has_pair(call, "--surface", "surface-3") && has_pair(call, "--session", file) }))
+            checks.push(("status", any_with(second, "kiss-surface-3") && !second.any({ call => starts(call, ["notify"]) })))
+
+            for _ in 0u64..1000 { hosts.update(.Idle, facts(m), args) }
+            pause(80)
+            checks.push(("no repeats", calls_of(one).len() == first.len() && calls_of(two).len() == second.len()))
+
+            hosts.update(.Working, facts(m), args)
+            checks.push(("working", any_with(wait_calls(one) { calls => any_with(calls, "working") }, "working")))
+            checks.push(("working cmux", any_with(wait_calls(two) { calls => any_with(calls, "KISS: working") }, "KISS: working")))
+            hosts.update(blocked, facts(m), args)
+            checks.push(("blocked", any_with(wait_calls(one) { calls => any_with(calls, "blocked") }, "Workflow approval required")))
+            checks.push(("blocked cmux", any_with(wait_calls(two) { calls => any_with(calls, "KISS: blocked") }, "KISS: blocked")))
+            hosts.update(.Working, facts(m), args)
+            checks.push(("working again", count_with(wait_calls(two) { calls => count_with(calls, "KISS: working") == 2 }, "KISS: working") == 2))
+            hosts.update(.Idle, facts(m), args)
+            checks.push(("idle again", count_with(wait_calls(two) { calls => count_with(calls, "KISS: idle") == 2 }, "KISS: idle") == 2))
+
+            let next = m.create_sibling()
+            let _ = next.append_message(agent.AgentMessage.user("second conversation"))
+            let next_id = next.session_id().to_owned()
+            hosts.update(.Idle, facts(next), args)
+            checks.push(("second", any_with(wait_calls(one) { calls => any_with(calls, next_id) }, next_id)))
+            checks.push(("second cmux", any_with(wait_calls(two) { calls => any_with(calls, next_id) }, next_id)))
+            hosts.update(.Idle, facts(coding.SessionManager.in_memory(dir.path(), "/none")), args)
+            let bare = wait_calls(one) { calls => has_word(calls[calls.len() - 1], "idle") && !has_word(calls[calls.len() - 1], "--") }
+            checks.push(("no resume", !has_word(bare[bare.len() - 1], "--")))
+            checks.push(("cleared", wait_calls(two) { calls => calls.any({ call => starts(call, ["surface", "resume", "clear"]) }) }.any { call => starts(call, ["surface", "resume", "clear"]) }))
+            hosts.shutdown()
+            running.join_ok()
+        }
+        hosts.release()
+        for c in checks { if !c.1 { assert c.0 == "right" } }
+
+        let calls = calls_of(one)
+        assert last_starts(calls, ["pane", "release-agent", "pane-17"])
+        let last: u64 = 0
+        for call in calls {
+            let at = call.find_index({ a => a == "--seq" }) ?? 0
+            let sequence = std.num.parse_u64(call[at + 1])?
+            assert sequence > last
+            last = sequence
+        }
+        let others = calls_of(two)
+        assert others[others.len() - 1] == ["clear-status", "kiss-surface-3", "--workspace", "workspace-9"]
+        for call in others { calls.push(call.clone()) }
+        for call in calls { assert !starts(call, ["notify"]) && !call.any({ a => a is "private-key" | "private-prompt" | "--api-key" }) }
+    }
+}
+
+test "empty session registers resume only after its first saved entry" {
+    provide { HostTest } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let log = host_log(dir.path(), "herdr", "")?
+        let args = args_of([])?
+        let m = coding.SessionManager.create(dir.path(), "${dir.path()}/sessions")
+        let hosts = hosts_of([herdr(log, "pane")], "/")
+        let (first, second) = (true, false)
+        scope {
+            let running = fork { hosts.run() }
+            hosts.update(.Idle, facts(m), args)
+            first = any_with(wait_calls(log) { calls => calls.len() > 0 }, "--agent-session-id")
+            let _ = m.append_message(agent.AgentMessage.user("first saved entry"))
+            hosts.update(.Idle, facts(m), args)
+            second = any_with(wait_calls(log) { calls => any_with(calls, "--agent-session-id") }, "--agent-session-id")
+            hosts.shutdown()
+            running.join_ok()
+        }
+        hosts.release()
+        assert !first && second
+    }
+}
+
+test "herdr keeps state when resume arguments are not accepted" {
+    provide { HostTest } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let log = host_log(dir.path(), "herdr", "")?
+        let m = saved_session(dir.path())
+        let refused: Vec<cmdline.Args> = []
+        for text in ["can't resume", "line\nbreak", "x".repeat(8192)] { refused.push(args_of(["--system-prompt", text.clone()])?) }
+        let plain = args_of([])?
+        let hosts = hosts_of([herdr(log, "pane")], "/")
+        let kept: Vec<bool> = []
+        scope {
+            let running = fork { hosts.run() }
+            hosts.update(.Idle, facts(m), plain)
+            kept.push(any_with(wait_calls(log) { calls => any_with(calls, "--agent-session-id") }, "--agent-session-id"))
+            for args in refused {
+                let count = calls_of(log).len()
+                hosts.update(.Working, facts(m), args)
+                let calls = wait_calls(log) { calls => calls.len() > count && has_word(calls[calls.len() - 1], "working") }
+                kept.push(has_word(calls[calls.len() - 1], "working") && !has_word(calls[calls.len() - 1], "--agent-session-id"))
+                // The next report is a new one also when only its command is refused.
+                hosts.update(.Idle, facts(m), args)
+            }
+            hosts.shutdown()
+            running.join_ok()
+        }
+        hosts.release()
+        assert kept == [true, true, true, true]
+        assert calls_of(log).any { call => starts(call, ["pane", "release-agent"]) }
+    }
+}
+
+test "slow host drops old states and does not delay other hosts" {
+    provide { HostTest } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // exec makes the time limit end the sleeping process itself.
+        let slow = host_log(dir.path(), "slow", "if [ \"$$2\" = report-agent ]; then exec sleep 30; fi")?
+        let fast = host_log(dir.path(), "fast", "")?
+        let m = saved_session(dir.path())
+        let args = args_of([])?
+        let hosts = hosts_of([herdr(slow, "pane"), .Cmux { binary: fast.binary.clone(), workspace: "workspace", surface: "surface" }], "/")
+        let old = tui.ProgramStatus.Blocked { kind: .Permission, message: "Old decision" }
+        let (is_fast, slow_calls, ended): (bool, Vec<Vec<str>>, u64) = (false, [], 0)
+        scope {
+            let running = fork { hosts.run() }
+            hosts.update(.Working, facts(m), args)
+            let _ = wait_calls(slow) { calls => calls.len() > 0 }
+            let started = std.sys.Clock.now()
+            for _ in 0u64..1000 { hosts.update(old, facts(m), args) }
+            hosts.update(.Idle, facts(m), args)
+            is_fast = any_with(wait_calls(fast) { calls => any_with(calls, "KISS: idle") }, "KISS: idle") && std.sys.Clock.now() - started < HOST_TIMEOUT_NS
+            slow_calls = wait_calls(slow) { calls => calls.len() == 2 }
+            let closing = std.sys.Clock.now()
+            hosts.shutdown()
+            running.join_ok()
+            ended = std.sys.Clock.now() - closing
+        }
+        hosts.release()
+        assert is_fast
+        assert has_word(slow_calls[1], "idle") && !any_with(slow_calls, "Old decision")
+        assert ended < 2_000_000_000
+        assert last_starts(calls_of(slow), ["pane", "release-agent"])
+    }
+}
+
+test "failed status still cleans up an accepted cmux resume binding" {
+    provide { HostTest } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let log = host_log(dir.path(), "cmux", "if [ \"$$1\" = set-status ]; then exit 1; fi")?
+        let m = saved_session(dir.path())
+        let args = args_of([])?
+        let hosts = hosts_of([.Cmux { binary: log.binary.clone(), workspace: "workspace", surface: "surface" }], "/")
+        scope {
+            let running = fork { hosts.run() }
+            hosts.update(.Idle, facts(m), args)
+            let _ = wait_calls(log) { calls => any_with(calls, "set-status") }
+            hosts.shutdown()
+            running.join_ok()
+        }
+        hosts.release()
+        assert last_starts(calls_of(log), ["surface", "resume", "clear"])
+    }
+}
+
+test "cmux delivers status when resume is unavailable and retries resume" {
+    provide { HostTest } {
+        let dir = std.test.TempDir.with_prefix("hosts")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let ready = "${dir.path()}/resume-ready"
+        let log = host_log(dir.path(), "cmux", "if [ \"$$1\" = surface ] && [ \"$$3\" = set ] && [ ! -f '$ready' ]; then exit 1; fi")?
+        let m = saved_session(dir.path())
+        let args = args_of([])?
+        let hosts = hosts_of([.Cmux { binary: log.binary.clone(), workspace: "workspace", surface: "surface" }], "/")
+        scope {
+            let running = fork { hosts.run() }
+            hosts.update(.Idle, facts(m), args)
+            let _ = wait_calls(log) { calls => any_with(calls, "KISS: idle") }
+            std.sys.write_text(ready, "ready") ?? ()
+            let _ = wait_calls(log) { calls => count_with(calls, "set") == 2 }
+            hosts.shutdown()
+            running.join_ok()
+        }
+        hosts.release()
+        let calls = calls_of(log)
+        assert count_with(calls, "set") == 2
+        assert count_with(calls, "set-status") == 1
+        assert last_starts(calls, ["surface", "resume", "clear"])
+    }
+}
+
+/// Whether these variables name a host.
+priv fn finds_host(vars: Vec<(str, str)>) -> bool {
+    let env = ai.Environment.empty("/")
+    for v in vars { env.vars.insert(v.0.clone(), v.1.clone()) }
+    let hosts = TerminalHosts.from_env(env, .None, "/")
+    let found = hosts.enabled()
+    hosts.release()
+    found
+}
+
+test "host detection requires complete inherited context" {
+    assert !finds_host([])
+    assert !finds_host([("HERDR_ENV", "1"), ("HERDR_PANE_ID", "pane")])
+    assert finds_host([("HERDR_ENV", "1"), ("HERDR_PANE_ID", "pane"), ("HERDR_SOCKET_PATH", "/missing/socket")])
+    assert !finds_host([("CMUX_WORKSPACE_ID", "workspace"), ("CMUX_SURFACE_ID", "")])
+    assert finds_host([("HERDR_ENV", "1"), ("HERDR_PANE_ID", "pane"), ("HERDR_BIN_PATH", "/missing/kiss-host"), ("HERDR_SOCKET_PATH", "/missing/socket")])
+    assert finds_host([("CMUX_WORKSPACE_ID", "workspace"), ("CMUX_SURFACE_ID", "surface")])
+}
+
+/// Answers three requests of the reporter: the first with an error, the others with a result.
+priv fn answer_herdr(listener: std.os.Fd, requests: Mutex<Vec<core.Json>>) needs { std.sys.Net, std.sys.Poll } {
+    let end = std.sync.wait_clock_ns() + 8_000_000_000
+    for i in 0u64..3 {
+        if !readable_by(listener, end) { return }
+        let fd = std.sys.Net.accept(listener) ?? return
+        defer std.sys.Net.close_quiet(move fd)
+        let line = std.bytes.Bytes.new()
+        while line.len() == 0 || line.view_of()[line.len() - 1] != '\n' { if (std.sys.Net.recv(fd, mut line) ?? 0) == 0 { return } }
+        let v = core.parse_json_bytes(line) ?? core.Json.Null
+        requests.with { mut all => all.push(v.clone()) }
+        std.sys.Net.send(fd, if i == 0 { "{\"id\":\"kiss\",\"error\":{\"code\":\"temporarily_unavailable\"}}\n" } else { "{\"id\":\"kiss\",\"result\":{}}\n" }) ?? return
+    }
+}
+
+test "herdr socket reports without launching cli" {
+    provide { HostTest } {
+        // Short paths also fit the limit of macOS for Unix sockets.
+        let dir = std.test.TempDir.new_in("/tmp", "kh")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let socket = "${dir.path()}/herdr.sock"
+        let args = args_of(["--api-key", "private-key", "private-prompt"])?
+        let m = saved_session(dir.path())
+        let listener = std.os.unix_listen(socket, 4)?
+        defer std.sys.Net.close_quiet(move listener)
+        let requests = Mutex.new<Vec<core.Json>>([])
+        let hosts = hosts_of([.Herdr { binary: "/missing/herdr", pane: "w1:p1", socket: socket.clone() }], "/")
+        scope {
+            let server = fork { answer_herdr(listener, requests) }
+            let running = fork { hosts.run() }
+            hosts.update(.Blocked { kind: .Permission, message: "Approve tool" }, facts(m), args)
+            let end = std.sys.Clock.now() + 5_000_000_000
+            while requests.with({ mut all => all.len() }) < 2 && std.sys.Clock.now() < end { pause(10) }
+            hosts.shutdown()
+            running.join_ok()
+            server.join_ok()
+        }
+        hosts.release()
+        let seen = Mutex.into_inner(move requests)
+        assert seen.len() == 3
+        let last: u64 = 0
+        for i in 0u64..3 {
+            // The path of the session can hold `private-` on macOS, where `/tmp` is a link.
+            assert !seen[i].dump().contains("private-key") && !seen[i].dump().contains("private-prompt")
+            assert seen[i].get_str("method") == .Some(if i < 2 { "pane.report_agent" } else { "pane.release_agent" })
+            let params = (seen[i].get("params") ?? core.Json.Null).to_owned()
+            assert params.get_str("pane_id") == .Some("w1:p1") && params.get_str("agent") == .Some("kiss") && params.get_str("source") == .Some("kiss")
+            let sequence = params.get_u64("seq") ?? 0
+            assert sequence > last
+            last = sequence
+            if i == 2 { continue }
+            assert params.get_str("state") == .Some("blocked") && params.get_str("message") == .Some("Approve tool")
+            assert !(params.get_str("agent_session_id") ?? "").is_empty()
+            let argv = (params.get("resume_argv") ?? core.Json.Null).to_owned()
+            assert (argv.at(0) ?? core.Json.Null).text() == "kiss" && (argv.at(1) ?? core.Json.Null).text() == "--session"
+            assert coding.is_file((argv.at(2) ?? core.Json.Null).text().to_owned())
+        }
+    }
+}
+
+test "program resume reports are signed and clear what they cannot carry" {
+    let resume = ResumeCommand { id: "id", file: "/tmp/session.jsonl", cwd: "/work/project", argv: ["kiss", "--session", "/tmp/session.jsonl"] }
+    let sequence = program_resume_sequence("secret", .Some(resume.clone()), 42, 1_800_000_000)
+    let body = "pid=42:time=1800000000:argv=a2lzcw==,LS1zZXNzaW9u,L3RtcC9zZXNzaW9uLmpzb25s:cwd=L3dvcmsvcHJvamVjdA=="
+    // printf '%s:secret' "$body" | shasum -a 256
+    assert sequence == "\x1b]7577;$body:mac=291cf8ae5d9e898e48d1eb25c6ea77574f9a2342d7a1ae5f6bea72e0892e297a\x1b\\"
+    let relative = resume.clone()
+    relative.argv[0] = "./kiss"
+    let control = resume.clone()
+    control.argv.push("line\nbreak")
+    for command in [Option<ResumeCommand>.None, .Some(relative), .Some(control)] {
+        assert program_resume_sequence("secret", command, 42, 1).starts_with("\x1b]7577;pid=42:time=1:clear=1:mac=")
+    }
+}

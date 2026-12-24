@@ -1,0 +1,350 @@
+/// Reports to the programs that host the terminal: what the session does, and how to start it again.
+/// One place for the latest report keeps slow hosts out of the input loop, and no old states pile up.
+namespace parts
+
+priv const HOST_TIMEOUT_NS: u64 = 500_000_000
+priv const RETRY_NS: u64 = 2_000_000_000
+
+/// How a host starts the session again.
+@derive(Eq)
+priv struct ResumeCommand { id: str, file: str, cwd: str, argv: Vec<str> }
+
+@derive(Eq)
+priv struct HostReport { state: tui.ProgramStatus, resume: Option<ResumeCommand> }
+
+/// What a report tells about the session.
+pub struct SessionFacts {
+    /// `.None` for a session in memory.
+    pub file: Option<str>
+    pub entry_count: u64
+    pub id: str
+    pub cwd: str
+    /// `provider/id`
+    pub model: str
+    pub thinking: str
+}
+
+priv enum TerminalHost {
+    Herdr { binary: str, pane: str, socket: str }
+    Cmux { binary: str, workspace: str, surface: str }
+    /// A terminal with the Program Resume Protocol (OSC 7577), such as Rex. It runs the reported
+    /// command again after it restarts. The token signs each report, so that output that only passes
+    /// through the terminal cannot register a command.
+    ProgramResume { token: str }
+}
+
+priv struct LatestReport { report: Option<HostReport> = .None, version: u64 = 0, closed: bool = false }
+
+/// The hosts of this terminal. Fork [[TerminalHosts.run]] once in the scope of the session when
+/// [[TerminalHosts.enabled]], call [[TerminalHosts.update]] after each change, and end with
+/// [[TerminalHosts.shutdown]], a join of the fork, and [[TerminalHosts.release]].
+pub struct TerminalHosts {
+    priv hosts: Vec<TerminalHost>
+    priv latest: Mutex<LatestReport>
+    /// One for each host, with room for one ring.
+    priv bells: Vec<std.sync.Channel<bool>>
+    /// The directory that KISS started in.
+    priv start_dir: str
+}
+
+/// `token` is the secret of OSC 7577, which the start of the program took out of the environment.
+pub fn TerminalHosts.from_env(env: ai.Environment, token: Option<str>, start_dir: str) -> TerminalHosts {
+    let hosts: Vec<TerminalHost> = []
+    if env.var("HERDR_ENV") == .Some("1") && env.var("HERDR_PANE_ID") is .Some(pane) && env.var("HERDR_SOCKET_PATH") is .Some(socket) {
+        hosts.push(.Herdr { binary: (env.var("HERDR_BIN_PATH") ?? "herdr").to_owned(), pane: pane.to_owned(), socket: socket.to_owned() })
+    }
+    if env.var("CMUX_WORKSPACE_ID") is .Some(workspace) && env.var("CMUX_SURFACE_ID") is .Some(surface) {
+        hosts.push(.Cmux { binary: "cmux", workspace: workspace.to_owned(), surface: surface.to_owned() })
+    }
+    if token is .Some(secret) { hosts.push(.ProgramResume(secret.clone())) }
+    hosts_of(move hosts, start_dir)
+}
+
+priv fn hosts_of(move hosts: Vec<TerminalHost>, start_dir: str) -> TerminalHosts {
+    let bells = Vec.new_linear<std.sync.Channel<bool>>()
+    for _ in hosts { bells.push_linear(std.sync.Channel.new<bool>(1)) }
+    TerminalHosts { hosts: move hosts, latest: Mutex.new(LatestReport {}), bells: move bells, start_dir: start_dir.clone() }
+}
+
+pub fn TerminalHosts.enabled(h: TerminalHosts) -> bool { !h.hosts.is_empty() }
+
+pub fn TerminalHosts.release(move h: TerminalHosts) {
+    let TerminalHosts { latest, bells, .. } = move h
+    let _ = Mutex.into_inner(move latest)
+    bells.drain_with { move bell => std.sync.Channel.release(move bell) }
+}
+
+/// Tells the hosts what the session does now. It does not wait for them.
+pub fn TerminalHosts.update(h: TerminalHosts, state: tui.ProgramStatus, session: SessionFacts, args: cmdline.Args) {
+    if h.hosts.is_empty() { return }
+    let resume: Option<ResumeCommand> = .None
+    if session.file is .Some(path) && session.entry_count > 0 {
+        let file = coding.join(h.start_dir, path)
+        resume = .Some(ResumeCommand { id: session.id.clone(), argv: resume_argv(file, session, args), file, cwd: session.cwd.clone() })
+    }
+    let report = HostReport { state: state.clone(), resume }
+    let is_new = h.latest.with { mut now =>
+        let same = if now.report is .Some(old) { old == report } else { false }
+        if !same {
+            now.report = .Some(report.clone())
+            now.version += 1
+        }
+        !same
+    }
+    if is_new { h.ring() }
+}
+
+priv fn TerminalHosts.ring(h: TerminalHosts) { for bell in h.bells.view_linear() { let _ = bell.try_send(true) } }
+
+/// Lets [[TerminalHosts.run]] take back what the hosts know, and end.
+pub fn TerminalHosts.shutdown(h: TerminalHosts) {
+    h.latest.with { mut now =>
+        now.closed = true
+        now.version += 1
+    }
+    h.ring()
+}
+
+/// The command line that opens the session again with the same resources. It never has a prompt or
+/// an API key, because another program stores it.
+priv fn resume_argv(file: str, session: SessionFacts, a: cmdline.Args) -> Vec<str> {
+    let argv: Vec<str> = ["kiss", "--session", file.clone(), "--model", session.model.clone(), "--thinking", session.thinking.clone()]
+    let one: Vec<(str, Option<str>)> = [
+        ("--session-dir", a.session_dir.clone()), ("--models", a.models.clone()), ("--tools", a.tools.clone()), ("--exclude-tools", a.exclude_tools.clone()),
+        ("--system-prompt", a.system_prompt.clone()), ("--append-system-prompt", a.append_system_prompt.clone()),
+    ]
+    for flag in one {
+        if flag.1 is .Some(value) {
+            argv.push(flag.0.clone())
+            argv.push(value.clone())
+        }
+    }
+    let many: Vec<(str, Vec<str>)> = [("--skill", a.skills.clone()), ("--prompt-template", a.prompt_templates.clone()), ("--theme", a.themes.clone())]
+    for flag in many {
+        for value in flag.1 {
+            argv.push(flag.0.clone())
+            argv.push(value.clone())
+        }
+    }
+    let switches = [
+        ("--no-tools", a.no_tools), ("--no-mcp", a.no_mcp), ("--no-skills", a.no_skills), ("--no-prompt-templates", a.no_prompt_templates), ("--no-themes", a.no_themes),
+        ("--no-context-files", a.no_context_files), ("--approve", a.approve), ("--no-approve", a.no_approve), ("--experimental-context-file", a.experimental_context_file),
+    ]
+    for flag in switches { if flag.1 { argv.push(flag.0.clone()) } }
+    argv
+}
+
+/// What the reports need from the program root.
+pub bundle HostIo = { coding.Io, std.sys.Net.Live, std.sys.SystemStdio }
+
+/// Sends the reports, one task for each host, until [[TerminalHosts.shutdown]] or a cancellation.
+pub fn TerminalHosts.run(h: TerminalHosts) needs { HostIo } {
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for i in 0..h.hosts.len() { tasks.push_linear(fork { serve_host(h, i) }) }
+        tasks.drain_with { move t => t.join_ok() }
+    }
+}
+
+/// What one host knows.
+priv struct HostMemory { state: Option<tui.ProgramStatus> = .None, resume: Option<ResumeCommand> = .None, sequence: u64 = 0 }
+
+priv fn serve_host(h: TerminalHosts, i: u64) needs { HostIo } {
+    let host: view TerminalHost = h.hosts[i]
+    let memory = HostMemory {}
+    let seen: u64 = 0
+    // The host refused a part of the last report, or its session file does not exist yet.
+    let is_open = false
+    loop {
+        let (version, closed, report) = h.latest.with { mut l => (l.version, l.closed, l.report.clone()) }
+        if version == seen {
+            let rang = h.wait_for_ring(i, if is_open { .Some(RETRY_NS) } else { .None })
+            if std.tasks.scope_cancelled() { return }
+            if rang || !is_open { continue }
+        }
+        if closed { break }
+        seen = version
+        if report is .Some(r) { is_open = !host.serve(r, mut memory, h.start_dir) }
+    }
+    let _ = host.release(memory.resume, mut memory.sequence)
+}
+
+/// Waits for news, at most `limit`. The answer is false when the time is over or the scope ends.
+priv fn TerminalHosts.wait_for_ring(h: TerminalHosts, i: u64, limit: Option<u64>) -> bool {
+    let bell: view std.sync.Channel<bool> = h.bells.view_linear()[i]
+    if limit is .Some(ns) { bell.recv_timeout(ns) is .Ok(_) } else { (try bell.recv()).is_ok() }
+}
+
+/// Reports to the host, and answers whether it now knows everything.
+priv fn TerminalHost.serve(host: TerminalHost, report: HostReport, mut memory: HostMemory, start_dir: str) -> bool needs { HostIo } {
+    let is_pending = if report.resume is .Some(r) { !coding.is_file(r.file) } else { false }
+    let resume: Option<ResumeCommand> = if is_pending || report.resume is .None { .None } else if host.accepts(report.resume, start_dir) { report.resume.clone() } else { .None }
+    let is_sent = host.report(report.state, resume, mut memory)
+    if is_sent { memory.state = .Some(report.state.clone()) }
+    is_sent && memory.resume == resume && !is_pending
+}
+
+priv fn has_control(text: str) -> bool { for c in text.chars() { if c < 0x20 || (c >= 0x7F && c < 0xA0) { break true } } else { false } }
+
+/// Whether the host can run this command.
+priv fn TerminalHost.accepts(host: TerminalHost, resume: Option<ResumeCommand>, start_dir: str) -> bool {
+    let .Some(r) = resume else { return false }
+    match host {
+        .Herdr { .. } => {
+            let size: u64 = 0
+            for a in r.argv { size += a.len() + 1 }
+            r.argv.len() <= 64 && size <= 8192 && !r.argv.any({ a => a.contains("'") || has_control(a) })
+        }
+        .Cmux { .. } => true
+        // The user typed relative paths in the folder where KISS started, so they must resume there.
+        .ProgramResume(_) => r.argv.len() <= 7 || start_dir == r.cwd
+    }
+}
+
+/// Runs a host's program, and answers whether it worked in time.
+priv fn run_host(argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let command = std.sys.Command { stdout: .Null, stderr: .Null, timeout_ns: HOST_TIMEOUT_NS, ..std.sys.argv_command(argv) }
+    let done = std.sys.Process.run_status(command) ?? return false
+    is_success(done.status)
+}
+
+priv fn state_label(s: tui.ProgramStatus) -> str {
+    match s {
+        .Working => "working"
+        .Blocked { .. } => "blocked"
+        .Idle | .Done | .Error => "idle"
+    }
+}
+
+/// Later than every number before, also after a restart.
+priv fn next_sequence(mut sequence: u64) -> str needs { std.sys.Clock } {
+    sequence = std.num.max(sequence + 1, (std.time.wall_ns() / 1000).to_u64())
+    "$sequence"
+}
+
+priv fn TerminalHost.report(host: TerminalHost, state: tui.ProgramStatus, resume: Option<ResumeCommand>, mut memory: HostMemory) -> bool needs { HostIo } {
+    let message: Option<str> = if state is .Blocked { message, .. } { .Some(message.clone()) } else { .None }
+    match host {
+        .Herdr { binary, pane, socket } => {
+            if memory.resume != resume && memory.resume is .Some(_) {
+                if !host.release(memory.resume.clone(), mut memory.sequence) { return false }
+                memory.resume = .None
+            }
+            let sequence = next_sequence(mut memory.sequence)
+            let params = herdr_params(pane, memory.sequence, .Some(state_label(state)))
+            let argv: Vec<str> = [binary.clone(), "pane", "report-agent", pane.clone(), "--source", "kiss", "--agent", "kiss", "--state", state_label(state), "--seq", sequence]
+            if message is .Some(m) {
+                params.set_str("message", m)
+                argv.push("--message")
+                argv.push(m.clone())
+            }
+            if resume is .Some(r) {
+                params.set_str("agent_session_id", r.id)
+                let words = core.Json.array()
+                for a in r.argv { words.push(core.Json.str(a)) }
+                params.set("resume_argv", move words)
+                for a in ["--agent-session-id", r.id.clone(), "--"] { argv.push(a.clone()) }
+                for a in r.argv { argv.push(a.clone()) }
+            }
+            let is_sent = herdr_request(socket, "pane.report_agent", move params) ?? run_host(argv)
+            if is_sent { memory.resume = resume.clone() }
+            is_sent
+        }
+        .ProgramResume(token) => {
+            if memory.resume != resume && write_program_resume(token, resume) { memory.resume = resume.clone() }
+            true
+        }
+        .Cmux { binary, workspace, surface } => {
+            if memory.resume != resume {
+                let binding = resume ?? (memory.resume ?? ResumeCommand { id: "", file: "", cwd: "", argv: [] })
+                let argv: Vec<str> = [binary.clone(), "surface", "resume", if resume is .Some(_) { "set" } else { "clear" }, "--workspace", workspace.clone(), "--surface", surface.clone(), "--source", "kiss", "--checkpoint", binding.id.clone()]
+                if resume is .Some(r) {
+                    for a in ["--kind", "kiss", "--cwd", r.cwd.clone(), "--"] { argv.push(a.clone()) }
+                    for a in r.argv { argv.push(a.clone()) }
+                }
+                if run_host(argv) { memory.resume = resume.clone() }
+            }
+            // The status works also when the program cannot keep commands.
+            memory.state == .Some(state.clone()) || run_host([binary.clone(), "set-status", "kiss-$surface", "KISS: ${state_label(state)}", "--workspace", workspace.clone()])
+        }
+    }
+}
+
+/// Takes back what the host knows, when the session ends or its command changes.
+priv fn TerminalHost.release(host: TerminalHost, resume: Option<ResumeCommand>, mut sequence: u64) -> bool needs { HostIo } {
+    match host {
+        // The user quit, so the terminal must not bring the session back.
+        .ProgramResume(token) => resume is .None || write_program_resume(token, .None)
+        .Herdr { binary, pane, socket } => {
+            let number = next_sequence(mut sequence)
+            herdr_request(socket, "pane.release_agent", herdr_params(pane, sequence, .None)) ?? run_host([binary.clone(), "pane", "release-agent", pane.clone(), "--source", "kiss", "--agent", "kiss", "--seq", number])
+        }
+        .Cmux { binary, workspace, surface } => {
+            let is_cleared = run_host([binary.clone(), "clear-status", "kiss-$surface", "--workspace", workspace.clone()])
+            if resume is .Some(r) {
+                let _ = run_host([binary.clone(), "surface", "resume", "clear", "--workspace", workspace.clone(), "--surface", surface.clone(), "--source", "kiss", "--checkpoint", r.id.clone()])
+            }
+            is_cleared
+        }
+    }
+}
+
+priv fn herdr_params(pane: str, sequence: u64, state: Option<str>) -> core.Json {
+    let v = core.Json.object()
+    v.set_str("pane_id", pane)
+    v.set_str("source", "kiss")
+    v.set_str("agent", "kiss")
+    if state is .Some(s) { v.set_str("state", s) }
+    v.set("seq", core.Json.from_u64(sequence))
+    v
+}
+
+/// Asks Herdr over its socket, which starts no short processes in the pane. `.None` means that there
+/// is no socket, and only then the command line of Herdr is the second way. A refusal or a late
+/// answer is a report that failed, and comes again.
+priv fn herdr_request(socket: str, method: str, move params: core.Json) -> Option<bool> needs { HostIo } {
+    let fd = std.os.unix_connect(socket) ?? return .None
+    defer std.sys.Net.close_quiet(move fd)
+    let request = core.Json.object()
+    request.set_str("id", "kiss")
+    request.set_str("method", method)
+    request.set("params", move params)
+    let end = std.sync.wait_clock_ns() + HOST_TIMEOUT_NS
+    if (try std.sys.Net.send(fd, "${request.dump()}\n")).is_err() { return .Some(false) }
+    let answer = std.bytes.Bytes.new()
+    while std.bytes.find_byte(answer.view_of(), 0, answer.len(), '\n') == answer.len() {
+        if answer.len() > 64 * 1024 || !readable_by(fd, end) { return .Some(false) }
+        if (std.sys.Net.recv(fd, mut answer) ?? 0) == 0 { return .Some(false) }
+    }
+    let v = core.parse_json_bytes(answer.view_range(0, std.bytes.find_byte(answer.view_of(), 0, answer.len(), '\n'))) ?? return .Some(false)
+    .Some((v.get_str("id") ?? "") == "kiss" && v.get("result") is .Some(_) && v.get("error") is .None)
+}
+
+priv fn write_program_resume(token: str, resume: Option<ResumeCommand>) -> bool needs { std.sys.Stdio, std.sys.Clock, std.sys.Process } {
+    let seconds = (std.time.wall_ns() / 1_000_000_000).to_u64()
+    (try std.sys.Stdio.write_out(program_resume_sequence(token, resume, std.sys.Process.pid(), seconds))).is_ok()
+}
+
+/// A report of OSC 7577 with the command `resume`. It clears the command when there is none or the
+/// protocol cannot carry it: the program must be a bare name or an absolute path, the folder
+/// absolute, and there are at most 64 arguments without control characters and 2,048 bytes in all.
+priv fn program_resume_sequence(token: str, resume: Option<ResumeCommand>, pid: u32, time: u64) -> str {
+    if resume is .Some(r) && !r.argv.is_empty() {
+        let program: view str = r.argv[0]
+        let is_name = !program.is_empty() && !program.starts_with("-") && !program.contains("/") && !program.contains("\\")
+        if (is_name || program.starts_with("/")) && r.argv.len() <= 64 && r.cwd.starts_with("/") && !has_control(r.cwd) && !r.argv.any({ a => has_control(a) }) {
+            let argv = [core.base64(std.bytes.of_str(a), .Standard) for a in r.argv]
+            let out = signed_sequence(token, "argv=${std.text.join(argv, ",")}:cwd=${core.base64(std.bytes.of_str(r.cwd), .Standard)}", pid, time)
+            if out.len() <= 2048 { return out }
+        }
+    }
+    signed_sequence(token, "clear=1", pid, time)
+}
+
+/// The protocol signs with plain SHA-256, so that shell scripts can use `sha256sum`.
+priv fn signed_sequence(token: str, pairs: str, pid: u32, time: u64) -> str {
+    let body = "pid=$pid:time=$time:$pairs"
+    let mac = std.bytes.Bytes.new()
+    for b in std.crypto.sha256("$body:$token") { mac.push_str(std.text.fmt_hex_u64(b.to_u64(), 2)) }
+    "\x1b]7577;$body:mac=${mac.into_str_lossy()}\x1b\\"
+}

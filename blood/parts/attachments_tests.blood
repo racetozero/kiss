@@ -1,0 +1,126 @@
+namespace parts
+
+test "dropped paths read terminal drops and leave other text" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("drops")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let spaced = "${dir.path()}/Shot at 3.56.17\u{202f}PM (1).png"
+        let plain = "${dir.path()}/notes.txt"
+        std.sys.write_text(spaced, "x")?
+        std.sys.write_text(plain, "x")?
+        let both: Vec<str> = [spaced.clone(), plain.clone()]
+        let escaped = spaced.replace(" ", "\\ ").replace("(", "\\(").replace(")", "\\)")
+        assert dropped_paths("$escaped $plain ", .None) == .Some(both.clone())
+        assert dropped_paths("'$spaced'\n\"$plain\"", .None) == .Some(both.clone())
+        assert dropped_paths(spaced, .None) == .Some([spaced.clone()])
+        let url = "file://${spaced.replace(" ", "%20").replace("\u{202f}", "%E2%80%AF")}"
+        assert dropped_paths(url, .None) == .Some([spaced.clone()])
+        assert dropped_paths("~/notes.txt", .Some(dir.path())) == .Some([plain.clone()])
+        for text in ["look at $plain", "$plain ${dir.path()}/missing.txt", "'$plain", "notes.txt", "  "] { assert dropped_paths(text, .None) is .None }
+    }
+}
+
+test "dropped file mentions match the file menu" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("mention")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let cwd = dir.path()
+        std.sys.Fs.make_dir_all("$cwd/src")?
+        assert file_mention(cwd, "$cwd/src") == "@src/"
+        assert file_mention(cwd, "$cwd/a b.rs") == "@\"a b.rs\""
+        assert file_mention("$cwd/src", "$cwd/x.rs") == "@$cwd/x.rs"
+    }
+}
+
+test "only image bytes become image attachments" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("images")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write("${dir.path()}/shot.dat", [0x89, 'P', 'N', 'G', 1, 2, 3])?
+        std.sys.write_text("${dir.path()}/fake.png", "not an image")?
+        assert read_image_file("${dir.path()}/shot.dat")? == .Some(tui.EditorImage { data: "iVBORwECAw==", mime_type: "image/png" })
+        assert read_image_file("${dir.path()}/fake.png")? is .None
+        assert read_image_file(dir.path())? is .None
+
+        let big: Vec<u8> = Vec.filled(ai.MAX_IMAGE_BYTES + 1, 0)
+        for i in 0u64..4 { big[i] = "GIF8".byte(i) }
+        std.sys.Fs.write("${dir.path()}/big.gif", big)?
+        let why = ""
+        try { let _ = read_image_file("${dir.path()}/big.gif")? } catch { e => { why = e.text.clone() } }
+        assert why.contains("could not be decoded")
+    }
+}
+
+priv fn decoded(e: tui.EditorImage) -> image.Image fails { image.Error } {
+    let png = std.enc.base64_decode_vec(e.data, .Standard) ?? []
+    image.decode(png, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })?
+}
+
+test "clipboard images shrink to the side limit and drop an opaque alpha" {
+    let pixels: Vec<u8> = Vec.with_capacity(16_000_000)
+    for _ in 0u64..4_000_000 {
+        pixels.push(200)
+        pixels.push(30)
+        pixels.push(30)
+        pixels.push(255)
+    }
+    let encoded = fit_png(image.Image { w: 4000, h: 1000, pixels: move pixels })?
+    assert encoded.mime_type == "image/png"
+    let png = std.enc.base64_decode_vec(encoded.data, .Standard)?
+    // The color type in the header of a PNG file: 2 is RGB without alpha.
+    assert png[25] == 2 || png[25] == 3
+    let small = decoded(encoded)?
+    assert small.w == 2000 && small.h == 500
+}
+
+/// Noise does not compress, so 2000 by 2000 is far over the limit.
+test "large png files and clipboard images shrink until they fit" {
+    provide { std.sys.Host } {
+        let seed: u32 = 1
+        let pixels: Vec<u8> = Vec.with_capacity(5_760_000)
+        for _ in 0u64..1_440_000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223)
+            pixels.push(seed.to_u8())
+            pixels.push((seed >> 8).to_u8())
+            pixels.push((seed >> 16).to_u8())
+            pixels.push(255)
+        }
+        let noise = image.Image { w: 1200, h: 1200, pixels: move pixels }
+        let dir = std.test.TempDir.with_prefix("noise")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let file = image.png_encode(noise)?
+        assert file.len() > ai.MAX_IMAGE_BYTES
+        std.sys.Fs.write("${dir.path()}/screenshot.png", file)?
+        for encoded in [fit_png(noise)?, read_image_file("${dir.path()}/screenshot.png")? ?? tui.EditorImage { data: "", mime_type: "" }] {
+            assert encoded.data.len() <= ai.MAX_IMAGE_BYTES / 3 * 4 + 4
+            let small = decoded(encoded)?
+            assert small.w < 1200 && small.w > 0
+        }
+    }
+}
+
+/// Runs a script on a pasteboard of its own, never on the one of the user.
+priv fn fill_pasteboard(name: str, script: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("/usr/bin/osascript")
+    std.sys.arg(mut command, "-l")
+    std.sys.arg(mut command, "JavaScript")
+    std.sys.arg(mut command, "-e")
+    std.sys.arg(mut command, "ObjC.import('AppKit'); var b = $$.NSPasteboard.pasteboardWithName('$name'); b.clearContents; $script")
+    let _ = std.sys.Process.run(command)?
+}
+
+test "a private pasteboard gives files, an image or nothing" {
+    if !(std.os.target() is .MacOs) { return }
+    provide { std.sys.Host, Pasteboard } {
+        let board = c"dev.kiss.test.pasteboard"
+        let name = "dev.kiss.test.pasteboard"
+        fill_pasteboard(name, "b.setStringForType('text', 'public.utf8-plain-text')")?
+        assert read_pasteboard(board)? is .Nothing
+        fill_pasteboard(name, "var a = $$.NSMutableArray.array; a.addObject($$.NSURL.fileURLWithPath('/tmp/a b')); a.addObject($$.NSURL.fileURLWithPath('/etc/hosts')); b.writeObjects(a)")?
+        assert read_pasteboard(board)? is .Files(files) && files == ["/tmp/a b", "/etc/hosts"]
+        // One red pixel as PNG.
+        fill_pasteboard(name, "b.setDataForType($$.NSData.alloc.initWithBase64EncodedStringOptions('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==', 0), 'public.png')")?
+        assert read_pasteboard(board)? is .Image(picture) && decoded(picture)?.w == 1
+        fill_pasteboard(name, "b.releaseGlobally")?
+    }
+}

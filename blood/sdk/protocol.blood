@@ -1,0 +1,399 @@
+/// The protocol that every surface of the SDK shares: what a client may ask for, and what it gets.
+///
+/// Three kinds of JSON objects go over the wire, one on each line. A [[Command]] comes from the
+/// client; its `type` is a name such as `prompt`, and its other members are in camelCase. A
+/// [[Response]] answers one command; its `type` is `response`, and it repeats the name of the
+/// command and the `id` that the client chose. Every other object is an event of the session.
+///
+/// The commands have the names of Pi's RPC protocol, so that its clients need few changes.
+namespace sdk
+
+/// An image that belongs to a prompt.
+@derive(Eq)
+pub struct ImageInput {
+    /// Always `image`. It is there so that the object stays as it came.
+    pub kind: str = "image"
+    /// The bytes as base64, without the prefix of a data URL.
+    pub data: str
+    /// For example `image/png`.
+    pub mime_type: str
+}
+
+/// What happens to a prompt while the agent works.
+@derive(Copy, Eq)
+pub enum StreamingBehavior {
+    /// It arrives after the tool calls of the current turn.
+    Steer
+    /// It arrives when the agent would stop.
+    FollowUp
+}
+
+pub fn StreamingBehavior.as_str(b: StreamingBehavior) -> str { if b is .Steer { "steer" } else { "followUp" } }
+
+/// Everything that a client can ask for.
+@derive(Eq)
+pub enum Command {
+    Prompt { message: str, images: Vec<ImageInput>, streaming_behavior: Option<StreamingBehavior> }
+    Steer { message: str, images: Vec<ImageInput> }
+    FollowUp { message: str, images: Vec<ImageInput> }
+    Abort
+    ClearQueue
+    NewSession
+    GetState
+    GetMessages
+    GetEntries { since: Option<str> }
+    GetTree
+    GetLastAssistantText
+    GetSessionStats
+    SetSessionName { name: str }
+    SetModel { provider: str, model_id: str }
+    GetAvailableModels { search: Option<str> }
+    SetThinkingLevel { level: str }
+    GetAvailableThinkingLevels
+    SetSteeringMode { mode: coding.QueueMode }
+    SetFollowUpMode { mode: coding.QueueMode }
+    Compact { custom_instructions: Option<str> }
+    SetAutoCompaction { enabled: bool }
+    SetAutoRetry { enabled: bool }
+    Bash { command: str }
+    AbortBash
+    GetTools
+    ExportHtml { output_path: Option<str> }
+    SwitchSession { session_path: str }
+    Fork { entry_id: str }
+    GetForkMessages
+    Ping
+}
+
+/// The `type` of a command. The response repeats it as `command`.
+pub fn Command.name(c: Command) -> str {
+    match c {
+        .Prompt { .. } => "prompt"
+        .Steer { .. } => "steer"
+        .FollowUp { .. } => "follow_up"
+        .Abort => "abort"
+        .ClearQueue => "clear_queue"
+        .NewSession => "new_session"
+        .GetState => "get_state"
+        .GetMessages => "get_messages"
+        .GetEntries { .. } => "get_entries"
+        .GetTree => "get_tree"
+        .GetLastAssistantText => "get_last_assistant_text"
+        .GetSessionStats => "get_session_stats"
+        .SetSessionName { .. } => "set_session_name"
+        .SetModel { .. } => "set_model"
+        .GetAvailableModels { .. } => "get_available_models"
+        .SetThinkingLevel { .. } => "set_thinking_level"
+        .GetAvailableThinkingLevels => "get_available_thinking_levels"
+        .SetSteeringMode { .. } => "set_steering_mode"
+        .SetFollowUpMode { .. } => "set_follow_up_mode"
+        .Compact { .. } => "compact"
+        .SetAutoCompaction { .. } => "set_auto_compaction"
+        .SetAutoRetry { .. } => "set_auto_retry"
+        .Bash { .. } => "bash"
+        .AbortBash => "abort_bash"
+        .GetTools => "get_tools"
+        .ExportHtml { .. } => "export_html"
+        .SwitchSession { .. } => "switch_session"
+        .Fork { .. } => "fork"
+        .GetForkMessages => "get_fork_messages"
+        .Ping => "ping"
+    }
+}
+
+/// Whether the command changes the session or starts work. A closed session refuses these, and
+/// still answers questions and aborts.
+pub fn Command.changes_session(c: Command) -> bool {
+    match c {
+        .Abort | .GetState | .GetMessages | .GetEntries { .. } | .GetTree | .GetLastAssistantText | .GetSessionStats
+        | .GetAvailableModels { .. } | .GetAvailableThinkingLevels | .AbortBash | .GetTools | .GetForkMessages | .Ping => false
+        _ => true
+    }
+}
+
+/// Appends the members after `type`.
+priv fn Command.write_fields(c: Command, mut out: std.bytes.Bytes) {
+    match c {
+        .Prompt { message, images, streaming_behavior } => {
+            push_message(mut out, message, images)
+            if streaming_behavior is .Some(b) { ai.push_text(mut out, ",", "streamingBehavior", b.as_str()) }
+        }
+        .Steer { message, images } | .FollowUp { message, images } => push_message(mut out, message, images)
+        .GetEntries { since } => ai.push_opt(mut out, "since", since)
+        .SetSessionName { name } => ai.push_text(mut out, ",", "name", name)
+        .SetModel { provider, model_id } => {
+            ai.push_text(mut out, ",", "provider", provider)
+            ai.push_text(mut out, ",", "modelId", model_id)
+        }
+        .GetAvailableModels { search } => ai.push_opt(mut out, "search", search)
+        .SetThinkingLevel { level } => ai.push_text(mut out, ",", "level", level)
+        .SetSteeringMode { mode } | .SetFollowUpMode { mode } => ai.push_text(mut out, ",", "mode", mode.as_str())
+        .Compact { custom_instructions } => ai.push_opt(mut out, "customInstructions", custom_instructions)
+        .SetAutoCompaction { enabled } | .SetAutoRetry { enabled } => out.push_str(if enabled { ",\"enabled\":true" } else { ",\"enabled\":false" })
+        .Bash { command } => ai.push_text(mut out, ",", "command", command)
+        .ExportHtml { output_path } => ai.push_opt(mut out, "outputPath", output_path)
+        .SwitchSession { session_path } => ai.push_text(mut out, ",", "sessionPath", session_path)
+        .Fork { entry_id } => ai.push_text(mut out, ",", "entryId", entry_id)
+        _ => {}
+    }
+}
+
+priv fn push_message(mut out: std.bytes.Bytes, message: str, images: Vec<ImageInput>) {
+    ai.push_text(mut out, ",", "message", message)
+    if images.is_empty() { return }
+    out.push_str(",\"images\":[")
+    for i in 0..images.len() {
+        ai.push_text(mut out, if i == 0 { "{" } else { ",{" }, "type", images[i].kind)
+        ai.push_text(mut out, ",", "data", images[i].data)
+        ai.push_text(mut out, ",", "mimeType", images[i].mime_type)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+/// One line of a client.
+@derive(Eq)
+pub struct Request {
+    pub id: Option<str> = .None
+    pub command: Command
+}
+
+/// The line of the request, without its line break.
+pub fn Request.to_line(r: Request) -> str {
+    let out = std.bytes.Bytes.new()
+    let lead = "{"
+    if r.id is .Some(id) {
+        ai.push_text(mut out, "{", "id", id)
+        lead = ","
+    }
+    ai.push_text(mut out, lead, "type", r.command.name())
+    r.command.write_fields(mut out)
+    out.push_byte('}')
+    out.into_str() ?? ""
+}
+
+/// The answer to one command.
+@derive(Eq)
+pub struct Response {
+    pub id: Option<str> = .None
+    pub command: str
+    pub success: bool
+    /// The payload as JSON text.
+    pub data: Option<str> = .None
+    pub error: Option<str> = .None
+}
+
+pub fn Response.ok(command: str) -> Response { Response { command: command.clone(), success: true } }
+pub fn Response.ok_data(command: str, data: str) -> Response { Response { command: command.clone(), success: true, data: .Some(data.clone()) } }
+
+/// The client shows `message` to its user as it is.
+pub fn Response.err(command: str, message: str) -> Response { Response { command: command.clone(), success: false, error: .Some(message.clone()) } }
+
+/// The line of the response, without its line break.
+pub fn Response.to_line(r: Response) -> str {
+    let out = std.bytes.Bytes.new()
+    ai.push_text(mut out, "{", "type", "response")
+    ai.push_opt(mut out, "id", r.id)
+    ai.push_text(mut out, ",", "command", r.command)
+    out.push_str(if r.success { ",\"success\":true" } else { ",\"success\":false" })
+    if r.data is .Some(data) {
+        out.push_str(",\"data\":")
+        out.push_str(data)
+    }
+    ai.push_opt(mut out, "error", r.error)
+    out.push_byte('}')
+    out.into_str() ?? ""
+}
+
+/// What a client reads from the agent.
+pub enum Incoming {
+    Response(Response)
+    Event(core.Json)
+}
+
+/// The `type` of an event, or `""` when it has none.
+pub fn event_type(event: core.Json) -> str { if event.get_str("type") is .Some(kind) { kind.to_owned() } else { "" } }
+
+/// Why a line could not be understood.
+@derive(Eq)
+pub enum ProtocolError {
+    Json(str)
+    MissingType
+    UnknownCommand(str)
+}
+
+impl std.Show for ProtocolError {
+    fn show(e: Self, mut s: str) {
+        match e {
+            .Json(why) => {
+                s.push("could not parse JSON: ")
+                s.push(why)
+            }
+            .MissingType => s.push("message has no string `type` field")
+            .UnknownCommand(name) => {
+                s.push("unknown command type `")
+                s.push(name)
+                s.push("`")
+            }
+        }
+    }
+}
+
+priv fn parse_line(line: str) -> (core.Json, str) fails { ProtocolError } {
+    let v = core.parse_json(line) catch { e => fail .Json("$e") }
+    let kind: Option<str> = if v.get_str("type") is .Some(name) { .Some(name.to_owned()) } else { .None }
+    let .Some(name) = move kind else { fail .MissingType }
+    (v, name)
+}
+
+/// Reads one line that the agent sent.
+pub fn decode_line(line: str) -> Incoming fails { ProtocolError } {
+    let (v, kind) = parse_line(line)?
+    if kind != "response" { return .Event(v) }
+    try {
+        // A wrong type counts before a missing member, as in [[decode_request]].
+        if v.as_object() is .Some(members) {
+            for i in 0..members.len() {
+                let x = members.value_at(i)
+                match members.key_at(i) {
+                    "command" => check_text(x)?
+                    "id" | "error" => { if !x.is_null() { check_text(x)? } }
+                    "success" => { let _ = ai.as_flag(x)? }
+                    _ => {}
+                }
+            }
+        }
+        .Response(Response {
+            id: ai.opt_text(v, "id")?
+            command: ai.need_text(v, "command")?
+            success: ai.as_flag(ai.need(v, "success")?)?
+            data: if ai.given(v, "data") is .Some(data) { .Some(data.dump()) } else { .None }
+            error: ai.opt_text(v, "error")?
+        })
+    } catch { error => fail .Json(error.text.clone()) }
+}
+
+/// Reads one line of a client. The error for a command that this build does not have names it.
+///
+/// The Rust build reads commands with the library serde, and clients see the texts of its errors.
+/// serde looks at the members in the order of the line and stops at the first with a wrong type; a
+/// member that is missing counts only after that.
+pub fn decode_request(line: str) -> Request fails { ProtocolError } {
+    let (v, kind) = parse_line(line)?
+    let .Some(members) = v.as_object() else { fail .MissingType }
+    try {
+        let id = ai.opt_text(v, "id")?
+        for i in 0..members.len() { check_member(kind, members.key_at(i), members.value_at(i))? }
+        Request { id, command: read_command(kind, v)? }
+    } catch {
+        error => {
+            // Rust looks for this text to name the command, and the text also comes from a wrong
+            // `streamingBehavior` or `mode`.
+            if error.text.contains("unknown variant") { fail .UnknownCommand(move kind) }
+            fail .Json(error.text.clone())
+        }
+    }
+}
+
+priv fn read_command(kind: str, v: core.Json) -> Command fails { ai.Error } {
+    match kind {
+        "prompt" => .Prompt {
+            message: ai.need_text(v, "message")?
+            images: read_images(v)?
+            streaming_behavior: if ai.given(v, "streamingBehavior") is .Some(b) { .Some(if variant_of(b, "`steer` or `followUp`", ["steer", "followUp"])? == "steer" { .Steer } else { .FollowUp }) } else { .None }
+        }
+        "steer" => .Steer { message: ai.need_text(v, "message")?, images: read_images(v)? }
+        "follow_up" => .FollowUp { message: ai.need_text(v, "message")?, images: read_images(v)? }
+        "abort" => .Abort
+        "clear_queue" => .ClearQueue
+        "new_session" => .NewSession
+        "get_state" => .GetState
+        "get_messages" => .GetMessages
+        "get_entries" => .GetEntries(ai.opt_text(v, "since")?)
+        "get_tree" => .GetTree
+        "get_last_assistant_text" => .GetLastAssistantText
+        "get_session_stats" => .GetSessionStats
+        "set_session_name" => .SetSessionName(ai.need_text(v, "name")?)
+        "set_model" => .SetModel { provider: ai.need_text(v, "provider")?, model_id: ai.need_text(v, "modelId")? }
+        "get_available_models" => .GetAvailableModels(ai.opt_text(v, "search")?)
+        "set_thinking_level" => .SetThinkingLevel(ai.need_text(v, "level")?)
+        "get_available_thinking_levels" => .GetAvailableThinkingLevels
+        "set_steering_mode" => .SetSteeringMode(read_mode(ai.need(v, "mode")?)?)
+        "set_follow_up_mode" => .SetFollowUpMode(read_mode(ai.need(v, "mode")?)?)
+        "compact" => .Compact(ai.opt_text(v, "customInstructions")?)
+        "set_auto_compaction" => .SetAutoCompaction(ai.as_flag(ai.need(v, "enabled")?)?)
+        "set_auto_retry" => .SetAutoRetry(ai.as_flag(ai.need(v, "enabled")?)?)
+        "bash" => .Bash(ai.need_text(v, "command")?)
+        "abort_bash" => .AbortBash
+        "get_tools" => .GetTools
+        "export_html" => .ExportHtml(ai.opt_text(v, "outputPath")?)
+        "switch_session" => .SwitchSession(ai.need_text(v, "sessionPath")?)
+        "fork" => .Fork(ai.need_text(v, "entryId")?)
+        "get_fork_messages" => .GetForkMessages
+        "ping" => .Ping
+        _ => fail ai.Error.new("unknown variant")
+    }
+}
+
+/// Fails when the member has another type than the command wants. Unknown members are ignored.
+priv fn check_member(kind: str, key: str, x: core.Json) fails { ai.Error } {
+    match (kind, key) {
+        ("prompt" | "steer" | "follow_up", "message") | ("set_session_name", "name") | ("set_model", "provider" | "modelId") | ("set_thinking_level", "level")
+        | ("bash", "command") | ("switch_session", "sessionPath") | ("fork", "entryId") => check_text(x)?
+        ("get_entries", "since") | ("get_available_models", "search") | ("compact", "customInstructions") | ("export_html", "outputPath") => { if !x.is_null() { check_text(x)? } }
+        ("prompt" | "steer" | "follow_up", "images") => { let _ = images_from(x)? }
+        ("prompt", "streamingBehavior") => { if !x.is_null() { let _ = variant_of(x, "`steer` or `followUp`", ["steer", "followUp"])? } }
+        ("set_steering_mode" | "set_follow_up_mode", "mode") => { let _ = read_mode(x)? }
+        ("set_auto_compaction" | "set_auto_retry", "enabled") => { if x.as_bool() is .None { fail ai.wrong_type(x, "a boolean") } }
+        _ => {}
+    }
+}
+
+priv fn check_text(x: core.Json) fails { ai.Error } { if !x.is_str() { fail ai.wrong_type(x, "a string") } }
+
+priv fn read_mode(x: core.Json) -> coding.QueueMode fails { ai.Error } {
+    if variant_of(x, "`all` or `one-at-a-time`", ["all", "one-at-a-time"])? == "all" { .All } else { .OneAtATime }
+}
+
+/// The name of a variant without members: a text, or an object whose only member has it as its key.
+priv fn variant_of(x: core.Json, expected: str, names: [str]) -> str fails { ai.Error } {
+    let name = ""
+    if x.as_object() is .Some(members) {
+        if members.len() != 1 { fail ai.Error.new("invalid value: map, expected map with a single key") }
+        name = members.key_at(0).to_owned()
+    } else {
+        if !x.is_str() { fail ai.wrong_type(x, "string or map") }
+        name = x.text().to_owned()
+    }
+    let is_known = false
+    for known in names { is_known = is_known || known == name }
+    if !is_known { fail ai.Error.new("unknown variant `$name`, expected $expected") }
+    if x.as_object() is .Some(members) && !members.value_at(0).is_null() { fail ai.wrong_type(members.value_at(0), "unit") }
+    name
+}
+
+priv fn read_images(v: core.Json) -> Vec<ImageInput> fails { ai.Error } { if v.get("images") is .Some(x) { images_from(x)? } else { [] } }
+
+priv fn images_from(x: core.Json) -> Vec<ImageInput> fails { ai.Error } {
+    let .Some(items) = x.as_array() else { fail ai.wrong_type(x, "a sequence") }
+    let out: Vec<ImageInput> = []
+    for item in items { out.push(image_from(item)?) }
+    out
+}
+
+priv fn image_from(x: core.Json) -> ImageInput fails { ai.Error } {
+    if x.as_array() is .Some(parts) {
+        // serde also takes the members as a list. Its first one has a default, so an empty list
+        // lacks the second.
+        if parts.is_empty() { fail ai.Error.new("invalid length 1, expected struct ImageInput with 3 elements") }
+        for i in 0u64..3 {
+            if i >= parts.len() { fail ai.Error.new("invalid length $i, expected struct ImageInput with 3 elements") }
+            check_text(parts[i])?
+        }
+        if parts.len() > 3 { fail ai.Error.new("invalid length ${parts.len()}, expected 3 elements in sequence") }
+        return ImageInput { kind: parts[0].text().to_owned(), data: parts[1].text().to_owned(), mime_type: parts[2].text().to_owned() }
+    }
+    let .Some(members) = x.as_object() else { fail ai.wrong_type(x, "struct ImageInput") }
+    for i in 0..members.len() { if members.key_at(i) is "type" | "data" | "mimeType" { check_text(members.value_at(i))? } }
+    ImageInput { kind: ai.opt_text(x, "type")? ?? "image", data: ai.need_text(x, "data")?, mime_type: ai.need_text(x, "mimeType")? }
+}

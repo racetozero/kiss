@@ -1,0 +1,273 @@
+/// The start that the modes share: settings, trust, resources, tools, model and session file. It
+/// reads no terminal and borrows everything it gets, so the interactive mode can run it in a task
+/// while the user types.
+namespace modes
+
+/// What a mode starts with. It goes back with [[Startup.release]].
+pub struct Startup {
+    /// The client and the catalog. The mode forks `engine.client.upkeep()` once.
+    pub engine: coding.Engine
+    pub session: coding.AgentSession
+    pub servers: mcp.Manager
+    pub settings: coding.Settings
+    pub skills: Vec<coding.Skill>
+    pub prompt_templates: Vec<coding.PromptTemplate>
+    pub context_file_paths: Vec<str>
+    /// The models that Ctrl+P goes through; see [[enabled_models]].
+    pub enabled_models: Vec<ai.Model>
+    /// The messages and files of the command line.
+    pub initial_message: Option<str>
+    pub needs_login: bool
+    /// Problems that did not stop the start. The mode shows them where it shows notices.
+    pub warnings: Vec<str>
+}
+
+pub fn Startup.release(move u: Startup) needs { coding.Io } {
+    let Startup { engine, session, servers, .. } = move u
+    session.release()
+    servers.release()
+    engine.release()
+}
+
+/// The inputs from files, which `/reload` reads again.
+pub struct ReloadedRuntime {
+    pub settings: coding.Settings
+    pub skills: Vec<coding.Skill>
+    pub prompt_templates: Vec<coding.PromptTemplate>
+    pub context_file_paths: Vec<str>
+    pub tools: Vec<coding.SessionTool>
+    pub kit: coding.Toolkit
+    pub servers: mcp.Manager
+    pub system_prompt: str
+    /// Files that could not be read and were skipped.
+    pub problems: Vec<str>
+}
+
+/// Whether the project files count: what the command line says, or else what the user saved.
+pub fn project_trusted(args: cmdline.Args, env: ai.Environment, cwd: str) -> bool needs { std.sys.Fs } { coding.is_trusted(env, cwd, args.trust_override()) }
+
+/// The folder with the saved sessions.
+pub fn session_dir(args: cmdline.Args, env: ai.Environment, settings: coding.Settings) -> str { coding.session_dir(env, args.session_dir, settings.session_dir) }
+
+/// The names of the tools for this run, and the MCP servers when the tool `mcp` is among them.
+priv fn configured_tools(args: cmdline.Args, env: ai.Environment, cwd: str, trusted: bool, settings: coding.Settings) -> (Vec<str>, mcp.Manager) needs { coding.Io } fails { ai.Error } {
+    let allow: Option<Vec<str>> = if args.tools is .Some(_) { .Some(cmdline.split_csv(args.tools)) } else { .None }
+    let exclude = cmdline.split_csv(args.exclude_tools)
+    let names = sdk.select_tool_names(allow, exclude, args.no_tools, settings.default_tools)
+    if args.no_tools { return (move names, sdk.no_servers(env, cwd)) }
+    if args.no_mcp {
+        names.retain { name => name != "mcp" }
+        return (move names, sdk.no_servers(env, cwd))
+    }
+    let loaded = mcp.load_config(env, cwd, trusted)?
+    if loaded.enabled_server_count() == 0 {
+        names.retain { name => name != "mcp" }
+        return (move names, sdk.no_servers(env, cwd))
+    }
+    if sdk.includes_mcp_by_default(allow, exclude, settings.default_tools) && !names.contains("mcp") { names.push("mcp") }
+    if !names.contains("mcp") { return (move names, sdk.no_servers(env, cwd)) }
+    let manager = mcp.Manager.new(env, move loaded)?
+    (move names, move manager)
+}
+
+pub fn reload_runtime(args: cmdline.Args, env: ai.Environment, cwd: str) -> ReloadedRuntime needs { coding.Io } fails { ai.Error } {
+    let trusted = project_trusted(args, env, cwd)
+    let settings = coding.Settings.load(env, cwd, trusted)
+    if args.experimental_context_file { settings.override_for_run { mut s => s.experimental_context_file = true } }
+
+    let context: Vec<coding.ContextFile> = if args.no_context_files { [] } else { coding.discover_context_files(env, cwd) }
+    let skills = coding.discover_skills(env, cwd, trusted && !args.no_skills, args.skills)
+    // Skills that the command line names stay with `--no-skills`.
+    if args.no_skills { skills.retain { skill => is_below(skill.file_path, args.skills) } }
+    let (templates, problems): (Vec<coding.PromptTemplate>, Vec<str>) = if args.no_prompt_templates { ([], []) } else { coding.discover_prompts(env, cwd, trusted, args.prompt_templates) }
+
+    let files = coding.system_prompt_files(env, cwd, trusted)
+    let (tool_names, servers) = configured_tools(args, env, cwd, trusted, settings)?
+    let kit = coding.Toolkit.new(env, cwd, cwd, settings)
+    let tools = sdk.build_tools(tool_names, kit, servers)
+    let context_file_paths: Vec<str> = [file.path.clone() for file in context]
+    let system_prompt = coding.build_system_prompt(coding.SystemPromptOptions {
+        custom_prompt: if args.system_prompt is .Some(_) { args.system_prompt.clone() } else { files.replace.clone() }
+        append: files.append_after(args.append_system_prompt)
+        selected_tools: move tool_names
+        cwd: cwd.clone()
+        context_files: move context
+        skills: skills.clone()
+    })
+    ReloadedRuntime { settings, skills, prompt_templates: move templates, context_file_paths, tools, kit, servers, system_prompt, problems }
+}
+
+/// Whether `path` is one of `roots` or in one of them.
+priv fn is_below(path: str, roots: Vec<str>) -> bool {
+    for root in roots {
+        for above in coding.ancestors(path) { if above == root { return true } }
+    }
+    false
+}
+
+/// The models that Ctrl+P goes through: `--models`, or else the setting `enabledModels`.
+pub fn enabled_models(args: cmdline.Args, settings: coding.Settings, registry: ai.Registry) -> Vec<ai.Model> {
+    let patterns = cmdline.split_csv(args.models)
+    if patterns.is_empty() && settings.enabled_models is .Some(saved) { patterns = saved.clone() }
+    if patterns.is_empty() { return [] }
+    [registry.model(i) for i in registry.match_patterns(patterns)]
+}
+
+priv fn model_request(args: cmdline.Args) -> coding.ModelRequest {
+    coding.ModelRequest { pattern: args.model.clone(), provider: args.provider.clone(), api_key_given: args.api_key is .Some(_), import_external_credentials: true }
+}
+
+/// The model that the arguments, the settings and the credentials choose.
+pub fn resolve_model(args: cmdline.Args, settings: coding.Settings, e: coding.Engine) -> coding.ChosenModel needs { ai.Io } fails { ai.Error } {
+    let found = coding.choose_model(e.client, model_request(args), settings, e.registry)?
+    let .Some(chosen) = move found else {
+        fail ai.Error.new("no model available: set an API key (e.g. ANTHROPIC_API_KEY, OPENAI_API_KEY, GEMINI_API_KEY) or pass --model/--api-key")
+    }
+    chosen
+}
+
+/// The model for the start, and whether the user must sign in first: the interactive mode starts
+/// without any credential, so that the user can sign in there.
+priv fn startup_model(args: cmdline.Args, e: coding.Engine, interactive: bool, move resolved: Result<coding.ChosenModel, ai.Error>) -> (coding.ChosenModel, bool) needs { std.sys.Fs } fails { ai.Error } {
+    match move resolved {
+        .Ok(chosen) => (chosen, false)
+        .Err(error) => {
+            if !interactive || args.model is .Some(_) { fail error }
+            let .Some(model) = e.registry.provider_default(e.client, "openai-codex") else { fail ai.Error.new("no fallback model available") }
+            (coding.ChosenModel { model }, true)
+        }
+    }
+}
+
+/// How to open a session whose working directory is gone.
+@derive(Copy, Eq)
+pub enum MissingCwdChoice {
+    /// Run it here once. The next start asks again.
+    Continue
+    /// Copy it into the current directory as a new session.
+    Fork
+    Cancel
+}
+
+pub fn missing_cwd_choices(env: ai.Environment, cwd: str) -> Vec<(MissingCwdChoice, str)> {
+    let here = env.abbreviate_home(cwd)
+    [
+        (.Continue, "Continue in $here (asks again next time)")
+        (.Fork, "Fork into $here (new session ID, original kept)")
+        (.Cancel, "Cancel")
+    ]
+}
+
+/// Whether `pattern` names a model of `provider`.
+priv fn names_provider(pattern: Option<str>, provider: str) -> bool {
+    pattern is .Some(p) && p.len() > provider.len() && p.starts_with(provider) && p.byte(provider.len()) == '/'
+}
+
+/// Starts a run. `cwd` is the working directory of the process.
+pub fn build_startup(args: cmdline.Args, env: ai.Environment, cwd: str, interactive: bool) -> Startup needs { coding.Io, std.sys.Stdio } fails { ai.Error } {
+    let ReloadedRuntime { settings, skills, prompt_templates, context_file_paths, tools, kit, servers, system_prompt, problems } = reload_runtime(args, env, cwd)?
+    let client = ai.Client.new(env.clone())
+    let registry = ai.Registry.load(client, .None)
+    // Only the lists of models that this run can use are fetched.
+    let warnings = registry.refresh_dynamic(client, { provider =>
+        args.provider == .Some(provider.clone()) || settings.default_provider == .Some(provider.clone())
+            || names_provider(args.model, provider) || names_provider(settings.advisor_model, provider)
+    })
+    let engine = coding.Engine.new(move client, move registry)
+    let prepared = try { prepare(args, env, cwd, interactive, engine, mut settings, mut warnings, problems)? }
+    match move prepared {
+        .Err(error) => {
+            servers.release()
+            engine.release()
+            fail error
+        }
+        .Ok(p) => {
+            let Prepared { manager, model, thinking, needs_login, initial_message } = move p
+            let api_key: Option<(str, str)> = if args.api_key is .Some(key) { .Some((model.provider.clone(), key.clone())) } else { .None }
+            let session = coding.AgentSession.new(engine, coding.SessionSetup {
+                manager, settings: settings.clone(), system_prompt, model, thinking, tools, kit, api_key, can_delegate: !args.no_tools
+            })
+            let models = enabled_models(args, settings, engine.registry)
+            Startup { engine, session, servers, settings, skills, prompt_templates, context_file_paths, enabled_models: models, initial_message, needs_login, warnings }
+        }
+    }
+}
+
+/// The steps of the start that can fail while the client is open already.
+priv struct Prepared {
+    manager: coding.SessionManager
+    model: ai.Model
+    thinking: ai.ThinkingLevel
+    needs_login: bool
+    initial_message: Option<str>
+}
+
+priv fn prepare(args: cmdline.Args, env: ai.Environment, cwd: str, interactive: bool, e: coding.Engine, mut settings: coding.Settings, mut warnings: Vec<str>, problems: Vec<str>) -> Prepared needs { coding.Io, std.sys.Stdio } fails { ai.Error } {
+    if !args.no_tools && advisor_problem(e, settings) is .Some(warning) {
+        warnings.push(warning.clone())
+        // Off for this run only. The saved choice stays.
+        settings.override_for_run { mut s => s.advisor_model = .None }
+    }
+    for text in problems { warnings.push(text.clone()) }
+    for text in settings.problems { warnings.push(text.clone()) }
+    for text in e.registry.problems { warnings.push(text.clone()) }
+
+    let (chosen, needs_login) = startup_model(args, e, interactive, try resolve_model(args, settings, e))?
+    let manager = open_session(args, env, cwd, interactive, settings)?
+    if args.name is .Some(name) { let _ = manager.append_session_info(name) }
+    // The interactive mode shows the history first and lets go of it then.
+    if !interactive { manager.release_history() }
+    let level: Option<ai.ThinkingLevel> = if args.thinking is .Some(name) { ai.ThinkingLevel.parse(name) } else { .None }
+    let (model, thinking) = coding.model_for_session(e.client, model_request(args), level, move chosen, manager, settings, e.registry)
+    Prepared { manager, model, thinking, needs_login, initial_message: initial_message(args, cwd)? }
+}
+
+/// Why the advisor of the settings cannot work in this run.
+priv fn advisor_problem(e: coding.Engine, settings: coding.Settings) -> Option<str> needs { std.sys.Fs } {
+    let .Some(pattern) = settings.advisor_model else { return .None }
+    let .Some(advisor) = coding.resolve_advisor(e, pattern) else {
+        return .Some("advisorModel \"$pattern\" in settings.json matches no model in the catalog, so the advisor is off. Run /advisor to choose a model, or correct advisorModel to a provider/model name that kiss --list-models shows.")
+    }
+    let provider = advisor.model.provider
+    if e.registry.signed_in(e.client, provider) { return .None }
+    .Some("advisorModel \"$pattern\" uses $provider, which is not logged in, so the advisor is off for this run. Run /login $provider, or choose another advisor with /advisor.")
+}
+
+priv fn open_session(args: cmdline.Args, env: ai.Environment, cwd: str, interactive: bool, settings: coding.Settings) -> coding.SessionManager needs { coding.Io, std.sys.Stdio } fails { ai.Error } {
+    let dir = session_dir(args, env, settings)
+    if args.no_session { return coding.SessionManager.in_memory(cwd, dir) }
+    let history: coding.History = if interactive { .Hold } else { .Page }
+    let list = coding.SessionList.new()
+    if args.session is .Some(reference) {
+        let m = coding.SessionManager.open_in(coding.resolve_session(mut list, dir, reference)?, dir, history)?
+        // The interactive mode asks what to do when its screen is there.
+        let gone: Option<str> = if m.missing_cwd() is .Some(stored) { .Some(stored.to_owned()) } else { .None }
+        if !interactive && gone is .Some(stored) {
+            for text in m.warnings { std.sys.Stdio.eprintln("warning: $text") }
+            fail ai.Error.new("The session's working directory $stored no longer exists. Current working directory: $cwd. Run kiss --session $reference in interactive mode to continue or fork it here, or run kiss --fork $reference to copy it here as a new session.")
+        }
+        return m
+    }
+    if args.fork_session is .Some(reference) { return coding.SessionManager.fork_from(coding.resolve_session(mut list, dir, reference)?, cwd, dir)? }
+    if args.continue_recent { return coding.SessionManager.continue_recent(mut list, cwd, dir, history)? }
+    coding.SessionManager.create(cwd, dir)
+}
+
+/// The messages of the command line, with the text of each `@file`.
+priv fn initial_message(args: cmdline.Args, cwd: str) -> Option<str> needs { std.sys.Fs } fails { ai.Error } {
+    if args.messages.is_empty() { return .None }
+    let parts: Vec<str> = []
+    for arg in args.messages {
+        if !arg.starts_with("@") {
+            parts.push(arg.clone())
+            continue
+        }
+        let file = arg[1..].clone()
+        let text = try { std.sys.Fs.read_text(coding.join(cwd, file))? } catch {
+            std.sys.IoError { path, kind } => fail ai.Error.new("could not read @$file: ${ai.io_text(std.sys.IoError { path, kind })}")
+            std.Malformed { .. } => fail ai.Error.new("could not read @$file: stream did not contain valid UTF-8")
+        }
+        parts.push("<file path=\"$file\">\n$text\n</file>")
+    }
+    .Some(std.text.join(parts, "\n\n"))
+}

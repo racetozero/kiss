@@ -1,0 +1,126 @@
+/// What a failed answer means: a transient fault that a retry can cure, or a full context that a
+/// compaction can cure.
+namespace coding
+
+/// Whether `text` matches the Rust pattern `pattern` anywhere, in any case.
+priv fn matches(pattern: str, text: str) -> bool { has_match(pattern, rx.Options { ignore_case: true, utf8: true }, text) }
+
+/// [[matches]], where upper and lower case differ.
+priv fn matches_case(pattern: str, text: str) -> bool { has_match(pattern, rx.Options { utf8: true }, text) }
+
+priv fn has_match(pattern: str, options: rx.Options, text: str) -> bool {
+    let re = rx.Regex.compile(pattern, options) ?? return false
+    let m = re.matcher()
+    m.is_match(re, text)
+}
+
+/// Bare socket error codes, and Anthropic's internal `api_error`, which also comes once the stream
+/// began. Neither may be a part of a longer identifier.
+priv const FAULT_CODES: str = "(?:^|[^a-z0-9_])(?:econnreset|econnaborted|econnrefused|etimedout|epipe|api_error)(?:[^a-z0-9_]|$)"
+
+priv const TRANSIENT_TEXTS: [str; 49] = [
+    "overloaded", "currently experiencing high demand", "rate limit", "timeout", "timed out", "connection reset"
+    "connection refused", "connection closed", "connection aborted", "connection error", "failed to connect"
+    "network error", "stream error", "subscription_sharing_usage_unavailable", "subscription_sharing_user_unavailable"
+    "server error", "server_busy", "servers are currently busy", "model is at capacity", "service unavailable"
+    "service is temporarily unavailable", "provider returned error", "provider returned an error"
+    "unable to forward upstream", "upstream request failed", "upstream_stream_read_error", "stream was interrupted"
+    "stream disconnected before completion", "pending stream has been canceled"
+    // A gateway that relays a dropped stream of Anthropic.
+    "cut short after the reply had begun", "http2 stream failed", "http/2 stream failed"
+    // A request that waited too long in the provider's queue.
+    "admission ceiling"
+    // OpenAI's `slow_down` and Qwen's throttling.
+    "rate increased too quickly", "provider is temporarily unavailable", "provider temporarily unavailable"
+    "connection reset by peer"
+    // The limit of 60 minutes for a WebSocket of Codex. A retry opens a new one.
+    "websocket connection limit reached", "websocket_connection_limit_reached"
+    // Bedrock's throttling, with its "Too many tokens".
+    "throttlingexception"
+    // Gemini's temporary stop on Google's own APIs.
+    "generation stopped: malformed_response"
+    // Failures of OpenRouter and of gateways that come without a status.
+    "returned an empty response", "upstream sse stream failed", "upstream_sse_stream_failed"
+    "stopped before completing the response", "ended the response before it was complete"
+    "connection to the provider was reset", "reported a failure while generating the response", "repeat the request later"
+]
+
+/// Whether the same request can work a little later.
+priv fn is_transient(error: str) -> bool {
+    if error_body(error) is .Some(body) && refuses_retry(body) { return false }
+    let lower = workflow.to_lower(error)
+    // Limits of a ChatGPT plan, also the one of a workspace that only its admin can raise.
+    if lower.contains("subscription_sharing_usage_limit_exceeded") || lower.contains("subscription_sharing_workplace_individual_usage_limit_exceeded") { return false }
+    // The monthly allowance of the Google AI Ultra plan, which all its models share, and a model
+    // that is not in the plan. Google's own text can read "429 ... rate limit exceeded".
+    if matches("reached (?:your monthly|today's) .*?(?:allowance|limit)|${rx.escape(ai.ALLOWANCE_MARKER)}|${rx.escape(ai.NOT_ON_PLAN_MARKER)}", error) { return false }
+    for status in [429u16, 500, 502, 503, 504, 520, 524, 525, 529] {
+        if ai.mentions_status(error, status) { return true }
+    }
+    for text in TRANSIENT_TEXTS {
+        if lower.contains(text) { return true }
+    }
+    matches(FAULT_CODES, error)
+}
+
+/// The JSON from the first brace of the text to its end.
+priv fn error_body(error: str) -> Option<core.Json> {
+    let at = error.find("{") ?? return .None
+    .Some(core.parse_json(error[at..]) ?? return .None)
+}
+
+/// Whether the provider itself says that a retry cannot help.
+priv fn refuses_retry(body: core.Json) -> bool {
+    let detail = body.get("error") ?? body
+    // Code 1308 of Zhipu is the usage limit of the plan, sent with the status 429. It ends after
+    // hours, not seconds.
+    if detail.get("code") is .Some(code) && (code.as_i64() == .Some(1308) || code.as_str() == .Some("1308")) { return true }
+    if detail.get_bool("isRetryable") == .Some(false) { return true }
+    let .Some(details) = detail.get("details") else { return false }
+    for one in details.as_array() ?? [] {
+        let .Some(debug) = one.get("debug") else { continue }
+        let .Some(inner) = debug.get("details") else { continue }
+        if inner.get_bool("isRetryable") == .Some(false) { return true }
+    }
+    false
+}
+
+/// Why an answer failed because the context is too large for the model.
+@derive(Eq, Copy)
+priv enum ContextPressure {
+    /// The provider refused the request because its input is too large.
+    Overflow
+    /// The answer stopped at an output limit that the request had cut below the one of the model,
+    /// to fit into the rest of the window.
+    TruncatedReply
+}
+
+/// Whether `reply` failed because the window of `model` is full.
+priv fn context_pressure(reply: ai.AssistantMessage, model: ai.Model) -> Option<ContextPressure> {
+    // An error of another model says nothing about the window of this one.
+    if reply.provider != model.provider || reply.model != model.id { return .None }
+    if reply.stop_reason is .Error {
+        if reply.error_message is .Some(why) && is_context_overflow(why) { return .Some(.Overflow) }
+        return .None
+    }
+    // Pi retries each answer that stopped below the model's limit, because it drops the cut answer
+    // first. Kiss compacts and asks for the rest, so it does that only when the window cut the
+    // limit.
+    if reply.stop_reason is .Length {
+        let input = reply.usage.input + reply.usage.cache_read + reply.usage.cache_write
+        if ai.fit_max_tokens(model, input, model.max_tokens) < model.max_tokens && reply.usage.output < model.max_tokens { return .Some(.TruncatedReply) }
+    }
+    .None
+}
+
+/// The texts of a context that is too long, as Pi matches them.
+priv const OVERFLOW: str = r"prompt (?:is )?too long|prompt exceeds max length|(?:^|[^a-z0-9_])request_too_large(?:[^a-z0-9_]|$)|input is too long for requested model|exceeds the context window|exceeds (?:the )?(?:model'?s )?maximum context length(?: of [\d,]+ tokens?|\s*\([\d,]+\))|context window exceeded|input token count.*exceeds the maximum|maximum prompt length is \d+|reduce the length of the messages|maximum context length is \d+ tokens|exceeds (?:the )?maximum allowed input length of [\d,]+ tokens?|input \(\d+ tokens\) is longer than the model'?s context length \(\d+ tokens\)|exceeds the limit of \d+|exceeds the available context size|greater than the context length|context window exceeds limit|exceeded model token limit|too large for model with \d+ maximum context length|prompt has [\d,]+ tokens?, but the configured context size is [\d,]+ tokens?|model_context_window_exceeded|prompt too long; exceeded (?:max )?context length|range of input length should be|context[_ ]length[_ ]exceeded|too many tokens|token limit exceeded|decoded body exceeds \d+ bytes"
+
+/// Rate limits can say "too many tokens" too.
+priv const NOT_OVERFLOW: str = "^(?:throttling error|service unavailable):|throttlingexception|rate limit|too many requests"
+
+/// Whether the error of a provider says that the input is larger than the window or than the limit
+/// for a request. A 429 is a rate limit, which a retry handles.
+priv fn is_context_overflow(error: str) -> bool {
+    !matches(NOT_OVERFLOW, error) && !ai.mentions_status(error, 429) && (matches(OVERFLOW, error) || ai.mentions_status(error, 413))
+}

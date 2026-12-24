@@ -180,7 +180,7 @@ pub fn Client.remove_provider(c: Client, id: str) -> bool needs { std.sys.Fs } f
 priv fn validate_provider(request: AddProvider) fails { Error } {
     validate_id("provider", request.id)?
     validate_id("model", request.model_id)?
-    let url = std.url.parse(request.base_url) ?? fail Error { text: "invalid provider base URL" }
+    let url = std.url.parse(request.base_url) ?? fail Error { text: "invalid provider base URL", cause: url_problem(request.base_url) }
     if url.scheme != "http" && url.scheme != "https" || url.host.is_empty() {
         fail Error { text: "provider base URL must be an HTTP or HTTPS URL with a host" }
     }

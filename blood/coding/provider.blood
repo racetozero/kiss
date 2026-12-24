@@ -6,12 +6,26 @@ pub shareable service Provider {
     /// Sends one request, hands every event to `emit`, and returns the finished message, which says
     /// itself whether it failed. To end it early, call it inside [[core.Cancel.run]].
     fn stream(model: ai.Model, context: ai.Context, options: ai.StreamOptions, emit: ai.Event -> ()) -> ai.AssistantMessage from {};
+
+    /// Whether the provider can compact a conversation itself. A session that sends its requests
+    /// another way, such as a scripted test, compacts only with a summary.
+    fn compacts_remotely(model: ai.Model) -> bool { false }
+
+    fn compact_remotely(model: ai.Model, context: ai.Context, options: ai.StreamOptions) -> ai.RemoteCompaction from {} fails { ai.Error } {
+        fail ai.Error.new("remote compaction is not supported for this model")
+    }
 }
 
 /// Sends the requests to the provider of the model.
 pub layer Provider.Live(client: ai.Client): Provider needs { ai.Io } {
     fn stream(model: ai.Model, context: ai.Context, options: ai.StreamOptions, emit: ai.Event -> ()) -> ai.AssistantMessage {
         ai.stream(client, model, context, options, emit)
+    }
+
+    fn compacts_remotely(model: ai.Model) -> bool { ai.supports_remote_compaction(model) }
+
+    fn compact_remotely(model: ai.Model, context: ai.Context, options: ai.StreamOptions) -> ai.RemoteCompaction fails { ai.Error } {
+        ai.compact_remotely(client, model, context, options)?
     }
 }
 
@@ -64,6 +78,7 @@ pub layer Provider.Failover(client: ai.Client, registry: ai.Registry): Provider 
             return message
         }
     }
+    ..
 }
 
 /// Hands over the events that were held back.

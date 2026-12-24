@@ -4,7 +4,9 @@ namespace tui
 /// A query that is lowercased and split once, to score many candidates.
 pub struct PreparedFuzzyQuery {
     priv chars: Vec<u32>
-    priv ascii: bool
+    /// The same for an ASCII query, else empty.
+    priv bytes: Vec<u8>
+    pub is_ascii: bool
     /// Length of the query's leading run of two or more ASCII letters or digits (`opus` in
     /// `opus55`), else of the whole query.
     priv anchor: u64
@@ -24,13 +26,14 @@ pub fn PreparedFuzzyQuery.new(query: str) -> PreparedFuzzyQuery {
     let digits: u64 = 0
     while digits < chars.len() && chars[digits] >= '0' && chars[digits] <= '9' { digits += 1 }
     let anchor = if letters >= 2 { letters } else if digits >= 2 { digits } else { chars.len() }
-    PreparedFuzzyQuery { chars: move chars, ascii: std.bytes.is_ascii(query), anchor }
+    let is_ascii = std.bytes.is_ascii(query)
+    PreparedFuzzyQuery { chars: move chars, bytes: if is_ascii { b.to_vec() } else { [] }, is_ascii, anchor }
 }
 
 /// Scores one candidate: higher is better, `.None` is no match. Two ASCII texts allocate nothing.
 pub fn PreparedFuzzyQuery.score(q: PreparedFuzzyQuery, candidate: str) -> Option<i64> {
     let b: [u8] = candidate
-    if q.ascii && std.bytes.is_ascii(b) { return best_alignment(q.chars, b, q.anchor) }
+    if q.is_ascii && std.bytes.is_ascii(b) { return q.score_ascii(b) }
     let folded: Vec<u32> = Vec.with_capacity(b.len())
     let at: u64 = 0
     while at < b.len() {
@@ -40,73 +43,85 @@ pub fn PreparedFuzzyQuery.score(q: PreparedFuzzyQuery, candidate: str) -> Option
     best_alignment(q.chars, folded.view_of(), q.anchor)
 }
 
+/// [[PreparedFuzzyQuery.score]] for a query and a candidate that are known to be ASCII.
+pub fn PreparedFuzzyQuery.score_ascii(q: PreparedFuzzyQuery, candidate: [u8]) -> Option<i64> {
+    best_alignment(q.bytes, candidate, q.anchor)
+}
+
 /// The letters and digits of an ASCII query, to skip candidates that miss one.
 pub fn PreparedFuzzyQuery.required_ascii_mask(q: PreparedFuzzyQuery) -> Option<u64> {
-    if !q.ascii { return .None }
+    if !q.is_ascii { return .None }
+    .Some(ascii_mask(q.bytes))
+}
+
+/// A bit for each ASCII letter and digit in `bytes`, whatever the case.
+pub fn ascii_mask(bytes: [u8]) -> u64 {
     let mask: u64 = 0
-    for c in q.chars {
-        if c >= 'a' && c <= 'z' { mask |= 1 << (c - 'a').to_u64() }
-        if c >= '0' && c <= '9' { mask |= 1 << (26 + c - '0').to_u64() }
+    for b in bytes {
+        let low = b | 0x20
+        if low >= 'a' && low <= 'z' { mask |= 1u64 << (low - 'a') }
+        else if b >= '0' && b <= '9' { mask |= 1u64 << (b - '0' + 26) }
     }
-    .Some(mask)
+    mask
 }
 
 /// One element of a candidate: a byte of ASCII text or a lowercase character.
-priv trait Letter { fn lower(x: Self) -> u32 }
+priv trait Letter {
+    fn lower(x: Self) -> Self
+    fn is_boundary(x: Self) -> bool
+}
 priv impl Letter for u8 {
     @inline
-    fn lower(x: Self) -> u32 { std.text.ascii_lower(x).to_u32() }
+    fn lower(x: Self) -> Self { std.text.ascii_lower(x) }
+    @inline
+    fn is_boundary(x: Self) -> bool { x == '/' || x == '_' || x == '-' || x == '.' || x == ' ' }
 }
 priv impl Letter for u32 {
     @inline
-    fn lower(x: Self) -> u32 { x }
+    fn lower(x: Self) -> Self { x }
+    @inline
+    fn is_boundary(x: Self) -> bool { x == '/' || x == '_' || x == '-' || x == '.' || x == ' ' }
 }
 
 /// The greedy alignment can scatter the query over an earlier, unrelated part of the candidate
 /// (`opus` in `openrouter/...`, or `opus55` that takes `o` and `p` from `anthropic`), so this also
 /// aligns from each occurrence of the anchor and keeps the best alignment. Every contiguous
 /// occurrence of the query starts with the anchor.
-priv fn best_alignment<T: Letter + Copy>(query: [u32], candidate: [T], anchor: u64) -> Option<i64> {
+priv fn best_alignment<T: Letter + Copy + Eq>(query: [T], candidate: [T], anchor: u64) -> Option<i64> {
     if query.len() == 0 { return .Some(0) }
-    let best = greedy_from(query, candidate, 0)
+    // Without a match from the start there is none from a later place.
+    let best = greedy_from(query, candidate, 0)?
+    // From a later place the rest of the candidate is too short.
+    let last = candidate.len() - query.len()
     let start: u64 = 1
-    while start + anchor <= candidate.len() {
+    while start <= last {
         let same: u64 = 0
         while same < anchor && candidate[start + same].lower() == query[same] { same += 1 }
         if same == anchor {
-            if greedy_from(query, candidate, start) is .Some(score) {
-                if !(best is .Some(b) && b >= score) { best = .Some(score) }
-            }
+            let .Some(score) = greedy_from(query, candidate, start) else { break }
+            if score > best { best = score }
         }
         start += 1
     }
-    let .Some(score) = best else { return .None }
     // Prefer shorter candidates.
-    .Some(score - candidate.len().to_i64() / 8)
+    .Some(best - (candidate.len() / 8).to_i64())
 }
 
-priv fn greedy_from<T: Letter + Copy>(query: [u32], candidate: [T], start: u64) -> Option<i64> {
+priv fn greedy_from<T: Letter + Copy + Eq>(query: [T], candidate: [T], start: u64) -> Option<i64> {
     let score: i64 = 0
-    let next: u64 = 0
-    // Outside the text, no character is a word boundary and none is consecutive.
-    let previous: u32 = if start > 0 { candidate[start - 1].lower() } else { 'x' }
-    let last_match = std.u64.MAX - 1
-    for i in start..candidate.len() {
-        let item = candidate[i].lower()
-        if next < query.len() && item == query[next] {
-            score += 1
-            if i == 0 {
-                score += 8
-            } else if previous == '/' || previous == '_' || previous == '-' || previous == '.' || previous == ' ' {
-                score += 6
-            }
-            if i == last_match + 1 { score += 4 }
-            last_match = i
-            next += 1
-        }
-        previous = item
+    let from = start
+    let end: u64 = 0
+    for want in query {
+        let at = from
+        while at < candidate.len() && candidate[at].lower() != want { at += 1 }
+        if at >= candidate.len() { return .None }
+        score += 1
+        if at == 0 { score += 8 } else if candidate[at - 1].is_boundary() { score += 6 }
+        if end == at && at > start { score += 4 }
+        end = at + 1
+        from = end
     }
-    if next == query.len() { .Some(score) } else { .None }
+    .Some(score)
 }
 
 /// Scores `candidate` against `query`, with bonuses for prefix, word-boundary and consecutive

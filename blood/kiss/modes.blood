@@ -1,0 +1,45 @@
+/// The modes that run an agent session: one place for each. A mode makes its own client and its own
+/// connections to MCP servers from the environment, runs their background work, and answers the exit
+/// code. A failure prints as `error: ...` and ends with code 1.
+namespace kiss
+
+priv fn run_mode(run: Run, env: ai.Environment) -> u8 needs { Io, Console } fails { ai.Error } {
+    // A reader that closed standard output or a tool's input is an error for a mode, not its end.
+    std.sys.Process.ignore_sigpipe()
+    if run.args.command is .Some(.Acp) { return modes.run_acp(run.args, env, run.cwd)? }
+    match run.args.mode {
+        .Some(mode) => match mode {
+            "json" => modes.run_json(run.args, env, run.cwd)?
+            "rpc" => modes.run_rpc(run.args, env, run.cwd)?
+            _ => fail ai.Error.new("unknown mode: $mode (supported: json, rpc)")
+        }
+        .None => if run.args.print { modes.run_print(run.args, env, run.cwd)? } else { with_browser(run, env)? }
+    }
+}
+
+/// Runs the interactive mode with the bridge to Chrome, which only `/webmcp` uses. Nothing connects
+/// before that command, and nothing is read here, because that would delay the first frame: the mode
+/// calls [[webmcp.Bridge.configure]] when it has the settings.
+priv fn with_browser(run: Run, env: ai.Environment) -> u8 needs { Io, Console } fails { ai.Error } {
+    let browser = webmcp.Bridge.new(webmcp.Config {})
+    // The bridge asks Chrome for its address over HTTP. This client talks to no provider.
+    let local = ai.Client.new(env.clone())
+    let ended: Result<u8, ai.Error> = .Ok(0)
+    scope {
+        let bridge = fork { browser.run(local) }
+        ended = try run_interactive(run, env, browser)
+        browser.close()
+        bridge.join_ok()
+    }
+    browser.release()
+    local.release()
+    match ended {
+        .Ok(code) => code
+        .Err(e) => fail e.clone()
+    }
+}
+
+/// `kiss [MESSAGES]`
+priv fn run_interactive(_run: Run, _env: ai.Environment, _browser: webmcp.Bridge) -> u8 needs { Io, Console } fails { ai.Error } {
+    fail ai.Error.new("this build of kiss has no interactive mode yet. Run one prompt with `kiss -p`, or use the Rust build")
+}

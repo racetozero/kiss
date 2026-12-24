@@ -1,0 +1,138 @@
+/// Questions to the user on the terminal, outside the interactive mode.
+namespace kiss
+
+/// Prints a line on standard output.
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+/// Asks on standard output and reads a line from standard input, without the white space around it.
+priv fn prompt_line(prompt: str) -> str needs { std.sys.Stdio } fails { ai.Error } {
+    let line = std.bytes.Bytes.new()
+    try {
+        std.sys.Stdio.write_out(prompt)?
+        // One byte at a time: what follows the line belongs to the next reader.
+        while !(line.len() > 0 && line.view_of()[line.len() - 1] == '\n') && std.sys.Stdio.read_in_max(mut line, 1)? > 0 {}
+    } catch { e => fail coding.io_error(e) }
+    let text = line.to_str() catch { std.Malformed { .. } => fail ai.Error.new("stream did not contain valid UTF-8") }
+    ai.trim(text).to_owned()
+}
+
+/// `struct termios`: the local flags and the two control characters that matter here.
+@repr(C)
+priv struct Termios { bytes: [u8; 128] }
+
+pub shareable extern service TtyCalls {
+    priv fn tcgetattr(fd: i32, mut mode: Termios) -> i32 fails { std.os.Errno } = "tcgetattr"
+    priv fn tcsetattr(fd: i32, action: i32, mode: Termios) -> i32 fails { std.os.Errno } = "tcsetattr"
+    priv fn raise(signal: i32) -> i32 = "raise"
+}
+
+/// Where the parts of `struct termios` are, and the values of its flags.
+@derive(Copy)
+priv struct TermiosLayout { flags: u64, characters: u64, min: u64, time: u64, canonical: u32, signals: u32, echo: u32, echo_newline: u32 }
+
+priv const LAYOUT: TermiosLayout = if std.os.linux() {
+    TermiosLayout { flags: 12, characters: 17, min: 6, time: 5, canonical: 0x2, signals: 0x1, echo: 0x8, echo_newline: 0x40 }
+} else {
+    TermiosLayout { flags: 24, characters: 32, min: 16, time: 17, canonical: 0x100, signals: 0x80, echo: 0x8, echo_newline: 0x10 }
+}
+
+/// Asks on the terminal, whatever the standard streams are, and reads an answer that does not show.
+/// The keys are those of the crate `rpassword`.
+priv fn prompt_secret(prompt: str) -> str needs { std.sys.Fs, TtyCalls } fails { ai.Error } {
+    let tty = try { std.sys.Fs.open("/dev/tty", .ReadWriteCreate)? } catch { e => fail coding.io_error(e) }
+    defer std.sys.Fs.close_quiet(move tty)
+    let raw = tty.borrow().raw_fd()
+    let saved = Termios { bytes: [0; 128] }
+    try {
+        std.sys.Fs.write_all(tty, prompt)?
+        let _ = TtyCalls.tcgetattr(raw, mut saved)?
+        let quiet = saved.clone()
+        let hidden = LAYOUT.canonical | LAYOUT.signals | LAYOUT.echo | LAYOUT.echo_newline
+        for i in 0u64..4 { quiet.bytes[LAYOUT.flags + i] = quiet.bytes[LAYOUT.flags + i] & ~(hidden >> (8 * i).to_u32()).to_u8() }
+        quiet.bytes[LAYOUT.characters + LAYOUT.min] = 1
+        quiet.bytes[LAYOUT.characters + LAYOUT.time] = 0
+        let _ = TtyCalls.tcsetattr(raw, std.os.TCSANOW, quiet)?
+    } catch {
+        std.sys.IoError { path, kind } => fail coding.io_error(std.sys.IoError { path, kind })
+        std.os.Errno { code } => fail coding.io_error(std.sys.io_of(code, ""))
+    }
+    defer { let _ = try TtyCalls.tcsetattr(raw, std.os.TCSANOW, saved) }
+    let end = try { read_secret(tty)? } catch { e => fail coding.io_error(e) }
+    match end {
+        .Text(text) => {
+            std.sys.Fs.write_all(tty, "\n") ?? ()
+            text.clone()
+        }
+        .Closed => fail ai.Error.new("unexpected end of file")
+        .Interrupted => {
+            std.sys.Fs.write_all(tty, "\n") ?? ()
+            // The signal ends the program, so the terminal must be right before it.
+            let _ = TtyCalls.tcsetattr(raw, std.os.TCSANOW, saved) ?? -1
+            let _ = TtyCalls.raise(2)
+            fail ai.Error.new("interrupted")
+        }
+    }
+}
+
+priv enum SecretEnd { Text(str), Closed, Interrupted }
+
+/// Reads the keys up to Enter. `rpassword` moves the cursor back over characters that it never
+/// showed when the user goes on after Ctrl+W; `shown` repeats that.
+priv fn read_secret(tty: std.os.Fd) -> SecretEnd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let text = ""
+    let shown: u64 = 0
+    loop {
+        let .Some(c) = read_key(tty)? else { return .Text(move text) }
+        let erased: u64 = 0
+        match c {
+            '\n' | '\r' => return .Text(move text)
+            0x03 => return .Interrupted
+            0x04 => { if text.is_empty() { return .Closed } }
+            0x7F | 0x08 => {
+                if !text.is_empty() { erased = std.num.min(shown, 1u64) }
+                shown -= erased
+                text = text[..char_before(text, text.len())].clone()
+            }
+            0x15 => {
+                erased = shown
+                shown = 0
+                text = ""
+            }
+            // Back to the last space, which stays.
+            0x17 => {
+                let kept = ai.trim_end(text)
+                let before = char_count(text)
+                text = kept[..if (try kept.rfind(" ")).ok() is .Some(at) { at + 1 } else { 0 }].clone()
+                erased = std.num.min(before - char_count(text), shown)
+                shown = char_count(text)
+            }
+            0x1B => {
+                let .Some(kind) = read_key(tty)? else { return .Text(move text) }
+                if kind != '[' && kind != 'O' { continue }
+                while read_key(tty)? is .Some(more) { if more >= 0x40 && more <= 0x7E { break } }
+            }
+            _ => { if c >= 0x20 && !(c >= 0x7F && c < 0xA0) { text.push_scalar(c) } }
+        }
+        if erased > 0 { std.sys.Fs.write_all(tty, "\x08 \x08".repeat(erased))? }
+    }
+}
+
+/// Where the last character before `end` starts.
+priv fn char_before(text: str, end: u64) -> u64 {
+    if end == 0 { return 0 }
+    let at = end - 1
+    while at > 0 && !text.is_char_boundary(at) { at -= 1 }
+    at
+}
+
+/// The next character from the terminal, or `.None` at its end.
+priv fn read_key(tty: std.os.Fd) -> Option<u32> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    if std.sys.Fs.read_some_max(tty, mut bytes, 1)? == 0 { return .None }
+    let first = bytes.view_of()[0]
+    let width: u64 = if first < 0xC2 || first > 0xF4 { 1 } else if first < 0xE0 { 2 } else if first < 0xF0 { 3 } else { 4 }
+    while bytes.len() < width { if std.sys.Fs.read_some_max(tty, mut bytes, 1)? == 0 { break } }
+    let text = bytes.to_str() ?? "\u{fffd}"
+    let c: u32 = text.decode_char(0).c
+    .Some(c)
+}

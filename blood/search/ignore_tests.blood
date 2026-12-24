@@ -1,0 +1,48 @@
+namespace search
+
+/// The verdict of one ignore file for a file (not a directory) below it.
+priv fn verdict_of(rules: str, path: str) -> Verdict {
+    let from = path.len()
+    while from > 0 && path.byte(from - 1) != '/' { from -= 1 }
+    let bytes: [u8] = path
+    Rules.parse(rules).verdict(bytes, from, false)
+}
+
+test "the last matching rule wins and a bang allows" {
+    assert verdict_of("*.log\n!keep.log\n", "a/b/x.log") == .Ignore
+    assert verdict_of("*.log\n!keep.log\n", "a/keep.log") == .Keep
+    assert verdict_of("*.log\n", "a/log") == .None
+}
+
+test "a separator anchors a rule and a final one asks for a directory" {
+    assert verdict_of("/build", "build") == .Ignore
+    assert verdict_of("/build", "a/build") == .None
+    assert verdict_of("a/build", "a/build") == .Ignore
+    assert verdict_of("build/", "build") == .None
+}
+
+test "double stars span components" {
+    assert verdict_of("a/**/z", "a/z") == .Ignore
+    assert verdict_of("a/**/z", "a/b/c/z") == .Ignore
+    assert verdict_of("**/gen/*.rs", "x/y/gen/m.rs") == .Ignore
+    assert verdict_of("**/gen/*.rs", "gen/x/m.rs") == .None
+    assert verdict_of("a/**", "a") == .None
+    assert verdict_of("a/**", "a/b/c") == .Ignore
+}
+
+test "classes, alternatives and escapes follow globset" {
+    assert verdict_of("[[:digit:]]*.{txt,md}", "1x.md") == .Ignore
+    assert verdict_of("[!a]b", "ab") == .None
+    assert verdict_of("{a{b,c},d}", "ac") == .Ignore
+    assert verdict_of("{}", "x") == .None
+    assert verdict_of("\\{x\\}", "{x}") == .Ignore
+    assert verdict_of("[z", "[z") == .Ignore
+    // An invalid glob is skipped alone.
+    assert verdict_of("[z-a]\n{a\nb", "b") == .Ignore
+}
+
+test "excludesfile is found as the ignore crate finds it" {
+    assert excludes_file(b"[core]\n\texcludesFile = \"/a/b\"\n") == .Some("/a/b")
+    assert excludes_file(b"excludesfile=~/x trailing\nEXCLUDESFILE = y") == .Some("y")
+    assert excludes_file(b"[core]\n excludes = a\n").is_none()
+}

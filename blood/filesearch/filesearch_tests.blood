@@ -10,13 +10,13 @@ test "a cancelled index scan releases waiters" {
     provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
         let dir = std.test.TempDir.with_prefix("scan")?
         defer std.test.TempDir.close_quiet(move dir)
-        let service = FileSearch.new(GitConfig {})
+        let service = FileSearch.new(search.GitEnv {})
         // Without a worker the request waits in its root; dropping the root must drop it too.
         service.state.with_mutex { mut st =>
             let _ = use_root(mut st, dir.path())
             st.roots[0].waiting = [Request { id: 9, query: query(dir.path(), "@", "") }]
         }
-        assert build_index(dir.path(), GitConfig {}, IndexSize {}, { => true }).is_none()
+        assert build_index(dir.path(), search.GitEnv {}, IndexSize {}, { => true }).is_none()
         service.close()
         scope { service.run() }
         assert service.results.len() == 0
@@ -41,7 +41,7 @@ test "index is recursive and respects gitignore" {
         std.sys.write_text("${dir.path()}/.gitignore", "ignored.rs\n")?
         std.sys.write_text("${dir.path()}/ignored.rs", "ignored")?
         std.sys.write_text("${dir.path()}/src/nested/main.rs", "fn main() {}\n")?
-        let x = build_index(dir.path(), GitConfig {}, IndexSize {}, { => false }) ?? FileIndex.from_paths([], false)
+        let x = build_index(dir.path(), search.GitEnv {}, IndexSize {}, { => false }) ?? FileIndex.from_paths([], false)
         let found = paths(x.search_now(query(dir.path(), "@main", "main"), .None).0)
         assert found.contains("src/nested/main.rs")
         assert !found.contains("ignored.rs")
@@ -87,7 +87,7 @@ test "newer search cancels an old result" {
         std.sys.write_text("${dir.path()}/beta.rs", "beta")?
         let answered = false
         let extra = true
-        let s = FileSearch.new(GitConfig {})
+        let s = FileSearch.new(search.GitEnv {})
         scope {
             let running = fork { s.run() }
             let _ = s.search(query(dir.path(), "@alpha", "alpha"))
@@ -114,7 +114,7 @@ test "invalidation finds a new file" {
         let before = false
         let written = false
         let after = false
-        let s = FileSearch.new(GitConfig {})
+        let s = FileSearch.new(search.GitEnv {})
         scope {
             let running = fork { s.run() }
             let first_ticket = s.search(query(dir.path(), "@first", "first"))
@@ -145,7 +145,7 @@ test "a refresh keeps the old index usable and then finds a new file" {
         std.sys.write_text("${dir.path()}/first.rs", "first")?
         let old_index_answered = false
         let found = false
-        let s = FileSearch.new(GitConfig {})
+        let s = FileSearch.new(search.GitEnv {})
         scope {
             let running = fork { s.run() }
             let _ = s.search(query(dir.path(), "@first", "first"))

@@ -1,0 +1,288 @@
+/// The RPC server as a client in any language sees it.
+namespace sdk
+
+/// Two ends of a loopback connection.
+priv fn socket_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let one = std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?), .None)?
+    errdefer std.sys.Net.close_quiet(move one)
+    let other = std.sys.Net.accept(listener)?
+    (one, other)
+}
+
+/// The client of a test.
+priv struct RpcClient {
+    input: std.os.Fd
+    output: std.os.Fd
+    buffer: LineBuffer
+    lines: std.VecDeque<str>
+    /// Ends the server without the end of its input.
+    stop: core.Cancel
+}
+
+priv fn RpcClient.send(mut c: RpcClient, line: str) needs { std.sys.Net } { std.sys.Net.send(c.input, "$line\n") ?? () }
+
+/// The next line, or `.None` when the server closed its output.
+priv fn RpcClient.next(mut c: RpcClient) -> Option<str> needs { std.sys.Net } {
+    while c.lines.is_empty() {
+        let chunk = std.bytes.Bytes.new()
+        if (std.sys.Net.recv(c.output, mut chunk) ?? 0) == 0 { return .None }
+        for line in c.buffer.push(chunk) { c.lines.push_back(line.clone()) }
+    }
+    c.lines.pop_front()
+}
+
+/// The lines up to the first one that contains `text`.
+priv fn RpcClient.until(mut c: RpcClient, text: str) -> Vec<str> needs { std.sys.Net } {
+    let out: Vec<str> = []
+    while c.next() is .Some(line) {
+        out.push(line.clone())
+        if line.contains(text) { break }
+    }
+    out
+}
+
+priv fn line_with(lines: Vec<str>, text: str) -> core.Json {
+    for line in lines { if line.contains(text) { return core.parse_json(line) ?? .Null } }
+    .Null
+}
+
+/// Serves the session until `stop`, and closes the output as the end of a process does.
+priv fn serve_for_test(s: Session, input: std.os.Fd, output: std.os.Fd, stop: core.Cancel) needs { Io, agent.Tools } {
+    stop.run() { serve_streams(s, input, output) }
+    std.sys.Net.shutdown_write(output) ?? ()
+    // Tells the client that the server has ended.
+    stop.cancel()
+}
+
+/// Runs `body` with a client of a server for a session of the scripted model.
+priv fn in_rpc(move script: MockScript, body: (mut RpcClient, Session, str, mut Checks) -> ()) -> Vec<str> needs { Io, std.sys.Env, agent.Tools } fails { std.sys.IoError } {
+    let faults = in_session(move script) { s, _p, dir, mut t => talk_to(s, mut t, { mut c, mut u => body(mut c, s, dir, mut u) }) }?
+    faults
+}
+
+priv fn talk_to(s: Session, mut t: Checks, body: (mut RpcClient, mut Checks) -> ()) needs { Io, agent.Tools } {
+    let made = try socket_pair()
+    let .Ok((client_in, server_in)) = move made else {
+        note(mut t, false, "a socket pair")
+        return
+    }
+    let more = try socket_pair()
+    let .Ok((client_out, server_out)) = move more else {
+        std.sys.Net.close_quiet(move client_in)
+        std.sys.Net.close_quiet(move server_in)
+        return
+    }
+    let stop = core.Cancel.new()
+    let c = RpcClient { input: move client_in, output: move client_out, buffer: LineBuffer.new(), lines: std.VecDeque.new(), stop: stop.share() }
+    scope {
+        let server = fork { serve_for_test(s, server_in, server_out, stop) }
+        body(mut c, mut t)
+        std.sys.Net.shutdown_write(c.input) ?? ()
+        server.join_ok()
+    }
+    let RpcClient { input, output, stop: own, .. } = move c
+    core.Cancel.release(move own)
+    core.Cancel.release(move stop)
+    std.sys.Net.close_quiet(move input)
+    std.sys.Net.close_quiet(move output)
+    std.sys.Net.close_quiet(move server_in)
+    std.sys.Net.close_quiet(move server_out)
+}
+
+test "a cancelled transport closes its output" {
+    provide { TestIo } {
+        let faults = in_rpc(MockScript.text("hi")) { mut c, s, _dir, mut t =>
+            c.send("{\"id\":\"ping\",\"type\":\"ping\"}")
+            note(mut t, (c.next() ?? "").contains("\"id\":\"ping\""), "the ping is answered")
+            c.stop.cancel()
+            note(mut t, c.next() is .None, "the output ends")
+            note(mut t, s.execute(.Ping).success, "the session goes on")
+        }?
+        assert faults == []
+    }
+}
+
+test "a transport with a failed writer stops reading commands" {
+    provide { TestIo } {
+        let faults = in_rpc(MockScript.text("hi")) { mut c, s, _dir, mut t =>
+            let made = try socket_pair()
+            if move made is .Ok(pair) {
+                let (unused, other) = move pair
+                std.sys.Net.close_quiet(std.mem.replace(mut c.output, move unused))
+                std.sys.Net.close_quiet(move other)
+            }
+            // The input stays open, so only the lost output can end the server. The first write to a
+            // closed socket still works.
+            for _ in 0..200 {
+                c.send("{\"id\":\"ping\",\"type\":\"ping\"}")
+                if c.stop.wait_for(.Some(10_000_000)) { break }
+            }
+            note(mut t, c.stop.is_cancelled(), "the server has ended")
+            note(mut t, s.execute(.Ping).success, "the session goes on")
+        }?
+        assert faults == []
+    }
+}
+
+test "ping answers immediately with a correlated response" {
+    provide { TestIo } {
+        let faults = in_rpc(MockScript.text("hi")) { mut c, _s, _dir, mut t =>
+            c.send("{\"id\":\"1\",\"type\":\"ping\"}")
+            note(mut t, c.next() == .Some("{\"type\":\"response\",\"id\":\"1\",\"command\":\"ping\",\"success\":true,\"data\":{\"pong\":true}}"), "the exact answer")
+        }?
+        assert faults == []
+    }
+}
+
+test "an unknown command is reported without closing the connection" {
+    provide { TestIo } {
+        let faults = in_rpc(MockScript.text("hi")) { mut c, _s, _dir, mut t =>
+            c.send("{\"type\":\"teleport\"}")
+            note(mut t, c.next() == .Some("{\"type\":\"response\",\"command\":\"parse\",\"success\":false,\"error\":\"unknown command type `teleport`\"}"), "the error names the command")
+            c.send("{\"type\":\"ping\"}")
+            note(mut t, (c.next() ?? "").contains("\"success\":true"), "the connection still works")
+        }?
+        assert faults == []
+    }
+}
+
+test "malformed json is reported without closing the connection" {
+    provide { TestIo } {
+        let faults = in_rpc(MockScript.text("hi")) { mut c, _s, _dir, mut t =>
+            c.send("{not json at all}")
+            note(mut t, (c.next() ?? "").starts_with("{\"type\":\"response\",\"command\":\"parse\",\"success\":false,\"error\":\"could not parse JSON: "), "the error")
+            c.send("{\"type\":\"ping\"}")
+            note(mut t, (c.next() ?? "").contains("\"success\":true"), "the connection still works")
+        }?
+        assert faults == []
+    }
+}
+
+test "a prompt streams events and ends with agent settled" {
+    provide { TestIo } {
+        let faults = in_rpc(MockScript.text("Hello from the mock provider.")) { mut c, _s, _dir, mut t =>
+            c.send("{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"say hi\"}")
+            let lines = c.until("agent_settled")
+            note(mut t, line_with(lines, "\"response\"").dump() == "{\"type\":\"response\",\"id\":\"1\",\"command\":\"prompt\",\"success\":true,\"data\":{\"disposition\":\"started\"}}", "the prompt is accepted")
+            let events = [core.parse_json(line) ?? .Null for line in lines]
+            let types = types_of(events)
+            for wanted in ["agent_start", "turn_start", "message_start", "message_update", "message_end", "agent_end", "agent_settled"] { note(mut t, types.contains(wanted), wanted) }
+            note(mut t, streamed_text(events) == "Hello from the mock provider.", "the text came in pieces")
+        }?
+        assert faults == []
+    }
+}
+
+test "a tool call reaches the client and the filesystem" {
+    provide { TestIo } {
+        let faults = in_rpc(MockScript { turns: [[tool_call("write", "{\"path\":\"note.txt\",\"content\":\"written over rpc\\n\"}")], [.Text("Wrote it.")]] }) { mut c, _s, dir, mut t =>
+            c.send("{\"type\":\"prompt\",\"message\":\"write a note\"}")
+            let lines = c.until("agent_settled")
+            let start = line_with(lines, "tool_execution_start")
+            let end = line_with(lines, "tool_execution_end")
+            note(mut t, start.get_str("toolName") == .Some("write"), "the start names the tool")
+            note(mut t, end.get_bool("isError") == .Some(false), "the tool worked")
+            note(mut t, start.get_str("toolCallId") == end.get_str("toolCallId"), "both name the call")
+            note(mut t, coding.read_text("$dir/note.txt") == .Some("written over rpc\n"), "the file is there")
+            c.send("{\"type\":\"get_last_assistant_text\"}")
+            note(mut t, (c.next() ?? "").contains("\"data\":{\"text\":\"Wrote it.\"}"), "the last text")
+        }?
+        assert faults == []
+    }
+}
+
+test "direct bash updates carry the request id" {
+    provide { TestIo } {
+        let faults = in_rpc(MockScript.text("hi")) { mut c, _s, _dir, mut t =>
+            c.send("{\"id\":\"shell-7\",\"type\":\"bash\",\"command\":\"printf streamed\"}")
+            // The update can come after the answer, because two tasks put them into the queue.
+            let first = c.next() ?? ""
+            let lines: Vec<str> = [first, c.next() ?? ""]
+            note(mut t, lines.contains("{\"type\":\"bash_execution_update\",\"id\":\"shell-7\",\"delta\":\"streamed\"}"), "the update")
+            note(mut t, line_with(lines, "\"response\"").dump() == "{\"type\":\"response\",\"id\":\"shell-7\",\"command\":\"bash\",\"success\":true,\"data\":{\"output\":\"streamed\",\"exitCode\":0,\"cancelled\":false,\"truncated\":false,\"fullOutputPath\":null}}", "the answer")
+        }?
+        assert faults == []
+    }
+}
+
+test "responses are decodable with the shipped client helper" {
+    provide { TestIo } {
+        let faults = in_rpc(MockScript.text("hi")) { mut c, _s, _dir, mut t =>
+            c.send("{\"id\":\"9\",\"type\":\"get_state\"}")
+            let r = match decode_line(c.next() ?? "") ?? Incoming.Event(.Null) {
+                .Response(r) => r.clone()
+                .Event(_) => Response.ok("no response")
+            }
+            note(mut t, r.id == .Some("9") && r.command == "get_state" && r.success, "the answer")
+            note(mut t, member(data_of(r), "model.provider") == "\"mock\"", "the payload")
+        }?
+        assert faults == []
+    }
+}
+
+test "a parse failure is reported as a response not a crash" {
+    assert parse_error_line("unexpected token") == "{\"type\":\"response\",\"command\":\"parse\",\"success\":false,\"error\":\"unexpected token\"}"
+}
+
+test "error text containing quotes stays valid json" {
+    assert core.parse_json(parse_error_line("bad \"quote\" here"))?.get_str("error") == .Some("bad \"quote\" here")
+}
+
+test "bytes that are no text are named as rust names them" {
+    assert net.utf8_error(b"ab\xFF") == "invalid utf-8 sequence of 1 bytes from index 2"
+    assert net.utf8_error(b"\xE2\x82") == "incomplete utf-8 byte sequence from index 0"
+    assert net.utf8_error(b"\xF0\x9F\x98(") == "invalid utf-8 sequence of 3 bytes from index 0"
+}
+
+priv fn serve_ws_for_test(s: Session, address: std.sys.SocketAddr, stop: core.Cancel) needs { Io, agent.Tools } { stop.run() { serve_websocket(s, address) ?? () } }
+
+/// Sends one message over WebSocket and answers the next `count` messages.
+priv fn ask_over_ws(port: u16, text: str, count: u64) -> Vec<str> needs { Io } {
+    let out: Vec<str> = []
+    let opened: Option<net.Ws> = try net.Ws.connect(net.Route.from_env(std.sys.EnvMap.empty()), "ws://127.0.0.1:$port/", net.Headers.new(), 5000)
+    if move opened is .Some(ws) {
+        let _ = try ws.send(.Text(text.clone()))
+        while out.len() < count {
+            match ws.next(.Some(5_000_000_000)) ?? net.WsEvent.TimedOut {
+                .Message(.Text(line)) => out.push(line.clone())
+                _ => break
+            }
+        }
+        ws.close()
+    }
+    out
+}
+
+test "a websocket message can hold several commands" {
+    provide { TestIo } {
+        let faults = in_session(MockScript.text("hi")) { s, _p, _dir, mut t =>
+            // A free port: the listener that had it is closed again.
+            let port = if move (try socket_pair()) is .Ok(pair) {
+                let (one, other) = move pair
+                let port = std.sys.Net.local_port(other) ?? 0
+                std.sys.Net.close_quiet(move one)
+                std.sys.Net.close_quiet(move other)
+                port
+            } else { 0 }
+            let stop = core.Cancel.new()
+            let answers: Vec<str> = []
+            scope {
+                let server = fork { serve_ws_for_test(s, std.sys.SocketAddr.localhost(port), stop) }
+                // The listener needs a moment.
+                for _ in 0..200 {
+                    answers = ask_over_ws(port, "{\"id\":\"1\",\"type\":\"ping\"}\n{\"id\":\"2\",\"type\":\"teleport\"}\r\n{\"id\":\"3\",\"type\":\"ping\"}", 3)
+                    if !answers.is_empty() { break }
+                    let _ = stop.wait_for(.Some(10_000_000))
+                }
+                stop.cancel()
+                server.join_ok()
+            }
+            core.Cancel.release(move stop)
+            note(mut t, answers.len() == 3, "three answers")
+            note(mut t, (answers.get_view(2) ?? "").contains("\"id\":\"3\""), "in the order of the commands")
+        }?
+        assert faults == []
+    }
+}

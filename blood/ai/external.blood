@@ -39,6 +39,13 @@ pub fn Client.external_logins(c: Client) -> Vec<ExternalSource> needs { std.sys.
     out
 }
 
+/// The logins that can be one of `provider`. A question to the Keychain starts a program, and it only
+/// has a login for Anthropic.
+priv fn logins_for(c: Client, provider: str) -> Vec<ExternalSource> needs { std.sys.Fs, std.sys.Process } {
+    if provider == "anthropic" { return c.external_logins() }
+    if c.env.home is .Some(home) { external_logins_in(home) } else { [] }
+}
+
 priv fn external_logins_in(home: str) -> Vec<ExternalSource> needs { std.sys.Fs } {
     let out: Vec<ExternalSource> = []
     let codex = "$home/.codex/auth.json"

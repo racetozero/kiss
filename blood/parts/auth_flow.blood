@@ -1,0 +1,143 @@
+/// Browser logins, for the command line and the interactive mode.
+namespace parts
+
+/// What this package needs from the program root.
+pub bundle Io = { coding.Io, mcp.Io, std.sys.Net.Live }
+
+/// Signs in to `provider` in the browser and stores the login. `show` gets the URL. The login ends
+/// with an error when the scope is cancelled.
+pub fn login_browser(c: ai.Client, provider: str, show: (str) -> ()) needs { Io } fails { ai.Error } {
+    let env: view ai.Environment = c.env
+    let credential = match provider {
+        "openai" => ai.CodexLogin.chatgpt(.Some(coding.device_id(env)?)).browser(c, show)?
+        "openai-codex" => ai.CodexLogin {}.browser(c, show)?
+        "anthropic" => ai.AnthropicLogin.from_env(env).browser(c, show)?
+        "cursor" => ai.CursorLogin {}.browser(c, show)?
+        "openrouter" => ai.OpenRouterLogin.from_env(env).browser(c, show)?
+        "radius" => ai.RadiusLogin.from_env(env).browser(c, show)?
+        "google-ai-ultra" => ai.GoogleUltraLogin {}.browser(c, show)?
+        _ => fail ai.Error.new("$provider does not provide browser authentication")
+    }
+    c.store_oauth(provider, credential)?
+}
+
+/// Opens a web page in the user's browser, and answers whether the program that does it started.
+pub fn open_browser(env: ai.Environment, url: str) -> bool needs { std.sys.Process } {
+    // The platform's URL handler would also run `file:` URLs and custom protocols.
+    if !tui.is_web_link(url) { return false }
+    let is_linux = std.os.target() is .Linux
+    if is_linux && !env.vars.contains("DISPLAY") && !env.vars.contains("WAYLAND_DISPLAY") { return false }
+    let command = std.sys.command(if is_linux { "xdg-open" } else { "open" })
+    std.sys.arg(mut command, url)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true, detached: true }
+    let child = std.sys.spawn_io(command, options) ?? return false
+    match move std.sys.IoChild.detach(move child) {
+        .Ok(_) => true
+        .Err(e) => {
+            let std.sys.IoDetachError { child: kept, .. } = move e
+            kept.abort()
+            false
+        }
+    }
+}
+
+/// Starts the sign-in to a tool server. A program that signs in with its own secret is done after
+/// that, and the answer is `.None`; otherwise the user goes on in the browser. `login_command` is how
+/// the user signs in to a provider.
+pub fn begin_mcp_login(c: ai.Client, name: str, server: mcp.ServerEntry, login_command: str) -> Option<mcp.PendingLogin> needs { Io } fails { ai.Error } {
+    if server.auth_provider() is .Some(provider) {
+        fail ai.Error.new("MCP server `$name` uses your `$provider` login and has no separate OAuth sign-in. Run $login_command $provider instead")
+    }
+    let url = server.url ?? fail ai.Error.new("MCP server `$name` is a stdio server and does not use OAuth")
+    let oauth = if server.oauth is .Some(own) { own.clone() } else { mcp.OAuthConfig {} }
+    if oauth.grant_type is .ClientCredentials {
+        mcp.login_client_credentials(c, name, url, oauth)?
+        return .None
+    }
+    .Some(mcp.begin_login(c, name, url, oauth, probe_challenge(c, server)?)?)
+}
+
+priv const PROBE_WAIT_NS: u64 = 15_000_000_000
+
+/// [[mcp.probe_oauth_challenge]] with a time limit.
+priv fn probe_challenge(c: ai.Client, server: mcp.ServerEntry) -> Option<str> needs { Io } fails { ai.Error } {
+    let slot = std.sync.IoSlot.new()
+    defer { slot.close() ?? () }
+    let inbox = slot.inbox()
+    let .Some(done) = slot.inbox_signal(inbox) else { fail ai.Error.new("cancelled") }
+    defer done.release()
+    scope {
+        let probe = fork { probe_and_tell(c, server, done) }
+        let first = std.sync.wait_any(mut slot, [inbox], .Some(std.sync.wait_clock_ns() + PROBE_WAIT_NS)) catch { _ => {
+            probe.cancel()
+            fail ai.Error.new("cancelled")
+        } }
+        if first is .None {
+            probe.cancel()
+            fail ai.Error { text: "MCP OAuth discovery timed out", cause: "deadline has elapsed" }
+        }
+        match probe.join_ok() {
+            .Ok(challenge) => challenge.clone()
+            .Err(e) => fail e.clone()
+        }
+    }
+}
+
+priv fn probe_and_tell(c: ai.Client, server: mcp.ServerEntry, done: std.sync.InboxSignal) -> Result<Option<str>, ai.Error> needs { Io } {
+    let result = try mcp.probe_oauth_challenge(c, server)
+    let _ = done.signal()
+    result
+}
+
+/// A listener for an OAuth redirect to this machine, or `.None` when the redirect goes elsewhere and
+/// the user must paste it.
+pub fn callback_listener(redirect_uri: str) -> Option<std.os.Fd> needs { std.sys.Net } fails { ai.Error } {
+    let uri = std.url.parse(redirect_uri) ?? fail ai.Error.new("the OAuth redirect URI $redirect_uri is not a valid URL")
+    if !(uri.host is "localhost" | "127.0.0.1") { return .None }
+    let port = uri.port ?? (if uri.scheme == "https" { 443u16 } else if uri.scheme == "http" { 80 } else { fail ai.Error.new("OAuth redirect URI has no port") })
+    let address = std.sys.SocketAddr.parse_ip("127.0.0.1", port) ?? std.sys.SocketAddr.localhost(port)
+    try { .Some(std.sys.Net.listen(address, std.sys.ListenOptions {})?) } catch { e => fail coding.io_error(e) }
+}
+
+priv const CALLBACK_WAIT_NS: u64 = 600_000_000_000
+
+/// Waits for the browser to come back to `redirect_uri` and answers the whole URL it came to.
+pub fn receive_callback(listener: std.os.Fd, redirect_uri: str) -> str needs { std.sys.Net, std.sys.Poll } fails { ai.Error } {
+    let end = std.sync.wait_clock_ns() + CALLBACK_WAIT_NS
+    loop {
+        if !readable_by(listener, end) {
+            if std.tasks.scope_cancelled() { fail ai.Error.new("cancelled") }
+            fail ai.Error.new("MCP OAuth callback timed out after 10 minutes. Run the login again and finish it in the browser")
+        }
+        let fd = std.sys.Net.accept(listener) ?? continue
+        defer std.sys.Net.close_quiet(move fd)
+        let request = std.bytes.Bytes.new()
+        if readable_by(fd, end) { let _ = std.sys.Net.recv(fd, mut request) ?? 0 }
+        // Any local process can connect. A request that is not a callback gets 400 and does not end
+        // the login.
+        let .Some(url) = callback_of(request, redirect_uri) else {
+            std.sys.Net.send(fd, "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\nBad request") ?? ()
+            continue
+        }
+        std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><title>KISS MCP login</title><p>Login is complete. You can close this page.</p>") catch { e => fail coding.io_error(e) }
+        return url
+    }
+}
+
+/// The URL that the first line of an HTTP request names, seen from `redirect_uri`.
+priv fn callback_of(request: [u8], redirect_uri: str) -> Option<str> {
+    let text = std.text.from_utf8_slice(request) ?? return .None
+    let line = text.lines().get_cloned(0)?
+    let target = line.split_whitespace().get_cloned(1)?
+    let url = std.url.resolve(redirect_uri, target) ?? return .None
+    .Some(url.href())
+}
+
+/// Waits until `fd` has something to read. The answer is false when `end` or a cancellation came
+/// first.
+priv fn readable_by(fd: std.os.Fd, end: u64) -> bool needs { std.sys.Poll } {
+    let slot = std.sync.IoSlot.new()
+    defer { slot.close() ?? () }
+    let source = slot.io(fd.borrow(), std.sys.Interest.of(.Readable)) ?? return false
+    (try std.sync.wait_any(mut slot, [source], .Some(end))).ok() is .Some(.Some(_))
+}

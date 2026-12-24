@@ -1,0 +1,51 @@
+/// `kiss provider`: the custom providers in `models.json`.
+namespace kiss
+
+priv fn run_provider(c: ai.Client, command: cmdline.ProviderCommand) needs { std.sys.Fs, std.sys.Stdio } fails { ai.Error } {
+    match command {
+        .List(json) => {
+            let providers = c.list_providers()?
+            if json {
+                let all = core.Json.array()
+                for p in providers { all.push(p.to_json()) }
+                say(all.dump_pretty())
+            } else if providers.is_empty() {
+                say("No custom providers configured.")
+            } else {
+                for p in providers { say("${p.id}\t${p.api}\t${p.base_url}\t${std.text.join(p.models, ", ")}") }
+            }
+        }
+        .Add(p) => {
+            let path = c.add_provider(ai.AddProvider {
+                id: p.id.clone(), name: p.name.clone(), base_url: p.base_url.clone(), api: p.api, model_id: p.model.clone()
+                model_name: p.model_name.clone(), api_key_env: p.api_key_env.clone(), auth_provider: p.auth_provider.clone()
+                no_auth: p.no_auth, headers: parse_headers(p.headers)?, reasoning: p.reasoning
+                context_window: p.context_window, max_tokens: p.max_tokens
+            })?
+            say("Saved provider ${p.id} in $path.")
+        }
+        .Remove(id) => say(if c.remove_provider(id)? { "Removed provider $id." } else { "No custom provider named $id." })
+    }
+}
+
+/// Reads `KEY=VALUE` headers.
+priv fn parse_headers(values: Vec<str>) -> ai.Dict<str> fails { ai.Error } {
+    let out = ai.Dict.new<str>()
+    for value in values {
+        let at = value.find("=") catch { std.NotFound { .. } => fail ai.Error.new("header '$value' must use KEY=VALUE") }
+        let name = ai.trim(value[..at])
+        let content = value[at + 1..].clone()
+        if name.is_empty() || content.contains("\r") || content.contains("\n") { fail ai.Error.new("invalid HTTP header '$value'") }
+        out.set(name, move content)
+    }
+    out
+}
+
+test "parses headers at first equals sign" {
+    let headers = parse_headers(["Authorization=Bearer=a"])?
+    assert headers.get("Authorization") is .Some(v) && v == "Bearer=a"
+}
+
+test "rejects header without equals sign" {
+    assert (try parse_headers(["broken"])).is_err()
+}

@@ -1,0 +1,138 @@
+namespace sdk
+
+/// The error text of a line that is no request, or `""`.
+priv fn refusal(line: str) -> str {
+    let _ = decode_request(line) catch { e => return "$e" }
+    ""
+}
+
+test "command tags are snake case" {
+    let line = Request { command: .FollowUp { message: "x", images: [] } }.to_line()
+    // Without images there is no member for them.
+    assert line == "{\"type\":\"follow_up\",\"message\":\"x\"}"
+}
+
+test "request fields are camel case" {
+    let r = decode_request("{\"id\":\"7\",\"type\":\"prompt\",\"message\":\"hi\",\"streamingBehavior\":\"steer\"}")?
+    assert r.id == .Some("7")
+    assert r.command == Command.Prompt { message: "hi", images: [], streaming_behavior: .Some(.Steer) }
+}
+
+test "error response shape is exact" {
+    assert Response.err("set_model", "nope").to_line() == "{\"type\":\"response\",\"command\":\"set_model\",\"success\":false,\"error\":\"nope\"}"
+}
+
+priv fn every_command() -> Vec<(Command, str)> {
+    [
+        (.Prompt { message: "hi", images: [], streaming_behavior: .None }, "prompt")
+        (.Steer { message: "hi", images: [] }, "steer")
+        (.FollowUp { message: "hi", images: [] }, "follow_up")
+        (.Abort, "abort")
+        (.ClearQueue, "clear_queue")
+        (.NewSession, "new_session")
+        (.GetState, "get_state")
+        (.GetMessages, "get_messages")
+        (.GetEntries(.None), "get_entries")
+        (.GetTree, "get_tree")
+        (.GetLastAssistantText, "get_last_assistant_text")
+        (.GetSessionStats, "get_session_stats")
+        (.SetSessionName("n"), "set_session_name")
+        (.SetModel { provider: "p", model_id: "m" }, "set_model")
+        (.GetAvailableModels(.None), "get_available_models")
+        (.SetThinkingLevel("high"), "set_thinking_level")
+        (.GetAvailableThinkingLevels, "get_available_thinking_levels")
+        (.SetSteeringMode(.All), "set_steering_mode")
+        (.SetFollowUpMode(.OneAtATime), "set_follow_up_mode")
+        (.Compact(.None), "compact")
+        (.SetAutoCompaction(true), "set_auto_compaction")
+        (.SetAutoRetry(false), "set_auto_retry")
+        (.Bash("ls"), "bash")
+        (.AbortBash, "abort_bash")
+        (.GetTools, "get_tools")
+        (.ExportHtml(.None), "export_html")
+        (.SwitchSession("s"), "switch_session")
+        (.Fork("e"), "fork")
+        (.GetForkMessages, "get_fork_messages")
+        (.Ping, "ping")
+    ]
+}
+
+test "every command serializes with a snake case type" {
+    let cases = every_command()
+    assert cases.len() == 30
+    let wrong: Vec<str> = []
+    for (command, name) in cases {
+        let line = Request { command: command.clone() }.to_line()
+        let v = core.parse_json(line)?
+        let back = decode_request(line)?
+        if command.name() != name || event_type(v) != name || back.command != command { wrong.push(line) }
+    }
+    assert wrong.is_empty()
+}
+
+test "payload fields are camel case" {
+    let r = decode_request("{\"id\":\"7\",\"type\":\"prompt\",\"message\":\"hi\",\"streamingBehavior\":\"followUp\", \"images\":[{\"type\":\"image\",\"data\":\"AA==\",\"mimeType\":\"image/png\"}]}")?
+    assert r.id == .Some("7")
+    assert r.command == Command.Prompt { message: "hi", images: [ImageInput { data: "AA==", mime_type: "image/png" }], streaming_behavior: .Some(.FollowUp) }
+    let set = decode_request("{\"type\":\"set_model\",\"provider\":\"a\",\"modelId\":\"b\"}")?
+    assert set.command == Command.SetModel { provider: "a", model_id: "b" }
+}
+
+test "queue modes use the kebab case names from settings" {
+    assert Request { command: .SetFollowUpMode(.OneAtATime) }.to_line() == "{\"type\":\"set_follow_up_mode\",\"mode\":\"one-at-a-time\"}"
+}
+
+test "unknown command is reported by name" {
+    assert (try decode_request("{\"type\":\"teleport\"}")).err() == .Some(ProtocolError.UnknownCommand("teleport"))
+    assert refusal("{\"type\":\"teleport\"}") == "unknown command type `teleport`"
+}
+
+test "missing type is reported" { assert (try decode_request("{\"message\":\"hi\"}")).err() == .Some(ProtocolError.MissingType) }
+
+test "a wrong member is reported in the words of serde" {
+    assert refusal("{\"type\":\"bash\"}") == "could not parse JSON: missing field `command`"
+    assert refusal("{\"type\":\"bash\",\"command\":5}") == "could not parse JSON: invalid type: integer `5`, expected a string"
+    assert refusal("{not json") == "could not parse JSON: key must be a string at line 1 column 2"
+}
+
+test "response shapes are exact" {
+    assert Response.err("set_model", "nope").to_line() == "{\"type\":\"response\",\"command\":\"set_model\",\"success\":false,\"error\":\"nope\"}"
+    assert Response { id: .Some("3"), ..Response.ok("abort") }.to_line() == "{\"type\":\"response\",\"id\":\"3\",\"command\":\"abort\",\"success\":true}"
+    assert Response.ok_data("ping", "{\"pong\":true}").to_line() == "{\"type\":\"response\",\"command\":\"ping\",\"success\":true,\"data\":{\"pong\":true}}"
+}
+
+/// `response NAME SUCCESS` or `event TYPE` for a line of the agent.
+priv fn kind_of_line(line: str) -> str fails { ProtocolError } {
+    match decode_line(line)? {
+        .Response(r) => "response ${r.command} ${r.success}"
+        .Event(e) => "event ${event_type(e)}"
+    }
+}
+
+test "agent output is split into responses and events" {
+    assert kind_of_line("{\"type\":\"response\",\"command\":\"ping\",\"success\":true}")? == "response ping true"
+    assert kind_of_line("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\"}}")? == "event message_update"
+}
+
+test "encoded commands carry a fresh id" {
+    let client = Client.new()
+    let (first, line) = client.encode(.Ping)
+    let (second, _) = client.encode(.Ping)
+    assert first != second
+    assert line == "{\"id\":\"$first\",\"type\":\"ping\"}"
+}
+
+test "responses and events are distinguished" {
+    assert kind_of_line("{\"type\":\"response\",\"command\":\"ping\",\"success\":true}")? == "response ping true"
+    assert kind_of_line("{\"type\":\"agent_start\"}")? == "event agent_start"
+}
+
+test "line buffer splits only on line feed" {
+    let b = LineBuffer.new()
+    assert b.push("{\"a\":\"x\u{2028}y\"}").is_empty()
+    assert b.push("\r\n{\"b\":1}\n") == ["{\"a\":\"x\u{2028}y\"}", "{\"b\":1}"]
+    assert b.finish() == .None
+    assert b.push("one\n\r\n二\npar") == ["one", "二"]
+    assert b.push("tial\nlast\r") == ["partial"]
+    assert b.finish() == .Some("last")
+}

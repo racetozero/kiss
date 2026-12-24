@@ -272,6 +272,19 @@ test "a closed connection rejects requests without waiting for a timeout" {
     }
 }
 
+test "new settings count from the next connection on" {
+    provide { ai.Io, std.sys.Net.Live } {
+        let got = with_browser(false, false) { b, w =>
+            let first = "${connect_text(b)} ${eventually { => b.tools().len() == 2 }}"
+            b.configure(Config { cdp: .Some(core.Json.str("ws://127.0.0.1:${w.port}")), disallowed_origins: ["example.com"] })
+            first = "$first ${b.tools().len()}"
+            b.disconnect()
+            "$first ${connect_text(b)} ${eventually { => b.tools().len() > 0 }}"
+        }
+        assert got == "connected true 2 connected false"
+    }
+}
+
 test "the address of the browser is checked" {
     provide { ai.Io } {
         let client = ai.Client.new(ai.Environment.empty("/nowhere"))

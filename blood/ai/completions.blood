@@ -63,7 +63,7 @@ priv fn thinking_token_budget(level: ThinkingLevel, max_tokens: u64) -> Option<u
 
 /// The base URL of an Azure model. The catalog has none, so it comes from the user's variables. A
 /// bare Azure host gets the path `/openai/v1`.
-priv fn azure_base_url(env: Environment, base: str) -> str fails { Error } {
+pub fn azure_base_url(env: Environment, base: str) -> str fails { Error } {
     let configured = if env.filled("AZURE_OPENAI_BASE_URL") is .Some(url) {
         url.to_owned()
     } else if env.filled("AZURE_OPENAI_RESOURCE_NAME") is .Some(resource) {
@@ -147,6 +147,8 @@ priv fn read_completions(mut x: net.Exchange, mut b: Builder, mut state: ChatSta
         }
         if !open { return .Done }
         while parser.next() is .Some(event) {
+            // One read may bring many events, and an abort counts at once.
+            if std.tasks.scope_cancelled() { return .Aborted }
             let data = parser.data(event)
             if data == b"[DONE]" { return .Done }
             if chat_chunk(data, mut b, mut state, emit) is .Some(why) { return .Failed(why) }

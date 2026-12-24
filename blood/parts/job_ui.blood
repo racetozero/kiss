@@ -1,0 +1,135 @@
+/// The compact progress view for `/loop` and `/autoresearch` jobs. It draws from snapshots, oldest job
+/// first.
+namespace parts
+
+/// What the caller does after a key press.
+@derive(Copy, Eq, Show)
+pub enum JobViewAction {
+    None
+    Close
+    /// Pause this job, or go on with it when it is paused.
+    TogglePause(u64)
+    Stop(u64)
+}
+
+@derive(Copy)
+pub struct JobView {
+    priv selected: u64
+    priv detail: bool = false
+    priv scroll: u64 = 0
+}
+
+/// Opens on the newest of `count` jobs.
+pub fn JobView.new(count: u64) -> JobView { JobView { selected: less(count, 1) } }
+
+pub fn JobView.handle_key(mut v: JobView, key: tui.KeyEvent, jobs: Vec<coding.JobSnapshot>) -> JobViewAction {
+    let chosen: Option<u64> = if jobs.is_empty() { .None } else { .Some(jobs[std.num.min(v.selected, jobs.len() - 1)].id) }
+    match key.key {
+        .Escape | .Left => {
+            if !v.detail { return .Close }
+            v.detail = false
+            v.scroll = 0
+        }
+        .Enter | .Right => {
+            v.detail = true
+            v.scroll = 0
+        }
+        .Up => if v.detail { v.scroll = less(v.scroll, 1) } else { v.selected = less(v.selected, 1) }
+        .Down => if v.detail { v.scroll += 1 } else { v.selected = std.num.min(v.selected + 1, less(jobs.len(), 1)) }
+        .Char(c) => match c {
+            'p' => { if chosen is .Some(id) { return .TogglePause(id) } }
+            'x' => { if chosen is .Some(id) { return .Stop(id) } }
+            _ => {}
+        }
+        _ => {}
+    }
+    .None
+}
+
+pub fn JobView.render(mut v: JobView, jobs: Vec<coding.JobSnapshot>, width: u64, theme: tui.Theme) -> Vec<str> {
+    if jobs.is_empty() { return [theme.fg("muted", "No loop or autoresearch jobs have run.")] }
+    v.selected = std.num.min(v.selected, jobs.len() - 1)
+    if v.detail { return job_detail(jobs[v.selected], v.scroll, width, theme) }
+    let lines: Vec<str> = [theme.fg("accent", theme.bold("Jobs")), ""]
+    for i in 0..jobs.len() {
+        let job: view coding.JobSnapshot = jobs[i]
+        let is_selected = i == v.selected
+        let limit = if job.limit is .Some(n) { "$n" } else { "∞" }
+        let text = "${if is_selected { "▸" } else { " " }} #${pad_end("${job.id}", 3)} ${pad_end(job.kind.label(), 12)} ${pad_end(job.status.label(), 9)} ${pad_start("${job.iteration}/$limit", 7)} ${pad_start(format_tokens(job.tokens), 8)}"
+        let row = tui.truncate_to_width(text, width)
+        lines.push(if is_selected { theme.fg("accent", theme.bold(row)) } else { theme.fg("toolOutput", row) })
+        if is_selected { lines.push(theme.fg("muted", tui.truncate_to_width("    ${job.goal}", width))) }
+    }
+    lines.push("")
+    lines.push(theme.fg("dim", tui.truncate_to_width("↑↓ select · enter open · p pause/resume · x stop · esc close", width)))
+    lines
+}
+
+priv fn job_detail(job: coding.JobSnapshot, scroll: u64, width: u64, theme: tui.Theme) -> Vec<str> {
+    let progress = "iteration ${job.iteration}"
+    if job.limit is .Some(n) { progress.push("/$n") }
+    if job.interval is .Some(i) { progress.push(" · every ${coding.format_interval(i)}") }
+    let state = "${job.status.label()} · $progress · ${format_tokens(job.tokens)} tokens · ${format_elapsed(job.elapsed_ns)}"
+    let lines: Vec<str> = [
+        "${theme.fg("accent", theme.bold("${job.kind.label()} #${job.id}"))} ${theme.fg(job_color(job.status), state)}"
+        theme.fg("muted", "session ${job.session_id}")
+        ""
+        theme.fg("toolTitle", theme.bold("Goal"))
+    ]
+    for line in tui.wrap_text(job.goal, less(width, 2)) { lines.push("  $line") }
+    lines.push("")
+    if job.error is .Some(error) {
+        lines.push(theme.fg("error", theme.bold("Error")))
+        for line in tui.wrap_text(error, less(width, 2)) { lines.push(theme.fg("error", "  $line")) }
+    } else {
+        lines.push(theme.fg("toolTitle", theme.bold("Latest result")))
+        let body = tui.wrap_text(job.latest_result ?? "No result yet.", less(width, 2))
+        let start = std.num.min(scroll, less(body.len(), 1))
+        for i in start..std.num.min(start + 20, body.len()) { lines.push(theme.fg("toolOutput", "  ${body[i]}")) }
+    }
+    lines.push("")
+    lines.push(theme.fg("dim", tui.truncate_to_width("↑↓ scroll · esc jobs · p pause/resume · x stop", width)))
+    lines
+}
+
+priv fn job_color(s: coding.JobStatus) -> str {
+    match s {
+        .Queued => "dim"
+        .Running => "accent"
+        .Paused => "warning"
+        .Completed => "success"
+        .Failed => "error"
+        .Stopped => "muted"
+    }
+}
+
+/// The line under the transcript while `active` jobs run.
+pub fn job_progress_line(active: u64, theme: tui.Theme, width: u64) -> str {
+    let noun = if active == 1 { "job" } else { "jobs" }
+    theme.fg("accent", tui.truncate_to_width("● $active iterative $noun running · /jobs opens the job view", width))
+}
+
+test "status colors cover every terminal state" {
+    assert job_color(.Running) == "accent"
+    assert job_color(.Completed) == "success"
+    assert job_color(.Failed) == "error"
+    assert job_color(.Stopped) == "muted"
+}
+
+test "keys act on the selected job and leave the detail first" {
+    let job = coding.JobSnapshot {
+        id: 7, kind: .Loop, goal: "goal", status: .Running, iteration: 2, limit: .Some(5), interval: .Some(coding.Interval { secs: 90 }), tokens: 1500
+        elapsed_ns: 75_000_000_000, session_id: "s", latest_result: .None, error: .None
+    }
+    let older = coding.JobSnapshot { id: 3, ..job.clone() }
+    let jobs: Vec<coding.JobSnapshot> = [older, job]
+    let v = JobView.new(2)
+    assert v.handle_key(tui.KeyEvent.char('x'), jobs) == .Stop(7)
+    assert v.handle_key(tui.KeyEvent { key: .Up }, jobs) == .None
+    assert v.handle_key(tui.KeyEvent.char('p'), jobs) == .TogglePause(3)
+    assert v.handle_key(tui.KeyEvent { key: .Enter }, jobs) == .None
+    let rows = [tui.strip_ansi(line) for line in v.render(jobs, 100, tui.Theme.dark())]
+    assert rows[0] == "loop #3 running · iteration 2/5 · every 1m30s · 1.5k tokens · 1m15s"
+    assert v.handle_key(tui.KeyEvent { key: .Escape }, jobs) == .None
+    assert v.handle_key(tui.KeyEvent { key: .Escape }, jobs) == .Close
+}

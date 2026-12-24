@@ -1,0 +1,524 @@
+/// Jobs of `/loop` and `/autoresearch`: a child session that gets the same goal again and again, in
+/// the background of the session, until the goal is reached, a limit is, or the user stops it.
+namespace coding
+
+priv const MAX_ACTIVE_JOBS: u64 = 4
+priv const MAX_RETAINED_JOBS: u64 = 20
+pub const MAX_ITERATIONS: u32 = 100
+/// An autoresearch job pauses after so many turns in a row that logged no experiment.
+priv const MAX_TURNS_WITHOUT_RUN: u32 = 3
+
+/// A length of time in whole seconds and nanoseconds.
+@derive(Eq, Copy)
+pub struct Interval { pub secs: u64, pub nanos: u32 = 0 }
+
+priv fn Interval.to_ns(i: Interval) -> u64 { i.secs.saturating_mul(1_000_000_000).saturating_add(i.nanos.to_u64()) }
+
+/// The interval in units from days to nanoseconds, such as `2d4h`.
+pub fn format_interval(i: Interval) -> str {
+    let out = ""
+    let secs = i.secs
+    for (size, unit) in [(86_400u64, "d"), (3600, "h"), (60, "m"), (1, "s")] {
+        if secs / size > 0 { out.push("${secs / size}$unit") }
+        secs %= size
+    }
+    let nanos = i.nanos.to_u64()
+    for (size, unit) in [(1_000_000u64, "ms"), (1000, "us"), (1, "ns")] {
+        if nanos / size > 0 { out.push("${nanos / size}$unit") }
+        nanos %= size
+    }
+    if out.is_empty() { "0s" } else { out }
+}
+
+@derive(Eq, Copy)
+pub enum JobKind { Loop, Autoresearch }
+
+pub fn JobKind.label(k: JobKind) -> str { if k is .Loop { "loop" } else { "autoresearch" } }
+
+@derive(Eq, Copy)
+pub enum JobStatus { Queued, Running, Paused, Completed, Failed, Stopped }
+
+pub fn JobStatus.label(s: JobStatus) -> str {
+    match s {
+        .Queued => "queued"
+        .Running => "running"
+        .Paused => "paused"
+        .Completed => "completed"
+        .Failed => "failed"
+        .Stopped => "stopped"
+    }
+}
+
+pub fn JobStatus.is_finished(s: JobStatus) -> bool { s is .Completed | .Failed | .Stopped }
+
+/// A job as it is now.
+pub struct JobSnapshot {
+    pub id: u64
+    pub kind: JobKind
+    pub goal: str
+    pub status: JobStatus
+    pub iteration: u32
+    pub limit: Option<u32>
+    pub interval: Option<Interval>
+    pub tokens: u64
+    pub elapsed_ns: u64
+    pub session_id: str
+    pub latest_result: Option<str>
+    pub error: Option<str>
+}
+
+/// A checked request of `/loop` or `/autoresearch`: the goal, and either a limit (`--iterations N`
+/// at the end) or, for loops, an interval (a length of time at the start, such as `15m`).
+@derive(Eq)
+pub struct JobRequest {
+    pub goal: str
+    pub limit: Option<u32> = .None
+    pub interval: Option<Interval> = .None
+}
+
+/// The jobs of one session.
+pub struct Jobs {
+    priv list: Mutex<JobList>
+    priv permits: Permits
+}
+
+priv struct JobList { jobs: Vec<Shared<JobRecord>>, last_id: u64 = 0 }
+
+/// One job. Hold it with [[Jobs.get]] or [[Jobs.latest]] and give it back with [[release_job]].
+pub struct JobRecord {
+    pub id: u64
+    pub kind: JobKind
+    pub goal: str
+    pub limit: Option<u32>
+    pub interval: Option<Interval>
+    pub session_id: str
+    priv child: Shared<AgentSession>
+    priv started: u64
+    priv state: Mutex<JobState>
+    priv cancel: core.Cancel
+    /// Wakes the job after a pause.
+    priv resumed: Watch
+    /// Counts the changes for viewers.
+    priv changes: Watch
+    /// The place in the queue for a permit, which the job took when it was made.
+    priv permit: Mutex<Option<Permit>>
+}
+
+priv struct JobState {
+    status: JobStatus = .Queued
+    iteration: u32 = 0
+    tokens: u64 = 0
+    latest_result: Option<str> = .None
+    error: Option<str> = .None
+}
+
+pub fn Jobs.new() -> Jobs { Jobs { list: Mutex.new(JobList { jobs: Vec.new_linear() }), permits: Permits.new(MAX_ACTIVE_JOBS) } }
+
+pub fn Jobs.release(move j: Jobs) needs { Io } {
+    let Jobs { list, permits } = move j
+    let JobList { jobs, .. } = Mutex.into_inner(move list)
+    jobs.drain_with { move job => release_job(move job) }
+    permits.release()
+}
+
+pub fn release_job(move j: Shared<JobRecord>) needs { Io } {
+    Shared.release_with(move j) { move job =>
+        let JobRecord { child, state, cancel, resumed, changes, permit, .. } = move job
+        close_child(move child)
+        let _ = Mutex.into_inner(move state)
+        core.Cancel.release(move cancel)
+        resumed.release()
+        changes.release()
+        if move Mutex.into_inner(move permit) is .Some(p) { p.release() }
+    }
+}
+
+pub fn JobRecord.status(j: JobRecord) -> JobStatus { j.state.with { mut st => st.status } }
+pub fn JobRecord.is_paused(j: JobRecord) -> bool { j.status() is .Paused }
+
+pub fn JobRecord.snapshot(j: JobRecord) -> JobSnapshot {
+    j.state.with { mut st =>
+        JobSnapshot {
+            id: j.id, kind: j.kind, goal: j.goal.clone(), status: st.status, iteration: st.iteration, limit: j.limit, interval: j.interval
+            tokens: st.tokens, elapsed_ns: std.sync.wait_clock_ns() - j.started, session_id: j.session_id.clone()
+            latest_result: st.latest_result.clone(), error: st.error.clone()
+        }
+    }
+}
+
+/// Waits for a change after the version `seen`; see [[Watch.next]].
+pub fn JobRecord.next_change(j: JobRecord, seen: u64, timeout_ns: Option<u64>) -> Option<u64> { j.changes.next(seen, timeout_ns) }
+pub fn JobRecord.version(j: JobRecord) -> u64 { j.changes.version() }
+
+priv fn JobRecord.announce(j: JobRecord) needs { Frontend } { Frontend.event(.Iterative { job: j.id, version: j.changes.signal() }) }
+
+/// Stops the job between two turns until [[JobRecord.resume]].
+pub fn JobRecord.pause(j: JobRecord) needs { Frontend } {
+    let paused = j.state.with { mut st =>
+        let can = st.status is .Running | .Queued
+        if can { st.status = .Paused }
+        can
+    }
+    if paused { j.announce() }
+}
+
+pub fn JobRecord.resume(j: JobRecord) needs { Frontend } {
+    let resumed = j.state.with { mut st =>
+        let can = st.status is .Paused
+        if can { st.status = .Running }
+        can
+    }
+    if resumed {
+        let _ = j.resumed.signal()
+        j.announce()
+    }
+}
+
+/// Pauses and says why in the error line of the job.
+priv fn JobRecord.pause_with(j: JobRecord, reason: str) needs { Frontend } {
+    j.state.with { mut st => st.error = .Some(reason.clone()) }
+    j.pause()
+}
+
+/// Ends the job. The turn that runs now is aborted.
+pub fn JobRecord.stop(j: JobRecord) {
+    if j.status().is_finished() { return }
+    j.cancel.cancel()
+    j.child.with { c => c.abort() }
+    let _ = j.resumed.signal()
+}
+
+/// Leaves the queue. A pause that came first stays.
+priv fn leave_job_queue(j: JobRecord) needs { Frontend } {
+    let changed = j.state.with { mut st =>
+        let was_queued = st.status is .Queued
+        if was_queued { st.status = .Running }
+        was_queued
+    }
+    if changed { j.announce() }
+}
+
+priv fn JobRecord.finish(j: JobRecord, status: JobStatus) needs { Frontend } {
+    j.state.with { mut st => st.status = status }
+    j.announce()
+}
+
+/// Waits while the job is paused. False when it was stopped.
+priv fn wait_until_ready(j: JobRecord) -> bool {
+    loop {
+        let seen = j.resumed.version()
+        if is_over(j.cancel) { return false }
+        if !j.is_paused() { return true }
+        if j.resumed.next(seen, .None) is .None { return false }
+    }
+}
+
+/// Starts a job in the background, and answers a handle to it.
+pub fn AgentSession.start_job(s: AgentSession, e: Engine, kind: JobKind, request: JobRequest) -> Shared<JobRecord> needs { Io, Frontend } fails { ai.Error } {
+    // Autoresearch takes every discarded change back with Git, so nothing else may change the
+    // working tree.
+    let (active, researching) = s.jobs.list.with { mut l =>
+        let active: u64 = 0
+        let researching = false
+        for job in l.jobs.view_linear() {
+            let (finished, of) = job.with { j => (j.status().is_finished(), j.kind) }
+            if finished { continue }
+            active += 1
+            if of is .Autoresearch { researching = true }
+        }
+        (active, researching)
+    }
+    if kind is .Autoresearch && active > 0 {
+        fail ai.Error.new("$active other job(s) are active. Autoresearch reverts discarded experiments with Git and needs the working tree to itself. Stop the other jobs in /jobs, then start autoresearch again.")
+    }
+    if researching {
+        fail ai.Error.new("an autoresearch job is active, and it reverts discarded experiments with Git. Wait for it to finish or stop it in /jobs, then start this job again.")
+    }
+    let cwd = s.manager.with { mut m => m.cwd().to_owned() }
+    if kind is .Autoresearch { check_clean_tree(cwd)? }
+    let id = s.jobs.list.with { mut l =>
+        l.last_id += 1
+        l.last_id
+    }
+    let task_name = "${kind.label()}_$id"
+    let child = create_child(s, e, task_name, "/root/${task_name}", .All, .None, .None)?
+    let session_id = child.with { c =>
+        if kind is .Autoresearch { add_experiment_tools(c, cwd) }
+        id_of(c)
+    }
+    let limit: Option<u32> = if request.limit is .Some(n) { .Some(std.num.clamp(n, 1, MAX_ITERATIONS)) } else { .None }
+    let job = Shared.new(JobRecord {
+        id, kind, goal: request.goal.clone(), limit, interval: request.interval, session_id, child, started: std.sync.wait_clock_ns()
+        state: Mutex.new(JobState {}), cancel: core.Cancel.new(), resumed: Watch.new(), changes: Watch.new(), permit: Mutex.new(.Some(s.jobs.permits.request()))
+    })
+    s.jobs.keep(job.share())
+    // The mode hears of the job before it runs.
+    job.with { j => j.announce() }
+    post_work(s, .Job(job.share()))
+    job
+}
+
+/// Adds a job, and forgets the oldest finished ones when there are too many.
+priv fn Jobs.keep(js: Jobs, move job: Shared<JobRecord>) needs { Io } {
+    let dropped = js.list.with { mut l =>
+        l.jobs.push_linear(move job)
+        let out = Vec.new_linear<Shared<JobRecord>>()
+        while l.jobs.len_linear() > MAX_RETAINED_JOBS {
+            let at: Option<u64> = .None
+            for i in 0..l.jobs.len_linear() {
+                if at is .None && l.jobs[i].with({ j => j.status().is_finished() }) { at = .Some(i) }
+            }
+            let .Some(i) = at else { break }
+            if move l.jobs.try_remove(i) is .Some(old) { out.push_linear(move old) }
+        }
+        out
+    }
+    dropped.drain_with { move old => release_job(move old) }
+}
+
+pub fn Jobs.get(js: Jobs, id: u64) -> Option<Shared<JobRecord>> {
+    js.list.with { mut l =>
+        for job in l.jobs.view_linear() { if job.with({ j => j.id == id }) { return .Some(job.share()) } }
+        .None
+    }
+}
+
+/// The job that was started last.
+pub fn Jobs.latest(js: Jobs) -> Option<Shared<JobRecord>> {
+    js.list.with { mut l => if l.jobs.is_empty_linear() { .None } else { .Some(l.jobs[l.jobs.len_linear() - 1].share()) } }
+}
+
+/// Every job that is kept, the oldest first.
+pub fn Jobs.snapshots(js: Jobs) -> Vec<JobSnapshot> {
+    js.list.with { mut l =>
+        let out: Vec<JobSnapshot> = []
+        for job in l.jobs.view_linear() { out.push(job.with { j => j.snapshot() }) }
+        out
+    }
+}
+
+priv fn Jobs.statuses(js: Jobs) -> Vec<JobStatus> {
+    js.list.with { mut l =>
+        let out: Vec<JobStatus> = []
+        for job in l.jobs.view_linear() { out.push(job.with { j => j.status() }) }
+        out
+    }
+}
+
+pub fn Jobs.has_queued_or_running(js: Jobs) -> bool {
+    for status in js.statuses() { if status is .Queued | .Running { return true } }
+    false
+}
+
+pub fn Jobs.active_count(js: Jobs) -> u64 {
+    let n: u64 = 0
+    for status in js.statuses() { if !status.is_finished() { n += 1 } }
+    n
+}
+
+/// Stops every job. All are cancelled before the first one is aborted, because its permit would let
+/// a queued one start.
+priv fn stop_jobs(js: Jobs) {
+    js.list.with { mut l =>
+        for job in l.jobs.view_linear() { job.with { j => if !j.status().is_finished() { j.cancel.cancel() } } }
+        for job in l.jobs.view_linear() { job.with { j => j.stop() } }
+    }
+}
+
+/// Runs a job to its end in a task of the crew.
+priv fn run_job(s: AgentSession, e: Engine, j: JobRecord) needs { Io, Provider, Frontend, agent.Tools } {
+    let taken = j.permit.with { mut p => std.mem.replace(mut p, .None) }
+    let .Some(permit) = move taken else { return }
+    let has_permit = false
+    j.cancel.run() { has_permit = permit.wait() }
+    if has_permit && wait_until_ready(j) {
+        leave_job_queue(j)
+        j.child.with { child => iterate(s, e, j, child) }
+    } else {
+        j.finish(.Stopped)
+    }
+    s.jobs.permits.give_back(move permit)
+}
+
+priv fn iterate(s: AgentSession, e: Engine, j: JobRecord, child: AgentSession) needs { Io, Provider, Frontend, agent.Tools } {
+    let cwd = child.manager.with { mut m => m.cwd().to_owned() }
+    let turns_without_run: u32 = 0
+    let iteration: u32 = 1
+    loop {
+        if !wait_until_ready(j) { return j.finish(.Stopped) }
+        j.state.with { mut st => st.iteration = iteration }
+        j.announce()
+
+        let runs_before: u64 = if j.kind is .Autoresearch { ExperimentLog.read(cwd).runs.len() } else { 0 }
+        let outcome = run_child_until(s, e, child, iteration_prompt(j.kind, j.goal, iteration, j.limit), j.cancel, .None)
+        j.state.with { mut st =>
+            st.tokens = st.tokens.saturating_add(outcome.tokens)
+            st.latest_result = outcome.result.clone()
+            st.error = outcome.error.clone()
+        }
+        j.announce()
+
+        if is_over(j.cancel) || outcome.status is .Interrupted { return j.finish(.Stopped) }
+        if outcome.status is .Failed { return j.finish(.Failed) }
+        if outcome.result is .Some(text) && has_completion_marker(text) { return j.finish(.Completed) }
+        if j.kind is .Autoresearch {
+            match halt_reason(cwd) {
+                .Some(.LimitReached(limit)) => {
+                    j.state.with { mut st => st.error = .Some("Done: maxIterations ($limit) in .auto/config.json is reached. Raise it to continue.") }
+                    return j.finish(.Completed)
+                }
+                .Some(.FailureStreak(streak)) => j.pause_with("Paused after $streak consecutive discards or crashes. Press p to resume, or x to stop.")
+                .None => {}
+            }
+            if ExperimentLog.read(cwd).runs.len() == runs_before {
+                turns_without_run += 1
+            } else {
+                turns_without_run = 0
+                // The turn logged an experiment, so its change is committed or taken back. That is
+                // a clean point to build the context from `.auto/` again before it is full.
+                let (used, window) = child.context_usage()
+                if compact_at_percent(cwd) is .Some(percent) && window > 0 && used.to_f64() >= window.to_f64() * percent / 100.0 {
+                    provide { Frontend.Silent } { child.compact(e, .None) ?? () }
+                }
+            }
+            if turns_without_run >= MAX_TURNS_WITHOUT_RUN {
+                turns_without_run = 0
+                j.pause_with("Paused after ${MAX_TURNS_WITHOUT_RUN} turns that logged no experiment. Press p to resume, or x to stop.")
+            }
+        }
+        if j.limit == .Some(iteration) { return j.finish(.Completed) }
+        if j.interval is .Some(wait) {
+            let _ = j.cancel.wait_for(.Some(wait.to_ns()))
+            if is_over(j.cancel) { return j.finish(.Stopped) }
+        }
+        iteration = iteration.saturating_add(1)
+    }
+}
+
+// ----- the request ----------------------------------------------------------
+
+pub fn JobRequest.parse(kind: JobKind, arguments: str) -> JobRequest fails { ai.Error } {
+    let text = ai.trim(arguments)
+    let goal: view str = text
+    let limit: Option<u32> = .None
+    if (try text.rfind("--iterations")).ok() is .Some(at) {
+        let value = ai.trim(text[at + 12..])
+        goal = ai.trim(text[..at])
+        if value.is_empty() || split_first_word(value).1.len() > 0 { fail ai.Error.new("use --iterations N at the end of the job goal") }
+        let number = parse_u32(value)
+        if !(number is .Some(n) && n > 0) { fail ai.Error.new("iterations must be a positive number") }
+        limit = number
+    }
+    let (first, rest) = split_first_word(goal)
+    let interval = parse_interval(first)?
+    if kind is .Autoresearch && interval is .Some(_) { fail ai.Error.new("autoresearch does not support an interval") }
+    if interval is .Some(_) && limit is .Some(_) { fail ai.Error.new("an interval and --iterations cannot be used together") }
+    let wanted = if interval is .Some(_) { ai.trim(rest) } else { goal }
+    if wanted.is_empty() { fail ai.Error.new("the job goal cannot be empty") }
+    JobRequest { goal: wanted.to_owned(), limit, interval }
+}
+
+/// The text before the first white space, and the text after it.
+priv fn split_first_word(text: view str) -> (view str, view str) {
+    let at: u64 = 0
+    for c in text.chars() {
+        if std.text.is_whitespace(c) { return (text[..at], text[at + std.text.scalar_len(text.byte(at))..]) }
+        at += std.text.scalar_len(text.byte(at))
+    }
+    (text, text[text.len()..])
+}
+
+/// `str::parse::<u32>`, which takes a plus sign too.
+priv fn parse_u32(text: view str) -> Option<u32> {
+    let digits: view str = if text.starts_with("+") { text[1..] } else { text }
+    if digits.is_empty() { return .None }
+    let n: u64 = 0
+    for i in 0..digits.len() {
+        let c = digits.byte(i)
+        if !std.text.is_ascii_digit(c) { return .None }
+        n = n * 10 + (c - '0').to_u64()
+        if n > 0xFFFF_FFFF { return .None }
+    }
+    .Some(n.to_u32())
+}
+
+/// The length of time that a word such as `2d4h` or `1.5s` names, or `.None` for another word.
+priv fn parse_interval(word: view str) -> Option<Interval> fails { ai.Error } {
+    if word.is_empty() || !(std.text.is_ascii_digit(word.byte(0)) || word.byte(0) == '.') { return .None }
+    let at: u64 = 0
+    let seconds: f64 = 0.0
+    let parts: u64 = 0
+    while at < word.len() {
+        let from = at
+        let has_dot = false
+        while at < word.len() && (std.text.is_ascii_digit(word.byte(at)) || (word.byte(at) == '.' && !has_dot)) {
+            if word.byte(at) == '.' { has_dot = true }
+            at += 1
+        }
+        let number = parse_decimal(word[from..at])
+        let rest: view str = word[at..]
+        let scale: f64 = 0.0
+        let units: [(str, f64); 8] = [("ns", 0.000_000_001), ("us", 0.000_001), ("µs", 0.000_001), ("ms", 0.001), ("s", 1.0), ("m", 60.0), ("h", 3600.0), ("d", 86_400.0)]
+        for (unit, size) in units {
+            if scale == 0.0 && rest.starts_with(unit) {
+                scale = size
+                at += unit.len()
+            }
+        }
+        let known = number is .Some(_) && scale > 0.0
+        if !known {
+            if parts == 0 { return .None }
+            fail ai.Error.new("invalid loop interval: $word")
+        }
+        seconds += (number ?? 0.0) * scale
+        parts += 1
+    }
+    let .Some(i) = interval_of(seconds) else { fail ai.Error.new("loop interval is too large: $word") }
+    if i.secs == 0 && i.nanos == 0 { fail ai.Error.new("the loop interval must be greater than zero") }
+    .Some(i)
+}
+
+/// The number in digits with at most one dot. The dot alone is none.
+priv fn parse_decimal(text: view str) -> Option<f64> {
+    let x = parse_float(text)
+    if x is .Some(n) && !n.is_finite() { .None } else { x }
+}
+
+/// `Duration::try_from_secs_f64`: rounds to the nearest nanosecond, and a half to the even one.
+priv fn interval_of(seconds: f64) -> Option<Interval> {
+    if seconds >= 18_446_744_073_709_551_616.0 { return .None }
+    let secs = seconds.to_u64()
+    // What stands behind the point is exactly `mantissa / 2^shift`, so whole numbers decide.
+    let bits = (seconds - secs.to_f64()).to_bits()
+    let shift = 1075 - ((bits >> 52) & 0x7FF)
+    let nanos: u64 = 0
+    // Below 2^-31 seconds it is less than half a nanosecond.
+    if bits != 0 && shift < 84 {
+        let product = std.u64.mul_wide((bits & 0xF_FFFF_FFFF_FFFF) | (1 << 52), 1_000_000_000)
+        let (above, is_tie) = if shift < 64 {
+            let rest = product.lo & ((1 << shift) - 1)
+            nanos = (product.hi << (64 - shift)) | (product.lo >> shift)
+            (rest > 1 << (shift - 1), rest == 1 << (shift - 1))
+        } else {
+            let high = shift - 64
+            nanos = product.hi >> high
+            let rest = product.hi & ((1 << high) - 1)
+            if high == 0 { (product.lo > 1 << 63, product.lo == 1 << 63) } else { (rest > 1 << (high - 1) || (rest == 1 << (high - 1) && product.lo > 0), rest == 1 << (high - 1) && product.lo == 0) }
+        }
+        if above || (is_tie && nanos % 2 == 1) { nanos += 1 }
+    }
+    if nanos >= 1_000_000_000 {
+        nanos -= 1_000_000_000
+        secs += 1
+    }
+    .Some(Interval { secs, nanos: nanos.to_u32() })
+}
+
+priv fn has_completion_marker(result: str) -> bool { std.text.ascii_lower_str(result).contains("[goal-complete]") }
+
+priv fn iteration_prompt(kind: JobKind, goal: str, iteration: u32, limit: Option<u32>) -> str {
+    let position = "iteration $iteration"
+    if limit is .Some(n) { position.push(" of $n") }
+    if kind is .Autoresearch { return "Autoresearch job, $position, for this goal:\n\n$goal\n\n$AUTORESEARCH_RULES" }
+    "You are in $position for this goal:\n\n$goal\n\nWork directly in the shared repository. Make one useful, verified unit of progress. Do not ask for permission. End the answer with exactly [goal-complete] if the goal is fully achieved and verified. Otherwise end with exactly [continue]."
+}

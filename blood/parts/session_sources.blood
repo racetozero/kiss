@@ -1,0 +1,247 @@
+/// The saved sessions of KISS, Pi, Claude Code and Codex, and what KISS takes over from them.
+namespace parts
+
+/// The program that wrote a session, with the path of its file.
+@derive(Eq)
+pub enum SessionSource {
+    Kiss(str)
+    Pi(str)
+    Claude(str)
+    Codex(str)
+}
+
+pub fn SessionSource.name(s: SessionSource) -> str {
+    match s {
+        .Kiss(_) => "KISS"
+        .Pi(_) => "Pi"
+        .Claude(_) => "Claude Code"
+        .Codex(_) => "Codex"
+    }
+}
+
+pub fn SessionSource.kiss_path(s: SessionSource) -> Option<view str> { if s is .Kiss(path) { .Some(path) } else { .None } }
+
+@derive(Eq)
+pub struct SessionRecord {
+    pub source: SessionSource
+    pub id: str
+    pub title: str
+    pub cwd: str
+    /// When the file changed, in nanoseconds since 1970.
+    pub modified: i64
+    /// `.None` for a session of another program, because counting reads the whole file.
+    pub entry_count: Option<u64> = .None
+}
+
+/// The sessions of the working directory `cwd`, or of all when `global`, the last changed one first.
+pub fn discover_sessions(env: ai.Environment, mut list: coding.SessionList, cwd: str, kiss_dir: str, global: bool) -> Vec<SessionRecord> needs { coding.Io } {
+    let .Some(home) = env.home else { return [] }
+    let records: Vec<SessionRecord> = []
+    for row in if global { list.list_all(kiss_dir) } else { list.list(cwd, kiss_dir) } { records.push(record_of(.Kiss(row.path.clone()), row)) }
+    for row in list.list_all("$home/.pi/agent/sessions") { records.push(record_of(.Pi(row.path.clone()), row)) }
+    let only: Option<str> = if global { .None } else { .Some(cwd.clone()) }
+    for path in jsonl_files("$home/.claude/projects") {
+        if foreign_metadata(path, false, only) is .Some(m) { records.push(foreign_record(.Claude(path.clone()), path, m)) }
+    }
+    for path in jsonl_files("$home/.codex/sessions") {
+        if foreign_metadata(path, true, only) is .Some(m) { records.push(foreign_record(.Codex(path.clone()), path, m)) }
+    }
+    if !global { records.retain { r => coding.same_path(r.cwd, cwd) } }
+    for r in mut records { r.title = compact_title(r.title) }
+    records.sort_by { a, b => b.modified.cmp(a.modified) }
+    records
+}
+
+priv fn record_of(move source: SessionSource, row: coding.SessionListing) -> SessionRecord {
+    let title = if row.name is .Some(name) { name.clone() } else if row.first_message is .Some(text) { text.clone() } else { row.id.clone() }
+    SessionRecord { source: move source, id: row.id.clone(), title, cwd: row.cwd.clone(), modified: row.modified, entry_count: .Some(row.entry_count) }
+}
+
+priv fn foreign_record(move source: SessionSource, path: str, m: ForeignSession) -> SessionRecord needs { std.sys.Fs } {
+    let modified: i64 = if (try std.sys.Fs.stat(path)).ok() is .Some(st) { st.modified.ns } else { 0 }
+    SessionRecord { source: move source, id: m.id.clone(), title: m.title.clone(), cwd: m.cwd.clone(), modified }
+}
+
+/// The messages of the user and the model in a session, as KISS continues them.
+pub fn import_session(env: ai.Environment, source: SessionSource) -> Vec<agent.AgentMessage> needs { coding.Io } fails { ai.Error } {
+    match source {
+        .Kiss(path) | .Pi(path) => {
+            let m = coding.SessionManager.open(env, path, .Page)?
+            let messages = m.context_messages()
+            messages.retain { x => x is .User(_) | .Assistant(_) }
+            messages
+        }
+        .Claude(path) => import_lines(path, false)?
+        .Codex(path) => import_lines(path, true)?
+    }
+}
+
+/// Every `.jsonl` file below `root`.
+priv fn jsonl_files(root: str) -> Vec<str> needs { std.os.Libc, std.sys.Fs } {
+    let files: Vec<str> = []
+    let folders = [root.clone()].to_vec()
+    while folders.try_pop() is .Some(folder) {
+        for e in coding.read_dir(folder) ?? [] {
+            let path = coding.join(folder, e.name)
+            if e.kind is .Dir || e.kind is .Symlink && coding.is_dir(path) { folders.push(path) } else if coding.has_extension(path, "jsonl") { files.push(path) }
+        }
+    }
+    files
+}
+
+priv const FOREIGN_CHUNK: u64 = 64 * 1024
+
+/// Calls `use_line` with every line of a file until it answers false. The file is read in pieces,
+/// because the first lines of a long session say enough for a list. Fails at bytes that are no
+/// UTF-8.
+priv fn each_line(path: str, use_line: str -> bool) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let text = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    loop {
+        let got = std.sys.Fs.read_at(fd, offset, FOREIGN_CHUNK, mut text)?
+        offset += got
+        let from: u64 = 0
+        loop {
+            let end = std.bytes.find_byte(text.view_of(), from, text.len(), '\n')
+            if end == text.len() { break }
+            if !use_line(std.bytes.to_str(text.view_range(from, end))?) { return }
+            from = end + 1
+        }
+        text.consume(from)
+        if got > 0 { continue }
+        if text.len() > 0 { let _ = use_line(text.to_str()?) }
+        return
+    }
+}
+
+priv struct ForeignSession { id: str, title: str, cwd: str }
+
+/// Reads a session of Codex or Claude Code until its place and its first question are known. A
+/// session of another directory than `cwd` is not read further.
+priv fn foreign_metadata(path: str, codex: bool, cwd: Option<str>) -> Option<ForeignSession> needs { std.sys.Fs, std.sys.Clock } {
+    let place: Option<(str, str)> = .None
+    let title: Option<str> = .None
+    let is_wanted = true
+    // Text that is no UTF-8 ends the search, and what was found counts.
+    each_line(path) { line =>
+        let v = core.parse_json(line) ?? core.Json.Null
+        if place is .None && session_place(v, codex) is .Some(found) {
+            if cwd is .Some(wanted) && !coding.same_path(found.1, wanted) { is_wanted = false }
+            place = .Some(found)
+        }
+        if title is .None && foreign_message(v, codex) is .Some(.User(user)) { title = .Some(first_chars(user.content.as_text())) }
+        is_wanted && !(place is .Some(_) && title is .Some(_))
+    } ?? ()
+    if !is_wanted { return .None }
+    let found = place?
+    .Some(ForeignSession { id: found.0.clone(), title: title ?? found.0.clone(), cwd: found.1.clone() })
+}
+
+/// The ID and the working directory, when this line has them.
+priv fn session_place(v: core.Json, codex: bool) -> Option<(str, str)> {
+    if !codex { return .Some(((v.get_str("sessionId")?).to_owned(), (v.get_str("cwd")?).to_owned())) }
+    if (v.get_str("type") ?? "") != "session_meta" { return .None }
+    let meta = v.get("payload")?
+    .Some(((meta.get_str("id")?).to_owned(), (meta.get_str("cwd")?).to_owned()))
+}
+
+priv fn import_lines(path: str, codex: bool) -> Vec<agent.AgentMessage> needs { std.sys.Fs, std.sys.Clock } fails { ai.Error } {
+    let out: Vec<agent.AgentMessage> = []
+    try {
+        each_line(path) { line =>
+            if foreign_message(core.parse_json(line) ?? core.Json.Null, codex) is .Some(m) { out.push(m.clone()) }
+            true
+        }?
+    } catch {
+        std.sys.IoError { path: at, kind } => fail coding.io_error(std.sys.IoError { path: at, kind })
+        std.Malformed { .. } => fail ai.Error.new("stream did not contain valid UTF-8")
+    }
+    out
+}
+
+/// The message in a line, or `.None` when it has none that KISS takes over.
+priv fn foreign_message(v: core.Json, codex: bool) -> Option<agent.AgentMessage> needs { std.sys.Clock } {
+    if codex { codex_message(v) } else { claude_message(v) }
+}
+
+priv fn claude_message(v: core.Json) -> Option<agent.AgentMessage> needs { std.sys.Clock } {
+    let role = v.get_str("type")?
+    if !(role is "user" | "assistant") { return .None }
+    let content = (v.get("message")?).get("content")?
+    plain_message(role == "user", content_text(content, ["text", "thinking"]), "claude-code")
+}
+
+priv fn codex_message(v: core.Json) -> Option<agent.AgentMessage> needs { std.sys.Clock } {
+    if (v.get_str("type")?) != "response_item" { return .None }
+    let payload = v.get("payload")?
+    if (payload.get_str("type")?) != "message" { return .None }
+    let role = payload.get_str("role")?
+    let is_user = role == "user"
+    let text = content_text(payload.get("content")?, [if is_user { "input_text" } else { "output_text" }])
+    if !is_user && role != "assistant" || is_user && is_codex_context(text) { return .None }
+    plain_message(is_user, text, "codex")
+}
+
+/// What Codex adds in the name of the user.
+priv fn is_codex_context(text: str) -> bool {
+    let start = ai.trim(text)
+    for mark in ["# AGENTS.md instructions for ", "<environment_context>", "<permissions instructions>", "<collaboration_mode>", "<model_switch>", "<turn_aborted>"] {
+        if start.starts_with(mark) { return true }
+    }
+    false
+}
+
+/// The text of the content blocks of these kinds, one below the other.
+priv fn content_text(content: core.Json, kinds: [str]) -> str {
+    if content.as_str() is .Some(text) { return text.to_owned() }
+    let parts: Vec<str> = []
+    if content is .Array(blocks) {
+        for b in blocks {
+            let kind = (b.get_str("type") ?? "").to_owned()
+            if !kinds.any({ k => k == kind }) { continue }
+            let given = b.get("text") ?? (b.get("thinking") ?? continue)
+            if given.as_str() is .Some(text) { parts.push(text.to_owned()) }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+priv fn plain_message(is_user: bool, text: str, source: str) -> Option<agent.AgentMessage> needs { std.sys.Clock } {
+    if ai.trim(text).is_empty() { return .None }
+    if is_user { return .Some(agent.AgentMessage.user(text)) }
+    let a = ai.AssistantMessage.empty("import", source, source)
+    a.content.push(ai.ContentBlock.text(text))
+    a.stop_reason = .Stop
+    .Some(.Assistant(move a))
+}
+
+/// How much of a title a list keeps.
+priv const TITLE_CHARS: u64 = 120
+
+priv fn first_chars(text: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n == TITLE_CHARS { break }
+        out.push_char(c)
+        n += 1
+    }
+    out
+}
+
+/// The words between Unicode white space.
+priv fn words_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) {
+            word.push_char(c)
+        } else if !word.is_empty() { out.push(std.mem.replace(mut word, "")) }
+    }
+    if !word.is_empty() { out.push(word) }
+    out
+}
+
+priv fn compact_title(title: str) -> str { first_chars(std.text.join(words_of(title), " ")) }
