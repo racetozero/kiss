@@ -1,0 +1,85 @@
+namespace parts
+
+test "token counts stay short enough for a column" {
+    assert format_tokens(0) == "-"
+    assert format_tokens(940) == "940"
+    assert format_tokens(1_500) == "1.5k"
+    assert format_tokens(2_400_000) == "2.4M"
+    // The limit on agents keeps a run well below this, so a real total cannot break the column.
+    assert format_tokens(3_500_000_000) == "3.5B"
+    assert format_tokens(999_000_000_000).len() <= 8
+}
+
+test "elapsed time reads as a duration not a number" {
+    assert format_elapsed(9_000_000_000) == "9s"
+    assert format_elapsed(75_000_000_000) == "1m15s"
+    assert format_elapsed(3_725_000_000_000) == "1h02m"
+}
+
+priv fn agent_with(status: workflow.AgentStatus) -> workflow.AgentSnapshot {
+    workflow.AgentSnapshot { id: 0, label: "a", status, tokens: 0, elapsed_ns: 0, prompt: "", result: .None, error: .None }
+}
+
+test "a filter selects the agents it names" {
+    assert filter_keeps(.All, agent_with(.Completed))
+    assert filter_keeps(.Working, agent_with(.Running))
+    assert !filter_keeps(.Working, agent_with(.Completed))
+    assert filter_keeps(.Failed, agent_with(.Failed))
+    assert filter_keeps(.Failed, agent_with(.Stopped))
+    assert !filter_keeps(.Failed, agent_with(.Completed))
+}
+
+test "the filter key cycles back to showing everything" {
+    assert next_filter(.All) == .Working
+    assert next_filter(.Working) == .Failed
+    assert next_filter(.Failed) == .All
+}
+
+test "a plan summary states the agent count and the phases" {
+    let plan = WorkflowPlan { name: "audit-routes", description: "Audit every route", phases: ["Discover", "Audit"], estimated_agents: .Some(4), source: "" }
+    let summary = plan_summary(plan)
+    assert summary.contains("audit-routes")
+    assert summary.contains("Will start 4 agents.")
+    assert summary.contains("Discover → Audit")
+    plan.estimated_agents = .None
+    assert plan_summary(plan).contains("an unbounded number of agents")
+}
+
+/// Five phases with a hundred agents each.
+priv fn large_snapshot() -> workflow.RunSnapshot {
+    let phases: Vec<workflow.PhaseSnapshot> = []
+    for title in ["Discover", "Audit", "Verify", "Rank", "Report"] {
+        let first = phases.len().to_u32() * 100
+        let agents: Vec<workflow.AgentSnapshot> = []
+        for i in 0u32..100 {
+            agents.push(workflow.AgentSnapshot {
+                id: first + i, label: "$title agent $i", status: .Completed, tokens: 1234, elapsed_ns: 12_000_000_000
+                prompt: "audit this file for missing checks ".repeat(4), result: .Some("a finding worth reporting ".repeat(8)), error: .None
+            })
+        }
+        phases.push(workflow.PhaseSnapshot { title: title.clone(), agents: move agents, tokens: 123_400 })
+    }
+    workflow.RunSnapshot { status: .Running, elapsed_ns: 90_000_000_000, log: ["auditing 500 files"], phases: move phases, tokens: 617_000, error: .None }
+}
+
+test "rendering uses the current snapshot pause state" {
+    let v = WorkflowView.new("audit-tools", "Audit every tool file for missing path checks")
+    let snapshot = large_snapshot()
+    assert !v.render(snapshot, 1, 100, tui.Theme.dark()).any { line => line.contains("PAUSED") }
+    snapshot.status = .Paused
+    assert v.render(snapshot, 2, 100, tui.Theme.dark()).any { line => line.contains("PAUSED") }
+}
+
+test "keys open an agent and act on it" {
+    let v = WorkflowView.new("audit-tools", "")
+    let s = large_snapshot()
+    assert v.handle_key(tui.KeyEvent.char('x'), s) == .StopRun
+    assert v.handle_key(tui.KeyEvent { key: .Down }, s) == .None
+    assert v.handle_key(tui.KeyEvent { key: .Enter }, s) == .None
+    assert v.handle_key(tui.KeyEvent { key: .Down }, s) == .None
+    assert v.handle_key(tui.KeyEvent.char('r'), s) == .RestartAgent(101)
+    assert v.handle_key(tui.KeyEvent { key: .Enter }, s) == .None
+    assert tui.strip_ansi(v.render(s, 1, 100, tui.Theme.dark())[0]) == "Audit agent 1 completed · 1.2k tokens · 12s"
+    // The rows stay until the version changes.
+    assert v.render(workflow.RunSnapshot { phases: [], ..s.clone() }, 1, 100, tui.Theme.dark()).len() == v.render(s, 1, 100, tui.Theme.dark()).len()
+}

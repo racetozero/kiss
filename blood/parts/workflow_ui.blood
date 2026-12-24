@@ -1,0 +1,334 @@
+/// The `/workflows` progress view and the lines that announce a run.
+///
+/// The view draws from a snapshot of the run and keeps its rows until the run's version, the width or
+/// the selection changes, so a run with hundreds of agents costs nothing while it is idle.
+namespace parts
+
+/// What the user is looking at.
+@derive(Copy, Eq)
+priv enum Focus {
+    /// The run and its phases.
+    Run
+    /// One phase and its agents.
+    Phase
+    /// One agent's prompt and answer.
+    Agent
+}
+
+/// Which agents a phase shows.
+@derive(Copy, Eq)
+priv enum AgentFilter { All, Working, Failed }
+
+priv fn next_filter(f: AgentFilter) -> AgentFilter {
+    match f {
+        .All => .Working
+        .Working => .Failed
+        .Failed => .All
+    }
+}
+
+priv fn filter_keeps(f: AgentFilter, a: workflow.AgentSnapshot) -> bool {
+    match f {
+        .All => true
+        .Working => !a.status.is_finished()
+        .Failed => a.status is .Failed | .Stopped
+    }
+}
+
+/// What the caller does after a key press.
+@derive(Copy, Eq, Show)
+pub enum ViewAction {
+    None
+    Close
+    /// Save the script of this run.
+    Save
+    /// Pause the run, or go on with it when it is paused.
+    TogglePause
+    StopRun
+    /// Stop one agent. Its `agent()` call then gives null, and the script goes on.
+    StopAgent(u32)
+    RestartAgent(u32)
+}
+
+/// The rows of the last drawing, and what they were drawn from.
+priv struct DrawnView { width: u64, version: u64, selection: Selection, lines: Vec<str> }
+
+@derive(Copy, Eq)
+priv struct Selection { focus: Focus = .Run, phase: u64 = 0, agent: u64 = 0, scroll: u64 = 0, filter: AgentFilter = .All }
+
+/// One open progress view.
+pub struct WorkflowView {
+    priv name: str
+    priv description: str
+    priv at: Selection = Selection {}
+    priv drawn: Option<DrawnView> = .None
+}
+
+pub fn WorkflowView.new(name: str, description: str) -> WorkflowView { WorkflowView { name: name.clone(), description: description.clone() } }
+
+pub fn WorkflowView.handle_key(mut v: WorkflowView, key: tui.KeyEvent, snapshot: workflow.RunSnapshot) -> ViewAction {
+    let at = v.at
+    match key.key {
+        .Escape | .Left => match at.focus {
+            .Run => return .Close
+            .Phase => {
+                at.focus = .Run
+                at.agent = 0
+            }
+            .Agent => {
+                at.focus = .Phase
+                at.scroll = 0
+            }
+        }
+        .Enter | .Right => match at.focus {
+            .Run => { if !snapshot.phases.is_empty() {
+                at.focus = .Phase
+                at.agent = 0
+            } }
+            .Phase => { if selected_agents(snapshot, at).len() > 0 {
+                at.focus = .Agent
+                at.scroll = 0
+            } }
+            .Agent => {}
+        }
+        .Up => move_selection(mut at, snapshot, false)
+        .Down => move_selection(mut at, snapshot, true)
+        .Char(c) => match c {
+            'k' if at.focus == .Agent => { at.scroll = less(at.scroll, 1) }
+            'j' if at.focus == .Agent => at.scroll += 1
+            'f' => {
+                at.filter = next_filter(at.filter)
+                at.agent = 0
+                if at.focus == .Agent { at.focus = .Phase }
+            }
+            'p' => return .TogglePause
+            // On the run this stops everything, and inside a phase only the selected agent.
+            'x' if at.focus == .Run => return .StopRun
+            'x' => return if selected_id(snapshot, at) is .Some(id) { .StopAgent(id) } else { .None }
+            'r' if at.focus != .Run => return if selected_id(snapshot, at) is .Some(id) { .RestartAgent(id) } else { .None }
+            's' => return .Save
+            _ => {}
+        }
+        _ => {}
+    }
+    v.at = at
+    .None
+}
+
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// The positions of the agents of the selected phase that pass the filter.
+priv fn selected_agents(s: workflow.RunSnapshot, at: Selection) -> Vec<u64> {
+    if at.phase >= s.phases.len() { return [] }
+    let agents: view Vec<workflow.AgentSnapshot> = s.phases[at.phase].agents
+    [i for i in 0..agents.len() if filter_keeps(at.filter, agents[i])]
+}
+
+priv fn selected_id(s: workflow.RunSnapshot, at: Selection) -> Option<u32> {
+    let i = selected_agents(s, at).get_cloned(at.agent)?
+    .Some(s.phases[at.phase].agents[i].id)
+}
+
+priv fn move_selection(mut at: Selection, s: workflow.RunSnapshot, down: bool) {
+    match at.focus {
+        .Run => {
+            at.phase = stepped(at.phase, s.phases.len(), down)
+            at.agent = 0
+        }
+        .Phase => { at.agent = stepped(at.agent, selected_agents(s, at).len(), down) }
+        .Agent => { at.scroll = if down { at.scroll + 1 } else { less(at.scroll, 1) } }
+    }
+}
+
+priv fn stepped(at: u64, len: u64, down: bool) -> u64 {
+    if len == 0 { return 0 }
+    std.num.min(if down { at + 1 } else { less(at, 1) }, len - 1)
+}
+
+/// Draws the view. `version` is that of the run when `snapshot` was taken.
+pub fn WorkflowView.render(mut v: WorkflowView, snapshot: workflow.RunSnapshot, version: u64, width: u64, theme: tui.Theme) -> Vec<str> {
+    if v.drawn is .Some(d) && d.width == width && d.version == version && d.selection == v.at { return d.lines.clone() }
+    let lines = if v.at.focus == .Agent { v.agent_rows(snapshot, width, theme) } else { v.phase_rows(snapshot, width, theme) }
+    v.drawn = .Some(DrawnView { width, version, selection: v.at, lines: lines.clone() })
+    lines
+}
+
+priv fn WorkflowView.header_rows(v: WorkflowView, s: workflow.RunSnapshot, width: u64, theme: tui.Theme) -> Vec<str> {
+    let state = "${s.status.label()} · ${s.finished_agents()}/${s.total_agents()} agents · ${format_tokens(s.tokens)} tokens · ${format_elapsed(s.elapsed_ns)}"
+    let lines: Vec<str> = ["${theme.fg("accent", theme.bold(v.name))} ${theme.fg(run_color(s.status), state)}"]
+    if !v.description.is_empty() { lines.push(theme.fg("muted", tui.truncate_to_width(v.description, width))) }
+    if s.error is .Some(error) {
+        for line in tui.wrap_text(error, less(width, 2)) { lines.push(theme.fg("error", "✗ $line")) }
+    }
+    // A script that runs long can write many lines, so only the last ones show.
+    for i in less(s.log.len(), 3)..s.log.len() { lines.push(theme.fg("muted", tui.truncate_to_width("※ ${s.log[i]}", width))) }
+    lines.push("")
+    lines
+}
+
+/// How many agents of the open phase show at once.
+priv const AGENT_ROWS: u64 = 12
+
+priv fn WorkflowView.phase_rows(v: WorkflowView, s: workflow.RunSnapshot, width: u64, theme: tui.Theme) -> Vec<str> {
+    let lines = v.header_rows(s, width, theme)
+    for i in 0..s.phases.len() {
+        let phase: view workflow.PhaseSnapshot = s.phases[i]
+        let is_selected = i == v.at.phase
+        let marker = if !is_selected { " " } else if v.at.focus == .Run { "▸" } else { "▾" }
+        let label = "$marker ${pad_end(tui.truncate_to_width(phase.title, 24), 24)} ${pad_start("${phase.finished_agents()}", 3)}/${pad_end("${phase.agents.len()}", 3)} ${pad_start(format_tokens(phase.tokens), 8)}"
+        let row = tui.truncate_to_width(label, width)
+        lines.push(if is_selected { theme.fg("accent", theme.bold(row)) } else { theme.fg("toolTitle", row) })
+        if !is_selected { continue }
+        let agents = selected_agents(s, v.at)
+        if agents.is_empty() {
+            lines.push(theme.fg("dim", if v.at.filter == .All { "    no agents yet" } else { "    no agents match this filter" }))
+            continue
+        }
+        // The selected agent stays on the screen in a long phase.
+        let start = std.num.min(less(v.at.agent, AGENT_ROWS - 1), less(agents.len(), AGENT_ROWS))
+        let end = std.num.min(start + AGENT_ROWS, agents.len())
+        for position in start..end {
+            let a: view workflow.AgentSnapshot = phase.agents[agents[position]]
+            let text = "  ${agent_marker(a.status)} ${pad_end(tui.truncate_to_width(a.label, 32), 32)} ${pad_end(a.status.label(), 10)} ${pad_start(format_tokens(a.tokens), 8)} ${pad_start(format_elapsed(a.elapsed_ns), 7)}"
+            let agent_row = tui.truncate_to_width(text, width)
+            lines.push(if position == v.at.agent && v.at.focus != .Run { theme.fg("accent", theme.bold(agent_row)) } else { theme.fg("toolOutput", agent_row) })
+        }
+        if agents.len() > end { lines.push(theme.fg("dim", "    … ${agents.len() - end} more")) }
+    }
+    lines.push("")
+    lines.push(theme.fg("dim", v.footer(width, s.status is .Paused)))
+    lines
+}
+
+/// How many lines of an agent's prompt and answer show at once.
+priv const BODY_ROWS: u64 = 20
+
+priv fn WorkflowView.agent_rows(v: WorkflowView, s: workflow.RunSnapshot, width: u64, theme: tui.Theme) -> Vec<str> {
+    let agents = selected_agents(s, v.at)
+    if v.at.agent >= agents.len() { return v.phase_rows(s, width, theme) }
+    let a: view workflow.AgentSnapshot = s.phases[v.at.phase].agents[agents[v.at.agent]]
+    let name = theme.fg("accent", theme.bold(tui.truncate_to_width(a.label, width / 2)))
+    let lines: Vec<str> = ["$name ${theme.fg(agent_color(a.status), "${a.status.label()} · ${format_tokens(a.tokens)} tokens · ${format_elapsed(a.elapsed_ns)}")}", ""]
+
+    let body: Vec<str> = [theme.fg("toolTitle", theme.bold("Prompt"))]
+    for line in tui.wrap_text(a.prompt, less(width, 4)) { body.push(theme.fg("toolOutput", "  $line")) }
+    body.push("")
+    if a.result is .Some(result) {
+        body.push(theme.fg("toolTitle", theme.bold("Result")))
+        for line in tui.wrap_text(result, less(width, 4)) { body.push(theme.fg("toolOutput", "  $line")) }
+    } else if a.error is .Some(error) {
+        body.push(theme.fg("error", theme.bold("Error")))
+        for line in tui.wrap_text(error, less(width, 4)) { body.push(theme.fg("error", "  $line")) }
+    } else {
+        body.push(theme.fg("dim", "  no answer yet"))
+    }
+
+    let start = std.num.min(v.at.scroll, body.len() - 1)
+    let end = std.num.min(start + BODY_ROWS, body.len())
+    for i in start..end { lines.push(body[i].clone()) }
+    if body.len() > end { lines.push(theme.fg("dim", "  … ${body.len() - end} more lines")) }
+    lines.push("")
+    lines.push(theme.fg("dim", v.footer(width, s.status is .Paused)))
+    lines
+}
+
+priv fn WorkflowView.footer(v: WorkflowView, width: u64, is_paused: bool) -> str {
+    let text = match v.at.focus {
+        .Agent => "j/k scroll · esc back · x stop · r restart · p pause · s save"
+        .Phase => "↑↓ select · enter open · esc back · f filter · x stop · r restart · p pause · s save"
+        .Run => "↑↓ phase · enter open · esc close · p pause · x stop run · s save"
+    }
+    match v.at.filter {
+        .All => {}
+        .Working => text.push(" · showing working")
+        .Failed => text.push(" · showing failed")
+    }
+    if is_paused { text.push(" · PAUSED") }
+    tui.truncate_to_width(text, width)
+}
+
+priv fn run_color(s: workflow.RunStatus) -> str {
+    match s {
+        .Running => "accent"
+        .Paused => "warning"
+        .Completed => "success"
+        .Failed => "error"
+        .Stopped => "muted"
+    }
+}
+
+priv fn agent_color(s: workflow.AgentStatus) -> str {
+    match s {
+        .Queued => "dim"
+        .Running | .Restarting => "accent"
+        .Completed => "success"
+        .Failed => "error"
+        .Stopped => "warning"
+    }
+}
+
+priv fn agent_marker(s: workflow.AgentStatus) -> str {
+    match s {
+        .Queued => "◌"
+        .Running => "●"
+        .Restarting => "↻"
+        .Completed => "✔"
+        .Failed => "✗"
+        .Stopped => "◯"
+    }
+}
+
+/// How many spaces `text` needs to have `width` characters. Rust's `{:<n}` counts characters, not
+/// columns.
+priv fn missing_spaces(text: str, width: u64) -> str {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    " ".repeat(less(width, n))
+}
+
+priv fn pad_end(text: str, width: u64) -> str { "$text${missing_spaces(text, width)}" }
+priv fn pad_start(text: str, width: u64) -> str { "${missing_spaces(text, width)}$text" }
+
+pub fn format_tokens(tokens: u64) -> str {
+    if tokens == 0 { return "-" }
+    if tokens < 1000 { return "$tokens" }
+    let (size, unit): (f64, str) = if tokens < 1_000_000 { (1e3, "k") } else if tokens < 1_000_000_000 { (1e6, "M") } else { (1e9, "B") }
+    "${std.text.fmt_f64_fixed_ties_even(tokens.to_f64() / size, 1)}$unit"
+}
+
+pub fn format_elapsed(elapsed_ns: u64) -> str {
+    let seconds = elapsed_ns / 1_000_000_000
+    if seconds < 60 { return "${seconds}s" }
+    let out = ""
+    if seconds < 3600 {
+        out.push("${seconds / 60}m")
+        out.push_u64_pad_start(seconds % 60, 2, std.text.Char('0'))
+        out.push("s")
+    } else {
+        out.push("${seconds / 3600}h")
+        out.push_u64_pad_start(seconds % 3600 / 60, 2, std.text.Char('0'))
+        out.push("m")
+    }
+    out
+}
+
+/// The line under the transcript while a run goes on. A run with more agents than `warn_over_agents`
+/// is only marked, never paused.
+pub fn workflow_progress_line(s: workflow.RunSnapshot, name: str, spinner: str, warn_over_agents: Option<u32>, theme: tui.Theme) -> str {
+    let phase = if s.active_phase() is .Some(p) { p.title.clone() } else { "starting" }
+    let body = "$spinner $name · $phase · ${s.finished_agents()}/${s.total_agents()} agents · ${format_tokens(s.tokens)} tokens · /workflows opens the workflow view"
+    let too_many = if warn_over_agents is .Some(limit) { s.total_agents() > limit.to_u64() } else { false }
+    if too_many || s.tokens > 1_500_000 { theme.fg("warning", "△ large workflow · $body") } else { theme.fg("accent", body) }
+}
+
+/// The text of the question before any agent starts.
+pub fn plan_summary(plan: WorkflowPlan) -> str {
+    let out = "${plan.name}\n${plan.description}\n\nWill start ${plan.agent_estimate()}."
+    if !plan.phases.is_empty() { out.push("\nPhases: ${std.text.join(plan.phases, " → ")}") }
+    out
+}
+
+/// The details of one run in the `/workflows` list.
+pub fn run_summary_detail(s: RunSummary) -> str {
+    "${s.status.label()} · ${s.finished_agents}/${s.total_agents} agents · ${format_tokens(s.tokens)} tokens · ${format_elapsed(s.elapsed_ns)}"
+}
