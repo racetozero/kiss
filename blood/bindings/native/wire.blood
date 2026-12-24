@@ -1,0 +1,66 @@
+/// The JSON that the packages send.
+namespace embed
+
+priv fn parse(text: [u8]) -> core.Json fails { ai.Error } { core.parse_json_bytes(text) catch { e => fail ai.Error.new("$e") } }
+
+/// Where serde_json stops at a command whose `type` is missing or wrong: the column behind the value,
+/// or 0 for any other fault, which it finds after it has read the whole text.
+priv fn tag_column(text: [u8], fault: str) -> u64 {
+    if !fault.contains("missing field `type`") && !fault.contains("expected internally tagged enum") && !fault.contains("expected variant identifier")
+        && !fault.contains("expected one of `prompt`") { return 0 }
+    let at: u64 = 1
+    while text[0] == '{' && at < text.len() && text[at] != '}' {
+        let key = core.parse_json_prefix(text, mut at) ?? .Null
+        // The text comes from `JSON.stringify`, so there are no spaces.
+        at += 1
+        let _ = core.parse_json_prefix(text, mut at) catch { core.JsonError { .. } => return text.len() }
+        if key.text() == "type" { return at }
+        at += 1
+    }
+    text.len()
+}
+
+/// The options object of the Node package. Like the Rust build it ignores a member of a wrong type,
+/// except where it can say something useful.
+priv fn read_options(text: [u8]) -> sdk.SessionOptions needs { std.sys.FsSys } fails { ai.Error } {
+    let v = parse(text)?
+    if !v.is_object() { fail ai.Error.new("session options must be an object") }
+    let session = sdk.SessionSource.parse(text_of(v, "session"))?
+    let level: Option<ai.ThinkingLevel> = .None
+    if text_of(v, "thinkingLevel") is .Some(name) {
+        level = .Some(ai.ThinkingLevel.parse(name) ?? fail ai.Error.new("unknown thinking level ${std.text.fmt_quoted(name)}"))
+    }
+    let here = std.sys.cwd() ?? "."
+    sdk.SessionOptions {
+        cwd: text_of(v, "cwd") ?? here.clone()
+        process_dir: .Some(here)
+        model: text_of(v, "model")
+        provider: text_of(v, "provider")
+        api_key: text_of(v, "apiKey")
+        models_file: text_of(v, "modelsFile")
+        thinking_level: level
+        tools: names_of(v, "tools")?
+        exclude_tools: names_of(v, "excludeTools")? ?? []
+        no_tools: v.get_bool("noTools") ?? false
+        system_prompt: text_of(v, "systemPrompt")
+        append_system_prompt: text_of(v, "appendSystemPrompt")
+        session
+        session_dir: text_of(v, "sessionDir")
+        session_name: text_of(v, "sessionName")
+        trust_project_files: v.get_bool("trustProjectFiles") ?? false
+        no_context_files: v.get_bool("noContextFiles") ?? false
+        event_capacity: v.get_u64("eventCapacity") ?? 1024
+    }
+}
+
+priv fn text_of(v: core.Json, key: str) -> Option<str> from {} { if v.get_str(key) is .Some(text) { .Some(text.to_owned()) } else { .None } }
+
+priv fn names_of(v: core.Json, key: str) -> Option<Vec<str>> fails { ai.Error } {
+    let .Some(list) = ai.given(v, key) else { return .None }
+    let names: Vec<str> = []
+    try {
+        let .Some(items) = list.as_array() else { fail ai.wrong_type(list, "a sequence") }
+        for item in items { names.push(ai.as_text(item)?) }
+    } catch { e => fail ai.Error.new("invalid $key: ${e.text}") }
+    .Some(names)
+}

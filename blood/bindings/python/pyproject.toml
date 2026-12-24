@@ -1,0 +1,39 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kiss-agent-sdk"
+requires-python = ">=3.11"
+description = "Embed the kiss coding agent in a Python program"
+readme = "README.md"
+license = "MIT"
+authors = [{ name = "kiss contributors" }]
+keywords = ["agent", "coding-agent", "llm", "sdk"]
+classifiers = [
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: Implementation :: CPython",
+  "Topic :: Software Development :: Libraries",
+]
+dynamic = ["version"]
+
+[project.urls]
+Repository = "https://github.com/racetozero/kiss"
+
+[project.optional-dependencies]
+test = ["pytest>=8", "pytest-asyncio>=0.24"]
+
+[tool.hatch.version]
+path = "python/kiss_sdk/_kiss.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["python/kiss_sdk"]
+
+[tool.hatch.build.targets.wheel.hooks.custom]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

@@ -384,7 +384,8 @@ priv fn variant_of(x: core.Json, expected: str, names: [str]) -> str fails { ai.
 
 priv fn read_images(v: core.Json) -> Vec<ImageInput> fails { ai.Error } { if v.get("images") is .Some(x) { images_from(x)? } else { [] } }
 
-priv fn images_from(x: core.Json) -> Vec<ImageInput> fails { ai.Error } {
+/// Reads a list of images, with the errors of serde.
+pub fn images_from(x: core.Json) -> Vec<ImageInput> fails { ai.Error } {
     let .Some(items) = x.as_array() else { fail ai.wrong_type(x, "a sequence") }
     let out: Vec<ImageInput> = []
     for item in items { out.push(image_from(item)?) }
