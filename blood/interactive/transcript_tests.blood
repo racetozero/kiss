@@ -118,6 +118,8 @@ priv fn play(b: Bench, seed: u64) -> (str, u64) needs { TestIo } {
     let d = Dice { seed: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 }
     let flat_app = test_app()
     let frozen_app = test_app()
+    // Half of the seeds freeze cells before a frame has them.
+    if seed % 2 == 0 { frozen_app.cells.spare_rows = 0 }
     let flat = tui.DiffRenderer.new()
     let frozen = tui.DiffRenderer.new()
     let width: u64 = 60

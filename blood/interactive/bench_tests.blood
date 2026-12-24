@@ -79,8 +79,7 @@ priv fn hear_msg(mut app: App, x: Ctx, desk: Desk, move msg: Msg) needs { TestIo
 /// The bytes that bring the terminal of `r` to the next frame.
 priv fn frame_bytes(mut app: App, mut r: tui.DiffRenderer, x: Ctx, width: u64, height: u64) -> std.bytes.Bytes needs { TestIo } {
     let out = std.bytes.Bytes.new()
-    app.paint(mut r, x, width, height)
-    out.push_bytes(r.output())
+    app.paint(mut r, x, width, height) { part => out.push_bytes(part) }
     app.painted(mut r, width)
     out
 }

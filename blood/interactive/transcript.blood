@@ -67,6 +67,9 @@ pub struct Transcript {
     /// hold them.
     priv thawed: Vec<str> = []
     priv thawed_from: u64 = 0
+    /// A frame that renders this many rows above the viewport freezes them at once; see
+    /// [[Transcript.render]]. Tests make it small.
+    priv spare_rows: u64 = 256
 }
 
 pub fn Transcript.new(move head: Vec<str>, move cells: Vec<Cell>) -> Transcript {
@@ -124,6 +127,7 @@ pub fn Transcript.replace(mut t: Transcript, move cells: Vec<Cell>) {
     next.prefix_in_frame = t.prefix_in_frame
     next.thawed = std.mem.take(mut t.thawed)
     next.thawed_from = t.thawed_from
+    next.spare_rows = t.spare_rows
     t = move next
 }
 
@@ -193,13 +197,18 @@ pub struct Viewport {
     pub above: u64 = 0
     /// The first logical row that the renderer holds.
     pub held_from: u64 = 0
+    /// The rows of the terminal for the next frame. 0 when every cell must stay live.
+    pub height: u64 = 0
 }
 
-pub fn Viewport.of(r: tui.DiffRenderer) -> Viewport { Viewport { above: r.rows_above_viewport(), held_from: r.held_from() } }
+pub fn Viewport.of(r: tui.DiffRenderer, height: u64) -> Viewport { Viewport { above: r.rows_above_viewport(), held_from: r.held_from(), height } }
 
 /// Brings the rows of the transcript up to date for a frame: the startup lines, then each cell with
 /// a blank row before it. The frozen prefix is `t` itself as [[tui.FrozenRows]], and
 /// [[Transcript.live_rows]] are the rows after it.
+///
+/// When many cells render at once, as in the first frame of a long session, each one freezes as soon
+/// as a whole screen of rows follows it. So the rows of all cells are never in memory together.
 pub fn Transcript.render(mut t: Transcript, width: u64, theme: tui.Theme, look: Look, mut md: tui.MarkdownRenderer, manager: Mutex<coding.SessionManager>, view_at: Viewport) needs { coding.Io } {
     if t.after_hidden_frame {
         t.after_hidden_frame = false
@@ -215,20 +224,32 @@ pub fn Transcript.render(mut t: Transcript, width: u64, theme: tui.Theme, look: 
     t.changed_from = std.u64.MAX
     while t.rows.len() < t.cells.len() { t.rows.push(CellRows {}) }
 
+    // Thawed rows wait for a comparison with live rows.
+    let may_freeze = view_at.height > 0 && t.thawed.is_empty()
+    // The live rows so far, each cell with its separator.
+    let live: u64 = 0
     for i in t.frozen..t.cells.len() {
         let is_current = t.rows[i].state is .Live && t.rows[i].width == width && t.rows[i].revision == t.revisions[i] && t.rows[i].look == look
-        if is_current { continue }
-        if t.cells[i].kind is .Streaming {
-            if t.rows[i].stream.is_empty() { t.rows[i].stream = [tui.StreamingMarkdownCache.new()] }
-            let _ = t.rows[i].stream[0].render(mut md, t.cells[i].text, width, look.mermaid)
-        } else {
-            t.rows[i].stream = []
-            t.rows[i].lines = t.cell_rows(i, width, theme, look, mut md, manager)
+        if !is_current {
+            if t.cells[i].kind is .Streaming {
+                if t.rows[i].stream.is_empty() { t.rows[i].stream = [tui.StreamingMarkdownCache.new()] }
+                let _ = t.rows[i].stream[0].render(mut md, t.cells[i].text, width, look.mermaid)
+            } else {
+                t.rows[i].stream = []
+                t.rows[i].lines = t.cell_rows(i, width, theme, look, mut md, manager)
+            }
+            t.rows[i].state = .Live
+            t.rows[i].width = width
+            t.rows[i].revision = t.revisions[i]
+            t.rows[i].look = look
         }
-        t.rows[i].state = .Live
-        t.rows[i].width = width
-        t.rows[i].revision = t.revisions[i]
-        t.rows[i].look = look
+        live += live_count(t.rows[i]) + 1
+        if !may_freeze || live <= view_at.height + t.spare_rows { continue }
+        loop {
+            let next = live_count(t.rows[t.frozen]) + 1
+            if live < view_at.height + next || !t.freeze_next(width) { break }
+            live -= next
+        }
     }
     t.prefix_in_frame = true
     // The renderer holds rows from `held_from` only. A thawed row before that which changed needs a
@@ -346,20 +367,40 @@ pub fn Transcript.freeze(mut t: Transcript, mut renderer: tui.DiffRenderer, widt
     }
     if end == t.frozen { return }
     renderer.release_rows(row)
-    for i in t.frozen..end {
-        let live = std.mem.replace(mut t.rows[i], CellRows {})
-        let size: u64 = 0
-        for line in live.lines { size += line.len() }
-        let text: str = std.text.with_capacity(size)
-        let ends: Vec<u32> = Vec.with_capacity(live.lines.len())
-        for line in live.lines {
-            text.push(line)
-            ends.push(text.len().to_u32())
-        }
-        t.rows[i] = CellRows { state: .Frozen, revision: live.revision, look: live.look, text: Packed.of(text), ends: move ends }
-    }
+    for i in t.frozen..end { t.pack_rows(i) }
     t.frozen = end
     t.frozen_rows = row
+}
+
+/// Freezes the first live cell before any frame has it. The caller knows that it ends above the
+/// next viewport. Answers false for a cell that must stay live.
+priv fn Transcript.freeze_next(mut t: Transcript, width: u64) -> bool {
+    let i = t.frozen
+    if !t.rows[i].stream.is_empty() { return false }
+    // The renderer wraps a wide row, so it must have it.
+    for line in t.rows[i].lines { if line.len() > width && tui.display_width(line) > width { return false } }
+    if i == 0 {
+        for line in t.head { if line.len() > width && tui.display_width(line) > width { return false } }
+        t.frozen_rows = t.head.len()
+    }
+    t.frozen_rows += (if t.frozen_rows > 0 { 1 } else { 0 }) + t.rows[i].lines.len()
+    t.pack_rows(i)
+    t.frozen += 1
+    true
+}
+
+/// Turns the live rows of cell `i` into one compressed text.
+priv fn Transcript.pack_rows(mut t: Transcript, i: u64) {
+    let live = std.mem.replace(mut t.rows[i], CellRows {})
+    let size: u64 = 0
+    for line in live.lines { size += line.len() }
+    let text: str = std.text.with_capacity(size)
+    let ends: Vec<u32> = Vec.with_capacity(live.lines.len())
+    for line in live.lines {
+        text.push(line)
+        ends.push(text.len().to_u32())
+    }
+    t.rows[i] = CellRows { state: .Frozen, revision: live.revision, look: live.look, text: Packed.of(text), ends: move ends }
 }
 
 /// The frozen prefix of the last frame.
