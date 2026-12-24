@@ -170,7 +170,7 @@ priv fn hidden_thought(text: str) -> agent.AgentMessage {
 test "request contains inputs but omits result bodies" {
     let messages = [user("fix it"), hidden_thought("redacted thinking must stay private"), calls([("old", "read")], ""), tool_result("old", "secret result body")]
     let interactions = collect_interactions(messages, messages.len())
-    let request = build_request(messages, interactions, 0, interactions.len(), .Jev)
+    let request = build_compaction_request(messages, interactions, 0, interactions.len(), .Jev)
     assert request.get_str("model") == .Some("jev-latest")
     assert at(request, "questions").count() == 2
     let text = request.dump()

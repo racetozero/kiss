@@ -756,12 +756,17 @@ checksum = "0c9ea0ac24bc397ab3c98583a3c9ba74fa56b09a4449bbe172b9b1ddb016027a"
 name = "coding-oracle"
 version = "0.0.0"
 dependencies = [
+ "anyhow",
+ "dirs 6.0.0",
  "jiff",
  "kiss-agent",
  "kiss-agent-ai",
  "kiss-coding",
+ "reqwest",
  "serde",
+ "serde-saphyr",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-util",
 ]
@@ -935,6 +940,15 @@ dependencies = [
  "const-oid",
  "crypto-common 0.2.2",
  "ctutils",
+]
+
+[[package]]
+name = "dirs"
+version = "6.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3e8aa94d75141228480295a7d0e7feb620b1a5ad9f12bc40be62411e38cce4e"
+dependencies = [
+ "dirs-sys",
 ]
 
 [[package]]
@@ -1886,7 +1900,7 @@ dependencies = [
  "azure_core",
  "azure_identity",
  "base64 0.22.1",
- "dirs",
+ "dirs 7.0.0",
  "fs2",
  "futures",
  "http",
@@ -1920,7 +1934,7 @@ version = "0.0.51"
 dependencies = [
  "anyhow",
  "async-trait",
- "dirs",
+ "dirs 7.0.0",
  "futures",
  "globset",
  "grep-matcher",

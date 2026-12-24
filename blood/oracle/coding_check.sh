@@ -5,8 +5,10 @@
 #
 # WORK_DIR gets the two programs, the cases and both outputs. Set CARGO_TARGET_DIR to keep the Rust
 # build elsewhere. HOME of both programs is in WORK_DIR. The groups are `run` (scripted sessions),
-# `cross` (each build opens the files of the other), `foreign` (files of other programs), `list` and
-# `times`. A group prints `ok` when both sides are equal.
+# `cross` (each build opens the files of the other), `foreign` (files of other programs), `list`,
+# `times`, `resources` (settings, skills, prompts, project files, trust, the choice of the model),
+# `talks` (cuts, summaries, the advisor, decision models), `live` (the editable context file),
+# `inputs` (what a user types) and `headers` (YAML). A group prints `ok` when both sides are equal.
 set -eu
 work=$1
 seed=${2:-1}
@@ -14,7 +16,7 @@ scale=${3:-1}
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$work"
 work=$(cd "$work" && pwd -P)
-[ $# -gt 3 ] && shift 3 || set -- run cross foreign list times
+[ $# -gt 3 ] && shift 3 || set -- run cross foreign list times resources talks live inputs headers
 target=${CARGO_TARGET_DIR:-$here/rust-coding/target}
 rm -rf "$work/cases" "$work/out"
 mkdir -p "$work/out"
@@ -74,18 +76,27 @@ for group in "$@"; do
         report "foreign files" "$out/rust" "$out/blood"
         report "foreign files, warnings" "$out/rust.err" "$out/blood.err"
         ;;
-    list | times | settings)
+    list | times | talks | live | inputs | headers)
         for name in rust blood; do
             if [ "$group" = list ]; then
                 side $name list "$work/cases/foreign" "$work/cases/references.txt" >"$out/$name" || failed=1
             else
-                side $name times "$work/cases/times.txt" >"$out/$name" || failed=1
+                file=$(ls "$work/cases/$group".*)
+                side $name "$group" "$file" >"$out/$name" || failed=1
             fi
         done
         report "$group" "$out/rust" "$out/blood"
         ;;
+    resources)
+        for name in rust blood; do
+            rm -rf "$out/files"
+            cp -R "$work/cases/resources" "$out/files"
+            side $name resources "$out/files" >"$out/$name" || failed=1
+        done
+        report "$group" "$out/rust" "$out/blood"
+        ;;
     *)
-        echo "unknown group $group. The groups are run, cross, foreign, list and times." >&2
+        echo "unknown group $group. See the head of this script." >&2
         exit 2
         ;;
     esac

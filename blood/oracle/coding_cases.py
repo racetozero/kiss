@@ -13,6 +13,8 @@ import random
 import sys
 from pathlib import Path
 
+import coding_resources as more
+
 WORDS = ["a", "read", "Hello", " ", "é", "😀", "\n", "\t", '"', "\\", "/", "<b>", "&", "\x01", "漢字", "0", "{", "}", "…", "old_"]
 
 
@@ -320,6 +322,13 @@ def main() -> None:
             case _:
                 stamps.append(f"{r.randint(1970, 9998):04}-{r.randint(1, 13):02}-{r.randint(1, 31):02}{r.choice('T t')}{r.randint(0, 24):02}:{r.randint(0, 60):02}:{r.randint(0, 61):02}{r.choice(['', '.5', ',123456', '.1234567891'])}{r.choice(['Z', '+02', '-0330', '+05:30', '+25:59:59', '', '-26'])}")
     write("times.txt", stamps)
+
+    for index in range(int(300 * scale)):
+        more.resource_tree(r, out / "resources" / f"{index:04}", text)
+    write("talks.jsonl", [json.dumps(more.talk(r, text, message, usage)) for _ in range(int(1500 * scale))])
+    write("live.jsonl", [json.dumps(more.live_case(r, text, usage)) for _ in range(int(400 * scale))])
+    write("headers.jsonl", [json.dumps(more.front_matter(r)) for _ in range(int(20000 * scale))])
+    write("inputs.jsonl", [json.dumps(more.typed(r)) for _ in range(int(20000 * scale))])
 
 
 if __name__ == "__main__":

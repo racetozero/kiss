@@ -10,6 +10,11 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
                 "open" => open(arg[1])?
                 "list" => list(arg[1], arg[2])?
                 "times" => times(arg[1])
+                "resources" => resources(arg[1])?
+                "inputs" => inputs(arg[1])
+                "headers" => headers(arg[1])
+                "talks" => talks(arg[1])?
+                "live" => live(arg[1])?
                 "bench" => bench(arg[1], arg[2])?
                 _ => {
                     std.sys.Stdio.eprintln("unknown mode ${arg[0]}")

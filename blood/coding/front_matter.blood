@@ -27,118 +27,77 @@ pub fn split_front_matter(text: view str) -> (Option<view str>, view str) {
     (.None, text)
 }
 
-/// What a plain scalar stands for in the core schema of YAML 1.2.
-@derive(Eq, Copy)
-priv enum ScalarType {
-    Text
-    True
-    False
-    Null
-    Number
-    /// `.inf`, `.nan` and numbers that do not fit. serde-saphyr refuses them where the type is open.
-    NotFinite
-}
-
 /// Reads the header `text`.
 pub fn parse_front_matter(text: view str) -> FrontMatter fails { ai.Error } {
-    let doc = yaml.parse_with(text, yaml.Options { allow_duplicate_keys: false, validate_aliases: true, ..yaml.Options.default() }) catch {
-        e => fail ai.Error.new("${e.msg} at line ${e.line}, column ${e.col}")
+    let tree = YamlTree {}
+    let why = (try read_yaml(text, mut tree)).err()
+    if why is .Some(f) {
+        let at = tree.not_a_mapping ?? f.at
+        let shown = if tree.not_a_mapping is .Some(_) { "expected mapping start" } else { f.why.clone() }
+        fail ai.Error.new("$shown at line ${at.line}, column ${at.col + 1}")
     }
     let out = FrontMatter {}
-    let .Some(root) = doc.root_id() else { return out }
-    if !(doc.kind(root) is .Map) { return out }
-    // One number that is not finite makes the whole mapping unreadable for the Rust build, which
-    // then goes on without any key.
-    for id in 0..doc.node_count() {
-        if scalar_type(doc, yaml.NodeId { idx: id.to_u32() }) is .NotFinite { return out }
+    if tree.root is .Some(root) && tree.nodes[root.to_u64()].kind is .Mapping(items) {
+        for i in 0..items.len() / 2 {
+            // The Rust build reads the keys as texts. It takes numbers and flags, and nothing else.
+            if !(tree.nodes[items[i * 2].to_u64()].kind is .Scalar { kind, .. } && kind != .Null) { return FrontMatter {} }
+        }
+        // The members of a merge `<<` count where the header has no key of its own.
+        for merged in [true, false] {
+            for i in 0..items.len() / 2 {
+                let key = scalar_text(tree, items[i * 2])
+                if key == "<<" {
+                    if merged { merge_keys(tree, items[i * 2 + 1], mut out) }
+                } else if !merged {
+                    set_key(tree, key, items[i * 2 + 1], mut out)
+                }
+            }
+        }
     }
-    out.name = text_key(doc, root, "name")
-    out.description = text_key(doc, root, "description")
-    out.argument_hint = text_key(doc, root, "argument-hint")
-    if value_of(doc, root, "disable-model-invocation") is .Some(id) { out.disable_model_invocation = scalar_type(doc, id) is .True }
     out
 }
 
-/// The value of a key, through aliases.
-priv fn value_of(doc: yaml.Doc, root: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
-    let id = doc.get(root, key)?
-    doc.resolve(id)
+priv fn scalar_text(tree: YamlTree, id: u32) -> view str {
+    match tree.nodes[id.to_u64()].kind {
+        .Scalar { text, .. } => text
+        _ => ""
+    }
 }
 
-/// The text of a key without the line breaks at its end.
-priv fn text_key(doc: yaml.Doc, root: yaml.NodeId, key: str) -> Option<str> {
-    let id = value_of(doc, root, key)?
-    if !(doc.kind(id) is .Scalar) || !(scalar_type(doc, id) is .Text) { return .None }
-    let text = doc.as_str(id)?
-    let end = text.len()
-    while end > 0 && (text.byte(end - 1) == '\n' || text.byte(end - 1) == '\r') { end -= 1 }
-    .Some(text[..end].clone())
-}
-
-priv fn scalar_type(doc: yaml.Doc, id: yaml.NodeId) -> ScalarType {
-    if !(doc.kind(id) is .Scalar) { return .Text }
-    if !(doc.scalar_style(id) is .Plain) { return .Text }
-    let raw = doc.as_str(id) ?? return .Text
-    plain_type(raw)
-}
-
-priv fn plain_type(text: str) -> ScalarType {
-    match text {
-        "" | "~" | "null" | "Null" | "NULL" => return .Null
-        "true" | "True" | "TRUE" => return .True
-        "false" | "False" | "FALSE" => return .False
-        ".nan" | ".NaN" | ".NAN" => return .NotFinite
+/// Takes the keys of a mapping, or of a list of mappings, whose first one wins.
+priv fn merge_keys(tree: YamlTree, id: u32, mut out: FrontMatter) {
+    match tree.nodes[id.to_u64()].kind {
+        .Mapping(items) => {
+            for i in 0..items.len() / 2 { set_key(tree, scalar_text(tree, items[i * 2]), items[i * 2 + 1], mut out) }
+        }
+        .Sequence(list) => {
+            let i = list.len()
+            while i > 0 {
+                i -= 1
+                merge_keys(tree, list[i], mut out)
+            }
+        }
         _ => {}
     }
-    let signed = text.starts_with("+") || text.starts_with("-")
-    let t: view str = if signed { text[1..] } else { text }
-    if t == ".inf" || t == ".Inf" || t == ".INF" { return .NotFinite }
-    if t.starts_with("0x") { return if are_digits(t[2..], 16) { .Number } else { .Text } }
-    if t.starts_with("0o") { return if are_digits(t[2..], 8) { .Number } else { .Text } }
-    if t.starts_with("0b") { return if are_digits(t[2..], 2) { .Number } else { .Text } }
-    if are_digits(t, 10) { return .Number }
-    float_type(t)
 }
 
-/// Digits of `radix`, with single underscores between them.
-priv fn are_digits(t: view str, radix: u32) -> bool {
-    if t.is_empty() { return false }
-    for i in 0..t.len() {
-        let c = t.byte(i)
-        if c == '_' {
-            if i == 0 || i + 1 == t.len() || t.byte(i - 1) == '_' || t.byte(i + 1) == '_' { return false }
-            continue
-        }
-        let low = std.text.ascii_lower(c)
-        let d: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if low >= 'a' && low <= 'f' { (low - 'a').to_u32() + 10 } else { 99 }
-        if d >= radix { return false }
-    }
-    true
-}
-
-/// `1.5`, `.5`, `1.` and `1e9`.
-priv fn float_type(t: view str) -> ScalarType {
-    let at: u64 = 0
-    let digits: u64 = 0
-    while at < t.len() && std.text.is_ascii_digit(t.byte(at)) {
-        at += 1
-        digits += 1
-    }
-    if at < t.len() && t.byte(at) == '.' {
-        at += 1
-        while at < t.len() && std.text.is_ascii_digit(t.byte(at)) {
-            at += 1
-            digits += 1
+/// Stores the value of a key that kiss knows. A value of another type makes the key absent.
+priv fn set_key(tree: YamlTree, key: view str, id: u32, mut out: FrontMatter) {
+    let text: Option<str> = .None
+    let is_true = false
+    if tree.nodes[id.to_u64()].kind is .Scalar { text: raw, kind } {
+        is_true = kind is .True
+        if kind is .Text {
+            let end = raw.len()
+            while end > 0 && (raw.byte(end - 1) == '\n' || raw.byte(end - 1) == '\r') { end -= 1 }
+            text = .Some(raw[..end].clone())
         }
     }
-    if digits == 0 { return .Text }
-    if at < t.len() && (t.byte(at) == 'e' || t.byte(at) == 'E') {
-        at += 1
-        if at < t.len() && (t.byte(at) == '+' || t.byte(at) == '-') { at += 1 }
-        if at == t.len() { return .Text }
-        while at < t.len() && std.text.is_ascii_digit(t.byte(at)) { at += 1 }
+    match key {
+        "name" => { out.name = move text }
+        "description" => { out.description = move text }
+        "argument-hint" => { out.argument_hint = move text }
+        "disable-model-invocation" => { out.disable_model_invocation = is_true }
+        _ => {}
     }
-    if at < t.len() { return .Text }
-    let x = std.num.parse_f64(t) ?? return .Number
-    if std.f64.is_finite(x) { .Number } else { .NotFinite }
 }

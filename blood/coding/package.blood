@@ -9,7 +9,6 @@ Package {
         Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
         Dep { name: "agent", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
         Dep { name: "search", caps: [.Fs, .Env, .Scheduler], allow_ffi: true }
-        Dep { name: "yaml", source: .Blood }
     ]
     caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]
     test_caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]

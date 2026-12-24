@@ -92,7 +92,7 @@ priv fn endpoint_for_account(m: DecisionModel, account: Option<str>) -> str fail
 }
 
 /// Two questions for each tool call, within the limit of Cloudflare of 64.
-priv const COMPACTION_BATCH: u64 = 32
+pub const COMPACTION_BATCH: u64 = 32
 priv const KEEP_THRESHOLD: f64 = 0.5
 priv const TRUNCATE_HEAD_CHARS: u64 = 300
 priv const MAX_TARGET_CHARS: u64 = 200
@@ -106,13 +106,14 @@ priv const MAX_TOOL_INPUT_CHARS: u64 = 1000
 priv const MAX_TOOL_OUTPUT_CHARS: u64 = 2000
 
 /// A tool call that has its result.
-priv struct Interaction {
-    id: str
-    tool: str
+pub struct Interaction {
+    pub id: str
+    pub tool: str
 }
 
+/// What happens with a tool call and its result.
 @derive(Eq, Copy)
-priv enum Decision { Keep, Truncate, Drop }
+pub enum Decision { Keep, Truncate, Drop }
 
 /// What a compaction by a decision model did, for the details of its entry.
 @derive(Eq)
@@ -196,7 +197,7 @@ pub fn DecisionClient.compact(c: DecisionClient, client: ai.Client, messages: [a
         let now = std.perf.now_ns()
         let late = ai.Error { text: "Decision compaction timed out", cause: "deadline has elapsed" }
         if now + 1_000_000 >= limit { fail late }
-        let request = build_request(messages, interactions, from, to, c.model)
+        let request = build_compaction_request(messages, interactions, from, to, c.model)
         let body = c.send_request(client, request, (limit - now) / 1_000_000) catch { e => fail if e.busy { late } else { e } }
         read_decisions(body, to - from, mut decisions, mut stats)?
         from = to
@@ -250,7 +251,7 @@ priv fn exchange(client: ai.Client, move req: net.Request) -> (u16, str) needs {
 }
 
 /// The tool calls before `pinned_start` that have a result there, each id once.
-priv fn collect_interactions(messages: [agent.AgentMessage], pinned_start: u64) -> Vec<Interaction> {
+pub fn collect_interactions(messages: [agent.AgentMessage], pinned_start: u64) -> Vec<Interaction> {
     let end = std.num.min(pinned_start, messages.len())
     let answered = Set.new<str>()
     for i in 0..end {
@@ -285,7 +286,8 @@ priv fn decision_request(move state: core.Json, model: DecisionModel, questions:
     .Object(move o)
 }
 
-priv fn build_request(messages: [agent.AgentMessage], interactions: Vec<Interaction>, from: u64, to: u64, model: DecisionModel) -> core.Json {
+/// The questions about the calls `from..to`.
+pub fn build_compaction_request(messages: [agent.AgentMessage], interactions: Vec<Interaction>, from: u64, to: u64, model: DecisionModel) -> core.Json {
     let goals: Vec<core.Json> = []
     let i = messages.len()
     while i > 0 && goals.len() < 3 {
@@ -323,7 +325,8 @@ priv fn effort_criterion(level: ai.ThinkingLevel) -> str {
     }
 }
 
-priv fn build_reasoning_request(messages: [agent.AgentMessage], model: ai.Model, supported: Vec<ai.ThinkingLevel>, decision_model: DecisionModel) -> core.Json {
+/// The questions about the next step of `model`.
+pub fn build_reasoning_request(messages: [agent.AgentMessage], model: ai.Model, supported: Vec<ai.ThinkingLevel>, decision_model: DecisionModel) -> core.Json {
     // The places of the user messages, the last one first.
     let prompts: Vec<u64> = []
     for i in 0..messages.len() {
@@ -501,7 +504,7 @@ priv fn answer_to(response: core.Json, key: str) -> Option<core.Json> {
 }
 
 /// Adds the decisions for `count` calls of a batch.
-priv fn read_decisions(body: str, count: u64, mut decisions: Vec<Decision>, mut stats: DecisionStats) fails { ai.Error } {
+pub fn read_decisions(body: str, count: u64, mut decisions: Vec<Decision>, mut stats: DecisionStats) fails { ai.Error } {
     let response = read_response(body) catch { e => fail e.context("parse Decision response") }
     for n in 0..count {
         let call = probability(response, "call_$n")?
@@ -524,7 +527,8 @@ priv fn probability(response: core.Json, key: str) -> f64 fails { ai.Error } {
 
 priv fn in_unit(x: f64) -> bool { x >= 0.0 && x <= 1.0 }
 
-priv fn parse_reasoning_response(body: str, supported: Vec<ai.ThinkingLevel>) -> ReasoningSelection fails { ai.Error } {
+/// Reads the answer to [[build_reasoning_request]].
+pub fn parse_reasoning_response(body: str, supported: Vec<ai.ThinkingLevel>) -> ReasoningSelection fails { ai.Error } {
     let response = read_response(body) catch { e => fail e.context("parse Dynamic reasoning selection response; expected System One Choice JSON") }
     let effort = chosen(response, "effort", [l.as_str() for l in supported])?
     let generations = chosen(response, "generations", ["1", "2", "5", "10"])?
@@ -611,7 +615,8 @@ priv fn text_chars(blocks: Vec<ai.ContentBlock>) -> u64 {
     n
 }
 
-priv fn apply_decisions(messages: [agent.AgentMessage], interactions: Vec<Interaction>, decisions: Vec<Decision>, before: DecisionStats) -> DecisionCompaction {
+/// The messages without what the decisions drop or cut.
+pub fn apply_decisions(messages: [agent.AgentMessage], interactions: Vec<Interaction>, decisions: Vec<Decision>, before: DecisionStats) -> DecisionCompaction {
     let by_id = Map.new<str, Decision>()
     let stats = before.clone()
     stats.eligible = interactions.len()
