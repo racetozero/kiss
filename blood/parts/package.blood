@@ -18,5 +18,8 @@ Package {
     ]
     caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio]
     test_caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio]
-    ffi: Ffi {}
+    ffi: Ffi {
+        symbols: ["kb_*"]
+        common: Link { c_sources: ["clipboard.c"] }
+    }
 }
