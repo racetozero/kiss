@@ -1,0 +1,7 @@
+/// The kiss command line: a small parser and help renderer that answers byte for byte like clap 4.6,
+/// and the kiss arguments as data with a typed result.
+Package {
+    name: "cli"
+    caps: [.Env, .Stdio, .Fs]
+    test_caps: [.Env, .Stdio, .Fs]
+}

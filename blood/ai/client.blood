@@ -1,0 +1,77 @@
+/// The state that every request shares. The program root makes one [[Client]] and lends it to
+/// every task; it stands for the process-wide statics of the Rust build.
+namespace ai
+
+/// What the package needs from its caller.
+pub bundle Io = {
+    net.Kc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live,
+    std.sys.SystemProcess, std.tasks.PoolTasks,
+}
+
+/// The environment variables and the home directory as they were at the start. The process
+/// environment itself cannot be shared between tasks.
+pub struct Environment {
+    pub vars: Map<str, str>
+    pub home: Option<str>
+    /// The proxies and root certificates that the variables name. The program root may add the
+    /// system's proxies with `route.add_system()` before it makes the client.
+    pub route: net.Route
+}
+
+pub fn Environment.read() -> Environment needs { std.sys.Env } {
+    let vars = Map.new<str, str>()
+    for pair in std.sys.Env.vars() { vars.insert(pair.0.clone(), pair.1.clone()) }
+    Environment { vars: move vars, home: std.sys.home_dir(), route: net.Route.from_env(std.sys.Env.snapshot()) }
+}
+
+/// An environment without variables, for tests.
+pub fn Environment.empty(home: str) -> Environment {
+    Environment { vars: Map.new(), home: .Some(home.clone()), route: net.Route.from_env(std.sys.EnvMap.empty()) }
+}
+
+/// The value of `name`, or `.None` when it is not set or empty.
+pub fn Environment.var(e: Environment, name: str) -> Option<view str> {
+    let .Some(value) = e.vars.get_view(name) else { return .None }
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+/// The value of `name`, or `.None` when it is not set or blank.
+pub fn Environment.filled(e: Environment, name: str) -> Option<view str> {
+    let .Some(value) = e.vars.get_view(name) else { return .None }
+    if trim(value).is_empty() { .None } else { .Some(value) }
+}
+
+/// Release it with [[Client.release]] when the last task that uses it has ended.
+pub struct Client {
+    pub env: Environment
+    pub pool: net.Pool
+    priv auth_cache: Mutex<AuthCache>
+    priv pool_cache: Mutex<PoolCache>
+    /// Images that were scaled down, by the hash of their data: the new data and MIME type.
+    priv fitted: Mutex<Map<u64, (str, str)>>
+    /// Where the next Anthropic request of each session can continue.
+    priv threads: Mutex<ThreadSessions>
+    /// The account logins that this process has begun.
+    priv adds: Mutex<Vec<AddLock>>
+    /// The providers whose OAuth token a request refreshes now.
+    priv refreshing: Mutex<Set<str>>
+}
+
+pub fn Client.new(move env: Environment) -> Client {
+    let pool = net.Pool.with_route(env.route.clone())
+    Client {
+        env: move env, pool: move pool, auth_cache: Mutex.new(AuthCache {}), pool_cache: Mutex.new(PoolCache {}),
+        fitted: Mutex.new(Map.new()), threads: Mutex.new(ThreadSessions {}), adds: Mutex.new(Vec.new_linear<AddLock>()), refreshing: Mutex.new(Set.new()),
+    }
+}
+
+pub fn Client.release(move c: Client) needs { Io } {
+    let Client { pool, auth_cache, pool_cache, fitted, threads, adds, refreshing, .. } = move c
+    pool.release()
+    let _ = Mutex.into_inner(move auth_cache)
+    let _ = Mutex.into_inner(move pool_cache)
+    let _ = Mutex.into_inner(move fitted)
+    let _ = Mutex.into_inner(move threads)
+    let _ = Mutex.into_inner(move refreshing)
+    Vec.drain_with(Mutex.into_inner(move adds)) { move lock => close_add_lock(move lock) }
+}

@@ -1,0 +1,297 @@
+/// Numbers as JSON Schema compares them: by value, without rounding, whatever their form.
+namespace schema
+
+priv const SAFE_INTEGER: u64 = 1 << 53
+priv const TWO_63: f64 = 9223372036854775808.0
+priv const TWO_64: f64 = 18446744073709551616.0
+
+fn is_number(v: core.Json) -> bool { v is .Int(_) | .UInt(_) | .Float(_) }
+
+/// Whether `v` has type `integer`. Draft 4 wants it written as one, so `1.0` is not an integer there.
+fn is_integer(v: core.Json, is_draft4: bool) -> bool {
+    match v {
+        .Int(_) | .UInt(_) => true
+        .Float(x) => {
+            if !is_draft4 { return x.trunc() == x }
+            let text = v.dump()
+            if text.contains("e") { return x >= TWO_63 || x <= -TWO_63 }
+            !text.contains(".")
+        }
+        _ => false
+    }
+}
+
+/// How two numbers stand to each other.
+fn compare(a: core.Json, b: core.Json) -> std.Ordering {
+    match a {
+        .Int(x) => match b {
+            .Int(y) => x.cmp(y)
+            .UInt(_) => .Less
+            .Float(y) => compare_int(x < 0, x.unsigned_abs(), y)
+            _ => .Equal
+        }
+        .UInt(x) => match b {
+            .Int(_) => .Greater
+            .UInt(y) => x.cmp(y)
+            .Float(y) => compare_int(false, x, y)
+            _ => .Equal
+        }
+        .Float(x) => match b {
+            .Float(y) => if x < y { .Less } else if x > y { .Greater } else { .Equal }
+            _ => compare(b, a).reverse()
+        }
+        _ => .Equal
+    }
+}
+
+/// Compares an integer, given as sign and size, with a float.
+priv fn compare_int(is_negative: bool, size: u64, y: f64) -> std.Ordering {
+    if is_negative { return compare_int(false, size, -y).reverse() }
+    if y < 0.0 { return .Greater }
+    if y >= TWO_64 { return .Less }
+    let whole = y.trunc()
+    let order = size.cmp(whole.to_u64())
+    if order == .Equal && whole < y { .Less } else { order }
+}
+
+/// The crate's equality: numbers by value, containers in depth, objects without their order.
+fn equal(a: core.Json, b: core.Json) -> bool {
+    if is_number(a) && is_number(b) { return compare(a, b) == .Equal }
+    match a {
+        .Array(xs) => {
+            let .Array(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !equal(xs[i], ys[i]) { return false }
+            }
+            true
+        }
+        .Object(x) => {
+            let .Object(y) = b else { return false }
+            if x.len() != y.len() { return false }
+            for i in 0..x.len() {
+                let .Some(other) = y.get(x.key_at(i)) else { return false }
+                if !equal(x.value_at(i), other) { return false }
+            }
+            true
+        }
+        _ => a == b
+    }
+}
+
+/// Text that is the same for equal values, so that a set can find equal ones.
+priv fn push_canonical(mut out: std.bytes.Bytes, v: core.Json) {
+    match v {
+        .Float(x) => {
+            if x.trunc() == x && x < TWO_64 && x >= 0.0 {
+                out.push_u64(x.to_u64())
+            } else if x.trunc() == x && x < 0.0 && x >= -TWO_63 {
+                out.push_i64(x.to_i64())
+            } else {
+                v.dump_into(mut out)
+            }
+        }
+        .Array(xs) => {
+            out.push_byte('[')
+            for x in xs {
+                push_canonical(mut out, x)
+                out.push_byte(',')
+            }
+            out.push_byte(']')
+        }
+        .Object(o) => {
+            let order: Vec<u64> = [i for i in 0..o.len()]
+            order.sort_by { i, j => o.key_at(i).cmp(o.key_at(j)) }
+            out.push_byte('{')
+            for i in order {
+                core.push_json_str(mut out, o.key_at(i))
+                out.push_byte(':')
+                push_canonical(mut out, o.value_at(i))
+                out.push_byte(',')
+            }
+            out.push_byte('}')
+        }
+        _ => v.dump_into(mut out)
+    }
+}
+
+fn is_unique(items: [core.Json]) -> bool {
+    if items.len() <= 15 {
+        for i in 0..items.len() {
+            for j in i + 1..items.len() {
+                if equal(items[i], items[j]) { return false }
+            }
+        }
+        return true
+    }
+    let seen: Map<str, bool> = Map.new()
+    for item in items {
+        let out = std.bytes.Bytes.new()
+        push_canonical(mut out, item)
+        let text = out.into_str_lossy()
+        if seen.contains(text) { return false }
+        seen.insert(move text, true)
+    }
+    true
+}
+
+/// `a * b % m` without overflow; `a` and `b` are below `m`.
+priv fn mul_mod(a: u64, b: u64, m: u64) -> u64 {
+    let wide: Option<(u64, u64)> = try std.u64.div_rem_wide(a.mul_wide(b), m)
+    (wide ?? (0, 0)).1
+}
+
+/// `size * base^times % m`.
+priv fn scaled_mod(size: u64, base: u64, times: u64, m: u64) -> u64 {
+    let rest = size % m
+    let step = base % m
+    let left = times
+    while left > 0 && rest != 0 {
+        if left & 1 == 1 { rest = mul_mod(rest, step, m) }
+        step = mul_mod(step, step, m)
+        left >>= 1
+    }
+    rest
+}
+
+/// The odd part of a whole float and how often two divides it.
+priv fn binary_parts(x: f64) -> (u64, u64) {
+    let bits = x.to_bits()
+    let size = (bits & ((1 << 52) - 1)) | (1 << 52)
+    let zeros = size.trailing_zeros()
+    (size >> zeros, ((bits >> 52) & 0x7FF) + zeros - 1075)
+}
+
+/// The shortest decimal digits of `x` and the power of ten that scales them.
+priv fn decimal_parts(x: f64) -> (u64, i64) {
+    let text = std.bytes.Bytes.new()
+    core.push_f64(mut text, x)
+    let size: u64 = 0
+    let power: i64 = 0
+    let exponent: i64 = 0
+    let is_fraction = false
+    let in_exponent = false
+    let is_small = false
+    for c in text.view_of() {
+        if c == '.' {
+            is_fraction = true
+        } else if c == 'e' {
+            in_exponent = true
+        } else if c == '-' {
+            is_small = in_exponent
+        } else if c >= '0' && c <= '9' {
+            let digit = (c - '0').to_u64()
+            if in_exponent {
+                exponent = exponent * 10 + digit.to_i64()
+            } else {
+                size = size * 10 + digit
+                if is_fraction { power -= 1 }
+            }
+        }
+    }
+    let (trimmed, zeros) = trim_zeros(size)
+    (trimmed, power + zeros + if is_small { -exponent } else { exponent })
+}
+
+/// `n` without its last zeros, and how many there were.
+priv fn trim_zeros(n: u64) -> (u64, i64) {
+    let size = n
+    let zeros: i64 = 0
+    while size > 0 && size % 10 == 0 {
+        size /= 10
+        zeros += 1
+    }
+    (size, zeros)
+}
+
+fn is_multiple(value: core.Json, of: core.Json) -> bool {
+    let limit = of.as_f64() ?? return true
+    let x = value.as_f64() ?? return true
+    let size: Option<u64> = match value {
+        .Int(n) => .Some(n.unsigned_abs())
+        .UInt(n) => .Some(n)
+        _ => .None
+    }
+    let divisor: u64 = 0
+    if of.as_u64() is .Some(n) && n > SAFE_INTEGER {
+        divisor = n
+    } else if limit.trunc() == limit && limit > 0.0 && limit <= SAFE_INTEGER.to_f64() {
+        divisor = limit.to_u64()
+    }
+    if divisor > 0 {
+        if size is .Some(n) { return n % divisor == 0 }
+        if x == 0.0 { return true }
+        if x.trunc() != x { return false }
+        if x.abs() < SAFE_INTEGER.to_f64() { return x.abs().to_u64() % divisor == 0 }
+        let (odd, twos) = binary_parts(x)
+        return scaled_mod(odd, 2, twos, divisor) == 0
+    }
+    if limit == 0.0 { return x == 0.0 }
+    if limit.trunc() == limit {
+        // A divisor past 2^53, where only the binary parts are exact.
+        if x == 0.0 { return true }
+        let (odd, twos) = binary_parts(limit)
+        if size is .Some(n) { return n.trailing_zeros() >= twos && n % odd == 0 }
+        if x.trunc() != x || x.abs() < limit { return false }
+        let (value_odd, value_twos) = binary_parts(x)
+        return value_twos >= twos && value_odd % odd == 0
+    }
+    if x == 0.0 { return true }
+    if x.abs() < limit { return false }
+    let (digits, power) = if size is .Some(n) { trim_zeros(n) } else { decimal_parts(x) }
+    let (limit_digits, limit_power) = decimal_parts(limit)
+    if power < limit_power { return false }
+    scaled_mod(digits, 10, (power - limit_power).to_u64(), limit_digits) == 0
+}
+
+/// A float as Rust's `{}` prints it: no exponent, and no `.0` after a whole number.
+fn show_f64(x: f64) -> str {
+    if x < 0.0 { return "-${show_f64(-x)}" }
+    if x == 0.0 { return if 1.0 / x < 0.0 { "-0" } else { "0" } }
+    let (size, power) = decimal_parts(x)
+    let digits = "$size"
+    if power >= 0 {
+        digits.push("0".repeat(power.to_u64()))
+        return digits
+    }
+    let places = (-power).to_u64()
+    if digits.len() <= places { return "0.${"0".repeat(places - digits.len())}$digits" }
+    let cut = digits.len() - places
+    "${digits[..cut]}.${digits[cut..]}"
+}
+
+/// The value of a size keyword such as `maxLength`, or `.None` when it has none.
+fn size_limit(v: core.Json, is_draft4: bool) -> Option<u64> {
+    if v.as_u64() is .Some(n) { return .Some(n) }
+    let .Float(x) = v else { return .None }
+    if x >= TWO_64 { return .Some(0xFFFF_FFFF_FFFF_FFFF) }
+    if !is_draft4 && x >= 0.0 && x.trunc() == x { .Some(x.to_u64()) } else { .None }
+}
+
+test "numbers compare by value" {
+    assert compare(.Int(1), .Float(1.0)) == .Equal
+    assert compare(.Int(-1), .Float(-1.5)) == .Greater
+    assert compare(.Int(9_007_199_254_740_993), .Float(9007199254740992.0)) == .Greater
+    assert compare(.UInt(18_446_744_073_709_551_615), .Float(TWO_64)) == .Less
+    assert equal(core.parse_json("[1, {\"a\": 2, \"b\": 0.0}]")?, core.parse_json("[1.0, {\"b\": 0, \"a\": 2.0}]")?)
+    assert !equal(.Bool(true), .Int(1))
+}
+
+test "multiples are found without rounding" {
+    assert is_multiple(.Float(0.3), .Float(0.1))
+    assert is_multiple(.Float(1.1), .Float(0.01))
+    assert !is_multiple(.Float(0.35), .Float(0.1))
+    assert is_multiple(.Int(7), .Float(3.5))
+    assert is_multiple(.Float(1e300), .Int(2))
+    assert !is_multiple(.Float(4.5), .Int(2))
+    assert is_multiple(.Int(0), .Int(3))
+    assert is_multiple(.Float(1e300), .Float(1e300))
+}
+
+test "floats print as Rust prints them" {
+    assert show_f64(2.0) == "2"
+    assert show_f64(0.01) == "0.01"
+    assert show_f64(1.5e-7) == "0.00000015"
+    assert show_f64(1e21) == "1000000000000000000000"
+    assert show_f64(12.75) == "12.75"
+}

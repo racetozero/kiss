@@ -1,0 +1,139 @@
+namespace ai
+
+test "an error shows each cause once" {
+    assert Error { text: "error sending request", cause: "connection refused" }.full() == "error sending request: connection refused"
+}
+
+test "rate limit reset headers become retry hints" {
+    provide { std.sys.Clock.Live } {
+        let headers = net.Headers.new()
+        assert retry_after_seconds(headers) == .None
+        headers.push("retry-after", "42")
+        assert retry_after_seconds(headers) == .Some(42)
+        let reset = net.Headers.new()
+        reset.push("anthropic-ratelimit-unified-reset", "${now_ms() / 1000 + 600}")
+        let seconds = retry_after_seconds(reset) ?? 0
+        assert seconds >= 598 && seconds <= 601
+    }
+}
+
+test "a finished tool call without arguments ends once" {
+    provide { std.sys.Clock.Live } {
+        let m = test_model("openai-completions", "test")
+        let b = Builder.new(m)
+        let lines: Vec<str> = []
+        let index = b.begin_tool_call("call_1", "now", { _ => {} })
+        b.append_tool_args(index, "{}", { e => lines.push(event_line(e)) })
+        b.end_tool_call(index, .None, { e => lines.push(event_line(e)) })
+        let _ = b.finish(.ToolUse, m, { e => lines.push(event_line(e)) })
+        assert lines == ["call 0 {}", "call- 0 {}", "done toolUse"]
+    }
+}
+
+test "copilot token selects its account endpoint" {
+    let m = test_model("openai-responses", "github-copilot")
+    m.base_url = "https://api.individual.githubcopilot.com"
+    assert provider_base_url(m, "tid=1;proxy-ep=proxy.business.githubcopilot.com;exp=2") == "https://api.business.githubcopilot.com"
+    m.provider = "openai"
+    assert provider_base_url(m, "secret") == m.base_url
+}
+
+test "cost uses the highest matching input tier" {
+    let m = test_model("openai-responses", "test")
+    m.cost = ModelCost { input: 1.0, output: 2.0, tiers: [ModelCostTier { input_tokens_above: 100, input: 10.0, output: 20.0 }] }
+    let usage = Usage { input: 101, output: 10 }
+    finalize_cost(mut usage, m)
+    assert usage.cost.input == 0.00101 && usage.cost.output == 0.0002
+    m.cost.tiers.push(ModelCostTier { input_tokens_above: 1_000, input: 100.0, output: 200.0 })
+    usage.input = 1_001
+    finalize_cost(mut usage, m)
+    assert usage.cost.input == 0.1001 && usage.cost.output == 0.002
+}
+
+/// The headers that the provider of `m` gets for a session, as `name=value` lines.
+priv fn session_headers(m: Model) -> str {
+    let headers = net.Headers.new()
+    apply_provider_headers(mut headers, m, Context {}, StreamOptions { session_id: .Some("one") })
+    std.text.join(["${h.0}=${h.1}" for h in headers.list], " ")
+}
+
+test "provider session headers follow catalog compatibility" {
+    let m = test_model("openai-completions", "opencode")
+    m.compat = Compat { send_session_affinity_headers: .Some(true), session_affinity_format: .Some("openrouter") }
+    assert session_headers(m) == "x-opencode-session=one x-session-id=one"
+    m.provider = "custom"
+    m.compat.session_affinity_format = .Some("openai")
+    assert session_headers(m) == "session_id=one x-client-request-id=one x-session-affinity=one"
+    m.compat.session_affinity_format = .Some("openai-nosession")
+    assert session_headers(m) == "x-client-request-id=one x-session-affinity=one"
+    m.compat.session_affinity_format = .None
+    assert session_headers(m) == "x-session-affinity=one"
+}
+
+test "responses send client request id without opt in" {
+    let m = test_model("openai-responses", "provider")
+    m.compat.session_affinity_format = .Some("openai-nosession")
+    assert session_headers(m) == "x-client-request-id=one"
+}
+
+test "responses openai affinity sends the documented session id header" {
+    let m = test_model("openai-responses", "provider")
+    m.compat.session_affinity_format = .Some("openai")
+    assert session_headers(m) == "session-id=one x-client-request-id=one"
+}
+
+test "output limit leaves a margin for input counted higher" {
+    let m = test_model("openai-completions", "openrouter")
+    m.context_window = 100_000
+    m.max_tokens = 64_000
+    let limits: Vec<u64> = []
+    for input in [50_000u64, 90_000, 0] {
+        let a = reply_from(m)
+        a.usage.input = input
+        a.timestamp = 1
+        let context = Context { messages: [.Assistant(move a), Message.user("x".repeat(35), 2)] }
+        limits.push(request_max_tokens(m, context, StreamOptions {}))
+    }
+    // 15% of 50,010 input tokens stays free. Near a full window only 4096 tokens do.
+    assert limits == [42_488, 5_894, 64_000]
+    m.context_window = 0
+    assert fit_max_tokens(m, 90_000, 64_000) == 64_000
+}
+
+test "one hour cache writes use twice the input rate" {
+    let m = test_model("bedrock-converse-stream", "amazon-bedrock")
+    m.cost = ModelCost { input: 2.0, cache_write: 2.5 }
+    let usage = Usage { cache_write: 1_000_000, cache_write_1h: 400_000 }
+    finalize_cost(mut usage, m)
+    assert usage.cost.cache_write == 3.1
+}
+
+test "thinking from another model is dropped" {
+    let m = test_model("openai-responses", "openai")
+    let context = Context {}
+    for id in ["old", "model"] {
+        let a = reply_from(m)
+        a.model = id.clone()
+        a.content = [.Thinking(ThinkingContent { thinking: "plan", signature: .Some("sig") }), ContentBlock.text("answer")]
+        context.messages.push(.Assistant(move a))
+    }
+    assert has_foreign_thinking(m, context)
+    drop_foreign_thinking(m, mut context)
+    assert !has_foreign_thinking(m, context)
+    let lengths: Vec<u64> = []
+    for message in context.messages { if message is .Assistant(a) { lengths.push(a.content.len()) } }
+    assert lengths == [1, 2]
+}
+
+test "an api that is not ported and an unknown one end as errors" {
+    provide { Io } {
+        let c = bare_client()
+        defer c.release()
+        let lines: Vec<str> = []
+        for api in ["google-vertex", "nope"] {
+            let _ = stream(c, test_model(api, "p"), Context {}, StreamOptions {}, { e => lines.push(event_line(e)) })
+        }
+        assert lines[0] == "start" && lines[1].starts_with("error error the google-vertex API is not ported to this build yet.")
+        assert lines[3] == "error error unsupported api: nope"
+    }
+}

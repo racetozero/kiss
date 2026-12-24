@@ -1,0 +1,594 @@
+/// Provider credentials. A stored credential comes before an environment variable, and a key that
+/// `models.json` declares comes last.
+namespace ai
+
+/// Stands for the Anthropic workload identity login until the first token exchange.
+priv const FEDERATION_MARKER: str = "anthropic-workload-identity-federation"
+/// Tells the Anthropic adapter to send an OAuth bearer token.
+pub const FEDERATION_TOKEN_PREFIX: str = "anthropic-wif:"
+/// The stored key that stands for a Microsoft Entra ID login.
+priv const ENTRA_MARKER: str = "azure-entra-id"
+/// The key that stands for Google Application Default Credentials.
+priv const GOOGLE_DEFAULT_MARKER: str = "google-application-default-credentials"
+
+/// The P-256 key that Google binds a Google AI Ultra refresh token to, as a JSON Web Key.
+@derive(Eq)
+pub struct DpopKey {
+    pub kty: str
+    pub crv: str
+    pub x: str
+    pub y: str
+    pub d: str
+}
+
+@derive(Eq)
+pub struct OAuthCredential {
+    pub kind: str = "oauth"
+    pub access: str
+    pub refresh: str
+    /// Expiration time in Unix milliseconds.
+    pub expires: i64
+    pub account_id: str = ""
+    /// Issued public client ID for OpenAI's direct ChatGPT token flow.
+    pub client_id: Option<str> = .None
+    pub available_model_ids: Option<Vec<str>> = .None
+    /// Google AI Ultra: the key that Google binds the refresh token to.
+    pub dpop_key: Option<DpopKey> = .None
+    /// Google AI Ultra: the latest `DPoP-Nonce` from a refresh.
+    pub dpop_nonce: Option<str> = .None
+    /// Radius: the origin of the gateway that issued the tokens, so another gateway never gets
+    /// them. Sign-ins from before KISS stored it have none.
+    pub gateway: Option<str> = .None
+}
+
+/// A token counts as expired one minute early, so that it does not expire during a turn.
+pub fn OAuthCredential.is_expired(c: OAuthCredential) -> bool needs { std.sys.Clock } {
+    c.expires <= now_ms() + 60_000
+}
+
+/// One provider's entry in `auth.json`.
+@derive(Eq)
+pub enum AuthEntry {
+    Key(str)
+    Detailed { key: str, env: AuthEnv }
+    OAuth(OAuthCredential)
+}
+
+/// Settings that belong to a stored key, such as a workspace URL.
+@derive(Eq)
+pub struct AuthEnv { pub vars: Vec<(str, str)> = [] }
+
+pub fn AuthEntry.access_token(e: AuthEntry) -> view str {
+    match e {
+        .Key(key) => key
+        .Detailed { key, .. } => key
+        .OAuth(c) => c.access
+    }
+}
+
+pub fn AuthEntry.to_json(e: AuthEntry) -> core.Json {
+    match e {
+        .Key(key) => core.Json.str(key)
+        .Detailed { key, env } => {
+            let v = core.Json.object()
+            v.set_str("key", key)
+            if env.vars.len() > 0 {
+                let vars = core.Json.object()
+                for pair in env.vars { vars.set_str(pair.0, pair.1) }
+                v.set("env", move vars)
+            }
+            v
+        }
+        .OAuth(c) => {
+            let v = core.Json.object()
+            v.set_str("type", c.kind)
+            v.set_str("access", c.access)
+            v.set_str("refresh", c.refresh)
+            v.set("expires", .Int(c.expires))
+            v.set_str("accountId", c.account_id)
+            if c.client_id is .Some(id) { v.set_str("clientId", id) }
+            if c.available_model_ids is .Some(ids) {
+                let list = core.Json.array()
+                for id in ids { list.push(core.Json.str(id)) }
+                v.set("availableModelIds", move list)
+            }
+            if c.dpop_key is .Some(k) {
+                let key = core.Json.object()
+                key.set_str("kty", k.kty)
+                key.set_str("crv", k.crv)
+                key.set_str("x", k.x)
+                key.set_str("y", k.y)
+                key.set_str("d", k.d)
+                v.set("dpopKey", move key)
+            }
+            if c.dpop_nonce is .Some(nonce) { v.set_str("dpopNonce", nonce) }
+            if c.gateway is .Some(origin) { v.set_str("gateway", origin) }
+            v
+        }
+    }
+}
+
+/// serde tries the forms in the order of the variants and refuses anything else, so that a file
+/// from a newer kiss is never replaced.
+pub fn AuthEntry.from_json(v: core.Json) -> AuthEntry fails { Error } {
+    if v is .Str(key) { return .Key(key.clone()) }
+    if detailed_entry(v) is .Some(e) { return e }
+    .OAuth(oauth_from_json(v) ?? fail Error { text: "data did not match any variant of untagged enum AuthEntry" })
+}
+
+priv fn detailed_entry(v: core.Json) -> Option<AuthEntry> {
+    let .Some(key) = v.get_str("key") else { return .None }
+    let env = AuthEnv {}
+    if v.get("env") is .Some(x) {
+        let .Some(sorted) = (try text_dict(v, "env")).ok() else { return .None }
+        if !x.is_object() { return .None }
+        env.vars = sorted.entries.clone()
+    }
+    .Some(.Detailed { key: key.to_owned(), env: move env })
+}
+
+priv fn oauth_from_json(v: core.Json) -> OAuthCredential fails { Error } {
+    OAuthCredential {
+        kind: need_text(v, "type")?
+        access: need_text(v, "access")?
+        refresh: need_text(v, "refresh")?
+        expires: need_timestamp(v, "expires")?
+        account_id: if v.get("accountId") is .Some(x) { as_text(x)? } else { "" }
+        client_id: opt_text(v, "clientId")?
+        available_model_ids: if given(v, "availableModelIds") is .Some(x) { .Some(texts(x)?) } else { .None }
+        dpop_key: if given(v, "dpopKey") is .Some(k) {
+            .Some(DpopKey { kty: need_text(k, "kty")?, crv: need_text(k, "crv")?, x: need_text(k, "x")?, y: need_text(k, "y")?, d: need_text(k, "d")? })
+        } else { .None }
+        dpop_nonce: opt_text(v, "dpopNonce")?
+        gateway: opt_text(v, "gateway")?
+    }
+}
+
+priv fn auth_to_json(auth: Dict<AuthEntry>) -> core.Json {
+    let v = core.Json.object()
+    for e in auth.entries { v.set(e.0, e.1.to_json()) }
+    v
+}
+
+priv fn auth_from_json(v: core.Json) -> Dict<AuthEntry> fails { Error } {
+    let auth = Dict.new<AuthEntry>()
+    let o = as_members(v)?
+    for i in 0..o.len() { auth.set(o.key_at(i), AuthEntry.from_json(o.value_at(i))?) }
+    // Logins saved under an old provider ID belong to the current ID. The next write saves them
+    // under the current ID.
+    for pair in RENAMED_PROVIDER_IDS {
+        if auth.remove(pair.0) is .Some(entry) && !auth.contains(pair.1) { auth.set(pair.1, entry.clone()) }
+    }
+    auth
+}
+
+/// Reads `auth.json`. A file that cannot be read or understood fails, so a writer never replaces
+/// logins that it could not parse.
+priv fn read_auth_at(path: str) -> Dict<AuthEntry> needs { std.sys.Fs } fails { Error } {
+    let .Some(v) = read_json(path)? else { return Dict.new() }
+    try { auth_from_json(v)? } catch { e => fail not_valid(path, e.text) }
+}
+
+/// The parsed `auth.json`, kept until the file changes.
+priv struct AuthCache {
+    path: str = ""
+    len: u64 = 0
+    modified: i64 = 0
+    auth: Dict<AuthEntry> = Dict { entries: [] }
+}
+
+pub fn Client.auth_path(c: Client) -> Option<str> {
+    if c.env.agent_dir() is .Some(dir) { .Some("$dir/auth.json") } else { .None }
+}
+
+/// Reads the file into the cache again when its size or time changed.
+priv fn Client.refresh_auth_cache(c: Client, path: str) needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat(path)).ok()
+    let (len, modified) = if st is .Some(s) { (s.len, s.modified.ns) } else { (0u64, 0i64) }
+    let fresh = c.auth_cache.with { mut k => k.path == path && k.len == len && k.modified == modified }
+    if fresh { return }
+    let auth = read_auth_at(path) ?? Dict.new<AuthEntry>()
+    c.auth_cache.with { mut k => k = AuthCache { path: path.clone(), len, modified, auth: auth.clone() } }
+}
+
+/// The stored entry of `provider`.
+pub fn Client.auth_entry(c: Client, provider: str) -> Option<AuthEntry> needs { std.sys.Fs } {
+    let .Some(path) = c.auth_path() else { return .None }
+    c.refresh_auth_cache(path)
+    c.auth_cache.with { mut k => if k.auth.get(provider) is .Some(e) { .Some(e.to_owned()) } else { .None } }
+}
+
+pub fn Client.stored_provider_ids(c: Client) -> Vec<str> needs { std.sys.Fs } {
+    let .Some(path) = c.auth_path() else { return [] }
+    c.refresh_auth_cache(path)
+    c.auth_cache.with { mut k => [e.0.clone() for e in k.auth.entries] }
+}
+
+priv fn write_auth_at(path: str, auth: Dict<AuthEntry>) needs { std.sys.Fs } fails { Error } {
+    write_private_json(path, auth_to_json(auth))?
+}
+
+/// Reads `auth.json` under its lock, changes it with `f` and writes it back.
+priv fn update_auth_at<R>(path: str, f: (mut Dict<AuthEntry>) -> R fails E) -> R needs { std.sys.Fs, std.sys.Clock } fails { Error, E } {
+    let lock = lock_file(path)?
+    defer std.sys.Fs.close_quiet(move lock)
+    recover_at(path)?
+    recover_add_at(path)?
+    let auth = read_auth_at(path)?
+    let out = f(mut auth)?
+    write_auth_at(path, auth)?
+    out
+}
+
+priv fn no_home() -> Error { Error { text: "no home directory" } }
+
+priv fn need_auth_path(c: Client) -> str fails { Error } { c.auth_path() ?? fail no_home() }
+
+/// Whether a secret of `provider` is always a bearer token.
+priv fn is_gateway(provider: str) -> bool { provider == "databricks-unity-gateway" || provider == "snowflake-cortex" }
+
+/// True only when the resolved secret came from an OAuth login. The prefix of a token does not
+/// decide it.
+pub fn Client.is_oauth_access_token(c: Client, provider: str, token: str) -> bool needs { std.sys.Fs } {
+    if c.auth_entry(provider) is .Some(.OAuth(login)) && login.access == token { return true }
+    let variable = match provider {
+        "cursor" => "CURSOR_ACCESS_TOKEN"
+        "anthropic" => "ANTHROPIC_OAUTH_TOKEN"
+        _ => return false
+    }
+    if c.env.var(variable) is .Some(value) { value == token } else { false }
+}
+
+pub fn Client.is_bearer_access_token(c: Client, provider: str, token: str) -> bool needs { std.sys.Fs } {
+    if is_gateway(provider) { return true }
+    if provider != "anthropic" { return c.is_oauth_access_token(provider, token) }
+    if token.starts_with(FEDERATION_TOKEN_PREFIX) { return true }
+    if c.env.var("ANTHROPIC_AUTH_TOKEN") is .Some(value) { value == token } else { false }
+}
+
+@derive(Eq, Copy)
+pub enum StoredAuthKind { ApiKey, AzureEntraId, OAuth }
+
+@derive(Eq, Copy)
+pub enum LoginMethod {
+    BrowserOAuth
+    DeviceOAuth
+    ManualOAuth
+    ApiKey
+    AzureEntraId
+    GoogleApplicationDefault
+    AwsProfile
+    AwsAmbient
+}
+
+pub fn LoginMethod.label(m: LoginMethod) -> str {
+    match m {
+        .BrowserOAuth => "Sign in with browser"
+        .DeviceOAuth => "Sign in with device code"
+        .ManualOAuth => "Sign in and paste callback"
+        .ApiKey => "Enter API key"
+        .AzureEntraId => "Microsoft Entra ID"
+        .GoogleApplicationDefault => "Google Application Default Credentials"
+        .AwsProfile => "AWS profile"
+        .AwsAmbient => "AWS default credential chain"
+    }
+}
+
+/// The ways to sign in to `provider`.
+pub fn login_methods(provider: str) -> Vec<LoginMethod> {
+    match provider {
+        "openai-codex" => [.BrowserOAuth, .DeviceOAuth]
+        "openai" | "cursor" => [.BrowserOAuth, .ApiKey]
+        "anthropic" | "openrouter" => [.BrowserOAuth, .ManualOAuth, .ApiKey]
+        "github-copilot" | "kimi-coding" | "meta" | "xai" => [.DeviceOAuth, .ApiKey]
+        "google-ai-ultra" => [.BrowserOAuth, .ManualOAuth]
+        "radius" => [.BrowserOAuth, .DeviceOAuth, .ApiKey]
+        "azure" => [.ApiKey, .AzureEntraId]
+        "google-vertex" => [.ApiKey, .GoogleApplicationDefault]
+        "amazon-bedrock" => [.ApiKey, .AwsProfile, .AwsAmbient]
+        _ => [.ApiKey]
+    }
+}
+
+/// The environment variables that can hold a secret of `provider`, most preferred first.
+pub fn env_var_names(provider: str) -> Vec<str> {
+    match provider {
+        "amazon-bedrock" => ["AWS_BEARER_TOKEN_BEDROCK"]
+        "ant-ling" => ["ANT_LING_API_KEY"]
+        "anthropic" => ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_OAUTH_TOKEN", "ANTHROPIC_API_KEY"]
+        "azure" => ["AZURE_OPENAI_API_KEY", "AZURE_OPENAI_AUTH_TOKEN"]
+        "baseten" => ["BASETEN_API_KEY"]
+        "cerebras" => ["CEREBRAS_API_KEY"]
+        "cloudflare-ai-gateway" => ["CLOUDFLARE_AI_GATEWAY_API_KEY"]
+        "cloudflare-workers-ai" => ["CLOUDFLARE_API_TOKEN", "CLOUDFLARE_API_KEY", "CLOUDFLARE_AUTH_TOKEN"]
+        "cursor" => ["CURSOR_ACCESS_TOKEN"]
+        "databricks-unity-gateway" => ["DATABRICKS_TOKEN"]
+        "deepseek" => ["DEEPSEEK_API_KEY"]
+        "fireworks" => ["FIREWORKS_API_KEY"]
+        "github-copilot" => ["COPILOT_GITHUB_TOKEN"]
+        "google" => ["GEMINI_API_KEY"]
+        "google-vertex" => ["GOOGLE_CLOUD_API_KEY"]
+        "groq" => ["GROQ_API_KEY"]
+        "huggingface" => ["HF_TOKEN"]
+        "kimi-coding" => ["KIMI_API_KEY"]
+        "llama.cpp" => ["LLAMA_API_KEY"]
+        "liquid" => ["LIQUID_API_KEY"]
+        "meta" => ["META_API_KEY"]
+        "minimax" => ["MINIMAX_API_KEY"]
+        "minimax-cn" => ["MINIMAX_CN_API_KEY"]
+        "mistral" => ["MISTRAL_API_KEY"]
+        "moonshotai" | "moonshotai-cn" => ["MOONSHOT_API_KEY"]
+        "nvidia" => ["NVIDIA_API_KEY"]
+        "openai" => ["OPENAI_API_KEY"]
+        "opencode" | "opencode-go" => ["OPENCODE_API_KEY"]
+        "openrouter" => ["OPENROUTER_API_KEY"]
+        // The variable of the plan first, then the variable of the region that both plans shared.
+        "qwen-token-plan" => ["QWEN_TOKEN_PLAN_TEAM_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"]
+        "qwen-token-plan-cn" => ["QWEN_TOKEN_PLAN_TEAM_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"]
+        "qwen-token-plan-individual" => ["QWEN_TOKEN_PLAN_INDIVIDUAL_API_KEY", "QWEN_TOKEN_PLAN_API_KEY"]
+        "qwen-token-plan-individual-cn" => ["QWEN_TOKEN_PLAN_INDIVIDUAL_CN_API_KEY", "QWEN_TOKEN_PLAN_CN_API_KEY"]
+        "radius" => ["RADIUS_API_KEY"]
+        "snowflake-cortex" => ["SNOWFLAKE_PAT", "SNOWFLAKE_TOKEN"]
+        "together" => ["TOGETHER_API_KEY"]
+        "typesafe" => ["TYPESAFE_API_KEY"]
+        "vercel-ai-gateway" => ["AI_GATEWAY_API_KEY"]
+        "xai" => ["XAI_API_KEY"]
+        "xiaomi" => ["XIAOMI_API_KEY"]
+        "xiaomi-token-plan-ams" => ["XIAOMI_TOKEN_PLAN_AMS_API_KEY"]
+        "xiaomi-token-plan-cn" => ["XIAOMI_TOKEN_PLAN_CN_API_KEY"]
+        "xiaomi-token-plan-sgp" => ["XIAOMI_TOKEN_PLAN_SGP_API_KEY"]
+        "zai" => ["ZAI_API_KEY"]
+        "zai-coding-cn" => ["ZAI_CODING_CN_API_KEY"]
+        _ => []
+    }
+}
+
+/// Checks a URL that a sign-in server sent, before KISS opens or prints it. The platform's URL
+/// handler would also run `file:` URLs and custom protocols, so only `http` and `https` pass.
+/// Parsing encodes control characters, so the result is safe in a terminal hyperlink.
+pub fn trusted_http_url(value: str, server: str) -> str fails { Error } {
+    if (try std.url.parse(value)).ok() is .Some(url) && (url.scheme == "http" || url.scheme == "https") { return url.href() }
+    let quoted = std.bytes.Bytes.new()
+    core.push_json_str(mut quoted, value)
+    fail Error { text: "$server sent the sign-in URL ${quoted.into_str() ?? ""}, which is not an http or https URL. KISS does not open it. Try the login again later, or report the problem to $server" }
+}
+
+/// The secret with the scheme that `provider` takes for a plain key.
+priv fn key_credential(provider: str, key: view str) -> Credential {
+    if is_gateway(provider) { .Bearer(key.to_owned()) } else { .ApiKey(key.to_owned()) }
+}
+
+/// Resolves a credential without network access. The access token of an OAuth login is returned
+/// even when it needs a refresh: call [[Client.resolve_credential]] before a request.
+pub fn Client.resolve_credential_local(c: Client, provider: str, declared: Dict<str>) -> Option<Credential> needs { std.sys.Fs } {
+    let azure = provider == "azure"
+    if c.auth_entry(provider) is .Some(entry) {
+        return match entry {
+            .Key(key) => .Some(key_credential(provider, key))
+            .Detailed { key, .. } => if azure && key == ENTRA_MARKER { .None } else { .Some(key_credential(provider, key)) }
+            .OAuth(login) => .Some(.Bearer(login.access.clone()))
+        }
+    }
+    for variable in env_var_names(provider) {
+        if c.env.var(variable) is .Some(value) { return .Some(variable_credential(provider, variable, value)) }
+    }
+    if provider == "google-vertex" && c.has_google_default() { return .Some(.ApiKey(GOOGLE_DEFAULT_MARKER)) }
+    if provider == "anthropic" && c.has_federation() { return .Some(.Bearer(FEDERATION_MARKER)) }
+    let .Some(value) = declared.get(provider) else { return .None }
+    if !value.starts_with("$$") { return .Some(key_credential(provider, value)) }
+    let variable = value[1..].clone()
+    if c.env.var(variable) is .Some(found) { .Some(variable_credential(provider, variable, found)) } else { .None }
+}
+
+priv fn variable_credential(provider: str, variable: str, value: view str) -> Credential {
+    if provider == "azure" && variable == "AZURE_OPENAI_AUTH_TOKEN" { .Bearer(value.to_owned()) } else { key_credential(provider, value) }
+}
+
+/// Whether `provider` works without a question to the user: a local secret resolves, or a
+/// Microsoft Entra ID login is saved, which gets its token at request time.
+pub fn Client.is_signed_in_local(c: Client, provider: str, declared: Dict<str>) -> bool needs { std.sys.Fs } {
+    if c.resolve_credential_local(provider, declared) is .Some(_) { return true }
+    c.stored_auth_kind(provider) == .Some(.AzureEntraId)
+}
+
+/// Resolves a local credential, and then tries one automatic import from another tool.
+pub fn Client.resolve_api_key(c: Client, provider: str, declared: Dict<str>) -> Option<str> needs { std.sys.Fs } {
+    if c.resolve_credential_local(provider, declared) is .Some(found) { return .Some(found.value().to_owned()) }
+    if !auto_import_unique(c, provider) { return .None }
+    if c.resolve_credential_local(provider, declared) is .Some(found) { .Some(found.value().to_owned()) } else { .None }
+}
+
+/// The providers whose OAuth access token kiss refreshes.
+priv fn refreshes(provider: str) -> bool {
+    match provider {
+        "openai" | "openai-codex" | "anthropic" | "github-copilot" | "kimi-coding" | "meta" | "xai" | "radius" | "cursor" | "google-ai-ultra" => true
+        _ => false
+    }
+}
+
+/// Resolves the credential for a request, and refreshes an expired OAuth token first.
+pub fn Client.resolve_credential(c: Client, provider: str, declared: Dict<str>) -> Option<Credential> needs { Io } fails { Error } {
+    let stored = c.auth_entry(provider)
+    if stored is .Some(entry) {
+        if provider == "azure" && is_entra(entry) { return .Some(.Bearer(entra_access_token(c)?)) }
+        if entry is .OAuth(login) {
+            if provider == "radius" { check_radius_issuer(c, login)? }
+            if refreshes(provider) && login.is_expired() { return .Some(.Bearer(c.refreshed_token(provider, login)?)) }
+        }
+    }
+    let local = c.resolve_credential_local(provider, declared)
+    if local is .None && provider != "azure" && auto_import_unique(c, provider) { local = c.resolve_credential_local(provider, declared) }
+    let .Some(found) = local else { return .None }
+    if provider == "azure" { return .Some(found) }
+    // Only the markers that stand for a token of request time are replaced here, so a provider
+    // that counts as signed in sends the same credential.
+    let value = found.value().to_owned()
+    if provider == "google-vertex" && value == GOOGLE_DEFAULT_MARKER { value = google_access_token()? }
+    if provider == "anthropic" && value == FEDERATION_MARKER { value = federation_access_token(c)? }
+    .Some(if c.is_bearer_access_token(provider, value) { .Bearer(move value) } else { .ApiKey(move value) })
+}
+
+/// Refreshes the login and saves it. One refresh runs at a time for each provider, so a stalled
+/// one does not hold up the others.
+priv fn Client.refreshed_token(c: Client, provider: str, login: OAuthCredential) -> str needs { Io } fails { Error } {
+    while !c.refreshing.with({ mut busy => busy.insert(provider.clone()) }) {
+        std.tasks.sleep(std.time.millis(20)) ?? fail Error { text: "request cancelled" }
+    }
+    defer { let _ = c.refreshing.with({ mut busy => busy.remove(provider) }) }
+    // Another request can finish the refresh while this one waits, so read the file again.
+    let current = match c.auth_entry(provider) {
+        .Some(.OAuth(now)) => now.clone()
+        .Some(other) => return other.access_token().to_owned()
+        .None => login.clone()
+    }
+    if !current.is_expired() { return current.access.clone() }
+    let fresh = try {
+        with_timeout(std.time.seconds(30)) { refresh_oauth(c, provider, current)? }
+    } catch {
+        std.tasks.Timeout { .. } => fail Error {
+            text: "the $provider token refresh did not answer within 30 seconds. Check your connection, or sign in again with `kiss login $provider`"
+        }
+        Error { text, cause, busy } => fail Error { text, cause, busy }
+    }
+    let access = fresh.access.clone()
+    save_refreshed_at(need_auth_path(c)?, provider, .OAuth(move current), .OAuth(move fresh))?
+    access
+}
+
+/// Whether the three variables of Anthropic workload identity federation are set.
+priv fn Client.has_federation(c: Client) -> bool {
+    c.env.filled("ANTHROPIC_FEDERATION_RULE_ID") is .Some(_)
+        && c.env.filled("ANTHROPIC_ORGANIZATION_ID") is .Some(_)
+        && c.env.filled("ANTHROPIC_IDENTITY_TOKEN_FILE") is .Some(_)
+}
+
+priv fn Client.has_google_default(c: Client) -> bool needs { std.sys.Fs } {
+    if c.provider_env("google-vertex", "GOOGLE_CLOUD_PROJECT") is .None && c.provider_env("google-vertex", "GCLOUD_PROJECT") is .None { return false }
+    if c.provider_env("google-vertex", "GOOGLE_CLOUD_LOCATION") is .None { return false }
+    let path = if c.env.vars.get_view("GOOGLE_APPLICATION_CREDENTIALS") is .Some(p) {
+        p.to_owned()
+    } else if c.env.home is .Some(home) {
+        "$home/.config/gcloud/application_default_credentials.json"
+    } else {
+        return false
+    }
+    if (try std.sys.Fs.stat(path)).ok() is .Some(st) { st.kind is .File } else { false }
+}
+
+priv fn google_access_token() -> str needs { std.sys.Process } fails { Error } {
+    let gcloud = std.sys.command("gcloud")
+    for word in ["auth", "application-default", "print-access-token"] { std.sys.arg(mut gcloud, word) }
+    let out = try { std.sys.Process.run_status(gcloud)? } catch {
+        e => fail Error { text: "run gcloud for Google Application Default Credentials", cause: io_text(e) }
+    }
+    if !(out.status is .Code { code: 0 }) { fail Error { text: "gcloud could not create a Google access token" } }
+    let token = trim(std.text.from_utf8_lossy(out.stdout)).to_owned()
+    if token.is_empty() { fail Error { text: "gcloud returned an empty Google access token" } }
+    "vertex-oauth:$token"
+}
+
+priv fn is_entra(e: AuthEntry) -> bool { if e is .Detailed { key, .. } { key == ENTRA_MARKER } else { false } }
+
+pub fn Client.stored_auth_kind(c: Client, provider: str) -> Option<StoredAuthKind> needs { std.sys.Fs } {
+    let .Some(entry) = c.auth_entry(provider) else { return .None }
+    if entry is .OAuth(_) { return .Some(.OAuth) }
+    .Some(if provider == "azure" && is_entra(entry) { .AzureEntraId } else { .ApiKey })
+}
+
+/// The model IDs of the account, which an OAuth login of the provider returned.
+pub fn Client.stored_oauth_model_ids(c: Client, provider: str) -> Option<Vec<str>> needs { std.sys.Fs } {
+    if c.auth_entry(provider) is .Some(.OAuth(login)) { login.available_model_ids.clone() } else { .None }
+}
+
+/// A setting of the provider: the environment variable first, then the saved entry.
+pub fn Client.provider_env(c: Client, provider: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if c.env.filled(name) is .Some(value) { return .Some(value.to_owned()) }
+    if c.auth_entry(provider) is .Some(.Detailed { env, .. }) {
+        for pair in env.vars {
+            if pair.0 == name && !trim(pair.1).is_empty() { return .Some(pair.1.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn Client.store_entry(c: Client, provider: str, move entry: AuthEntry) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let stored = move entry
+    update_auth_at(need_auth_path(c)?) { mut auth => auth.set(provider, stored.clone()) }?
+}
+
+pub fn Client.store_api_key(c: Client, provider: str, key: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    c.store_entry(provider, .Key(key.clone()))?
+}
+
+pub fn Client.store_api_key_with_env(c: Client, provider: str, key: str, env: Dict<str>) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    c.store_entry(provider, .Detailed { key: key.clone(), env: AuthEnv { vars: env.entries.clone() } })?
+}
+
+pub fn Client.store_azure_entra_id(c: Client) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    c.store_api_key_with_env("azure", ENTRA_MARKER, Dict.new())?
+}
+
+pub fn Client.store_oauth(c: Client, provider: str, login: OAuthCredential) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    c.store_entry(provider, .OAuth(login.clone()))?
+}
+
+pub fn Client.store_gateway_credential(c: Client, provider: str, key: str, base_url: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    if trim(key).is_empty() {
+        fail Error { text: "the $provider token is empty. Enter a non-empty bearer token and retry login" }
+    }
+    let (variable, normalized) = normalize_gateway_base_url(provider, base_url)?
+    let env = Dict.new<str>()
+    env.set(variable, move normalized)
+    c.store_api_key_with_env(provider, trim(key).to_owned(), env)?
+}
+
+/// The setting that holds the gateway URL of `provider`, and the URL in its documented form.
+priv fn normalize_gateway_base_url(provider: str, base_url: str) -> (str, str) fails { Error } {
+    let url = std.url.parse(trim(base_url)) ?? fail Error {
+        text: "the $provider base URL '$base_url' is not an absolute URL. Use an HTTP or HTTPS URL with a host"
+    }
+    if url.scheme != "http" && url.scheme != "https" || url.host.is_empty() {
+        fail Error { text: "the $provider base URL '$base_url' is not valid. Use an HTTP or HTTPS URL with a host" }
+    }
+    if !url.userinfo.is_empty() || url.query is .Some(_) || url.fragment is .Some(_) {
+        fail Error { text: "the $provider base URL '$base_url' contains credentials, a query, or a fragment. Remove those parts and retry login" }
+    }
+    match provider {
+        "databricks-unity-gateway" => {
+            if url.path != "/" && !url.path.is_empty() {
+                fail Error { text: "the Databricks workspace URL '$base_url' contains a path. Use only the workspace root, such as https://workspace.cloud.databricks.com, and retry login" }
+            }
+            ("DATABRICKS_HOST", url.origin())
+        }
+        "snowflake-cortex" => {
+            let path: view str = url.path
+            while path.ends_with("/") { path = path[..path.len() - 1] }
+            let root = if path.is_empty() || path == "/api/v2/cortex" {
+                "/api/v2/cortex"
+            } else if path.eq_ignore_ascii_case("/api/v2/aigateways/SNOWFLAKE") {
+                "/api/v2/aigateways/SNOWFLAKE"
+            } else {
+                fail Error { text: "the Snowflake URL '$base_url' has an unsupported path. Use the account root, /api/v2/cortex, or /api/v2/aigateways/SNOWFLAKE, and retry login" }
+            }
+            ("SNOWFLAKE_CORTEX_BASE_URL", "${url.origin()}$root")
+        }
+        _ => fail Error { text: "provider '$provider' does not use gateway URL login. Omit --base-url and use its supported login method" }
+    }
+}
+
+/// Removes the stored credential of `provider` with its whole account pool. Answers whether there
+/// was one.
+pub fn Client.remove_api_key(c: Client, provider: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    forget_at(need_auth_path(c)?, provider)?
+}
+
+/// Refuses a Radius sign-in that another gateway issued, so that its tokens never go to this one.
+/// A sign-in without a gateway passes.
+priv fn check_radius_issuer(c: Client, login: OAuthCredential) fails { Error } {
+    let .Some(issuer) = login.gateway else { return }
+    let gateway = if c.env.vars.get_view("RADIUS_GATEWAY") is .Some(g) { g.to_owned() } else { "https://radius.pi.dev" }
+    let origin = if (try std.url.parse(gateway)).ok() is .Some(url) { url.origin() } else { gateway }
+    if issuer != origin {
+        fail Error { text: "This Radius sign-in is from $issuer, but RADIUS_GATEWAY is $origin. Run `kiss login radius` to sign in to $origin, or set RADIUS_GATEWAY=$issuer" }
+    }
+}

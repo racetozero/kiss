@@ -1,0 +1,213 @@
+/// A scripted model with hooks, and a few tools, for the tests of the loop.
+namespace agent
+
+/// What the scripted host does, and what it saw.
+priv struct Script {
+    /// The answers of the model, the next one last.
+    answers: Mutex<Vec<ai.AssistantMessage>>
+    steering: Mutex<Vec<AgentMessage>>
+    follow_ups: Mutex<Vec<AgentMessage>>
+    log: Mutex<Vec<str>>
+    settings: Settings
+    /// Cancelled by the hook that `settings.cancel_in` names.
+    cancel: core.Cancel
+    active: std.sync.Atomic<u64>
+    peak: std.sync.Atomic<u64>
+    calls: std.sync.Atomic<u64>
+}
+
+priv struct Settings {
+    credential_error: Option<str> = .None
+    cancel_in: str = ""
+    block_with: Option<str> = .None
+    /// Replaces the context after a turn with tool results.
+    compact: bool = false
+    /// Each generation asks for the level low, and then high.
+    raise_level: bool = false
+    /// How long the tool `measured` runs at least.
+    delay_ms: u64 = 0
+}
+
+priv fn script(move answers: Vec<ai.AssistantMessage>, move settings: Settings) -> Script {
+    answers.reverse()
+    Script {
+        answers: Mutex.new(move answers), steering: Mutex.new([]), follow_ups: Mutex.new([]), log: Mutex.new([]), settings: move settings
+        cancel: core.Cancel.new(), active: Atomic.new(0), peak: Atomic.new(0), calls: Atomic.new(0)
+    }
+}
+
+/// Ends the script and returns its log.
+priv fn close_script(move s: Script) -> Vec<str> {
+    let Script { answers, steering, follow_ups, log, cancel, .. } = move s
+    let _ = Mutex.into_inner(move answers)
+    let _ = Mutex.into_inner(move steering)
+    let _ = Mutex.into_inner(move follow_ups)
+    core.Cancel.release(move cancel)
+    Mutex.into_inner(move log)
+}
+
+priv fn note(s: Script, line: str) { s.log.with { mut l => l.push(line.clone()) } }
+
+priv layer ScriptHost(s: Script): Host needs { std.sys.Clock } {
+    fn stream(model: ai.Model, context: ai.Context, options: ai.StreamOptions, emit: ai.Event -> ()) -> Option<ai.AssistantMessage> {
+        let seen = ""
+        for m in context.messages {
+            if !seen.is_empty() { seen.push("|") }
+            seen.push(match m {
+                .User(u) => u.content.as_text()
+                .Assistant(a) => a.text()
+                .ToolResult(r) => r.tool_name.clone()
+            })
+        }
+        note(s, "request $seen ${options.reasoning.as_str()}")
+        let next: Option<ai.AssistantMessage> = s.answers.with { mut a => (try a.pop()).ok() }
+        let m = if move next is .Some(have) { move have } else {
+            let none = answer("", .Error)
+            none.error_message = .Some("script exhausted")
+            none
+        }
+        emit(.Start(m))
+        if m.stop_reason is .Error | .Aborted {
+            emit(.Error { reason: m.stop_reason, message: m })
+        } else {
+            emit(.Done { reason: m.stop_reason, message: m })
+        }
+        .Some(m)
+    }
+
+    fn event(e: Event) {
+        note(s, match e {
+            .AgentStart => "agent_start"
+            .AgentEnd(_) => "agent_end"
+            .TurnStart => "turn_start"
+            .TurnEnd { .. } => "turn_end"
+            .MessageStart(m) => "message_start:${m.role()}"
+            .MessageUpdate(_) => "message_update"
+            .MessageEnd(m) => "message_end:${m.role()}"
+            .ToolExecutionStart { name, .. } => "tool_start:$name"
+            .ToolExecutionUpdate { .. } => "tool_update"
+            .ToolExecutionEnd { result, .. } => "tool_end:err=${result.is_error}"
+        })
+    }
+
+    fn credential(provider: str) -> Option<ai.Credential> fails { ai.Error } {
+        if s.settings.credential_error is .Some(why) { fail ai.Error.new(why) }
+        .None
+    }
+
+    fn before_tool_call(call: Call) -> Option<BeforeToolCall> {
+        if s.settings.cancel_in == "before" { s.cancel.cancel() }
+        if s.settings.block_with is .Some(why) { return .Some(BeforeToolCall { block: true, reason: .Some(why.clone()) }) }
+        .None
+    }
+
+    fn after_tool_call(call: Call, result: ToolResult) -> Option<AfterToolCall> {
+        if s.settings.cancel_in == "after" { s.cancel.cancel() }
+        .None
+    }
+
+    fn steering_messages() -> Vec<AgentMessage> { s.steering.with { mut q => std.mem.take(mut q) } }
+    fn follow_up_messages() -> Vec<AgentMessage> { s.follow_ups.with { mut q => std.mem.take(mut q) } }
+
+    fn prepare_generation(level: ai.ThinkingLevel) -> Option<TurnUpdate> {
+        if s.settings.cancel_in == "generation" { s.cancel.cancel() }
+        if !s.settings.raise_level { return .None }
+        note(s, "prepare")
+        .Some(TurnUpdate { thinking_level: .Some(if level is .Off { .Low } else { .High }), notify: true })
+    }
+
+    fn update_applied(model: ai.Model, level: ai.ThinkingLevel) { note(s, "applied ${level.as_str()}") }
+
+    fn prepare_next_turn(turn: Turn) -> Option<TurnUpdate> {
+        note(s, "next continues=${turn.will_continue}")
+        if !s.settings.compact || turn.tool_results.is_empty() { return .None }
+        .Some(TurnUpdate { context: .Some(Context { messages: [AgentMessage.user("compacted context")] }) })
+    }
+}
+
+/// The tools `echo`, `finish` and `measured`.
+priv layer ScriptTools(s: Script): Tools needs { Tools, std.tasks.Tasks } {
+    fn execute(call: Call, update: ToolResult -> ()) -> ToolResult fails { ai.Error } {
+        let value = (call.args.get_str("value") ?? "").to_owned()
+        match call.name {
+            "echo" => {
+                let _ = s.calls.fetch_add(1, .SeqCst)
+                if value == "error" {
+                    return ToolResult { is_error: true, details: json(r#"{"code":"not_found"}"#), ..ToolResult.text("No matching item.") }
+                }
+                ToolResult.text("echo: $value")
+            }
+            "finish" => ToolResult { terminate: true, ..ToolResult.text("finished") }
+            "measured" => {
+                let _ = s.calls.fetch_add(1, .SeqCst)
+                let active = s.active.fetch_add(1, .SeqCst) + 1
+                loop {
+                    let peak = s.peak.load(.SeqCst)
+                    if active <= peak || s.peak.compare_exchange(peak, active, .SeqCst, .SeqCst).1 { break }
+                }
+                let index = std.num.min(std.num.parse_u64(value) ?? 0, 10)
+                pause((s.settings.delay_ms + 10 - index).to_i64())
+                let _ = s.active.fetch_sub(1, .SeqCst)
+                ToolResult.text(value)
+            }
+            _ => Tools.execute(call, update)?
+        }
+    }
+    ..
+}
+
+priv const VALUE_SCHEMA: str = r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#
+
+priv fn script_tools() -> Vec<ToolSpec> {
+    [ToolSpec.new("echo", "echo", VALUE_SCHEMA), ToolSpec.new("finish", "finish the loop", r#"{"type":"object"}"#), ToolSpec.new("measured", "measure parallel tool dispatch", VALUE_SCHEMA)]
+}
+
+/// Real time, for tests of processes and of tools that take a while.
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(ms)) ?? () }
+
+priv fn json(text: str) -> core.Json { core.parse_json(text) ?? .Null }
+
+priv fn fake_config() -> Config {
+    Config { model: ai.Model { id: "fake-model", name: "Fake", api: "fake", provider: "fake", base_url: "http://localhost:0" } }
+}
+
+priv fn answer(text: str, stop: ai.StopReason) -> ai.AssistantMessage needs { std.sys.Clock } {
+    let m = ai.AssistantMessage.empty("fake", "fake", "fake-model")
+    m.content.push(ai.ContentBlock.text(text))
+    m.stop_reason = stop
+    m
+}
+
+priv fn answer_call(name: str, args: str, stop: ai.StopReason) -> ai.AssistantMessage needs { std.sys.Clock } {
+    let m = ai.AssistantMessage.empty("fake", "fake", "fake-model")
+    m.content.push(.ToolCall(ai.ToolCall { id: "call_$name", name: name.clone(), arguments: json(args) }))
+    m.stop_reason = stop
+    m
+}
+
+/// `count` calls whose values are their numbers.
+priv fn answer_batch(name: str, count: u64, stop: ai.StopReason) -> ai.AssistantMessage needs { std.sys.Clock } {
+    let m = ai.AssistantMessage.empty("fake", "fake", "fake-model")
+    for i in 0..count {
+        m.content.push(.ToolCall(ai.ToolCall { id: "call_$i", name: name.clone(), arguments: json("{\"value\":\"$i\"}") }))
+    }
+    m.stop_reason = stop
+    m
+}
+
+/// Runs the script with one user message.
+priv fn run_script(s: Script, prompt: str, move config: Config) -> Vec<AgentMessage> needs { Io } {
+    provide { ScriptHost(s), Tools.None, ScriptTools(s) } {
+        run([AgentMessage.user(prompt)], Context { tools: script_tools() }, move config, s.cancel)
+    }
+}
+
+priv fn results_of(messages: Vec<AgentMessage>) -> Vec<ai.ToolResultMessage> {
+    let results: Vec<ai.ToolResultMessage> = []
+    for m in messages {
+        if m is .ToolResult(r) { results.push(r.clone()) }
+    }
+    results
+}
+
+priv fn roles_of(messages: Vec<AgentMessage>) -> str { std.text.join([m.role() for m in messages], " ") }

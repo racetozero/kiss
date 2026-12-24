@@ -1,0 +1,55 @@
+namespace ai
+
+/// An image of one color.
+priv fn plain_image(w: u32, h: u32) -> image.Image {
+    let rgba: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4)
+    for _ in 0..w.to_u64() * h.to_u64() {
+        for byte in [10u8, 120, 200, 255] { rgba.push(byte) }
+    }
+    image.Image { w, h, pixels: move rgba }
+}
+
+/// `MIME width height`, or why there is no scaled image.
+priv fn fitted_text(bytes: [u8]) -> str {
+    let fitted = try { fit_image(bytes)? } catch { Error { text, .. } => return "error: $text" }
+    let .Some(f) = fitted else { return "fits" }
+    let .Some(h) = image.probe(f.bytes, IMAGE_CAPS) else { return "unreadable" }
+    "${f.mime_type} ${h.w} ${h.h}"
+}
+
+test "oversized photos stay jpeg and fit the side limit" {
+    assert fitted_text(image.jpeg_encode(plain_image(4032, 3024), 75)?) == "image/jpeg 2000 1500"
+}
+
+test "images that fit or cannot be read are left alone" {
+    assert fitted_text(image.png_encode(plain_image(MAX_IMAGE_SIDE, 10))?) == "fits"
+    assert fitted_text(b"\x89PNG\x01\x02\x03") == "fits"
+    assert fitted_text([0xffu8 for _ in 0..MAX_IMAGE_BYTES + 1]) .starts_with("error: ")
+}
+
+test "base64 images are scaled only when over the limit" {
+    provide { Io } {
+        let c = bare_client()
+        defer c.release()
+        let wide = std.enc.base64_str(image.png_encode(plain_image(3001, 20))?, .Standard)
+        let first = c.fit_base64_image(wide)
+        assert first is .Some(pair) && pair.1 == "image/png"
+        if first is .Some(pair) {
+            let h = image.probe(std.enc.base64_decode_vec(pair.0, .Standard) ?? [], IMAGE_CAPS)
+            assert h is .Some(header) && header.w == MAX_IMAGE_SIDE
+        }
+        assert c.fit_base64_image(wide) == first
+        assert c.fitted.with({ mut known => known.len() }) == 1
+        let small = std.enc.base64_str(image.gif_encode(plain_image(30, 20))?, .Standard)
+        assert c.fit_base64_image(small) is .None
+    }
+}
+
+test "a photo is turned the way its exif data asks" {
+    // One red pixel left of a green one, taken with the camera turned (orientation 6).
+    let source = image.Image { w: 2, h: 1, pixels: [255, 0, 0, 255, 0, 255, 0, 255] }
+    let up = turned(source, 6)
+    assert up.w == 1 && up.h == 2 && up.pixels == source.pixels
+    let app1: Vec<u8> = b"\xff\xd8\xff\xe1\x00\x22Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x06\x00\x00\x00\x00\x00\x00\xff\xda"
+    assert jpeg_orientation(app1) == 6
+}

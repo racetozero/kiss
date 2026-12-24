@@ -1,0 +1,287 @@
+namespace ai
+
+priv fn oauth(access: str) -> AuthEntry {
+    .OAuth(OAuthCredential { access: access.clone(), refresh: "$access-refresh", expires: std.i64.MAX })
+}
+
+priv const CODEX: str = "openai-codex"
+
+/// Saves a login as a sign-in flow does.
+priv fn login(path: str, provider: str, access: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    update_auth_at(path) { mut auth => auth.set(provider, oauth(access)) }?
+}
+
+priv fn pooled(path: str) -> PoolInfo needs { std.sys.Fs } fails { Error } {
+    let pools = read_pools_at(accounts_path(path))?
+    if pools.get(CODEX) is .Some(p) { pool_info(p, CODEX) } else { fail Error { text: "no pool" } }
+}
+
+/// Runs `f` on accounts `one`, `two` and `three`, added the way `/accounts add` does it.
+priv fn with_three(f: (Client, str) -> str) -> str needs { Io, std.sys.Env } fails { std.sys.IoError, Error } {
+    let dir = std.r#test.TempDir.with_prefix("ai-accounts")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let c = Client.new(Environment.empty(dir.path()))
+    defer c.release()
+    let path = "${dir.path()}/auth.json"
+    login(path, CODEX, "one")?
+    for pair in [("two", "personal"), ("three", "spare")] {
+        begin_add_at(c, path, CODEX)?
+        login(path, CODEX, pair.0)?
+        let _ = finish_add_at(c, path, CODEX, .Some(pair.1.clone()))?
+    }
+    f(c, path)
+}
+
+test "the cached pool view follows every rewrite of the file" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_three { c, path => try {
+            let file = accounts_path(path)
+            let out = ""
+            for step in 0u64..5 {
+                // The new file has the same length as the old one.
+                if step == 2 { let _ = activate_at(path, CODEX, 1)? }
+                if step == 3 { let _ = activate_at(path, CODEX, 2)? }
+                if step == 4 { std.sys.Fs.remove(file) ?? () }
+                let pools = pools_at(c, file)
+                if pools.len() == 0 {
+                    out.push("none")
+                } else if pools[0].active() is .Some(a) {
+                    out.push("${a.index} ")
+                }
+            }
+            out
+        } catch { e => e.full() } }?
+        assert got == "0 0 1 2 none"
+    }
+}
+
+test "a refresh that finishes after a rotation updates only its own account" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_three { _, path => try {
+            save_refreshed_at(path, CODEX, oauth("one"), oauth("one-new"))?
+            let out = secret_at(path, CODEX)
+            // A refresh of account 1 starts, and then the pool rotates to account 2.
+            let _ = activate_at(path, CODEX, 1)?
+            save_refreshed_at(path, CODEX, oauth("one-new"), oauth("one-newer"))?
+            out.push(" ${secret_at(path, CODEX)}")
+            for i in 0u64..2 {
+                if read_pools_at(accounts_path(path))?.get(CODEX) is .Some(p) { out.push(" ${p.accounts[i].credential.access_token()}") }
+            }
+            let _ = activate_at(path, CODEX, 2)?
+            if read_pools_at(accounts_path(path))?.get(CODEX) is .Some(p) { out.push(" ${p.accounts[1].credential.access_token()}") }
+            out
+        } catch { e => e.full() } }?
+        assert got == "one-new two one-newer two two"
+    }
+}
+
+test "adding accounts adopts the saved credential and keeps it active" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_three { _, path => try {
+            let pool = pooled(path)?
+            let labels = std.text.join([a.label.clone() for a in pool.accounts], ",")
+            "$labels ${pool.accounts[0].active} ${secret_at(path, CODEX)}"
+        } catch { e => e.full() } }?
+        assert got == "account 1,personal,spare true one"
+    }
+}
+
+test "adding the same login twice does not duplicate it" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_three { c, path => try {
+            begin_add_at(c, path, CODEX)?
+            login(path, CODEX, "two")?
+            let added = finish_add_at(c, path, CODEX, .None)?
+            "${added is .None} ${pooled(path)?.accounts.len()} ${secret_at(path, CODEX)}"
+        } catch { e => e.full() } }?
+        assert got == "true 3 one"
+    }
+}
+
+test "an interrupted add preserves both credentials on the next update" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_three { c, path => try {
+            begin_add_at(c, path, CODEX)?
+            login(path, CODEX, "four")?
+            // The next process reads both files, without the state of the original window.
+            let _ = activate_at(path, CODEX, 0)?
+            let out = secret_at(path, CODEX)
+            let _ = activate_at(path, CODEX, 3)?
+            out.push(" ${secret_at(path, CODEX)}")
+            cancel_add_at(c, path, CODEX, .None)?
+            out
+        } catch { e => e.full() } }?
+        assert got == "one four"
+    }
+}
+
+test "a prepared account write is recovered before another auth write" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_three { _, path => try {
+            let auth = read_auth_at(path)?
+            let pools = read_pools_at(accounts_path(path))?
+            pools.entries[0].1.active = 1
+            auth.set(CODEX, oauth("two"))
+            let journal = core.Json.object()
+            journal.set("auth", auth_to_json(auth))
+            journal.set("accounts", pools_to_json(pools))
+            write_private_json(journal_path(path), journal)?
+            // Only the first file of the pair was replaced before the process ended.
+            write_private_json(accounts_path(path), pools_to_json(pools))?
+            login(path, "anthropic", "unrelated")?
+            let out = secret_at(path, CODEX)
+            let _ = activate_at(path, CODEX, 0)?
+            "$out ${secret_at(path, CODEX)} ${std.sys.Fs.exists(journal_path(path)) ?? true}"
+        } catch { e => e.full() } }?
+        assert got == "two one false"
+    }
+}
+
+test "cancelling an add keeps normal login and refresh behavior" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_three { c, path => try {
+            begin_add_at(c, path, CODEX)?
+            cancel_add_at(c, path, CODEX, .None)?
+            login(path, CODEX, "one-refreshed")?
+            let _ = activate_at(path, CODEX, 1)?
+            let _ = activate_at(path, CODEX, 0)?
+            "${secret_at(path, CODEX)} ${pooled(path)?.accounts.len()}"
+        } catch { e => e.full() } }?
+        assert got == "one-refreshed 3"
+    }
+}
+
+test "competing account adds are rejected until the current login ends" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = in_temp_dir { dir =>
+            let path = "$dir/auth.json"
+            let c = Client.new(Environment.empty(dir))
+            // Another client stands for another process: it holds the lock outside this one.
+            let other = Client.new(Environment.empty(dir))
+            let out = try {
+                let log = ""
+                begin_add_at(other, path, CODEX)?
+                log.push("${(try begin_add_at(c, path, CODEX)).is_err()} ${(try cancel_add_at(c, path, CODEX, .None)).is_err()}")
+                cancel_add_at(other, path, CODEX, .None)?
+                begin_add_at(c, path, CODEX)?
+                log.push(" ${(try begin_add_at(c, path, CODEX)).is_err()}")
+                login(path, CODEX, "one")?
+                log.push(" ${finish_add_at(c, path, CODEX, .None)? is .Some(_)}")
+                begin_add_at(c, path, CODEX)?
+                cancel_add_at(c, path, CODEX, .None)?
+                log
+            } catch { e => "error: ${e.full()}" }
+            c.release()
+            other.release()
+            out
+        }?
+        assert got == "true true true true"
+    }
+}
+
+test "an invalid prepared write cannot replace saved credentials" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_three { _, path =>
+            let before = std.sys.Fs.read_text(path) ?? "?"
+            std.sys.write_text(journal_path(path), "{") ?? ()
+            let refused = (try login(path, "anthropic", "unrelated")).is_err()
+            "$refused ${(std.sys.Fs.read_text(path) ?? "") == before} ${std.sys.Fs.read_text(journal_path(path)) ?? ""}"
+        }?
+        assert got == "true true {"
+    }
+}
+
+test "rotation skips limited accounts and wraps" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_three { _, path => try {
+            let out = ""
+            if rotate_at(path, CODEX, "one", .None)? is .Some(s) { out.push("${s.index}/${s.total} ${s.from}>${s.to} ${s.retry_after_secs} ${secret_at(path, CODEX)}") }
+            // Account 1 still cools down, so account 2 rotates to account 3.
+            if rotate_at(path, CODEX, "two", .Some(5))? is .Some(s) { out.push(" ${s.index} ${secret_at(path, CODEX)}") }
+            // Every other account is limited, so account 3 stays.
+            "$out ${rotate_at(path, CODEX, "three", .None)? is .None} ${secret_at(path, CODEX)}"
+        } catch { e => e.full() } }?
+        assert got == "1/3 account 1>personal 900 two 2 three true three"
+    }
+}
+
+test "rotation wraps to an account whose cooldown ended" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_three { _, path => try {
+            let _ = activate_at(path, CODEX, 2)?
+            if rotate_at(path, CODEX, "three", .None)? is .Some(s) { "${s.index} ${secret_at(path, CODEX)}" } else { "none" }
+        } catch { e => e.full() } }?
+        assert got == "0 one"
+    }
+}
+
+test "unknown secret never rotates" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_three { _, path => try { "${rotate_at(path, CODEX, "from-env", .None)? is .None} ${rotate_at(path, "anthropic", "one", .None)? is .None}" } catch { e => e.full() } }?
+        assert got == "true true"
+    }
+}
+
+test "stale failure reports the account another process activated" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_three { _, path => try {
+            let _ = activate_at(path, CODEX, 1)?
+            if rotate_at(path, CODEX, "one", .None)? is .Some(s) { "${s.index} ${secret_at(path, CODEX)}" } else { "none" }
+        } catch { e => e.full() } }?
+        assert got == "1 two"
+    }
+}
+
+test "refreshed active token is kept when rotating away" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_three { _, path => try {
+            // An OAuth refresh rewrote only auth.json.
+            login(path, CODEX, "one-refreshed")?
+            let rotated = rotate_at(path, CODEX, "one-refreshed", .None)? is .Some(_)
+            let _ = activate_at(path, CODEX, 0)?
+            "$rotated ${secret_at(path, CODEX)} ${pooled(path)?.accounts[0].is_limited()}"
+        } catch { e => e.full() } }?
+        assert got == "true one-refreshed false"
+    }
+}
+
+test "removing accounts and logout clean up" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_three { _, path => try {
+            let removed = remove_account_at(path, CODEX, 0)?
+            let out = "${removed.active} ${secret_at(path, CODEX)} ${(try remove_account_at(path, CODEX, 5)).is_err()}"
+            let gone = forget_at(path, CODEX)?
+            "$out $gone ${read_auth_at(path)?.len()} ${read_pools_at(accounts_path(path))?.len()}"
+        } catch { e => e.full() } }?
+        assert got == "true two true true 0 0"
+    }
+}
+
+/// `no` for an error of another kind, `yes` without a hint, or the hint in seconds.
+priv fn limit(error: str) -> str needs { std.sys.Clock } {
+    let .Some(hint) = rate_limit_retry_after(error) else { return "no" }
+    if hint is .Some(seconds) { "$seconds" } else { "yes" }
+}
+
+test "recognizes account limits from each provider" {
+    provide { std.sys.Clock.Live } {
+        // OpenAI Codex over HTTP and over the Responses WebSocket.
+        assert limit("HTTP 429 Too Many Requests: {\"error\":{\"type\":\"usage_limit_reached\",\"resets_in_seconds\":3600}}") == "3600"
+        assert limit("WebSocket stream failed: HTTP 429 usage_limit_reached: The usage limit has been reached (retry-after: 120s)") == "120"
+        assert limit("response.failed: usage_not_included: plan lacks Codex") == "yes"
+        // Anthropic: 429 is a limit of the account, and 529 is shared capacity.
+        assert limit("HTTP 429 Too Many Requests: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}} (retry-after: 42s)") == "42"
+        assert limit("HTTP 529 <unknown status code>: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}") == "no"
+        assert limit("overloaded_error: Overloaded") == "no"
+        // Gemini RESOURCE_EXHAUSTED with RetryInfo.
+        assert limit("HTTP 429 Too Many Requests: {\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.RetryInfo\",\"retryDelay\":\"34s\"}]}}") == "34"
+        assert limit("You exceeded your current quota. Please retry in 33.47s.") == "34"
+        // xAI without credits, and Cursor without resources.
+        assert limit("HTTP 429: Your team has either used all available credits or reached its monthly spending limit") == "yes"
+        assert limit("Cursor request failed: stream ended: {\"error\":\"ERROR_RESOURCE_EXHAUSTED\",\"details\":{\"detail\":\"Rate limit exceeded\"}}") == "yes"
+        // Unrelated failures.
+        assert limit("HTTP 401 Unauthorized: invalid token") == "no"
+        assert limit("HTTP 503 Service Unavailable: rate limit exceeded upstream") == "no"
+        assert limit("model has a 500 token limit") == "no"
+    }
+}

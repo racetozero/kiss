@@ -160,8 +160,8 @@ fn main() {
         let (name, options) = head.split_once(' ').unwrap_or((head, "null"));
         let options: Value = serde_json::from_str(options).unwrap_or_default();
         let _ = writeln!(out, "=== {name}");
-        // The crate deadlocks when it prints a value that contains itself, so a case that hangs is
-        // reported as such and left behind.
+        // The crate deadlocks when it prints a value that contains itself and panics on a huge
+        // `padStart`, so a case that gives no answer is reported as such and left behind.
         let (send, receive) = std::sync::mpsc::channel();
         let source = source.to_string();
         std::thread::spawn(move || {
@@ -174,7 +174,7 @@ fn main() {
         });
         match receive.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(text) => out.push_str(&text),
-            Err(_) => out.push_str("HUNG\n"),
+            Err(_) => out.push_str("NO ANSWER\n"),
         }
     }
     print!("{out}");

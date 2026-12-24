@@ -1,0 +1,8 @@
+/// The index behind the `@file` picker: a walk that honours git's ignore rules, one packed list of
+/// paths, a fuzzy ranking, and a service that keeps two roots fresh in the background.
+Package {
+    name: "filesearch"
+    caps: [.Fs, .Env, .Scheduler, .Clock]
+    test_caps: [.Fs, .Env, .Scheduler, .Clock]
+    ffi: Ffi { symbols: [] }
+}

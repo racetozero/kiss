@@ -1,0 +1,224 @@
+/// Characters as the Rust standard library classifies them. `std.text` has the same Unicode version;
+/// `oracle/tui-cases chars` compares every code point.
+namespace tui
+
+/// The character that starts at byte `at` of UTF-8 text.
+@inline
+@overflow(wrap)
+priv fn decode(b: [u8], at: u64) -> u32 {
+    let c = b[at].to_u32()
+    if c < 0x80 { return c }
+    if c < 0xE0 { return (c & 0x1F) << 6 | (b[at + 1] & 0x3F).to_u32() }
+    if c < 0xF0 { return (c & 0x0F) << 12 | (b[at + 1] & 0x3F).to_u32() << 6 | (b[at + 2] & 0x3F).to_u32() }
+    (c & 0x07) << 18 | (b[at + 1] & 0x3F).to_u32() << 12 | (b[at + 2] & 0x3F).to_u32() << 6 | (b[at + 3] & 0x3F).to_u32()
+}
+
+/// The character that ends at byte `to`.
+priv fn decode_before(b: [u8], to: u64) -> u32 { decode(b, char_start_before(b, to)) }
+
+/// Where the character that ends at byte `to` starts.
+priv fn char_start_before(b: [u8], to: u64) -> u64 {
+    let at = to - 1
+    while at > 0 && b[at] & 0xC0 == 0x80 { at -= 1 }
+    at
+}
+
+@inline
+priv fn is_whitespace(c: u32) -> bool {
+    if c < 0x80 { return c == ' ' || (c >= 0x09 && c <= 0x0D) }
+    std.text.is_whitespace(std.text.Char(c))
+}
+
+/// C0 and C1 control characters.
+@inline
+priv fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7F && c < 0xA0) }
+
+/// The next run of characters that are not Unicode white space, from `at` on: its start and end.
+/// Moves `at` after it. The start is the length of `b` when no word is left.
+priv fn next_word(b: [u8], mut at: u64) -> (u64, u64) {
+    while at < b.len() && is_whitespace(decode(b, at)) { at += utf8_size(b[at]) }
+    let start = at
+    while at < b.len() && !is_whitespace(decode(b, at)) { at += utf8_size(b[at]) }
+    (start, at)
+}
+
+/// `s` in lower case, one character at a time: a final sigma is not special here, but the only
+/// character with a longer lower case, U+0130, is.
+priv fn push_lower(c: u32, mut out: Vec<u32>) {
+    if c == 0x130 {
+        out.push('i')
+        out.push(0x307)
+        return
+    }
+    let lower: u32 = std.text.lower_char(std.text.Char(c))
+    out.push(lower)
+}
+
+/// `str::to_lowercase`: a capital sigma at the end of a word becomes the final form.
+pub fn lower_text(s: str) -> str {
+    let b: [u8] = s
+    let out: str = std.text.with_capacity(b.len())
+    let at: u64 = 0
+    while at < b.len() {
+        let c = decode(b, at)
+        let next = at + utf8_size(b[at])
+        if c == 0x3A3 {
+            out.push(if is_final_sigma(b, at, next) { "ς" } else { "σ" })
+        } else {
+            let lower: Vec<u32> = []
+            push_lower(c, mut lower)
+            for l in lower { out.push_scalar(l) }
+        }
+        at = next
+    }
+    out
+}
+
+/// Unicode's Final_Sigma condition: a letter before and none after, case-ignorable marks aside.
+priv fn is_final_sigma(b: [u8], at: u64, next: u64) -> bool {
+    let i = at
+    let before = false
+    while i > 0 {
+        i = char_start_before(b, i)
+        let c = decode(b, i)
+        if is_case_ignorable(c) { continue }
+        before = is_cased(c)
+        break
+    }
+    if !before { return false }
+    i = next
+    while i < b.len() {
+        let c = decode(b, i)
+        i += utf8_size(b[i])
+        if is_case_ignorable(c) { continue }
+        return !is_cased(c)
+    }
+    true
+}
+
+priv fn is_cased(c: u32) -> bool {
+    let ch = std.text.Char(c)
+    std.text.lower_char(ch) != c || std.text.upper_char(ch) != c
+}
+
+/// Punctuation and marks that Final_Sigma looks through, as far as a prompt can hold them.
+priv fn is_case_ignorable(c: u32) -> bool {
+    c == '\'' || c == '.' || c == ':' || c == '^' || c == '`' || c == 0xA8 || c == 0xAD || c == 0xAF || c == 0xB4
+        || c == 0xB7 || c == 0xB8 || (c >= 0x2B0 && c <= 0x36F) || (c >= 0x483 && c <= 0x489) || c == 0x2018
+        || c == 0x2019 || c == 0x2024 || c == 0x2027 || (c >= 0x200B && c <= 0x200F) || (c >= 0xFE00 && c <= 0xFE0F)
+}
+
+/// Full case folding, as the crate `unicase` compares link labels.
+pub fn fold_text(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let at: u64 = 0
+    while at < b.len() {
+        let next = at + utf8_size(b[at])
+        if b[at] < 0x80 {
+            out.push_byte(std.text.ascii_lower(b[at]))
+        } else if fold_index(decode(b, at)) is .Some(i) {
+            let from: u64 = if i == 0 { 0 } else { FOLD_ENDS[i - 1].to_u64() }
+            out.push_bytes(FOLD_TEXTS[from..FOLD_ENDS[i].to_u64()])
+        } else {
+            out.push_bytes(b[at..next])
+        }
+        at = next
+    }
+    out.into_str_lossy()
+}
+
+priv fn fold_index(c: u32) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = FOLD_CHARS.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if FOLD_CHARS[mid] < c { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < FOLD_CHARS.len() && FOLD_CHARS[lo] == c { .Some(lo) } else { .None }
+}
+
+priv const GC_CR: u8 = 1
+priv const GC_LF: u8 = 2
+priv const GC_CONTROL: u8 = 3
+priv const GC_EXTEND: u8 = 4
+priv const GC_INCB_EXTEND: u8 = 5
+priv const GC_INCB_LINKER: u8 = 6
+priv const GC_ZWJ: u8 = 7
+priv const GC_REGIONAL: u8 = 8
+priv const GC_PREPEND: u8 = 9
+priv const GC_SPACING: u8 = 10
+priv const GC_L: u8 = 11
+priv const GC_V: u8 = 12
+priv const GC_T: u8 = 13
+priv const GC_LV: u8 = 14
+priv const GC_LVT: u8 = 15
+priv const GC_PICTOGRAPH: u8 = 16
+priv const GC_CONSONANT: u8 = 17
+
+@inline
+priv fn grapheme_class(c: u32) -> u8 {
+    GRAPHEME_CLASSES[GRAPHEME_INDEX[(c >> 7).to_u64()].to_u64() * 128 + (c & 127).to_u64()]
+}
+
+/// The end of the extended grapheme cluster that starts at `at`, as unicode-segmentation finds it.
+/// `std.text.next_grapheme` follows a newer Unicode version, so its clusters differ for a few marks.
+@inline
+pub fn grapheme_end(b: [u8], at: u64) -> u64 {
+    // Two printable ASCII bytes never join.
+    if b[at] >= 0x20 && b[at] < 0x7F && (at + 1 >= b.len() || b[at + 1] < 0x80) { return at + 1 }
+    long_grapheme_end(b, at)
+}
+
+priv fn long_grapheme_end(b: [u8], from: u64) -> u64 {
+    let before = grapheme_class(decode(b, from))
+    let at = from + utf8_size(b[from])
+    // What the cluster holds so far, for the rules that look further back than one character.
+    let flags: u64 = if before == GC_REGIONAL { 1 } else { 0 }
+    let emoji = before == GC_PICTOGRAPH
+    let consonant = before == GC_CONSONANT
+    let linked = false
+    while at < b.len() {
+        let after = grapheme_class(decode(b, at))
+        let joins = if before == GC_CR {
+            after == GC_LF
+        } else if before == GC_LF || before == GC_CONTROL || (after >= GC_CR && after <= GC_CONTROL) {
+            false
+        } else if (after >= GC_EXTEND && after <= GC_ZWJ) || after == GC_SPACING || before == GC_PREPEND {
+            true
+        } else if after == GC_CONSONANT {
+            consonant && linked
+        } else if after == GC_PICTOGRAPH {
+            before == GC_ZWJ && emoji
+        } else if after == GC_REGIONAL {
+            before == GC_REGIONAL && flags % 2 == 1
+        } else if before == GC_L {
+            after == GC_L || after == GC_V || after == GC_LV || after == GC_LVT
+        } else if before == GC_LV || before == GC_V {
+            after == GC_V || after == GC_T
+        } else {
+            (before == GC_LVT || before == GC_T) && after == GC_T
+        }
+        if !joins { return at }
+        if after == GC_REGIONAL { flags += 1 }
+        if after == GC_PICTOGRAPH {
+            emoji = true
+        } else if after == GC_ZWJ {
+            // Only one joiner may stand between two pictographs.
+            emoji = emoji && before != GC_ZWJ
+        } else if after < GC_EXTEND || after > GC_INCB_LINKER || before == GC_ZWJ {
+            emoji = false
+        }
+        if after == GC_CONSONANT {
+            consonant = true
+            linked = false
+        } else if after == GC_INCB_LINKER {
+            linked = true
+        } else if after != GC_INCB_EXTEND && after != GC_ZWJ {
+            consonant = false
+        }
+        before = after
+        at += utf8_size(b[at])
+    }
+    at
+}

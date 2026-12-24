@@ -1,0 +1,611 @@
+/// The character grid that graphs are drawn on, with the shortest-path router for edges.
+///
+/// Translated from `layout/grid.rs` of `mermaid-text` 0.58.0. Each cell has a character, the
+/// directions in which a line leaves it, and what the router may do there.
+namespace diagrams
+
+struct Grid {
+    width: u64
+    height: u64
+    glyphs: Vec<u32>
+    /// `UP`, `DOWN`, `LEFT` and `RIGHT` bits.
+    dirs: Vec<u8>
+    /// One of the `FREE`..`INNER` values.
+    kinds: Vec<u8>
+    /// `PROTECTED`, `CONTINUED` and `TOUCHED` bits.
+    flags: Vec<u8>
+    /// Combining characters, by cell.
+    marks: Map<u64, str>
+    /// The index in `urls` plus one, by cell; empty until a link is drawn.
+    links: Vec<u32>
+    urls: Vec<str>
+    /// The router's cost of each cell; the high half is the search it belongs to.
+    costs: Vec<u64>
+    came: Vec<u8>
+    search: u64
+}
+
+/// More cells than any real diagram has. The crate would allocate gigabytes.
+priv const MAX_CELLS: u64 = 16_000_000
+
+priv const UP: u8 = 1
+priv const DOWN: u8 = 2
+priv const LEFT: u8 = 4
+priv const RIGHT: u8 = 8
+
+priv const FREE: u8 = 0
+priv const NODE_BOX: u8 = 1
+priv const EDGE_ACROSS: u8 = 2
+priv const EDGE_UPRIGHT: u8 = 3
+priv const INNER: u8 = 4
+
+/// Later lines leave the cell alone.
+priv const PROTECTED: u8 = 1
+/// The right half of a wide character.
+priv const CONTINUED: u8 = 2
+priv const TOUCHED: u8 = 4
+
+/// Line characters by direction bits: `" │││─┘┐┤─└┌├─┴┬┼"`.
+priv const LINES: [u32; 16] = [
+    0x20, 0x2502, 0x2502, 0x2502, 0x2500, 0x2518, 0x2510, 0x2524,
+    0x2500, 0x2514, 0x250C, 0x251C, 0x2500, 0x2534, 0x252C, 0x253C
+]
+
+/// The same for thick lines: `" ┃┃┃━┛┓┫━┗┏┣━┻┳╋"`.
+priv const THICK_LINES: [u32; 16] = [
+    0x20, 0x2503, 0x2503, 0x2503, 0x2501, 0x251B, 0x2513, 0x252B,
+    0x2501, 0x2517, 0x250F, 0x2523, 0x2501, 0x253B, 0x2533, 0x254B
+]
+
+priv const LINE_ACROSS: u32 = 0x2500
+priv const LINE_UPRIGHT: u32 = 0x2502
+priv const CORNER_TL: u32 = 0x250C
+priv const CORNER_TR: u32 = 0x2510
+priv const CORNER_BL: u32 = 0x2514
+priv const CORNER_BR: u32 = 0x2518
+priv const TEE_RIGHT: u32 = 0x251C
+priv const TEE_LEFT: u32 = 0x2524
+priv const TEE_DOWN: u32 = 0x252C
+priv const TEE_UP: u32 = 0x2534
+priv const CROSS: u32 = 0x253C
+priv const THICK_CROSS: u32 = 0x254B
+priv const DOTTED_ACROSS: u32 = 0x2504
+priv const DOTTED_UPRIGHT: u32 = 0x2506
+priv const SLASH: u32 = 0x2571
+priv const BACKSLASH: u32 = 0x2572
+priv const HEAD_UP: u32 = 0x25B4
+priv const HEAD_RIGHT: u32 = 0x25B8
+priv const HEAD_DOWN: u32 = 0x25BE
+priv const HEAD_LEFT: u32 = 0x25C2
+priv const TIP_CIRCLE: u32 = 0x25CB
+priv const TIP_CROSS: u32 = 0xD7
+
+priv fn new_grid(width: u64, height: u64) -> Grid {
+    let n = width * height
+    Grid {
+        width
+        height
+        glyphs: Vec.filled(n, ' ')
+        dirs: Vec.filled(n, 0)
+        kinds: Vec.filled(n, FREE)
+        flags: Vec.filled(n, 0)
+        marks: Map.new()
+        links: []
+        urls: []
+        costs: []
+        came: []
+        search: 0
+    }
+}
+
+/// The index of a cell, or `NONE` outside of the grid.
+@inline
+fn Grid.at(g: Grid, col: u64, row: u64) -> u64 {
+    if col < g.width && row < g.height { row * g.width + col } else { NONE }
+}
+
+fn Grid.get(g: Grid, col: u64, row: u64) -> u32 {
+    let i = g.at(col, row)
+    if i == NONE { ' ' } else { g.glyphs[i] }
+}
+
+fn Grid.set(mut g: Grid, col: u64, row: u64, glyph: u32) {
+    let i = g.at(col, row)
+    if i == NONE || g.flags[i] & CONTINUED != 0 { return }
+    // Nothing below U+1100 is wide.
+    let wide = glyph >= 0x1100 && char_width(glyph) == .Some(2)
+    if wide && col + 1 >= g.width { return }
+    g.release(col, i)
+    if wide {
+        g.release(col + 1, i + 1)
+        g.glyphs[i + 1] = ' '
+        g.flags[i + 1] |= CONTINUED | PROTECTED
+    }
+    g.glyphs[i] = glyph
+}
+
+/// Forgets what belongs to the character of a cell: its combining marks and its right half.
+fn Grid.release(mut g: Grid, col: u64, i: u64) {
+    if !g.marks.is_empty() { let _ = g.marks.remove(i) }
+    if col + 1 < g.width && g.flags[i + 1] & CONTINUED != 0 { g.flags[i + 1] &= ~(CONTINUED | PROTECTED) }
+}
+
+fn Grid.set_unless_protected(mut g: Grid, col: u64, row: u64, glyph: u32) {
+    let i = g.at(col, row)
+    if i != NONE && g.flags[i] & PROTECTED == 0 { g.set(col, row, glyph) }
+}
+
+fn Grid.protect(mut g: Grid, col: u64, row: u64) {
+    let i = g.at(col, row)
+    if i != NONE { g.flags[i] |= PROTECTED }
+}
+
+fn Grid.unprotect(mut g: Grid, col: u64, row: u64) {
+    let i = g.at(col, row)
+    if i != NONE { g.flags[i] &= ~PROTECTED }
+}
+
+/// Adds lines to a cell, unless something other than lines is protected there.
+fn Grid.add_dirs(mut g: Grid, col: u64, row: u64, bits: u8) {
+    let i = g.at(col, row)
+    if i == NONE || g.flags[i] & CONTINUED != 0 || g.flags[i] & PROTECTED != 0 && g.dirs[i] == 0 { return }
+    g.dirs[i] |= bits
+    g.set(col, row, LINES[g.dirs[i].to_u64()])
+}
+
+fn Grid.replace_dirs(mut g: Grid, col: u64, row: u64, bits: u8) {
+    let i = g.at(col, row)
+    if i == NONE || g.flags[i] & PROTECTED != 0 && g.dirs[i] == 0 { return }
+    g.dirs[i] = bits
+    g.set(col, row, LINES[bits.to_u64()])
+}
+
+fn Grid.mark_box(mut g: Grid, col: u64, row: u64, width: u64, height: u64) {
+    for y in row..std.num.min(row + height, g.height) {
+        for x in col..std.num.min(col + width, g.width) { g.kinds[y * g.width + x] = NODE_BOX }
+    }
+}
+
+fn Grid.mark_inner(mut g: Grid, col: u64, row: u64, width: u64, height: u64) {
+    for y in row..std.num.min(row + height, g.height) {
+        for x in col..std.num.min(col + width, g.width) {
+            let i = y * g.width + x
+            if g.kinds[i] == FREE { g.kinds[i] = INNER }
+        }
+    }
+}
+
+/// Outside of the grid counts as a node.
+fn Grid.is_box(g: Grid, col: u64, row: u64) -> bool {
+    let i = g.at(col, row)
+    i == NONE || g.kinds[i] == NODE_BOX
+}
+
+/// The text of the drawing without blank lines around it.
+fn Grid.text(g: Grid) -> str {
+    let out = std.bytes.Bytes.with_capacity(g.width * g.height + g.height)
+    let started = false
+    let blank: u64 = 0
+    let line = ""
+    for row in 0..g.height {
+        line = ""
+        let link: u32 = 0
+        for col in 0..g.width {
+            let i = row * g.width + col
+            if g.flags[i] & CONTINUED != 0 { continue }
+            if !g.links.is_empty() && g.links[i] != link {
+                if link != 0 { line.push("\u{1b}]8;;\u{1b}\\") }
+                link = g.links[i]
+                if link != 0 {
+                    line.push("\u{1b}]8;;")
+                    line.push(g.urls[link.to_u64() - 1])
+                    line.push("\u{1b}\\")
+                }
+            }
+            line.push_scalar(g.glyphs[i])
+            if !g.marks.is_empty() {
+                if g.marks.get_view(i) is .Some(marks) { line.push(marks) }
+            }
+        }
+        if link != 0 { line.push("\u{1b}]8;;\u{1b}\\") }
+        let shown: view str = if g.links.is_empty() { trim_end(line) } else { trim_spaces(line) }
+        if shown.is_empty() {
+            blank += 1
+            continue
+        }
+        if started { for _ in 0..blank + 1 { out.push_byte('\n') } }
+        started = true
+        blank = 0
+        out.push_str(shown)
+    }
+    out.to_str() ?? ""
+}
+
+/// `s` without the spaces at its end.
+priv fn trim_spaces(s: str) -> view str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == ' ' { end -= 1 }
+    s[..end]
+}
+
+/// Writes one line of text. Characters that do not fit are dropped.
+fn Grid.write(mut g: Grid, col: u64, row: u64, text: str, protect: bool) {
+    if row >= g.height { return }
+    let x = col
+    let last = NONE
+    for c in text.chars() {
+        let width = char_width(c) ?? 1
+        if width == 0 {
+            if last != NONE {
+                let marks = g.marks.lookup(last) ?? ""
+                marks.push_scalar(c)
+                g.marks.insert(last, marks)
+            }
+            continue
+        }
+        if x >= g.width || width > g.width - x { break }
+        last = NONE
+        let i = row * g.width + x
+        if g.flags[i] & CONTINUED == 0 {
+            g.set(x, row, c)
+            last = i
+            if protect { g.flags[i] |= PROTECTED }
+        }
+        x += width
+    }
+}
+
+fn Grid.link(mut g: Grid, col: u64, row: u64, width: u64, url: str) {
+    if g.links.is_empty() { g.links = Vec.filled(g.width * g.height, 0) }
+    let known = g.urls.index_of(url) catch {
+        NotFound => {
+            g.urls.push(url.clone())
+            g.urls.len() - 1
+        }
+    }
+    for x in col..std.num.min(col + width, g.width) {
+        if row < g.height { g.links[row * g.width + x] = known.to_u32() + 1 }
+    }
+}
+
+/// A frame with the given corners: top left, top right, bottom left, bottom right.
+fn Grid.frame(mut g: Grid, col: u64, row: u64, width: u64, height: u64, corners: [u32; 4]) {
+    if width < 2 || height < 2 { return }
+    let (right, bottom) = (col + width - 1, row + height - 1)
+    g.set(col, row, corners[0])
+    g.set(right, row, corners[1])
+    g.set(col, bottom, corners[2])
+    g.set(right, bottom, corners[3])
+    for x in col + 1..right {
+        g.set_unless_protected(x, row, LINE_ACROSS)
+        g.set_unless_protected(x, bottom, LINE_ACROSS)
+    }
+    for y in row + 1..bottom {
+        g.set_unless_protected(col, y, LINE_UPRIGHT)
+        g.set_unless_protected(right, y, LINE_UPRIGHT)
+    }
+}
+
+priv const SQUARE: [u32; 4] = [CORNER_TL, CORNER_TR, CORNER_BL, CORNER_BR]
+priv const ROUND: [u32; 4] = [0x256D, 0x256E, 0x2570, 0x256F]
+
+fn Grid.draw_shape(mut g: Grid, shape: Shape, col: u64, row: u64, geom: Geom) {
+    let (width, height) = (geom.width, geom.height)
+    let (right, bottom) = (col + width - 1, row + height - 1)
+    if shape is .BarAcross | .BarUpright {
+        for y in row..row + height { for x in col..col + width { g.set(x, y, 0x2588) } }
+        return
+    }
+    let round = shape is .Rounded | .Note | .Circle | .Stadium | .Cylinder | .DoubleCircle
+    g.frame(col, row, width, height, if round { ROUND } else { SQUARE })
+    let middle = row + height / 2
+    match shape {
+        .Circle | .Stadium => {
+            g.set(col, middle, '(')
+            g.set(right, middle, ')')
+            if shape == .Stadium {
+                g.protect(col, middle)
+                g.protect(right, middle)
+            }
+        }
+        .Subroutine => {
+            for y in row + 1..bottom {
+                g.set(col + 1, y, LINE_UPRIGHT)
+                g.set(right - 1, y, LINE_UPRIGHT)
+            }
+        }
+        .Cylinder => { for x in col + 2..right - 1 { g.set(x, row + 1, LINE_ACROSS) } }
+        .Hexagon | .Diamond => {
+            g.set_corners(col, row, right, bottom, [SLASH, BACKSLASH, BACKSLASH, SLASH])
+            if shape == .Hexagon {
+                g.set(col, middle, '<')
+                g.set(right, middle, '>')
+                g.protect(col, middle)
+                g.protect(right, middle)
+            }
+        }
+        .Asymmetric => {
+            g.set(right, middle, 0x27E9)
+            g.protect(right, middle)
+        }
+        .Parallelogram => g.set_corners(col, row, right, bottom, [SLASH, SLASH, SLASH, SLASH])
+        .ParallelogramBackslash => g.set_corners(col, row, right, bottom, [BACKSLASH, BACKSLASH, BACKSLASH, BACKSLASH])
+        .Trapezoid | .TrapezoidInverted => {
+            g.set(col, row, if shape == .Trapezoid { SLASH } else { BACKSLASH })
+            g.set(right, row, if shape == .Trapezoid { BACKSLASH } else { SLASH })
+            g.protect(col, row)
+            g.protect(right, row)
+        }
+        .DoubleCircle => g.frame(col + 1, row + 1, width - 2, height - 2, ROUND)
+        _ => {}
+    }
+}
+
+fn Grid.set_corners(mut g: Grid, left: u64, top: u64, right: u64, bottom: u64, corners: [u32; 4]) {
+    g.set(left, top, corners[0])
+    g.set(right, top, corners[1])
+    g.set(left, bottom, corners[2])
+    g.set(right, bottom, corners[3])
+}
+
+@derive(Copy)
+priv struct Step {
+    /// The cost so far plus the distance to the end. The crate's costs are halves; these are doubled.
+    total: u32
+    cost: u32
+    at: u32
+    dir: u8
+}
+
+/// Adds to a heap with the smallest `total` on top. Which of two equal steps comes first decides
+/// how edges run, so `push_step` and `pop_step` move elements exactly as Rust's `BinaryHeap` does.
+priv fn push_step(mut heap: Vec<Step>, step: Step) {
+    heap.push(step)
+    sift_up(mut heap, heap.len() - 1)
+}
+
+priv fn sift_up(mut heap: Vec<Step>, from: u64) {
+    let i = from
+    let step = heap[i]
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if step.total >= heap[parent].total { break }
+        heap[i] = heap[parent]
+        i = parent
+    }
+    heap[i] = step
+}
+
+priv fn pop_step(mut heap: Vec<Step>) -> Option<Step> {
+    let .Some(last) = heap.try_pop() else { return .None }
+    if heap.is_empty() { return .Some(last) }
+    let top = heap[0]
+    let n = heap.len()
+    let i: u64 = 0
+    let child: u64 = 1
+    // Down to the bottom without comparing with `last`, then up again.
+    while child + 1 < n {
+        if heap[child].total >= heap[child + 1].total { child += 1 }
+        heap[i] = heap[child]
+        i = child
+        child = 2 * i + 1
+    }
+    if child + 1 == n {
+        heap[i] = heap[child]
+        i = child
+    }
+    heap[i] = last
+    sift_up(mut heap, i)
+    .Some(top)
+}
+
+/// Draws the cheapest line between two cells. Turns, other lines and, for `back` edges, the area
+/// between the nodes cost more. `.None` when there is nothing to draw.
+priv fn route_edge(mut g: Grid, from: Cell, to: Cell, across_first: bool, tip: u32, back: bool) -> Option<Vec<Cell>> {
+    let start = g.at(from.col, from.row)
+    let goal = g.at(to.col, to.row)
+    if start == goal || start == NONE || goal == NONE { return .None }
+    let width = g.width
+    if g.costs.is_empty() {
+        g.costs = Vec.filled(width * g.height, 0)
+        g.came = Vec.filled(width * g.height, 0)
+    }
+    g.search += 1
+    let search = g.search << 32
+    g.costs[start] = search
+    let heap: Vec<Step> = []
+    push_step(mut heap, Step { total: 0, cost: 0, at: start.to_u32(), dir: if across_first { 0 } else { 1 } })
+    let found = false
+    while pop_step(mut heap) is .Some(step) {
+        let at: u64 = step.at.to_u64()
+        if step.cost.to_u64() > g.costs[at] & 0xFFFF_FFFF { continue }
+        if at == goal {
+            found = true
+            break
+        }
+        let (col, row) = (at % width, at / width)
+        // Right, down, left, up.
+        for dir in 0u8..4 {
+            let next = if dir == 0 {
+                if col + 1 == width { continue }
+                at + 1
+            } else if dir == 1 {
+                if row + 1 == g.height { continue }
+                at + width
+            } else if dir == 2 {
+                if col == 0 { continue }
+                at - 1
+            } else {
+                if row == 0 { continue }
+                at - width
+            }
+            let kind = g.kinds[next]
+            if kind == NODE_BOX && next != goal { continue }
+            let along = kind == if dir % 2 == 0 { EDGE_ACROSS } else { EDGE_UPRIGHT }
+            let cost = step.cost + 2
+            if along { cost += 20 } else if kind == EDGE_ACROSS || kind == EDGE_UPRIGHT { cost += 6 }
+            if kind == INNER && back { cost += 16 }
+            if dir != step.dir { cost += 1 }
+            let known = g.costs[next]
+            if known >= search && cost.to_u64() >= known & 0xFFFF_FFFF { continue }
+            g.costs[next] = search | cost.to_u64()
+            g.came[next] = dir
+            let left = 2 * (distance(next % width, to.col) + distance(next / width, to.row))
+            push_step(mut heap, Step { total: cost + left.to_u32(), cost, at: next.to_u32(), dir })
+        }
+    }
+    if !found {
+        g.draw_elbow(from, to, across_first, tip)
+        return .Some([from, to])
+    }
+    let path: Vec<Cell> = [to]
+    let at = goal
+    while at != start {
+        let dir = g.came[at]
+        at = if dir == 0 { at - 1 } else if dir == 1 { at - width } else if dir == 2 { at + 1 } else { at + width }
+        path.push(Cell { col: at % width, row: at / width })
+    }
+    path.reverse()
+    g.draw_path(path, tip)
+    .Some(path)
+}
+
+/// A line with at most one corner, drawn over everything. For ends that no path connects.
+fn Grid.draw_elbow(mut g: Grid, from: Cell, to: Cell, across_first: bool, tip: u32) {
+    if across_first {
+        for x in std.num.min(from.col, to.col)..std.num.max(from.col, to.col) { g.add_dirs(x, from.row, LEFT | RIGHT) }
+        if from.row != to.row {
+            g.add_dirs(to.col, from.row, if to.col > from.col { LEFT } else { RIGHT } | if to.row > from.row { DOWN } else { UP })
+            for y in std.num.min(from.row, to.row) + 1..std.num.max(from.row, to.row) { g.add_dirs(to.col, y, UP | DOWN) }
+        }
+    } else {
+        for y in std.num.min(from.row, to.row)..std.num.max(from.row, to.row) { g.add_dirs(from.col, y, UP | DOWN) }
+        if from.col != to.col {
+            g.add_dirs(from.col, to.row, if to.row > from.row { UP } else { DOWN } | if to.col > from.col { RIGHT } else { LEFT })
+            for x in std.num.min(from.col, to.col) + 1..std.num.max(from.col, to.col) { g.add_dirs(x, to.row, LEFT | RIGHT) }
+        }
+    }
+    g.set(to.col, to.row, tip)
+    g.protect(to.col, to.row)
+}
+
+/// The direction from `a` towards `b`.
+priv fn towards(a: Cell, b: Cell) -> u8 {
+    if b.col < a.col { LEFT } else if b.col > a.col { RIGHT } else if b.row < a.row { UP } else if b.row > a.row { DOWN } else { 0 }
+}
+
+/// The lines that a path has in its cell `i`.
+priv fn path_dirs(path: Vec<Cell>, i: u64) -> u8 {
+    let bits = if i > 0 { towards(path[i], path[i - 1]) } else { 0 }
+    if i + 1 < path.len() { bits | towards(path[i], path[i + 1]) } else { bits }
+}
+
+/// Draws a path of two or more cells and marks them as taken by an edge.
+fn Grid.draw_path(mut g: Grid, path: Vec<Cell>, tip: u32) {
+    if path.len() < 2 { return }
+    let last = path.len() - 1
+    for i in 0..path.len() {
+        let c = path[i]
+        let at = g.at(c.col, c.row)
+        if at != NONE && (g.kinds[at] == FREE || g.kinds[at] == INNER) {
+            let other = if i < last { path[i + 1] } else { path[i - 1] }
+            g.kinds[at] = if other.col != c.col {
+                EDGE_ACROSS
+            } else if other.row != c.row || i == last {
+                EDGE_UPRIGHT
+            } else {
+                g.kinds[at]
+            }
+        }
+        if i == last {
+            g.set(c.col, c.row, tip)
+            g.protect(c.col, c.row)
+        } else {
+            g.add_dirs(c.col, c.row, path_dirs(path, i))
+        }
+    }
+}
+
+/// Takes the lines of a path back out. Its cells stay marked as taken.
+fn Grid.erase_path(mut g: Grid, path: Vec<Cell>) {
+    if path.len() < 2 { return }
+    for i in 0..path.len() {
+        let at = g.at(path[i].col, path[i].row)
+        if at == NONE || g.flags[at] & CONTINUED != 0 { continue }
+        if i + 1 == path.len() {
+            g.flags[at] &= ~PROTECTED
+            g.set(path[i].col, path[i].row, LINES[g.dirs[at].to_u64()])
+            continue
+        }
+        let bits = path_dirs(path, i)
+        if bits == 0 || g.dirs[at] & bits != bits { continue }
+        g.dirs[at] &= ~bits
+        if g.flags[at] & PROTECTED == 0 { g.set(path[i].col, path[i].row, LINES[g.dirs[at].to_u64()]) }
+    }
+}
+
+/// Draws the first `count` cells of a path again as a dotted or thick line.
+fn Grid.restroke(mut g: Grid, path: Vec<Cell>, count: u64, stroke: Stroke) {
+    if stroke == .Solid { return }
+    for i in 0..count {
+        let c = path[i]
+        let at = g.at(c.col, c.row)
+        if at == NONE || g.flags[at] & (CONTINUED | PROTECTED) != 0 { continue }
+        let bits = g.dirs[at]
+        g.set(c.col, c.row, if stroke == .Thick {
+            THICK_LINES[bits.to_u64()]
+        } else if bits >= 1 && bits <= 3 {
+            DOTTED_UPRIGHT
+        } else if bits == 4 || bits == 8 || bits == 12 {
+            DOTTED_ACROSS
+        } else {
+            LINES[bits.to_u64()]
+        })
+    }
+}
+
+priv fn is_cross(glyph: u32) -> bool { glyph == CROSS || glyph == THICK_CROSS }
+
+fn Grid.crossings(g: Grid) -> u64 {
+    let n: u64 = 0
+    for glyph in g.glyphs { if is_cross(glyph) { n += 1 } }
+    n
+}
+
+priv struct Saved {
+    at: u64
+    glyph: u32
+    dirs: u8
+    kind: u8
+    flags: u8
+    marks: Option<str>
+}
+
+/// How many crossings the grid would have with the path `old` replaced by `new`.
+fn Grid.crossings_with(mut g: Grid, crossings: u64, old: Vec<Cell>, new: Vec<Cell>) -> u64 {
+    let end = old[old.len() - 1]
+    let tip = g.get(end.col, end.row)
+    // Only cells on the paths can change, and the ones to their right.
+    let saved: Vec<Saved> = []
+    let count = crossings
+    for k in 0..2 * (old.len() + new.len()) {
+        let i = k / 2
+        let c = if i < old.len() { old[i] } else { new[i - old.len()] }
+        let at = g.at(c.col + k % 2, c.row)
+        if at == NONE || g.flags[at] & TOUCHED != 0 { continue }
+        saved.push(Saved { at, glyph: g.glyphs[at], dirs: g.dirs[at], kind: g.kinds[at], flags: g.flags[at], marks: g.marks.lookup(at) })
+        g.flags[at] |= TOUCHED
+        if is_cross(g.glyphs[at]) { count -= 1 }
+    }
+    g.erase_path(old)
+    g.draw_path(new, tip)
+    for s in move saved {
+        if is_cross(g.glyphs[s.at]) { count += 1 }
+        g.glyphs[s.at] = s.glyph
+        g.dirs[s.at] = s.dirs
+        g.kinds[s.at] = s.kind
+        g.flags[s.at] = s.flags
+        if s.marks is .Some(marks) { g.marks.insert(s.at, marks.clone()) }
+    }
+    count
+}

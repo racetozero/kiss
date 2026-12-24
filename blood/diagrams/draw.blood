@@ -1,0 +1,681 @@
+/// Draws a placed graph: borders, edges, nodes and labels, in the order that `render/unicode.rs` of
+/// `mermaid-text` 0.58.0 uses. Later steps repair or cover what earlier ones drew.
+namespace diagrams
+
+/// The drawing of a graph, or `.None` when it would be too large.
+priv fn draw_graph(g: Graph, plan: Plan, cells: Vec<Cell>, bounds: Vec<Bounds>) -> Option<str> {
+    let direction = g.direction
+    let across = is_horizontal(direction)
+    // Where edges attach. A start or end marker of a composite state that only outside states use
+    // is not drawn; its edges end at the border of the composite.
+    let spots = cells.clone()
+    let geoms = plan.geoms.clone()
+    let hidden: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    for node in 0..g.nodes.len() {
+        let target = marker_target(g, bounds, g.nodes[node].id)
+        if target == NONE || !only_outside_edges(g, bounds[target].subgraph, node) { continue }
+        hidden[node] = true
+        spots[node] = Cell { col: bounds[target].col, row: bounds[target].row }
+        geoms[node] = Geom { width: bounds[target].width, height: bounds[target].height, text_row: 1 }
+    }
+    for node in 0..g.nodes.len() {
+        let labels = g.nodes[node].relabeled
+        if !labels.is_empty() { geoms[node] = node_geom(Node { id: "", label: labels[labels.len() - 1].clone(), shape: g.nodes[node].shape }) }
+    }
+    // Edges can also end at a subgraph.
+    for i in 0..g.subgraphs.len() {
+        spots.push(Cell { col: 0, row: 0 })
+        geoms.push(Geom { width: 0, height: 0, text_row: 0 })
+        for b in bounds {
+            if b.subgraph != i { continue }
+            spots[g.nodes.len() + i] = Cell { col: b.col, row: b.row }
+            geoms[g.nodes.len() + i] = Geom { width: b.width, height: b.height, text_row: 1 }
+            break
+        }
+    }
+    let (width, height) = grid_size(g, plan, cells, bounds, spots)
+    if width > MAX_CELLS || height > MAX_CELLS || width * height > MAX_CELLS { return .None }
+    let grid = new_grid(width, height)
+    for i in 0..bounds.len() {
+        let b = bounds[bounds.len() - 1 - i]
+        draw_border(mut grid, b, g.subgraphs[b.subgraph].label)
+    }
+    let boxes: Vec<Rect> = []
+    for node in 0..g.nodes.len() {
+        if hidden[node] { continue }
+        grid.mark_box(cells[node].col, cells[node].row, geoms[node].width, geoms[node].height)
+        boxes.push(Rect { col: cells[node].col, row: cells[node].row, width: geoms[node].width, height: geoms[node].height })
+    }
+    mark_hull(mut grid, boxes)
+
+    let n = g.edges.len()
+    let dirs: Vec<Direction> = Vec.with_capacity(n)
+    let back: Vec<bool> = Vec.with_capacity(n)
+    let tips: Vec<u32> = Vec.with_capacity(n)
+    let labeled: Vec<bool> = Vec.with_capacity(n)
+    for e in g.edges {
+        let (a, b) = (spots[e.from], spots[e.to])
+        let same_layer = if across { a.col == b.col } else { a.row == b.row }
+        let dir: Direction = if e.from != e.to && same_layer { if across { .Down } else { .Right } } else { direction }
+        let goes_back = e.from == e.to || runs_back(a, b, dir)
+        dirs.push(dir)
+        back.push(goes_back)
+        labeled.push(e.label is .Some(_))
+        tips.push(if goes_back {
+            if is_horizontal(dir) { HEAD_UP } else { HEAD_LEFT }
+        } else {
+            head_towards(dir)
+        })
+    }
+    let fan = across && g.subgraphs.is_empty()
+    for node in g.nodes { if !(node.shape is .Rectangle | .Cylinder) { fan = false } }
+    let ends = attach_edges(g, spots, geoms, dirs, back, fan)
+
+    let sent: Vec<u64> = Vec.filled(spots.len(), 0)
+    let returned: Vec<u64> = Vec.filled(spots.len(), 0)
+    let pairs: Map<(u64, u64), u64> = Map.new()
+    for e in 0..n {
+        let edge = g.edges[e]
+        if back[e] { returned[edge.to] += 1 } else { sent[edge.from] += 1 }
+        let pair = (edge.from, edge.to)
+        pairs.insert(pair, (pairs.lookup(pair) ?? 0) + 1)
+    }
+    // Back edges that share an end keep their first and last cells, if both nodes are rectangles.
+    let shares_end: Vec<bool> = [returned[e.to] > 1 && has_shape(g, e.from, .Rectangle) && has_shape(g, e.to, .Rectangle) for e in g.edges]
+    let paths = route_edges(mut grid, direction, ends, tips, back)
+    nudge_paths(mut grid, mut paths, back, labeled, boxes, shares_end.contains(true), fan, tips)
+
+    let labels: Vec<(Cell, u64)> = []
+    let placed: Vec<Rect> = []
+    let earlier: Map<(u64, u64), Vec<Cell>> = Map.new()
+    for e in 0..n {
+        if paths[e].is_empty() { continue }
+        let edge = g.edges[e]
+        finish_edge(mut grid, g, edge, paths, e, ends[e], back[e], spots[edge.to], geoms[edge.to])
+        let pair = (edge.from, edge.to)
+        let repeated = (pairs.lookup(pair) ?? 0) > 1
+        if edge.label is .Some(label) {
+            let spot = LabelSpot {
+                path: paths[e]
+                width: label_width(label)
+                height: label_height(label)
+                dir: dirs[e]
+                back: back[e]
+                fans_out: sent[edge.from] > 1
+            }
+            if place_label(grid, spot, boxes, bounds, earlier.lookup(pair) ?? [], mut placed) is .Some(at) { labels.push((at, e)) }
+        }
+        if repeated {
+            let known = earlier.lookup(pair) ?? []
+            known.append_copy(paths[e])
+            earlier.insert(pair, known)
+        }
+    }
+    for node in 0..g.nodes.len() {
+        if hidden[node] { continue }
+        let (c, geom) = (cells[node], geoms[node])
+        for y in c.row + 1..c.row + geom.height - 1 {
+            for x in c.col + 1..c.col + geom.width - 1 { grid.set(x, y, ' ') }
+        }
+        grid.draw_shape(g.nodes[node].shape, c.col, c.row, geom)
+    }
+    join_back_edges_to_nodes(mut grid, g, spots, geoms, dirs, back, shares_end, ends, paths)
+    for (at, e) in labels {
+        let rows = lines(g.edges[e].label ?? "")
+        for i in 0..rows.len() { grid.write(at.col, at.row + i, rows[i], true) }
+    }
+    for node in 0..g.nodes.len() {
+        if hidden[node] { continue }
+        draw_label(mut grid, g.nodes[node], cells[node], geoms[node])
+        for label in g.nodes[node].relabeled {
+            draw_label(mut grid, Node { id: "", label: label.clone(), shape: g.nodes[node].shape }, cells[node], geoms[node])
+        }
+    }
+    .Some(grid.text())
+}
+
+/// The borders of the composite state that a start or end marker belongs to, or `NONE`.
+priv fn marker_target(g: Graph, bounds: Vec<Bounds>, id: str) -> u64 {
+    let name: view str = if id.starts_with("__start__") { cut(id, 9, id.len()) } else if id.starts_with("__end__") { cut(id, 7, id.len()) } else { return NONE }
+    if name.is_empty() { return NONE }
+    for i in 0..bounds.len() { if g.subgraphs[bounds[i].subgraph].id == name { return i } }
+    let last = if (try name.rfind("__")) is .Ok(at) { at + 2 } else { 0 }
+    let inner: view str = cut(name, last, name.len())
+    for i in 0..bounds.len() { if g.subgraphs[bounds[i].subgraph].id == inner { return i } }
+    NONE
+}
+
+priv fn only_outside_edges(g: Graph, subgraph: u64, node: u64) -> bool {
+    let inside: Vec<bool> = Vec.filled(g.nodes.len() + g.subgraphs.len(), false)
+    mark_inside(g, subgraph, mut inside)
+    for e in g.edges {
+        if e.from == node && inside[e.to] || e.from != node && e.to == node && inside[e.from] { return false }
+    }
+    true
+}
+
+priv fn mark_inside(g: Graph, subgraph: u64, mut inside: Vec<bool>) {
+    for node in g.subgraphs[subgraph].nodes { inside[node] = true }
+    for child in g.subgraphs[subgraph].children { mark_inside(g, child, mut inside) }
+}
+
+priv fn grid_size(g: Graph, plan: Plan, cells: Vec<Cell>, bounds: Vec<Bounds>, spots: Vec<Cell>) -> (u64, u64) {
+    let (width, height) = (0u64, 0u64)
+    for node in 0..cells.len() {
+        width = std.num.max(width, cells[node].col + plan.geoms[node].width + 4)
+        height = std.num.max(height, cells[node].row + plan.geoms[node].height + 4)
+    }
+    for b in bounds {
+        width = std.num.max(width, b.col + b.width + 4)
+        height = std.num.max(height, b.row + b.height + 4)
+    }
+    let label: u64 = 0
+    let loops = false
+    for e in g.edges {
+        if e.label is .Some(text) { label = std.num.max(label, str_width(text)) }
+        if e.from == e.to || runs_back(spots[e.from], spots[e.to], g.direction) { loops = true }
+    }
+    if label > 0 {
+        width += label + 2
+        height += label + 2
+    }
+    if loops { if is_horizontal(g.direction) { height += 4 } else { width += 4 } }
+    (std.num.max(width, 1), std.num.max(height, 1))
+}
+
+/// Whether an edge from `a` to `b` runs against the direction.
+priv fn runs_back(a: Cell, b: Cell, dir: Direction) -> bool {
+    match dir {
+        .Right => b.col < a.col
+        .Left => b.col > a.col
+        .Down => b.row < a.row
+        .Up => b.row > a.row
+    }
+}
+
+priv fn head_towards(dir: Direction) -> u32 {
+    match dir {
+        .Right => HEAD_RIGHT
+        .Left => HEAD_LEFT
+        .Down => HEAD_DOWN
+        .Up => HEAD_UP
+    }
+}
+
+priv fn opposite(dir: Direction) -> Direction {
+    match dir {
+        .Right => .Left
+        .Left => .Right
+        .Down => .Up
+        .Up => .Down
+    }
+}
+
+/// Whether an end of an edge is a node with this shape.
+priv fn has_shape(g: Graph, end: u64, shape: Shape) -> bool { end < g.nodes.len() && g.nodes[end].shape == shape }
+
+/// A rectangle in a left to right diagram starts its self loop on the right side.
+priv fn loops_from_side(g: Graph, edge: Edge, dir: Direction) -> bool {
+    edge.from == edge.to && dir == .Right && has_shape(g, edge.from, .Rectangle)
+}
+
+/// The area between the nodes, where back edges should not run.
+priv fn mark_hull(mut grid: Grid, boxes: Vec<Rect>) {
+    let (left, top, right, bottom) = (NONE, NONE, 0u64, 0u64)
+    for b in boxes {
+        left = std.num.min(left, b.col)
+        top = std.num.min(top, b.row)
+        right = std.num.max(right, b.col + b.width)
+        bottom = std.num.max(bottom, b.row + b.height)
+    }
+    if !boxes.is_empty() { grid.mark_inner(left, top, right - left, bottom - top) }
+}
+
+priv fn draw_border(mut grid: Grid, b: Bounds, label: str) {
+    grid.frame(b.col, b.row, b.width, b.height, ROUND)
+    let (right, bottom) = (b.col + b.width - 1, b.row + b.height - 1)
+    for x in b.col..=right {
+        grid.protect(x, b.row)
+        grid.protect(x, bottom)
+    }
+    for y in b.row + 1..bottom {
+        for x in [b.col, right] {
+            grid.protect(x, y)
+            // An edge that crosses the border makes a junction with it.
+            let at = grid.at(x, y)
+            if at != NONE { grid.dirs[at] |= UP | DOWN }
+        }
+    }
+    let title = fitting(label, b.width - 4)
+    if !title.is_empty() { grid.write(b.col + 2, b.row, title, true) }
+    // The horizontal sides, though, stay as they are.
+    for x in b.col + 1..right {
+        for y in [b.row, bottom] {
+            let at = grid.at(x, y)
+            if at != NONE { grid.dirs[at] = 0 }
+        }
+    }
+}
+
+/// The longest start of `s` that fits in `width` cells.
+priv fn fitting(s: str, width: u64) -> view str {
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        used += char_width(d.c) ?? 1
+        if used > width { break }
+        at += d.len
+    }
+    s[..at]
+}
+
+priv fn draw_label(mut grid: Grid, node: Node, c: Cell, geom: Geom) {
+    if node.shape is .BarAcross | .BarUpright { return }
+    let rows = lines(node.label)
+    for i in 0..rows.len() {
+        let width = str_width(rows[i])
+        let col = c.col + 1 + less(geom.width - 2, width) / 2
+        grid.write(col, c.row + geom.text_row + i, rows[i], false)
+        if node.url is .Some(url) { grid.link(col, c.row + geom.text_row + i, std.num.max(width, 1), url) }
+    }
+}
+
+/// The first and last cell of every edge. Edges that share one are spread along the side.
+priv fn attach_edges(g: Graph, spots: Vec<Cell>, geoms: Vec<Geom>, dirs: Vec<Direction>, back: Vec<bool>, fan: bool) -> Vec<Ends> {
+    let ends: Vec<Ends> = []
+    for e in 0..g.edges.len() {
+        let edge = g.edges[e]
+        let (a, m) = (spots[edge.from], geoms[edge.from])
+        let (b, k) = (spots[edge.to], geoms[edge.to])
+        let across = is_horizontal(dirs[e])
+        let from = if !back[e] || loops_from_side(g, edge, dirs[e]) {
+            match dirs[e] {
+                .Right => Cell { col: a.col + m.width, row: a.row + m.height / 2 }
+                .Left => Cell { col: less(a.col, 1), row: a.row + m.height / 2 }
+                .Down => Cell { col: a.col + m.width / 2, row: a.row + m.height }
+                .Up => Cell { col: a.col + m.width / 2, row: less(a.row, 1) }
+            }
+        } else if across {
+            Cell { col: a.col + m.width / 2, row: a.row + m.height }
+        } else {
+            Cell { col: a.col + m.width, row: a.row + m.height / 2 }
+        }
+        let to = if back[e] {
+            if across { Cell { col: b.col + k.width / 2, row: b.row + k.height - 1 } } else { Cell { col: b.col + k.width, row: b.row + k.height / 2 } }
+        } else {
+            match dirs[e] {
+                .Right => Cell { col: less(b.col, 1), row: b.row + k.height / 2 }
+                .Left => Cell { col: b.col + k.width, row: b.row + k.height / 2 }
+                .Down => Cell { col: b.col + k.width / 2, row: b.row }
+                .Up => Cell { col: b.col + k.width / 2, row: b.row + k.height - 1 }
+            }
+        }
+        ends.push(Ends { from, to })
+    }
+    for leaving in [true, false] {
+        let first: Map<(u64, u64), u64> = Map.new()
+        let groups: Vec<Vec<u64>> = []
+        for e in 0..ends.len() {
+            if dirs[e] != g.direction { continue }
+            let c = if leaving { ends[e].from } else { ends[e].to }
+            if first.lookup((c.col, c.row)) is .Some(at) {
+                groups[at].push(e)
+            } else {
+                first.insert((c.col, c.row), groups.len())
+                groups.push([e])
+            }
+        }
+        for group in mut groups {
+            if group.len() < 2 { continue }
+            let edge = g.edges[group[0]]
+            let node = if leaving { edge.from } else { edge.to }
+            let across = is_horizontal(g.direction)
+            let inner = false
+            if leaving {
+                if fan {
+                    // By distance, then by the row and column of the other end.
+                    group = [group[i] for i in rising([ends[e].to.col for e in group])]
+                    group = [group[i] for i in rising([ends[e].to.row for e in group])]
+                    group = [group[i] for i in rising([distance(ends[e].from.col, ends[e].to.col) for e in group])]
+                }
+            } else {
+                let side = true
+                for e in group {
+                    if !back[e] || !has_shape(g, g.edges[e].from, .Rectangle) || !has_shape(g, g.edges[e].to, .Rectangle) { side = false }
+                }
+                if side {
+                    across = !is_horizontal(dirs[group[0]])
+                } else if fan {
+                    inner = true
+                    group = [group[i] for i in rising([ends[e].from.col for e in group])]
+                    group = [group[i] for i in rising([ends[e].from.row for e in group])]
+                }
+            }
+            let (low, size) = if across { (spots[node].row, geoms[node].height) } else { (spots[node].col, geoms[node].width) }
+            if size < if leaving { 2 } else { group.len() } { continue }
+            let slack = if inner && less(size, 2) >= group.len() { 1u64 } else { 0 }
+            for i in 0..group.len() {
+                let at = spread_place(low, size, slack, i, group.len())
+                let e = group[i]
+                if leaving {
+                    if across { ends[e].from.row = at } else { ends[e].from.col = at }
+                } else {
+                    if across { ends[e].to.row = at } else { ends[e].to.col = at }
+                }
+            }
+        }
+    }
+    ends
+}
+
+/// The place of the `i`th of `count` edges on a side of `size` cells that starts at `low`.
+priv fn spread_place(low: u64, size: u64, slack: u64, i: u64, count: u64) -> u64 {
+    let step = std.num.clamp((size - 1) / (count - 1), 1, 2).to_i64()
+    let offset = (2 * i.to_i64() - (count.to_i64() - 1)) * step / 2
+    let at = (low + size / 2).to_i64() + offset
+    std.num.min(std.num.max(at, (low + slack).to_i64()), (low + size - 1 - slack).to_i64()).to_u64()
+}
+
+/// Draws the ends of an edge and its line style over the routed path.
+priv fn finish_edge(mut grid: Grid, g: Graph, edge: Edge, paths: Vec<Vec<Cell>>, e: u64, ends: Ends, back: bool, target: Cell, geom: Geom) {
+    let path = paths[e]
+    let tip = path[path.len() - 1]
+    if edge.end != .Arrow {
+        grid.unprotect(tip.col, tip.row)
+        grid.set(tip.col, tip.row, match edge.end {
+            .Circle => TIP_CIRCLE
+            .Cross => TIP_CROSS
+            _ => if back == is_horizontal(g.direction) { LINE_UPRIGHT } else { LINE_ACROSS }
+        })
+        if edge.end != .Plain {
+            grid.protect(tip.col, tip.row)
+        } else if has_shape(g, edge.from, .Note) || has_shape(g, edge.to, .Note) {
+            let border = if tip.col < target.col {
+                RIGHT
+            } else if tip.col >= target.col + geom.width {
+                LEFT
+            } else if tip.row < target.row {
+                DOWN
+            } else {
+                UP
+            }
+            grid.replace_dirs(tip.col, tip.row, dirs_through(paths, tip) | border)
+        }
+    }
+    grid.restroke(path, path.len() - 1, edge.stroke)
+    if edge.start == .Arrow {
+        grid.set(ends.from.col, ends.from.row, head_towards(opposite(g.direction)))
+        grid.protect(ends.from.col, ends.from.row)
+    }
+}
+
+/// The directions in which any path leaves `c`.
+priv fn dirs_through(paths: Vec<Vec<Cell>>, c: Cell) -> u8 {
+    let bits: u8 = 0
+    for path in paths {
+        for i in 0..path.len() { if path[i] == c { bits |= path_dirs(path, i) } }
+    }
+    bits
+}
+
+/// Connects each back edge to the border of the node it starts at.
+priv fn join_back_edges_to_nodes(mut grid: Grid, g: Graph, spots: Vec<Cell>, geoms: Vec<Geom>, dirs: Vec<Direction>, back: Vec<bool>, shares_end: Vec<bool>, ends: Vec<Ends>, paths: Vec<Vec<Cell>>) {
+    // All borders first, then the cells beside them, then the exact joins.
+    for pass in 0u64..3 {
+        for e in 0..g.edges.len() {
+            if !back[e] { continue }
+            let edge = g.edges[e]
+            let dir = dirs[e]
+            let across = is_horizontal(dir)
+            let side = loops_from_side(g, edge, dir)
+            if side || shares_end[e] {
+                if pass == 2 { join_exactly(mut grid, ends[e].from, side || !across, dirs_through(paths, ends[e].from)) }
+                continue
+            }
+            if edge.from == edge.to { continue }
+            let (c, m) = (spots[edge.from], geoms[edge.from])
+            let beside = if across { Cell { col: c.col + m.width / 2, row: c.row + m.height } } else { Cell { col: c.col + m.width, row: c.row + m.height / 2 } }
+            if pass == 0 {
+                let round = edge.from < g.nodes.len() && g.nodes[edge.from].shape is .Rounded | .Circle | .Stadium | .Note | .DoubleCircle
+                if across && !round { grid.set(beside.col, beside.row - 1, TEE_DOWN) }
+                if !across { grid.set(beside.col - 1, beside.row, TEE_RIGHT) }
+            } else if pass == 1 {
+                let glyph = grid.get(beside.col, beside.row)
+                if across && glyph == TEE_RIGHT {
+                    grid.set(beside.col, beside.row, TEE_UP)
+                } else if glyph == LINE_ACROSS || glyph == LINE_UPRIGHT {
+                    grid.set(beside.col, beside.row, match dir {
+                        .Right | .Down => CORNER_BR
+                        .Left => CORNER_BL
+                        .Up => CORNER_TR
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Joins the first cell of a path to the border left of it (`sideways`) or above it.
+priv fn join_exactly(mut grid: Grid, from: Cell, sideways: bool, through: u8) {
+    let (border, plain, junction) = if sideways {
+        (Cell { col: less(from.col, 1), row: from.row }, LINE_UPRIGHT, TEE_RIGHT)
+    } else {
+        (Cell { col: from.col, row: less(from.row, 1) }, LINE_ACROSS, TEE_DOWN)
+    }
+    if grid.get(border.col, border.row) == plain { grid.set(border.col, border.row, junction) }
+    let bits = through | if sideways { LEFT } else { UP }
+    grid.replace_dirs(from.col, from.row, if bits == UP | DOWN | RIGHT { UP | LEFT | RIGHT } else { bits })
+}
+
+/// An edge label that needs a place.
+@derive(Copy)
+priv struct LabelSpot {
+    path: view Vec<Cell>
+    width: u64
+    height: u64
+    dir: Direction
+    back: bool
+    /// Whether other edges start at the same node.
+    fans_out: bool
+}
+
+/// Finds a free place for a label near its edge and records it in `placed`.
+priv fn place_label(grid: Grid, spot: LabelSpot, boxes: Vec<Rect>, bounds: Vec<Bounds>, earlier: Vec<Cell>, mut placed: Vec<Rect>) -> Option<Cell> {
+    if spot.width == 0 { return .None }
+    let candidates = if is_horizontal(spot.dir) { label_cells_across(spot, bounds) } else { label_cells_upright(spot) }
+    // First a place that touches nothing, then one that only avoids labels and borders.
+    for strict in [true, false] {
+        for c in candidates {
+            if meets_label(c, spot.width, placed) || meets_border(c, spot.width, bounds) { continue }
+            if strict {
+                if meets_box(c, spot.width, boxes) || meets_corner(grid, c, spot.width) { continue }
+                let taken = false
+                for p in earlier { if p.row == c.row && p.col >= c.col && p.col < c.col + spot.width { taken = true } }
+                for b in bounds {
+                    if c.row > b.row && c.row < b.row + b.height - 1 && c.col + spot.width == b.col + b.width - 1 { taken = true }
+                }
+                for i in 1..spot.height {
+                    if meets_border(Cell { col: c.col, row: c.row + i }, spot.width, bounds) { taken = true }
+                }
+                if taken { continue }
+            }
+            placed.push(Rect { col: c.col, row: c.row, width: spot.width, height: spot.height })
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+priv fn meets_label(c: Cell, width: u64, placed: Vec<Rect>) -> bool {
+    for p in placed {
+        if c.row >= p.row && c.row < p.row + p.height && c.col + width + 1 > p.col && p.col + p.width > less(c.col, 1) { return true }
+    }
+    false
+}
+
+priv fn meets_box(c: Cell, width: u64, boxes: Vec<Rect>) -> bool {
+    for b in boxes {
+        if c.row >= b.row && c.row < b.row + b.height && c.col + width > b.col && b.col + b.width > c.col { return true }
+    }
+    false
+}
+
+/// Whether a label covers a cell of a subgraph border.
+priv fn meets_border(c: Cell, width: u64, bounds: Vec<Bounds>) -> bool {
+    for b in bounds {
+        let (right, bottom) = (b.col + b.width - 1, b.row + b.height - 1)
+        if c.row < b.row || c.row > bottom { continue }
+        if c.row == b.row || c.row == bottom {
+            if c.col + width > b.col && right >= c.col { return true }
+        } else if c.col <= b.col && b.col < c.col + width || c.col <= right && right < c.col + width {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a label would touch a corner, junction, arrow head or styled line on its left or right.
+priv fn meets_corner(grid: Grid, c: Cell, width: u64) -> bool {
+    c.col > 0 && is_corner(grid.get(c.col - 1, c.row)) || is_corner(grid.get(c.col + width, c.row))
+}
+
+priv fn is_corner(glyph: u32) -> bool {
+    match glyph {
+        CORNER_BR | CORNER_BL | CORNER_TR | CORNER_TL | TEE_LEFT | TEE_RIGHT | TEE_DOWN | TEE_UP | CROSS => true
+        0x256F | 0x2570 | 0x256E | 0x256D | HEAD_UP | HEAD_DOWN | HEAD_RIGHT | HEAD_LEFT => true
+        0x2501 | 0x2503 | 0x2504 | 0x2506 | 0x254D | 0x254F => true
+        _ => false
+    }
+}
+
+/// `row + by`, but not above the first row.
+priv fn moved(row: u64, by: i64) -> u64 {
+    let at = row.to_i64() + by
+    if at < 0 { 0 } else { at.to_u64() }
+}
+
+/// A run of cells in one row or column. `line` is that row or column.
+@derive(Copy, Eq)
+priv struct Stretch {
+    line: u64
+    low: u64
+    high: u64
+    /// Cells of the path.
+    count: u64
+}
+
+/// The runs of two or more cells in one row (or column), from the end of the path to its start. The
+/// last cell of the path does not count.
+priv fn stretches(path: Vec<Cell>, upright: bool) -> Vec<Stretch> {
+    let out: Vec<Stretch> = []
+    let i = path.len() - 2
+    loop {
+        let line = if upright { path[i].col } else { path[i].row }
+        let first = i
+        while first > 0 && (if upright { path[first - 1].col } else { path[first - 1].row }) == line { first -= 1 }
+        if i > first {
+            let (a, b) = if upright { (path[first].row, path[i].row) } else { (path[first].col, path[i].col) }
+            out.push(Stretch { line, low: std.num.min(a, b), high: std.num.max(a, b), count: i - first + 1 })
+        }
+        if i == 0 { return out }
+        i = less(first, 1)
+        if i == 0 && (if upright { path[0].col } else { path[0].row }) != line { return out }
+    }
+}
+
+priv fn label_cells_upright(spot: LabelSpot) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let runs = stretches(spot.path, true)
+    if runs.is_empty() { return out }
+    let col = runs[0].line
+    let row = (runs[0].low + runs[0].high) / 2
+    if spot.fans_out && !spot.back {
+        let i = spot.path.len() - 1
+        while i > 0 && spot.path[i].row != spot.path[i - 1].row { i -= 1 }
+        if i > 0 {
+            // On the side the branch comes from the label would cover its neighbor.
+            let at = if spot.path[i].col < spot.path[i - 1].col { less(col, spot.width + 1) } else { col + 1 }
+            for by in [0i64, -1, 1, -2, 2] { out.push(Cell { col: at, row: moved(row, by) }) }
+        }
+    }
+    for at in [col + 1, less(col, 1), col + 2] {
+        for by in [0i64, -1, 1, -2, 2, -3, 3, -4] { out.push(Cell { col: at, row: moved(row, by) }) }
+    }
+    out
+}
+
+priv fn label_cells_across(spot: LabelSpot, bounds: Vec<Bounds>) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    let runs = stretches(spot.path, false)
+    let last: Option<Stretch> = if runs.is_empty() { .None } else { .Some(runs[0]) }
+    let longest = last
+    for run in runs {
+        if longest is .Some(best) && run.high - run.low > best.high - best.low { longest = .Some(run) }
+    }
+    if spot.back && longest is .Some(best) && last is .Some(end) && best.line < end.line { longest = last }
+    let upright = stretches(spot.path, true)
+    let tall = !upright.is_empty() && upright[0].count >= 4
+    if tall {
+        if longest is .Some(best) && best.high - best.low < spot.width {
+            longest = if last is .Some(end) && end != best { last } else { .None }
+        }
+    }
+    let roomy = longest is .Some(best) && best.high - best.low >= spot.width
+    if (!tall || roomy) && spot.width >= 8 && spot.fans_out && !spot.back && tall {
+        let (col, row) = (upright[0].line, (upright[0].low + upright[0].high) / 2)
+        for by in [0i64, -1, 1, -2, 2] {
+            out.push(Cell { col: less(col, spot.width + 1), row: moved(row, by) })
+            out.push(Cell { col: col + 1, row: moved(row, by) })
+        }
+    }
+    let .Some(best) = longest else {
+        label_cells_at_tip(spot, upright, mut out)
+        return out
+    }
+    let .Some(end) = last else { return out }
+    label_cells_beside(spot, bounds, best, if end.line != best.line { end.line } else { NONE }, mut out)
+    if end != best { label_cells_beside(spot, bounds, end, NONE, mut out) }
+    out
+}
+
+/// Places above and below a horizontal run; those inside a subgraph come first.
+priv fn label_cells_beside(spot: LabelSpot, bounds: Vec<Bounds>, run: Stretch, except: u64, mut out: Vec<Cell>) {
+    let middle = (run.low + run.high) / 2
+    let third = (run.high - run.low) / 3
+    let cols: [u64; 3] = if !spot.back {
+        [middle, run.low + third, run.low + 2 * third]
+    } else if spot.dir == .Right {
+        [less(run.high, spot.width / 2), run.low + 2 * third, middle]
+    } else {
+        [run.low + spot.width / 2, run.low + third, middle]
+    }
+    for inside in [true, false] {
+        for col in cols {
+            for by in [-1i64, 1, -2, 2, -3, 3, -4, 4] {
+                let row = moved(run.line, by)
+                if row == except { continue }
+                let within = false
+                for b in bounds { if row > b.row && row < b.row + b.height - 1 { within = true } }
+                if within == inside { out.push(Cell { col, row }) }
+            }
+        }
+    }
+}
+
+/// Places for the label of an edge without a useful horizontal run.
+priv fn label_cells_at_tip(spot: LabelSpot, upright: Vec<Stretch>, mut out: Vec<Cell>) {
+    let path = spot.path
+    let tip = path[path.len() - 1]
+    let start = path.len() - 1
+    while start > 0 && path[start - 1].row == tip.row { start -= 1 }
+    let (col, row) = if upright.is_empty() { (tip.col, tip.row) } else { (upright[0].line, (upright[0].low + upright[0].high) / 2) }
+    let stub = path.len() - start >= 2
+    let rows: [i64; 4] = if stub { [0, -1, 1, -2] } else { [2, 1, 3, 0] }
+    if stub {
+        for by in rows { out.push(Cell { col: less(std.num.min(path[start].col, tip.col), spot.width), row: moved(tip.row, by) }) }
+    }
+    for at in [col + 1, less(col, spot.width + 1)] {
+        for by in rows { out.push(Cell { col: at, row: moved(row, by) }) }
+    }
+}

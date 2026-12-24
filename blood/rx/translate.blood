@@ -1,0 +1,367 @@
+/// Turns a parsed pattern into a tree without flags: `regex-syntax`'s `hir::translate`.
+namespace rx
+
+/// A condition on the place between two bytes.
+@derive(Copy, Eq)
+enum Look {
+    Start
+    End
+    StartLf
+    EndLf
+    StartCrlf
+    EndCrlf
+    WordAscii
+    NotWordAscii
+    WordStartAscii
+    WordEndAscii
+    WordStartHalfAscii
+    WordEndHalfAscii
+    Word
+    NotWord
+    WordStart
+    WordEnd
+    WordStartHalf
+    WordEndHalf
+}
+
+priv enum Tree {
+    Empty
+    Literal(Vec<u8>)
+    Class(Class)
+    Look(Look)
+    Repeat { min: u32, max: Option<u32>, body: u32 }
+    Concat(Vec<u32>)
+    Alt(Vec<u32>)
+    /// The rest needs a [[Backtracker]].
+    Capture { number: u32, body: u32 }
+    Around { around: Around, body: u32 }
+    /// The text of the first of these groups that took part in the match, or nothing.
+    Back { numbers: Vec<u32>, is_folded: bool }
+}
+
+/// The nodes of a tree; children come before their parents.
+struct Trees {
+    nodes: Vec<Tree>
+    /// Whether a node can match only the empty text.
+    is_blank: Vec<bool>
+}
+
+fn Trees.add(mut t: Trees, move node: Tree) -> u32 {
+    let is_blank = match node {
+        .Empty | .Look(_) => true
+        .Literal(_) | .Class(_) => false
+        .Repeat { body, .. } => t.is_blank[body.to_u64()]
+        .Concat(parts) => t.all_blank(parts)
+        .Alt(parts) => t.all_blank(parts)
+        .Capture { .. } | .Around { .. } | .Back { .. } => false
+    }
+    t.nodes.push(move node)
+    t.is_blank.push(is_blank)
+    t.nodes.len().to_u32() - 1
+}
+
+fn Trees.all_blank(t: Trees, parts: Vec<u32>) -> bool {
+    for p in parts {
+        if !t.is_blank[p.to_u64()] { return false }
+    }
+    true
+}
+
+/// The flags in force at one place.
+@derive(Copy)
+struct Mode {
+    fold: bool
+    multi_line: bool
+    dot_all: bool
+    unicode: bool
+    crlf: bool
+    /// `\d`, `\w`, `\s` and `.` mean what they mean in JavaScript.
+    is_ecma: bool = false
+}
+
+fn Mode.with(m: Mode, f: Flags) -> Mode {
+    Mode {
+        fold: f.fold ?? m.fold
+        multi_line: f.multi_line ?? m.multi_line
+        dot_all: f.dot_all ?? m.dot_all
+        unicode: f.unicode ?? m.unicode
+        crlf: f.crlf ?? m.crlf
+        is_ecma: m.is_ecma
+    }
+}
+
+priv struct Translator {
+    trees: Trees
+    mode: Mode
+    /// Whether the pattern may match only valid UTF-8.
+    utf8: bool
+    is_fancy: bool
+}
+
+priv fn translate(ast: Ast, root: u32, mode: Mode, utf8: bool) -> (Trees, u32) fails { Fault } {
+    let t = Translator { trees: Trees { nodes: [], is_blank: [] }, mode, utf8, is_fancy: false }
+    let top = t.visit(ast, root)?
+    (move t.trees, top)
+}
+
+/// For a tree of [[parse_fancy]], with the captures that its backreferences need.
+priv fn translate_fancy(ast: Ast, root: u32, mode: Mode) -> (Trees, u32) fails { Fault } {
+    let t = Translator { trees: Trees { nodes: [], is_blank: [] }, mode, utf8: true, is_fancy: true }
+    let top = t.visit(ast, root)?
+    (move t.trees, top)
+}
+
+priv fn Translator.class(mut t: Translator, move c: Class) -> u32 { t.trees.add(.Class(move c)) }
+
+priv fn Translator.visit(mut t: Translator, ast: Ast, at: u32) -> u32 fails { Fault } {
+    let i = at.to_u64()
+    match ast.nodes[i] {
+        .Empty => t.trees.add(.Empty)
+        .Flags(f) => {
+            t.mode = t.mode.with(f)
+            t.trees.add(.Empty)
+        }
+        .Char(s) => t.visit_char(s)?
+        .Dot => t.visit_dot(ast.spans[i])?
+        .Assert(a) => t.trees.add(.Look(t.look(a)))
+        .Perl(p) => {
+            let c = t.perl_class(p)?
+            t.class(move c)
+        }
+        .Prop(p) => {
+            let c = t.property(p)?
+            t.class(move c)
+        }
+        .Class { negated, body } => {
+            let c = t.items(ast, body)?
+            t.finish_class(mut c, negated, ast.spans[i])?
+            t.class(move c)
+        }
+        .Repeat { min, max, body } => {
+            let sub = t.visit(ast, body)?
+            let lo = min
+            let hi = max
+            if t.trees.is_blank[sub.to_u64()] {
+                lo = std.num.min(lo, 1u32)
+                hi = .Some(std.num.min(hi ?? 1, 1u32))
+            }
+            if hi == .Some(0) { return t.trees.add(.Empty) }
+            if lo == 1 && hi == .Some(1) { return sub }
+            t.trees.add(.Repeat { min: lo, max: hi, body: sub })
+        }
+        .Group { flags, capture, body } => {
+            let before = t.mode
+            if flags is .Some(f) { t.mode = t.mode.with(f) }
+            let sub = t.visit(ast, body)?
+            t.mode = before
+            if t.is_fancy && capture > 0 { t.trees.add(.Capture { number: capture, body: sub }) } else { sub }
+        }
+        .Around(around, body) => {
+            let before = t.mode
+            let sub = t.visit(ast, body)?
+            t.mode = before
+            t.trees.add(.Around { around, body: sub })
+        }
+        .Back(number) => t.trees.add(.Back { numbers: [number], is_folded: t.mode.fold })
+        .BackName(name) => {
+            let numbers: Vec<u32> = []
+            for n in ast.names {
+                if n.0 == name { numbers.push(n.1) }
+            }
+            t.trees.add(.Back { numbers, is_folded: t.mode.fold })
+        }
+        .Alt(parts) => {
+            let subs: Vec<u32> = []
+            for p in parts { subs.push(t.visit(ast, p)?) }
+            t.trees.add(.Alt(move subs))
+        }
+        .Concat(parts) => {
+            let subs: Vec<u32> = []
+            for p in parts {
+                let sub = t.visit(ast, p)?
+                if !(t.trees.nodes[sub.to_u64()] is .Empty) { subs.push(sub) }
+            }
+            if subs.is_empty() { return t.trees.add(.Empty) }
+            if subs.len() == 1 { return subs[0] }
+            t.trees.add(.Concat(move subs))
+        }
+    }
+}
+
+priv fn Translator.visit_char(mut t: Translator, s: Scalar) -> u32 fails { Fault } {
+    if !t.mode.unicode && s.is_byte && s.c > 127 {
+        if t.utf8 { fail fault("pattern can match invalid UTF-8", s.span) }
+        return t.trees.add(.Literal([s.c.to_u8()]))
+    }
+    if t.mode.fold && (t.mode.unicode || s.c < 128) {
+        let c = Class.of([(s.c, s.c)], !t.mode.unicode)
+        c.fold()
+        if c.ranges.len() > 1 || c.ranges[0].0 != c.ranges[0].1 { return t.class(move c) }
+    }
+    let text = ""
+    text.push_scalar(s.c)
+    t.trees.add(.Literal(std.bytes.of_str(text)))
+}
+
+priv fn Translator.visit_dot(mut t: Translator, span: Span) -> u32 fails { Fault } {
+    if t.mode.is_ecma {
+        let line = Class.of([(10, 10), (13, 13), (0x2028, 0x2029)], false)
+        line.negate()
+        return t.class(move line)
+    }
+    if t.utf8 && !t.mode.unicode { fail fault("pattern can match invalid UTF-8", span) }
+    let c = Class.new(!t.mode.unicode)
+    if !t.mode.dot_all {
+        c.ranges.push((10, 10))
+        if t.mode.crlf { c.ranges.push((13, 13)) }
+    }
+    c.negate()
+    t.class(move c)
+}
+
+priv fn Translator.look(t: Translator, a: Assert) -> Look {
+    let m = t.mode
+    match a {
+        .StartLine => if !m.multi_line { .Start } else if m.crlf { .StartCrlf } else { .StartLf }
+        .EndLine => if !m.multi_line { .End } else if m.crlf { .EndCrlf } else { .EndLf }
+        .StartText => .Start
+        .EndText => .End
+        .Word => if m.unicode { .Word } else { .WordAscii }
+        .NotWord => if m.unicode { .NotWord } else { .NotWordAscii }
+        .WordStart => if m.unicode { .WordStart } else { .WordStartAscii }
+        .WordEnd => if m.unicode { .WordEnd } else { .WordEndAscii }
+        .WordStartHalf => if m.unicode { .WordStartHalf } else { .WordStartHalfAscii }
+        .WordEndHalf => if m.unicode { .WordEndHalf } else { .WordEndHalfAscii }
+    }
+}
+
+/// Folding comes before negation: `(?i)[^x]` must not match `X`.
+priv fn Translator.finish_class(t: Translator, mut c: Class, negated: bool, span: Span) fails { Fault } {
+    if t.mode.fold { c.fold() }
+    if negated { c.negate() }
+    t.check_utf8(c, span)?
+}
+
+/// A byte class with a byte above 127 can match a part of a character.
+priv fn Translator.check_utf8(t: Translator, c: Class, span: Span) fails { Fault } {
+    let n = c.ranges.len()
+    if t.utf8 && c.is_bytes && n > 0 && c.ranges[n - 1].1 > 127 {
+        fail fault("pattern can match invalid UTF-8", span)
+    }
+}
+
+priv const ECMA_SPACES: Vec<(u32, u32)> = [
+    (9, 13), (32, 32), (0xA0, 0xA0), (0x1680, 0x1680), (0x2000, 0x200A), (0x2028, 0x2029),
+    (0x202F, 0x202F), (0x205F, 0x205F), (0x3000, 0x3000), (0xFEFF, 0xFEFF),
+]
+
+priv fn Translator.perl_class(t: Translator, p: PerlClass) -> Class fails { Fault } {
+    if t.mode.is_ecma {
+        let c = Class.new(false)
+        match p.kind {
+            .Digit => c.ranges = [('0', '9')]
+            .Space => c.ranges = ECMA_SPACES.clone()
+            .Word => c.ranges = [('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')]
+        }
+        t.finish_class(mut c, p.negated, p.span)?
+        return c
+    }
+    let c = if t.mode.unicode {
+        match p.kind {
+            .Digit => table("g:Decimal_Number") ?? Class.new(false)
+            .Space => table("b:White_Space") ?? Class.new(false)
+            .Word => word_class()
+        }
+    } else {
+        let name = match p.kind {
+            .Digit => "digit"
+            .Space => "space"
+            .Word => "word"
+        }
+        Class.of(ascii_ranges(name) ?? [], true)
+    }
+    if p.negated { c.negate() }
+    t.check_utf8(c, p.span)?
+    c
+}
+
+priv fn Translator.property(t: Translator, p: Property) -> Class fails { Fault } {
+    if !t.mode.unicode { fail fault("Unicode not allowed here", p.span) }
+    match property_class(p) {
+        .Ok(found) => {
+            let c = found.clone()
+            t.finish_class(mut c, p.negated, p.span)?
+            c
+        }
+        .Err(why) => fail fault(why, p.span)
+    }
+}
+
+/// The value of a class member, which outside Unicode mode must be a byte.
+priv fn Translator.member(t: Translator, s: Scalar) -> u32 fails { Fault } {
+    if !t.mode.unicode && s.c > 127 {
+        if !s.is_byte { fail fault("Unicode not allowed here", s.span) }
+        if t.utf8 { fail fault("pattern can match invalid UTF-8", s.span) }
+    }
+    s.c
+}
+
+priv fn Translator.items(mut t: Translator, ast: Ast, at: u32) -> Class fails { Fault } {
+    let i = at.to_u64()
+    let is_bytes = !t.mode.unicode
+    match ast.items[i] {
+        .Empty => Class.new(is_bytes)
+        .Char(s) => {
+            let c = t.member(s)?
+            Class.of([(c, c)], is_bytes)
+        }
+        .Range { from, to } => {
+            let lo = t.member(from)?
+            Class.of([(lo, t.member(to)?)], is_bytes)
+        }
+        .Ascii { name, negated } => {
+            let c = Class.of(ascii_ranges(name) ?? [], is_bytes)
+            t.finish_class(mut c, negated, ast.item_spans[i])?
+            c
+        }
+        .Prop(p) => t.property(p)?
+        .Perl(p) => t.perl_class(p)?
+        .Class { negated, body } => {
+            let c = t.items(ast, body)?
+            t.finish_class(mut c, negated, ast.item_spans[i])?
+            c
+        }
+        .Union(parts) => {
+            let all = Class.new(is_bytes)
+            for p in parts {
+                let c = t.items(ast, p)?
+                for r in c.ranges { all.ranges.push(r) }
+            }
+            all.tidy()
+            all
+        }
+        .Op { op, lhs, rhs } => {
+            let a = t.items(ast, lhs)?
+            let b = t.items(ast, rhs)?
+            if t.mode.fold {
+                a.fold()
+                b.fold()
+            }
+            match op {
+                .And => a.intersect(b)
+                .Minus => {
+                    b.negate()
+                    a.intersect(b)
+                }
+                .Xor => {
+                    let both = a.clone()
+                    both.intersect(b)
+                    both.negate()
+                    a.add(b)
+                    a.intersect(both)
+                }
+            }
+            a
+        }
+    }
+}

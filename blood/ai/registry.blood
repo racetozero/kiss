@@ -1,0 +1,663 @@
+/// The model catalog: the built-in models, and the custom providers of `~/.kiss/agent/models.json`
+/// (Ollama, vLLM, proxies).
+///
+/// A model is a row. The IDs and names of the built-in rows are slices of the generated text in
+/// `catalog_data.blood`, so nothing is parsed at the start; [[Registry.model]] parses the one model
+/// that a caller needs.
+namespace ai
+
+/// Provider IDs that Pi renamed, with their current IDs. KISS still accepts the old IDs in
+/// commands, settings, `models.json` and saved logins.
+priv const RENAMED_PROVIDER_IDS: [(str, str); 1] = [("azure-openai-responses", "azure")]
+
+/// The current ID of a provider that Pi renamed, otherwise `provider`.
+pub fn canonical_provider_id(provider: str) -> str {
+    for pair in RENAMED_PROVIDER_IDS {
+        if pair.0 == provider { return pair.1.clone() }
+    }
+    provider.clone()
+}
+
+/// Every built-in provider, sorted by ID.
+pub fn builtin_provider_ids() -> Vec<str> {
+    let ids = [p.clone() for p in CATALOG_PROVIDERS]
+    ids.sort()
+    ids
+}
+
+/// Pi's default chat model of each provider, from `defaultModelPerProvider` in Pi's
+/// `packages/coding-agent/src/core/model-resolver.ts` (v1.11.0).
+priv const PI_DEFAULT_MODELS: [(str, str); 43] = [
+    ("amazon-bedrock", "us.anthropic.claude-opus-5-5"),
+    ("ant-ling", "Ling-3.1-flash"),
+    ("anthropic", "claude-opus-5-5"),
+    ("openai", "gpt-6.2-sol"),
+    ("azure", "gpt-6.2-sol"),
+    ("openai-codex", "gpt-6.2-sol"),
+    ("radius", "deepseek-v4.1-flash"),
+    ("nvidia", "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+    ("deepseek", "deepseek-v4-pro"),
+    ("google", "gemini-4-argon"),
+    ("google-ai-ultra", "gemini-helium"),
+    ("google-vertex", "gemini-4-argon"),
+    ("github-copilot", "gpt-6.1-sol"),
+    ("openrouter", "moonshotai/kimi-k2.7-code"),
+    ("vercel-ai-gateway", "zai/glm-5.3"),
+    ("xai", "grok-4.7"),
+    ("groq", "openai/gpt-oss-120b"),
+    ("cerebras", "gpt-oss-120b"),
+    ("zai", "glm-5.3"),
+    ("zai-coding-cn", "glm-5.3"),
+    ("mistral", "mistral-medium-latest"),
+    ("minimax", "MiniMax-M3"),
+    ("minimax-cn", "MiniMax-M3"),
+    ("moonshotai", "kimi-k2.7-code"),
+    ("moonshotai-cn", "kimi-k2.7-code"),
+    ("huggingface", "moonshotai/Kimi-K2.7-Code"),
+    ("fireworks", "accounts/fireworks/models/kimi-k3"),
+    ("together", "moonshotai/Kimi-K3"),
+    ("baseten", "zai-org/GLM-5.3"),
+    ("opencode", "kimi-k3.1-pro"),
+    ("opencode-go", "kimi-k3.1-pro"),
+    ("kimi-coding", "kimi-for-coding"),
+    ("meta", "muse-spark-1.3"),
+    ("cloudflare-workers-ai", "@cf/zai-org/glm-5.3"),
+    ("cloudflare-ai-gateway", "workers-ai/@cf/zai-org/glm-5.3"),
+    ("qwen-token-plan", "qwen3.8-max"),
+    ("qwen-token-plan-cn", "qwen3.8-max"),
+    ("qwen-token-plan-individual", "qwen3.8-max"),
+    ("qwen-token-plan-individual-cn", "qwen3.8-max"),
+    ("xiaomi", "mimo-v2.6-pro"),
+    ("xiaomi-token-plan-cn", "mimo-v2.6-pro"),
+    ("xiaomi-token-plan-ams", "mimo-v2.6-pro"),
+    ("xiaomi-token-plan-sgp", "mimo-v2.6-pro"),
+]
+
+/// Pi's partner providers, most preferred first. Lists show them first and mark them with `✦`.
+pub const PREFERRED_PROVIDER_IDS: [str; 2] = ["radius", "openrouter"]
+
+priv fn provider_rank(id: str) -> u64 {
+    for i in 0..PREFERRED_PROVIDER_IDS.len() {
+        if PREFERRED_PROVIDER_IDS[i] == id { return i }
+    }
+    PREFERRED_PROVIDER_IDS.len()
+}
+
+/// Orders provider IDs: the partners first, in their order, then the others by ID.
+pub fn sort_providers(mut providers: Vec<str>) {
+    providers.sort_by { a, b =>
+        let (ra, rb) = (provider_rank(a), provider_rank(b))
+        if ra != rb { ra.cmp(rb) } else { a.cmp(b) }
+    }
+}
+
+/// The environment variables that fill the placeholders of built-in base URLs.
+priv const PLACEHOLDER_VARIABLES: [(str, str); 5] = [
+    ("{CLOUDFLARE_ACCOUNT_ID}", "CLOUDFLARE_ACCOUNT_ID"),
+    ("{CLOUDFLARE_GATEWAY_ID}", "CLOUDFLARE_GATEWAY_ID"),
+    ("{DATABRICKS_HOST}", "DATABRICKS_HOST"),
+    ("{SNOWFLAKE_CORTEX_BASE_URL}", "SNOWFLAKE_CORTEX_BASE_URL"),
+    ("{location}", "GOOGLE_CLOUD_LOCATION"),
+]
+
+/// One model: a row of the generated catalog, or an entry of `Registry.own`.
+@derive(Copy)
+priv struct Row {
+    at: u32
+    /// The index in `Registry.providers` of a built-in row, or [[OWN]].
+    provider: u32
+}
+
+priv const OWN: u32 = 0xffff_ffff
+
+priv struct Hole { provider: str, placeholder: str, value: str }
+
+pub struct Registry {
+    priv ids: str
+    priv lower_ids: str
+    priv names: str
+    priv lower_names: str
+    priv texts: str
+    priv providers: Vec<str>
+    /// The rows in registry order, which decides ties and the order of every list.
+    priv rows: Vec<Row>
+    /// The models that did not come from the built-in catalog.
+    priv own: Vec<Model>
+    priv holes: Vec<Hole>
+    /// Providers that `models.json` configures.
+    priv manual: Dict<bool>
+    /// Placeholder keys that `models.json` declares, such as `ollama`.
+    pub declared_keys: Dict<str>
+    priv auth_providers: Dict<str>
+    /// What [[Registry.load]] could not read and ignored, for the caller to show.
+    pub problems: Vec<str>
+}
+
+/// What a model pattern means.
+pub struct Resolved {
+    pub index: u64
+    pub model: Model
+    /// The level of a `:<thinking>` suffix.
+    pub thinking: Option<ThinkingLevel>
+}
+
+pub fn Registry.from_builtin(client: Client) -> Registry needs { std.sys.Fs } {
+    let rows: Vec<Row> = Vec.with_capacity(CATALOG_LEN + 16)
+    let providers: Vec<str> = Vec.with_capacity(CATALOG_PROVIDERS.len())
+    for p in 0..CATALOG_PROVIDERS.len() {
+        providers.push(CATALOG_PROVIDERS[p].clone())
+        for at in CATALOG_PROVIDER_AT[p]..CATALOG_PROVIDER_AT[p + 1] { rows.push(Row { at, provider: p.to_u32() }) }
+    }
+    let holes: Vec<Hole> = []
+    for hole in CATALOG_HOLES {
+        for pair in PLACEHOLDER_VARIABLES {
+            if pair.0 != hole.1 { continue }
+            let .Some(value) = client.provider_env(hole.0, pair.1) else { continue }
+            while value.ends_with("/") { value = value[..value.len() - 1].clone() }
+            holes.push(Hole { provider: hole.0.clone(), placeholder: hole.1.clone(), value: move value })
+        }
+    }
+    Registry {
+        ids: CATALOG_IDS, lower_ids: CATALOG_LOWER_IDS, names: CATALOG_NAMES, lower_names: CATALOG_LOWER_NAMES,
+        texts: CATALOG_MODELS, providers: move providers, rows: move rows, own: [], holes: move holes,
+        manual: Dict.new(), declared_keys: Dict.new(), auth_providers: Dict.new(), problems: [],
+    }
+}
+
+/// The built-in models with the user's `models.json`, or the file at `custom_path`.
+pub fn Registry.load(client: Client, custom_path: Option<str>) -> Registry needs { std.sys.Fs } {
+    let r = Registry.from_builtin(client)
+    let path = custom_path ?? (client.provider_catalog_path() ?? "")
+    if !path.is_empty() && (try std.sys.Fs.read_text(path)).ok() is .Some(text) {
+        try { merge_catalog(mut r, text)? } catch {
+            e => r.problems.push("kiss ignores $path because it is not valid: ${e.full()}. Correct the file and restart kiss.")
+        }
+    }
+    if client.stored_oauth_model_ids("github-copilot") is .Some(ids) { retain_provider_models(mut r, "github-copilot", ids) }
+    r
+}
+
+pub fn Registry.len(r: Registry) -> u64 { r.rows.len() }
+
+pub fn Registry.provider(r: Registry, i: u64) -> view str {
+    let row = r.rows[i]
+    if row.provider == OWN { r.own[row.at.to_u64()].provider } else { r.providers[row.provider.to_u64()] }
+}
+
+pub fn Registry.id(r: Registry, i: u64) -> view str {
+    let row = r.rows[i]
+    let at = row.at.to_u64()
+    if row.provider == OWN { r.own[at].id } else { r.ids[CATALOG_ID_AT[at].to_u64()..CATALOG_ID_AT[at + 1].to_u64()] }
+}
+
+/// The name of the model, or its ID when it has none.
+pub fn Registry.display_name(r: Registry, i: u64) -> view str {
+    let row = r.rows[i]
+    let at = row.at.to_u64()
+    if row.provider == OWN { return r.own[at].display_name() }
+    let (from, to) = (CATALOG_NAME_AT[at].to_u64(), CATALOG_NAME_AT[at + 1].to_u64())
+    if from == to { r.id(i) } else { r.names[from..to] }
+}
+
+/// The model in row `i`, parsed from the catalog when it is a built-in one.
+pub fn Registry.model(r: Registry, i: u64) -> Model {
+    let row = r.rows[i]
+    let at = row.at.to_u64()
+    if row.provider == OWN { return r.own[at].clone() }
+    let text: view str = r.texts[CATALOG_MODEL_AT[at].to_u64()..CATALOG_MODEL_AT[at + 1].to_u64()]
+    // The generator wrote the text, and a test reads every row.
+    let m = Model.from_json(core.parse_json(text) ?? .Null) ?? Model { id: "", api: "", provider: "", base_url: "" }
+    for hole in r.holes {
+        if hole.provider == m.provider { m.base_url = m.base_url.replace(hole.placeholder, hole.value) }
+    }
+    m
+}
+
+/// The row of the model `id` of `provider`.
+pub fn Registry.find(r: Registry, provider: str, id: str) -> Option<u64> {
+    for i in 0..r.rows.len() {
+        if r.id(i) == id && r.provider(i) == provider { return .Some(i) }
+    }
+    .None
+}
+
+/// Adds a model, or replaces the one with the same provider and ID in its place.
+pub fn Registry.upsert(mut r: Registry, move model: Model) {
+    let row = Row { at: r.own.len().to_u32(), provider: OWN }
+    let found = r.find(model.provider, model.id)
+    if found is .Some(i) {
+        if r.rows[i].provider == OWN {
+            r.own[r.rows[i].at.to_u64()] = move model
+            return
+        }
+        r.rows[i] = row
+    } else {
+        r.rows.push(row)
+    }
+    r.own.push(move model)
+}
+
+/// Keeps only the models of `provider` that `ids` names.
+priv fn retain_provider_models(mut r: Registry, provider: str, ids: Vec<str>) {
+    let kept: Vec<Row> = Vec.with_capacity(r.rows.len())
+    for i in 0..r.rows.len() {
+        if r.provider(i) != provider || ids.contains(r.id(i).to_owned()) { kept.push(r.rows[i]) }
+    }
+    r.rows = move kept
+}
+
+/// Adds the providers of a `models.json` text.
+priv fn merge_catalog(mut r: Registry, text: str) fails { Error } {
+    let v = try { core.parse_json(text)? } catch { e => fail Error { text: "parse model catalog", cause: "$e" } }
+    try { r.merge_providers(v)? } catch { e => fail e.context("parse model catalog") }
+}
+
+priv struct CustomModel { model: Model, compat: Option<Compat>, headers: Dict<str> }
+
+priv fn Registry.merge_providers(mut r: Registry, v: core.Json) fails { Error } {
+    let listed = as_members(need(v, "providers")?)?
+    // Read everything first, so that an error in one provider adds none.
+    let sorted = Dict.new<core.Json>()
+    for i in 0..listed.len() { sorted.set(listed.key_at(i), listed.value_at(i).to_owned()) }
+    let models: Vec<Model> = []
+    let declared: Vec<(str, Option<str>, Option<str>)> = []
+    for entry in sorted.entries {
+        let p = entry.1
+        let base = Model {
+            id: "", provider: canonical_provider_id(entry.0), base_url: need_text(p, "baseUrl")?, api: need_text(p, "api")?,
+            name: opt_text(p, "name")? ?? "", headers: text_dict(p, "headers")?,
+            compat: if given(p, "compat") is .Some(c) { Compat.from_json(c)? } else { Compat {} }, has_compat: given(p, "compat") is .Some(_),
+        }
+        declared.push((base.provider.clone(), opt_text(p, "apiKey")?, opt_text(p, "authProvider")?))
+        let .Some(items) = p.get("models") else { continue }
+        let .Array(list) = items else { fail wrong_type(items, "a sequence") }
+        for item in list { models.push(custom_model(item, base)?) }
+    }
+    for d in declared {
+        r.manual.set(d.0, true)
+        if d.1 is .Some(key) { r.declared_keys.set(d.0, key.clone()) }
+        if d.2 is .Some(auth) { r.auth_providers.set(d.0, canonical_provider_id(auth)) }
+    }
+    for m in move models { r.upsert(m) }
+}
+
+/// A model of `models.json`. `base` has the settings of its provider, which hold where the model
+/// has none.
+priv fn custom_model(v: core.Json, base: Model) -> Model fails { Error } {
+    let own_compat = if given(v, "compat") is .Some(c) { Compat.from_json(c)? } else { Compat {} }
+    let all_headers = base.headers.clone()
+    for h in text_dict(v, "headers")?.entries { all_headers.set(h.0, h.1.clone()) }
+    Model {
+        id: need_text(v, "id")?
+        name: opt_text(v, "name")? ?? base.name.clone()
+        api: opt_text(v, "api")? ?? base.api.clone()
+        provider: base.provider.clone()
+        base_url: opt_text(v, "baseUrl")? ?? base.base_url.clone()
+        reasoning: opt_flag(v, "reasoning")? ?? false
+        input: if given(v, "input") is .Some(x) { texts(x)? } else { ["text"] }
+        cost: if given(v, "cost") is .Some(x) { ModelCost.from_json(x)? } else { ModelCost {} }
+        prompt_cache: if given(v, "promptCache") is .Some(x) { .Some(PromptCache.from_json(x)?) } else { .None }
+        context_window: if given(v, "contextWindow") is .Some(x) { as_count(x)? } else { 128_000 }
+        max_tokens: if given(v, "maxTokens") is .Some(x) { as_count(x)? } else { 16_384 }
+        has_compat: base.has_compat || given(v, "compat") is .Some(_)
+        compat: base.compat.overlay(own_compat)
+        thinking_level_map: level_map(v)?
+        headers: move all_headers
+        sampling_params: params(v)?
+        sampling_params_by_thinking_level: params_by_level(v)?
+    }
+}
+
+/// The provider whose credentials authenticate requests for `provider`.
+pub fn Registry.credential_provider(r: Registry, provider: str) -> str {
+    if r.auth_providers.get(provider) is .Some(other) { other.to_owned() } else { provider.clone() }
+}
+
+/// Whether requests for `provider` can authenticate without a question to the user: with a saved or
+/// environment credential, with a key from `models.json`, or with a login that gets its token at
+/// request time.
+pub fn Registry.signed_in(r: Registry, client: Client, provider: str) -> bool needs { std.sys.Fs } {
+    client.is_signed_in_local(r.credential_provider(provider), r.declared_keys)
+}
+
+/// The rows of the providers that the user configured or can authenticate.
+pub fn Registry.available_models(r: Registry, client: Client) -> Vec<u64> needs { std.sys.Fs } {
+    let known: Vec<(str, bool)> = []
+    let rows: Vec<u64> = []
+    let last: u64 = 0
+    for i in 0..r.rows.len() {
+        let provider = r.provider(i)
+        // The rows of a provider lie together, so the last answer is nearly always the right one.
+        if last >= known.len() || known[last].0 != provider {
+            last = known.find_index({ k => k.0 == provider }) ?? known.len()
+            if last == known.len() {
+                let open = r.manual.contains(provider) || r.signed_in(client, provider)
+                known.push((provider.to_owned(), open))
+            }
+        }
+        if known[last].1 { rows.push(i) }
+    }
+    rows
+}
+
+/// The model of `provider` when none is named: Pi's default, otherwise the first of the catalog.
+pub fn Registry.provider_default(r: Registry, client: Client, provider: str) -> Option<Model> needs { std.sys.Fs } {
+    for pair in PI_DEFAULT_MODELS {
+        if pair.0 == provider && r.resolve(client, pair.1, .Some(provider.clone())) is .Some(found) { return .Some(found.model.clone()) }
+    }
+    for i in 0..r.rows.len() {
+        if r.provider(i) == provider { return .Some(r.model(i)) }
+    }
+    .None
+}
+
+priv fn split_thinking_suffix(pattern: str) -> (str, Option<ThinkingLevel>) {
+    if (try pattern.rfind(":")).ok() is .Some(at) && ThinkingLevel.parse(pattern[at + 1..]) is .Some(level) {
+        return (pattern[..at].clone(), .Some(level))
+    }
+    (pattern.clone(), .None)
+}
+
+/// Whether the ID or the name of row `i` contains `needle`, which is in lower case.
+priv fn Registry.row_contains(r: Registry, i: u64, needle: str) -> bool {
+    let row = r.rows[i]
+    let at = row.at.to_u64()
+    if row.provider == OWN { return r.own[at].id.lower().contains(needle) || r.own[at].name.lower().contains(needle) }
+    let id: view str = r.lower_ids[CATALOG_ID_AT[at].to_u64()..CATALOG_ID_AT[at + 1].to_u64()]
+    if id.contains(needle) { return true }
+    let name: view str = r.lower_names[CATALOG_NAME_AT[at].to_u64()..CATALOG_NAME_AT[at + 1].to_u64()]
+    name.contains(needle)
+}
+
+/// The provider that `pattern` names before a slash, or an empty text. Provider IDs can contain a
+/// slash themselves, such as the URL-derived IDs of llama.cpp, so the longest one wins.
+priv fn Registry.named_provider(r: Registry, pattern: str) -> str {
+    let best = ""
+    let names: Vec<str> = r.providers.clone()
+    for m in r.own { names.push(m.provider.clone()) }
+    for pair in RENAMED_PROVIDER_IDS { names.push(pair.0.clone()) }
+    for p in names {
+        if p.len() >= best.len() && pattern.len() > p.len() && pattern.byte(p.len()) == '/' && pattern.is_char_boundary(p.len()) {
+            let head: view str = pattern[..p.len()]
+            if head.eq_ignore_ascii_case(p) { best = p.clone() }
+        }
+    }
+    best
+}
+
+/// Resolves a model pattern: `provider/id`, then an exact ID, then a part of an ID or name in any
+/// case. A `:<thinking>` suffix selects a thinking level.
+pub fn Registry.resolve(r: Registry, client: Client, pattern: str, provider: Option<str>) -> Option<Resolved> needs { std.sys.Fs } {
+    let (wanted, thinking) = split_thinking_suffix(pattern)
+    let scope = if provider is .Some(p) { canonical_provider_id(p) } else { "" }
+    let scoped = provider is .Some(_)
+    // A model ID can contain the name of another provider, such as Together's moonshotai/Kimi-K3.
+    // So an exact ID of the given provider comes first.
+    if scoped && r.find(scope, wanted) is .Some(i) { return .Some(Resolved { index: i, model: r.model(i), thinking }) }
+    let named = r.named_provider(wanted)
+    if !named.is_empty() {
+        scope = canonical_provider_id(named)
+        scoped = true
+        wanted = wanted[named.len() + 1..].clone()
+    }
+    let exact: Vec<u64> = []
+    for i in 0..r.rows.len() {
+        if r.id(i) == wanted && (!scoped || r.provider(i) == scope) { exact.push(i) }
+    }
+    let found: Option<u64> = if exact.len() > 0 { .Some(exact[0]) } else { .None }
+    // Several providers can offer one ID. The order of the catalog must not choose one that the
+    // user cannot sign in to.
+    if exact.len() > 1 {
+        for i in exact {
+            if r.signed_in(client, r.provider(i).to_owned()) {
+                found = .Some(i)
+                break
+            }
+        }
+    }
+    if found is .None {
+        let needle = wanted.lower()
+        for i in 0..r.rows.len() {
+            if (!scoped || r.provider(i) == scope) && r.row_contains(i, needle) {
+                found = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(i) = found else { return .None }
+    .Some(Resolved { index: i, model: r.model(i), thinking })
+}
+
+/// The rows whose ID or `provider/id` matches one of the patterns. A `*` matches any text, and a
+/// pattern without one matches a part. Case does not matter.
+pub fn Registry.match_patterns(r: Registry, patterns: Vec<str>) -> Vec<u64> {
+    if patterns.len() == 0 { return [] }
+    // `provider/id` of every row in lower case, one line each, and where each line starts.
+    let names = std.bytes.Bytes.with_capacity(64 * r.rows.len())
+    let starts: Vec<u64> = Vec.with_capacity(r.rows.len() + 1)
+    for row in r.rows {
+        starts.push(names.len())
+        let at = row.at.to_u64()
+        if row.provider == OWN {
+            names.push_str(r.own[at].provider.lower())
+            names.push_byte('/')
+            names.push_str(r.own[at].id.lower())
+        } else {
+            names.push_str(r.providers[row.provider.to_u64()])
+            names.push_byte('/')
+            names.push_bytes(r.lower_ids[CATALOG_ID_AT[at].to_u64()..CATALOG_ID_AT[at + 1].to_u64()])
+        }
+        names.push_byte('\n')
+    }
+    starts.push(names.len())
+    let all: [u8] = names.view_of()
+    let hit = [false for _ in 0..r.rows.len()]
+    for pattern in patterns {
+        let p = trim(pattern).to_owned()
+        if (try p.find("/")).ok() is .Some(at) {
+            let provider = p[..at].clone()
+            p = "${canonical_provider_id(provider)}${p[at..]}"
+        }
+        let low = p.lower()
+        if low.contains("*") {
+            let parts = low.split("*")
+            for i in 0..hit.len() {
+                if hit[i] { continue }
+                let (from, to) = (starts[i], starts[i + 1] - 1)
+                hit[i] = glob_matches(parts, all[from + r.provider(i).len() + 1..to]) || glob_matches(parts, all[from..to])
+            }
+        } else {
+            // An ID ends its line, so a part of an ID is a part of the line too, and one search
+            // through all lines finds every row.
+            let i: u64 = 0
+            while i < hit.len() {
+                let found = std.bytes.find(all, starts[i], all.len(), low)
+                if found >= all.len() { break }
+                i = row_at(starts, found, i)
+                hit[i] = true
+                i += 1
+            }
+        }
+    }
+    [i for i in 0..hit.len() if hit[i]]
+}
+
+/// The row whose line holds the byte `at`. The answer is at or after `from`.
+priv fn row_at(starts: Vec<u64>, at: u64, from: u64) -> u64 {
+    let lo = from
+    let hi = starts.len() - 1
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if starts[mid] <= at { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// `parts` are the texts between the `*` characters, in lower case like `value`.
+priv fn glob_matches(parts: Vec<str>, value: [u8]) -> bool {
+    if !value.starts_with(parts[0]) { return false }
+    let at = parts[0].len()
+    for i in 1..parts.len() {
+        if parts[i].is_empty() { continue }
+        let found = std.bytes.find(value, at, value.len(), parts[i])
+        if found == value.len() { return false }
+        at = found + parts[i].len()
+    }
+    value.ends_with(parts[parts.len() - 1])
+}
+
+/// The providers whose list of models comes from the signed-in account, so
+/// [[Registry.refresh_dynamic]] fetches it after a login.
+pub fn is_dynamic_provider(provider: str) -> bool {
+    provider == "radius" || provider == "cursor" || provider == "databricks-unity-gateway"
+}
+
+/// Fetches the model lists of the dynamic providers that `selected` accepts. A list that cannot be
+/// fetched keeps the built-in models and is reported in the answer.
+pub fn Registry.refresh_dynamic(mut r: Registry, client: Client, selected: str -> bool) -> Vec<str> needs { Io } {
+    let warnings: Vec<str> = []
+    if selected("radius") {
+        try { r.refresh_radius(client)? } catch { e => warnings.push("could not refresh Radius models: ${e.full()}") }
+    }
+    if selected("cursor") {
+        try { r.refresh_cursor(client)? } catch { e => warnings.push("could not refresh Cursor models: ${e.full()}") }
+    }
+    if selected("databricks-unity-gateway") {
+        try { r.refresh_databricks(client)? } catch { e => warnings.push("could not refresh Databricks Unity Gateway models: ${e.full()}") }
+    }
+    warnings
+}
+
+priv fn Registry.secret(r: Registry, client: Client, provider: str) -> Option<str> needs { Io } fails { Error } {
+    if client.resolve_credential(provider, r.declared_keys)? is .Some(c) { .Some(c.value().to_owned()) } else { .None }
+}
+
+/// The JSON reply of a GET with a bearer token. `what` names the request in an error.
+priv fn get_json(client: Client, url: str, token: str, requested: str, refused: (str, str) -> str, parsed: str) -> core.Json needs { Io } fails { Error } {
+    let req = net.Request.get(url)
+    req.headers.push("authorization", "Bearer $token")
+    req.headers.push("accept", "application/json")
+    let (status, body) = try { send(client, move req)? } catch { e => fail Error { text: requested.clone(), cause: "$e" } }
+    if status < 200 || status > 299 { fail Error { text: refused(status_text(status), truncate_err(body)) } }
+    core.parse_json(body) ?? fail Error { text: parsed.clone(), cause: "error decoding response body" }
+}
+
+/// The status and the whole body of one request.
+priv fn send(client: Client, move req: net.Request) -> (u16, str) needs { Io } fails { net.Error } {
+    let x = client.pool.open(move req)?
+    errdefer x.close()
+    let body = x.read_all()?
+    let status = x.status
+    client.pool.finish(move x)
+    (status, body.into_str_lossy())
+}
+
+/// Radius lists its models for each account.
+priv fn Registry.refresh_radius(mut r: Registry, client: Client) needs { Io } fails { Error } {
+    let .Some(key) = r.secret(client, "radius")? else { return }
+    let gateway = if client.env.vars.get_view("RADIUS_GATEWAY") is .Some(g) { g.to_owned() } else { "https://radius.pi.dev" }
+    while gateway.ends_with("/") { gateway = gateway[..gateway.len() - 1].clone() }
+    let url = "$gateway/v1/config"
+    let config = get_json(client, url, key, "request Radius config from $url", { s, b => "Radius config returned HTTP $s: $b" }, "parse Radius gateway config")?
+    try { merge_radius_config(mut r, config)? } catch { e => fail e.context("parse Radius gateway config") }
+}
+
+priv fn merge_radius_config(mut r: Registry, config: core.Json) fails { Error } {
+    let base_url = need_text(config, "baseUrl")?
+    let list = need(config, "models")?
+    let .Array(items) = list else { fail wrong_type(list, "a sequence") }
+    let models: Vec<Model> = []
+    for m in items {
+        models.push(Model {
+            id: need_text(m, "id")?
+            name: need_text(m, "name")?
+            api: "pi-messages"
+            provider: "radius"
+            base_url: base_url.clone()
+            reasoning: as_flag(need(m, "reasoning")?)?
+            input: texts(need(m, "input")?)?
+            cost: ModelCost.from_json(need(m, "cost")?)?
+            context_window: need_count(m, "contextWindow")?
+            max_tokens: need_count(m, "maxTokens")?
+        })
+    }
+    for m in move models { r.upsert(m) }
+}
+
+/// Cursor lists its models for each account.
+priv fn Registry.refresh_cursor(mut r: Registry, client: Client) needs { Io } fails { Error } {
+    let .Some(token) = r.secret(client, "cursor")? else { return }
+    let models = discover_cursor_models(client, token)?
+    retain_provider_models(mut r, "cursor", [m.id.clone() for m in models])
+    for m in move models { r.upsert(m) }
+}
+
+/// Loads every model service that the Databricks workspace shows.
+priv fn Registry.refresh_databricks(mut r: Registry, client: Client) needs { Io } fails { Error } {
+    let .Some(workspace) = client.provider_env("databricks-unity-gateway", "DATABRICKS_HOST") else { return }
+    let .Some(token) = r.secret(client, "databricks-unity-gateway")? else { return }
+    refresh_databricks_from(mut r, client, workspace, token)?
+}
+
+priv fn refresh_databricks_from(mut r: Registry, client: Client, host: str, token: str) needs { Io } fails { Error } {
+    let workspace = host.clone()
+    while workspace.ends_with("/") { workspace = workspace[..workspace.len() - 1].clone() }
+    let base = std.url.parse("$workspace/api/2.1/unity-catalog/model-services") ?? fail Error {
+        text: "the Databricks workspace URL '$workspace' is invalid. Use an HTTP or HTTPS workspace root and retry login"
+    }
+    let page = ""
+    let seen = Set.new<str>()
+    let ids = Dict.new<bool>()
+    let pages: u64 = 0
+    while pages < 100 {
+        pages += 1
+        let url = "${base.href()}?parent="
+        std.url.encode_form(mut url, "schemas/system.ai")
+        url.push("&page_size=100")
+        if !page.is_empty() {
+            url.push("&page_token=")
+            std.url.encode_form(mut url, page)
+        }
+        let v = get_json(client, url, token, "request Databricks model services from $url", { s, b =>
+            "Databricks model discovery returned HTTP $s: $b. Verify the token has USE CATALOG on system plus USE SCHEMA and EXECUTE on system.ai, then retry"
+        }, "parse the Databricks model-services response")?
+        if v.get("model_services") is .Some(.Array(services)) {
+            for service in services {
+                let id = trim(service.get_str("name") ?? "").to_owned()
+                if id.starts_with("model-services/") { id = id[15..].clone() }
+                if id.starts_with("system.ai.") { ids.set(id, true) }
+            }
+        }
+        page = (v.get_str("next_page_token") ?? "").to_owned()
+        if page.is_empty() { break }
+        if !seen.insert(page.clone()) {
+            fail Error { text: "Databricks model discovery repeated page token '$page'. Retry after the workspace model catalog is stable" }
+        }
+    }
+    if !page.is_empty() {
+        fail Error { text: "Databricks model discovery returned more than 100 pages. Reduce the visible system.ai model services or use a custom model entry" }
+    }
+    if ids.len() == 0 {
+        fail Error { text: "Databricks model discovery returned no system.ai model services. Grant USE CATALOG on system plus USE SCHEMA and EXECUTE on system.ai, then retry" }
+    }
+    retain_provider_models(mut r, "databricks-unity-gateway", [e.0.clone() for e in ids.entries])
+    for e in ids.entries { r.upsert(databricks_model(workspace, e.0)) }
+}
+
+/// A Databricks model service. Its name decides which API it speaks.
+priv fn databricks_model(workspace: str, id: str) -> Model {
+    let low = std.text.ascii_lower_str(id)
+    let m = Model { id: id.clone(), name: "Databricks $id", api: "openai-responses", provider: "databricks-unity-gateway", base_url: "$workspace/ai-gateway/codex/v1", reasoning: true }
+    if low.contains("claude-") {
+        m.api = "anthropic-messages"
+        m.base_url = "$workspace/ai-gateway/anthropic"
+        m.context_window = 200_000
+        m.headers.set("x-databricks-use-coding-agent-mode", "true")
+    } else if low.contains("gemini-") {
+        m.api = "google-generative-ai"
+        m.base_url = "$workspace/ai-gateway/gemini/v1beta"
+        m.context_window = 1_000_000
+    }
+    if low.contains("claude-") || low.contains("gemini-") || low.contains("gpt-") { m.input = ["text", "image"] }
+    m
+}

@@ -1,0 +1,123 @@
+/// Text helpers that follow Rust's `str` methods, where `std.text` differs: whitespace is Unicode
+/// White_Space, and a `\r` at the very end of a text is kept.
+namespace diagrams
+
+/// Bytes `from..to` of `s`, borrowed. A bare `s[from..to]` passed to `push` would be a copy.
+priv fn cut(s: view str, from: u64, to: u64) -> view str { s[from..to] }
+
+/// `s` without leading white space.
+priv fn trim_start(s: str) -> view str {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(d.c) { break }
+        at += d.len
+    }
+    s[at..]
+}
+
+priv fn trim_end(s: str) -> view str {
+    let end = s.len()
+    while end > 0 {
+        let at = std.text.char_start_before(s, end)
+        if !std.text.is_whitespace(std.text.decode_char(s, at).c) { break }
+        end = at
+    }
+    s[..end]
+}
+
+priv fn trim(s: str) -> view str { trim_start(trim_end(s)) }
+
+/// The words of `s`: runs of characters that are not white space.
+priv fn words(s: view str) -> Vec<view str> {
+    let out: Vec<view str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if std.text.is_whitespace(d.c) {
+            if from < at { out.push(cut(s, from, at)) }
+            from = at + d.len
+        }
+        at += d.len
+    }
+    if from < at { out.push(cut(s, from, at)) }
+    out
+}
+
+/// The place of the first white space at or after `from`, or the end.
+priv fn find_space(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if std.text.is_whitespace(d.c) { break }
+        at += d.len
+    }
+    at
+}
+
+/// The first word of a trimmed text.
+priv fn first_word(s: view str) -> view str { cut(s, 0, find_space(s, 0)) }
+
+/// The lines of `s` as Rust's `str::lines` reads them.
+priv fn lines(s: view str) -> Vec<view str> {
+    let out: Vec<view str> = []
+    let from: u64 = 0
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] != '\n' { continue }
+        let end = if i > from && b[i - 1] == '\r' { i - 1 } else { i }
+        out.push(cut(s, from, end))
+        from = i + 1
+    }
+    if from < b.len() { out.push(cut(s, from, s.len())) }
+    out
+}
+
+/// The parts of `s` between the characters `mark`, which is ASCII.
+priv fn parts_of(s: view str, mark: u8) -> Vec<view str> {
+    let out: Vec<view str> = []
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) != mark { continue }
+        out.push(cut(s, from, i))
+        from = i + 1
+    }
+    out.push(cut(s, from, s.len()))
+    out
+}
+
+/// `line` up to `%%` outside of quotes.
+priv fn without_comment(line: view str) -> view str {
+    let quoted = false
+    let b: [u8] = line
+    for i in 0..b.len() {
+        if b[i] == '"' { quoted = !quoted }
+        if !quoted && b[i] == '%' && i + 1 < b.len() && b[i + 1] == '%' { return line[..i] }
+    }
+    line
+}
+
+/// What follows `keyword`, trimmed, if `line` starts with it in any case and has white space after it.
+priv fn after_keyword(line: view str, keyword: str) -> Option<view str> {
+    let n = keyword.len()
+    if line.len() <= n || !is_ascii_space(line.byte(n)) || !cut(line, 0, n).eq_ignore_ascii_case(keyword) { return .None }
+    .Some(trim(cut(line, n, line.len())))
+}
+
+/// Rust's `is_ascii_whitespace`: without the vertical tab.
+priv fn is_ascii_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == 12 || b == '\r' }
+
+/// `s` with every way to write a `<br>` tag replaced.
+priv fn replace_breaks(s: view str, by: str) -> str {
+    let out = s.to_owned()
+    if out.contains("<") {
+        for tag in ["<br/>", "<br>", "<br />", "<BR/>", "<BR>", "<BR />"] { out = out.replace(tag, by) }
+    }
+    out
+}
+
+/// `s` without one pair of double quotes around it.
+priv fn unquote(s: view str) -> view str {
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") { cut(s, 1, s.len() - 1) } else { s }
+}

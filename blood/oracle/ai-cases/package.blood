@@ -1,0 +1,12 @@
+/// Prints what the `ai` package makes of the oracle cases. `blood/oracle/rust-ai` prints the same
+/// lines from the Rust crate, and `blood/oracle/ai_check.sh` compares them.
+Package {
+    name: "oracle.ai"
+    entry: "oracle.ai.main"
+    caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "net", caps: [.Clock, .Random, .Net, .Scheduler, .Env], allow_ffi: true }
+        Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+    ]
+}

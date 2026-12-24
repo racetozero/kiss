@@ -1,0 +1,344 @@
+/// Turns the layers of a flowchart or state diagram into cells of the drawing: direction, gaps,
+/// room for labels, and the borders of subgraphs. From `layout/sugiyama.rs`, `layout/subgraph.rs`
+/// and `lib.rs` of `mermaid-text` 0.58.0.
+namespace diagrams
+
+/// What the layout of a graph needs and what does not depend on the gaps. The caller tries several
+/// gaps on one graph, so this part is worked out once.
+priv struct Plan {
+    geoms: Vec<Geom>
+    parallel: Vec<Vec<u64>>
+    layers: Vec<Placed>
+}
+
+@derive(Copy)
+priv struct Bounds {
+    subgraph: u64
+    col: u64
+    row: u64
+    width: u64
+    height: u64
+    depth: u64
+}
+
+priv const BORDER_PAD: u64 = 2
+
+priv fn plan_layout(g: Graph) -> Plan {
+    let geoms = [node_geom(n) for n in g.nodes]
+    let across = is_horizontal(g.direction)
+    let dag = Dag {
+        widths: [if across { m.height } else { m.width } for m in geoms]
+        heights: [if across { m.width } else { m.height } for m in geoms]
+        edges: []
+        labeled: false
+        owner: Vec.filled(g.nodes.len(), NONE)
+        clusters: []
+    }
+    // Every mention of a subgraph from the outside in; a later mention outranks an earlier one.
+    let queue = g.mentions.clone()
+    let at: u64 = 0
+    while at < queue.len() {
+        for child in g.subgraphs[queue[at]].children { queue.push(child) }
+        at += 1
+    }
+    let number: Vec<u64> = Vec.filled(g.subgraphs.len(), NONE)
+    let order: Vec<u64> = []
+    while at > 0 {
+        at -= 1
+        if number[queue[at]] != NONE { continue }
+        number[queue[at]] = 0
+        order.push(queue[at])
+    }
+    order.reverse()
+    for i in 0..order.len() {
+        number[order[i]] = i
+        dag.clusters.push(Cluster { parent: NONE, label_len: g.subgraphs[order[i]].label.len() })
+    }
+    for i in 0..order.len() {
+        for node in g.subgraphs[order[i]].nodes { dag.owner[node] = i }
+        for child in g.subgraphs[order[i]].children { dag.clusters[number[child]].parent = i }
+    }
+    let skip: Vec<bool> = Vec.filled(g.edges.len(), false)
+    for sg in g.subgraphs { mark_crosswise_edges(g, sg, g.direction, mut skip) }
+    for e in 0..g.edges.len() {
+        if skip[e] || g.edges[e].from >= g.nodes.len() || g.edges[e].to >= g.nodes.len() { continue }
+        dag.edges.push((g.edges[e].from, g.edges[e].to))
+        if g.edges[e].label is .Some(_) { dag.labeled = true }
+    }
+    Plan { geoms, parallel: parallel_groups(g), layers: layer_nodes(dag) }
+}
+
+/// Marks the edges inside subgraphs that run across their parent. Those nodes are placed in a row
+/// afterwards, so their edges must not spread them over levels.
+priv fn mark_crosswise_edges(g: Graph, sg: Subgraph, parent: Direction, mut skip: Vec<bool>) {
+    let inner = sg.direction ?? parent
+    for child in sg.children { mark_crosswise_edges(g, g.subgraphs[child], inner, mut skip) }
+    if is_horizontal(inner) == is_horizontal(parent) { return }
+    for e in 0..g.edges.len() {
+        if sg.nodes.contains(g.edges[e].from) && sg.nodes.contains(g.edges[e].to) { skip[e] = true }
+    }
+}
+
+/// The top left cell of every node.
+priv fn place_nodes(g: Graph, plan: Plan, layer_gap: u64, node_gap: u64) -> Vec<Cell> {
+    let across = is_horizontal(g.direction)
+    let n = g.nodes.len()
+    let cells: Vec<Cell> = Vec.filled(n, Cell { col: 0, row: 0 })
+    let levels: Vec<u64> = Vec.filled(n, 0)
+    let layers = plan.layers.clone()
+    let (max_col, max_row, max_level) = (0u64, 0u64, 0u64)
+    for p in layers {
+        max_col = std.num.max(max_col, if across { p.y } else { p.x })
+        max_row = std.num.max(max_row, if across { p.x } else { p.y })
+        max_level = std.num.max(max_level, p.level)
+    }
+    if max_level > 0 { align_ends(g, plan, max_level, mut layers) }
+    let spread = less(layer_gap, 3)
+    for p in layers {
+        let flow = p.y + p.level * spread
+        cells[p.node] = if across { Cell { col: flow, row: p.x } } else { Cell { col: p.x, row: flow } }
+        levels[p.node] = p.level
+        max_col = std.num.max(max_col, cells[p.node].col)
+        max_row = std.num.max(max_row, cells[p.node].row)
+    }
+    widen_parallel(g, plan, levels, max_level, mut cells)
+    for sg in g.subgraphs { turn_subgraphs(g, plan, sg, g.direction, node_gap, mut cells) }
+
+    // Room beside turned subgraphs, after the level where each starts.
+    let extra: Vec<u64> = Vec.filled(max_level + 1, 0)
+    for sg in g.subgraphs { collect_label_room(g, plan, sg, levels, mut extra) }
+    for node in 0..n {
+        for level in 0..levels[node] {
+            if across { cells[node].col += extra[level] } else { cells[node].row += extra[level] }
+        }
+    }
+    center_lone_nodes(g, plan, mut cells)
+    for c in cells {
+        max_col = std.num.max(max_col, c.col)
+        max_row = std.num.max(max_row, c.row)
+    }
+    for c in mut cells {
+        if g.direction == .Left { c.col = max_col - c.col }
+        if g.direction == .Up { c.row = max_row - c.row }
+    }
+    make_border_room(g, mut cells)
+    cells
+}
+
+/// Moves the end markers of a state diagram that nothing follows to the last level.
+priv fn align_ends(g: Graph, plan: Plan, max_level: u64, mut layers: Vec<Placed>) {
+    let across = is_horizontal(g.direction)
+    let leaves: Vec<bool> = [n.id.starts_with("__end__") for n in g.nodes]
+    for e in g.edges { if e.from < leaves.len() { leaves[e.from] = false } }
+    let flow = NONE
+    let next: u64 = 0
+    for p in layers {
+        if p.level != max_level { continue }
+        if flow == NONE { flow = p.y }
+        next = std.num.max(next, p.x + if across { plan.geoms[p.node].height } else { plan.geoms[p.node].width })
+    }
+    for p in mut layers {
+        if p.level == max_level || !leaves[p.node] { continue }
+        p.level = max_level
+        p.y = flow
+        p.x = next + 1
+        next = p.x + if across { plan.geoms[p.node].height } else { plan.geoms[p.node].width }
+    }
+}
+
+/// Moves levels apart where the labels of parallel edges stand side by side.
+priv fn widen_parallel(g: Graph, plan: Plan, levels: Vec<u64>, max_level: u64, mut cells: Vec<Cell>) {
+    if plan.parallel.is_empty() || max_level == 0 { return }
+    let extra: Vec<u64> = Vec.filled(max_level, 0)
+    for group in plan.parallel {
+        let first = g.edges[group[0]]
+        if first.from >= levels.len() || first.to >= levels.len() { continue }
+        let (a, b) = (levels[first.from], levels[first.to])
+        if distance(a, b) != 1 { continue }
+        let (count, widest) = (0u64, 0u64)
+        for e in group {
+            if g.edges[e].label is .Some(label) {
+                count += 1
+                widest = std.num.max(widest, str_width(label))
+            }
+        }
+        if count < 2 { continue }
+        let gap = std.num.min(a, b)
+        extra[gap] = std.num.max(extra[gap], (count - 1) * (widest + 2))
+    }
+    for node in 0..cells.len() {
+        for level in 0..levels[node] {
+            if is_horizontal(g.direction) { cells[node].col += extra[level] } else { cells[node].row += extra[level] }
+        }
+    }
+}
+
+/// Lays out the nodes of each subgraph that runs across its parent in one row or column.
+priv fn turn_subgraphs(g: Graph, plan: Plan, sg: Subgraph, parent: Direction, node_gap: u64, mut cells: Vec<Cell>) {
+    let dir = sg.direction ?? parent
+    for child in sg.children { turn_subgraphs(g, plan, g.subgraphs[child], dir, node_gap, mut cells) }
+    if is_horizontal(dir) == is_horizontal(parent) || sg.nodes.is_empty() { return }
+    let anchor = cells[sg.nodes[0]]
+    for node in sg.nodes {
+        anchor.col = std.num.min(anchor.col, cells[node].col)
+        anchor.row = std.num.min(anchor.row, cells[node].row)
+    }
+    let offsets: Vec<u64> = []
+    let offset: u64 = 0
+    let order = follow_edges(g, sg.nodes)
+    for node in order {
+        offsets.push(offset)
+        offset += node_gap + if is_horizontal(dir) { plan.geoms[node].width } else { plan.geoms[node].height }
+    }
+    let last = offsets[offsets.len() - 1]
+    for i in 0..order.len() {
+        let along = if dir is .Left | .Up { last - offsets[i] } else { offsets[i] }
+        cells[order[i]] = if is_horizontal(dir) {
+            Cell { col: anchor.col + along, row: anchor.row }
+        } else {
+            Cell { col: anchor.col, row: anchor.row + along }
+        }
+    }
+}
+
+/// `members` so that each comes after those with an edge to it; the rest of a cycle comes last.
+priv fn follow_edges(g: Graph, members: Vec<u64>) -> Vec<u64> {
+    let waiting: Vec<u64> = Vec.filled(g.nodes.len(), 0)
+    let inside: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    for m in members { inside[m] = true }
+    for e in g.edges {
+        if inside[e.from] && inside[e.to] && e.from != e.to { waiting[e.to] += 1 }
+    }
+    let order: Vec<u64> = []
+    for m in members { if waiting[m] == 0 { order.push(m) } }
+    let at: u64 = 0
+    while at < order.len() {
+        for e in g.edges {
+            if e.from != order[at] || !inside[e.to] || e.from == e.to { continue }
+            waiting[e.to] -= 1
+            if waiting[e.to] == 0 { order.push(e.to) }
+        }
+        at += 1
+    }
+    for m in members { if !order.contains(m) { order.push(m) } }
+    order
+}
+
+priv fn collect_label_room(g: Graph, plan: Plan, sg: Subgraph, levels: Vec<u64>, mut extra: Vec<u64>) {
+    let (wide, high) = parallel_label_extra(g, plan.parallel, sg)
+    let room = if is_horizontal(g.direction) { wide } else { high }
+    if room > 0 {
+        let first = NONE
+        for node in sg.nodes { first = std.num.min(first, levels[node]) }
+        if first != NONE { extra[first] = std.num.max(extra[first], room) }
+    }
+    for child in sg.children { collect_label_room(g, plan, g.subgraphs[child], levels, mut extra) }
+}
+
+/// Puts a node that is alone in its layer between the middle ones of its neighbors.
+priv fn center_lone_nodes(g: Graph, plan: Plan, mut cells: Vec<Cell>) {
+    let across = is_horizontal(g.direction)
+    let layer_count: Map<u64, u64> = Map.new()
+    for c in cells {
+        let key = if across { c.col } else { c.row }
+        layer_count.insert(key, (layer_count.lookup(key) ?? 0) + 1)
+    }
+    let near: Vec<Vec<u64>> = Vec.from_fn(g.nodes.len()) { _ => [] }
+    let enters: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    let leaves: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    let ends = g.loose.clone()
+    for e in g.edges { ends.push((e.from, e.to)) }
+    let n = g.nodes.len()
+    for (from, to) in ends {
+        if from == to { continue }
+        if from < n { leaves[from] = true }
+        if to < n { enters[to] = true }
+        if from >= n || to >= n { continue }
+        if !near[from].contains(to) { near[from].push(to) }
+        if !near[to].contains(from) { near[to].push(from) }
+    }
+    let before = cells.clone()
+    for node in 0..cells.len() {
+        let key = if across { before[node].col } else { before[node].row }
+        if !enters[node] || !leaves[node] || near[node].is_empty() || !g.nodes[node].relabeled.is_empty() || (layer_count.lookup(key) ?? 0) != 1 { continue }
+        // Twice the center of each neighbor.
+        let centers: Vec<u64> = []
+        for other in near[node] {
+            centers.push(if across { 2 * before[other].row + plan.geoms[other].height - 1 } else { 2 * before[other].col + plan.geoms[other].width - 1 })
+        }
+        let size = if across { plan.geoms[node].height } else { plan.geoms[node].width }
+        // `doubled_median` makes that four times. A half rounds up.
+        let start = less(doubled_median(mut centers) + 2, 2 * (size - 1)) / 4
+        if across { cells[node].row = start } else { cells[node].col = start }
+    }
+}
+
+/// Shifts everything so that the borders around the nodes of subgraphs fit on the drawing.
+priv fn make_border_room(g: Graph, mut cells: Vec<Cell>) {
+    let (col, row) = (NONE, NONE)
+    let depth: u64 = 0
+    for sg in g.subgraphs {
+        depth = std.num.max(depth, nesting_depth(g, sg))
+        for node in sg.nodes {
+            col = std.num.min(col, cells[node].col)
+            row = std.num.min(row, cells[node].row)
+        }
+    }
+    if col == NONE { return }
+    let pad = BORDER_PAD * (depth + 1)
+    for c in mut cells {
+        c.col += less(pad, col)
+        c.row += less(pad, row)
+    }
+}
+
+priv fn nesting_depth(g: Graph, sg: Subgraph) -> u64 {
+    let deepest: u64 = 0
+    for child in sg.children { deepest = std.num.max(deepest, 1 + nesting_depth(g, g.subgraphs[child])) }
+    deepest
+}
+
+/// The borders of all subgraphs, outer ones first. A nested subgraph occurs once for each way to it.
+priv fn subgraph_bounds(g: Graph, plan: Plan, cells: Vec<Cell>) -> Vec<Bounds> {
+    let out: Vec<Bounds> = []
+    for i in 0..g.subgraphs.len() { let _ = add_bounds(g, plan, cells, i, 0, mut out) }
+    [out[i] for i in rising([b.depth for b in out])]
+}
+
+/// Appends the borders of a subgraph and those inside it. Answers where its own went, or `NONE`
+/// when there is nothing in it.
+priv fn add_bounds(g: Graph, plan: Plan, cells: Vec<Cell>, at: u64, depth: u64, mut out: Vec<Bounds>) -> u64 {
+    let sg = g.subgraphs[at]
+    let (left, top, right, bottom) = (NONE, NONE, 0u64, 0u64)
+    for child in sg.children {
+        let i = add_bounds(g, plan, cells, child, depth + 1, mut out)
+        if i == NONE { continue }
+        left = std.num.min(left, out[i].col)
+        top = std.num.min(top, out[i].row)
+        right = std.num.max(right, out[i].col + out[i].width)
+        bottom = std.num.max(bottom, out[i].row + out[i].height)
+    }
+    for node in sg.nodes {
+        let geom = plan.geoms[node]
+        // The crate measures the label of a fork or join bar here, not the bar.
+        if g.nodes[node].shape is .BarAcross | .BarUpright {
+            geom.width = label_width(g.nodes[node].label) + 4
+            geom.height = 2 + label_height(g.nodes[node].label)
+        }
+        left = std.num.min(left, cells[node].col)
+        top = std.num.min(top, cells[node].row)
+        right = std.num.max(right, cells[node].col + geom.width)
+        bottom = std.num.max(bottom, cells[node].row + geom.height)
+    }
+    if left == NONE { return NONE }
+    let (wide, high) = parallel_label_extra(g, plan.parallel, sg)
+    out.push(Bounds {
+        subgraph: at
+        col: less(left, BORDER_PAD)
+        row: less(top, BORDER_PAD)
+        width: std.num.max(right - left + 2 * BORDER_PAD + wide, str_width(sg.label) + 4)
+        height: bottom - top + 2 * BORDER_PAD + high
+        depth
+    })
+    out.len() - 1
+}

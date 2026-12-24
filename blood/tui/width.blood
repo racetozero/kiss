@@ -1,0 +1,280 @@
+/// Display width as the crate unicode-width 0.2.3 counts it.
+///
+/// The width of a string is not the sum of its characters' widths: a state machine reads the text
+/// from its end and lets a character see what follows it (emoji presentation, joined emoji, flags,
+/// ligatures). Every wrap and table column depends on this, so the crate's rules are copied as they
+/// are and only its tables are generated.
+namespace tui
+
+priv const LINE_FEED: u32 = 0x1
+priv const EMOJI_MODIFIER: u32 = 0x2
+priv const REGIONAL: u32 = 0x3
+priv const SEVERAL_REGIONAL: u32 = 0x4
+priv const EMOJI: u32 = 0x5
+priv const ZWJ_EMOJI: u32 = 0x1006
+priv const VS16_ZWJ_EMOJI: u32 = 0x9006
+priv const KEYCAP_ZWJ_EMOJI: u32 = 0x1007
+priv const VS16_KEYCAP_ZWJ_EMOJI: u32 = 0x9007
+priv const REGIONAL_ZWJ: u32 = 0x9
+priv const EVEN_REGIONAL_ZWJ: u32 = 0xA
+priv const ODD_REGIONAL_ZWJ: u32 = 0xB
+priv const TAG_END: u32 = 0x10
+priv const TAG_D1: u32 = 0x11
+priv const TAG_D3: u32 = 0x13
+priv const TAG_A1: u32 = 0x19
+priv const TAG_A3: u32 = 0x1B
+priv const TAG_A4: u32 = 0x1C
+priv const TAG_A6: u32 = 0x1E
+priv const KIRAT_E: u32 = 0x20
+priv const KIRAT_AI: u32 = 0x21
+priv const VS1_2_3: u32 = 0x200
+priv const VS15: u32 = 0x4000
+priv const VS16: u32 = 0x8000
+priv const ALEF: u32 = 0x30FF
+priv const LAMED: u32 = 0x3800
+priv const ZWJ_LAMED: u32 = 0x3C00
+priv const BUGINESE_YA: u32 = 0x3801
+priv const ZWJ_BUGINESE_YA: u32 = 0x3C01
+priv const BUGINESE_I_ZWJ_YA: u32 = 0x3C02
+priv const TIFINAGH: u32 = 0x3803
+priv const ZWJ_TIFINAGH: u32 = 0x3C03
+priv const TIFINAGH_JOINER: u32 = 0x3C04
+priv const LISU_TONE: u32 = 0x3C05
+priv const ORKHON_I: u32 = 0x3806
+priv const ZWJ_ORKHON_I: u32 = 0x3C06
+priv const KHMER_LETTER: u32 = 0x3C07
+
+/// Set in every state that a default-ignorable mark does not end.
+priv const LIGATURE_TRANSPARENT: u32 = 0x2000
+
+/// What one character adds to the width, and the state its predecessor sees.
+@derive(Copy)
+priv struct Cell { add: i64, info: u32 }
+
+/// Whether `cp` lies in a sorted list of first and last pairs.
+priv fn in_ranges(pairs: [u32], cp: u32) -> bool {
+    let lo: u64 = 0
+    let hi = pairs.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if cp < pairs[2 * mid] {
+            hi = mid
+        } else if cp > pairs[2 * mid + 1] {
+            lo = mid + 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+priv fn packed_width(cp: u32) -> u8 {
+    let i = cp.to_u64()
+    let middle = WIDTH_ROOT[i >> 13].to_u64()
+    let leaf = WIDTH_MIDDLE[middle * 64 + (i >> 7 & 0x3F)].to_u64()
+    (WIDTH_LEAVES[leaf * 32 + (i >> 2 & 0x1F)] >> (2 * (cp & 3)).to_u8()) & 3
+}
+
+priv fn lookup(cp: u32) -> Cell {
+    let w = packed_width(cp)
+    if w < 3 { return Cell { add: w.to_i64(), info: 0 } }
+    if cp == 0xA { return Cell { add: 1, info: LINE_FEED } }
+    if cp == 0x5DC { return Cell { add: 1, info: LAMED } }
+    if cp >= 0x622 && cp <= 0x882 { return Cell { add: 1, info: ALEF } }
+    if cp >= 0x1780 && cp <= 0x17AF { return Cell { add: 1, info: KHMER_LETTER } }
+    if cp == 0x17D8 { return Cell { add: 3, info: 0 } }
+    if cp == 0x1A10 { return Cell { add: 1, info: BUGINESE_YA } }
+    if cp >= 0x2D31 && cp <= 0x2D6F { return Cell { add: 1, info: TIFINAGH } }
+    if cp >= 0xA4FC && cp <= 0xA4FD { return Cell { add: 1, info: LISU_TONE } }
+    if cp == 0xFE01 { return Cell { add: 0, info: VS1_2_3 } }
+    if cp == 0xFE0E { return Cell { add: 0, info: VS15 } }
+    if cp == 0xFE0F { return Cell { add: 0, info: VS16 } }
+    if cp == 0x10C03 { return Cell { add: 1, info: ORKHON_I } }
+    if cp == 0x16D67 { return Cell { add: 1, info: KIRAT_E } }
+    if cp == 0x16D68 { return Cell { add: 1, info: KIRAT_AI } }
+    if is_regional(cp) { return Cell { add: 1, info: REGIONAL } }
+    if cp >= 0x1F3FB && cp <= 0x1F3FF { return Cell { add: 2, info: EMOJI_MODIFIER } }
+    Cell { add: 2, info: EMOJI }
+}
+
+/// Whether U+FE0F after `cp` makes an emoji that is two cells wide.
+priv fn starts_emoji(cp: u32) -> bool {
+    let top = cp >> 10
+    let leaf: u32 = if top == 0 {
+        0
+    } else if top >= 0x8 && top <= 0xA {
+        top - 7
+    } else if top == 0xC {
+        4
+    } else if top == 0x7C || top == 0x7D {
+        top - 0x77
+    } else {
+        return false
+    }
+    (EMOJI_STARTS[(leaf * 128 + (cp >> 3 & 0x7F)).to_u64()] >> (cp & 7).to_u8()) & 1 == 1
+}
+
+priv fn is_ligature_transparent(cp: u32) -> bool {
+    cp == 0x34F || cp == 0x17B4 || cp == 0x17B5 || (cp >= 0x180B && cp <= 0x180D) || cp == 0x180F
+        || cp == 0x200D || (cp >= 0xFE00 && cp <= 0xFE0F) || (cp >= 0xE0100 && cp <= 0xE01EF)
+}
+
+priv fn is_lam(cp: u32) -> bool {
+    cp == 0x644 || (cp >= 0x6B5 && cp <= 0x6B8) || cp == 0x76A || cp == 0x8A6 || cp == 0x8C7
+}
+
+priv fn is_regional(cp: u32) -> bool { cp >= 0x1F1E6 && cp <= 0x1F1FF }
+priv fn is_tifinagh(cp: u32) -> bool { (cp >= 0x2D31 && cp <= 0x2D65) || cp == 0x2D6F }
+
+/// `after` is the state of the character that follows `cp`.
+priv fn cell_of(cp: u32, after: u32) -> Cell {
+    let next = after
+    if next & VS16 == VS16 {
+        if starts_emoji(cp) {
+            return Cell { add: if next & 0xB000 == 0x9000 { 0 } else { 2 }, info: EMOJI }
+        }
+        next = if next & LIGATURE_TRANSPARENT != 0 { next & ~VS16 } else { 0 }
+    }
+    if cp <= 0xA0 {
+        if cp == 0xA { return Cell { add: 1, info: LINE_FEED } }
+        return Cell { add: if cp == 0xD && next == LINE_FEED { 0 } else { 1 }, info: 0 }
+    }
+    if next != 0 {
+        if joined(cp, next) is .Some(cell) { return cell }
+    }
+    lookup(cp)
+}
+
+/// The special rules for a character before the state `after`, or `.None` for the table's width.
+priv fn joined(cp: u32, after: u32) -> Option<Cell> {
+    let next = after
+    let keep = if next & LIGATURE_TRANSPARENT != 0 { next } else { 0 }
+    if cp == 0xFE0F { return .Some(Cell { add: 0, info: VS16 | (if next & 0x9000 == 0x1000 { next } else { keep }) }) }
+    if cp == 0xFE01 { return .Some(Cell { add: 0, info: VS1_2_3 | keep }) }
+    if cp == 0xFE0E { return .Some(Cell { add: 0, info: VS15 | keep }) }
+    if next & VS15 == VS15 {
+        if in_ranges(TEXT_STARTS, cp) { return .Some(Cell { add: 1, info: 0 }) }
+        next = next & ~VS15
+    }
+    if next & VS1_2_3 == VS1_2_3 {
+        if cp == 0x2018 || cp == 0x2019 || cp == 0x201C || cp == 0x201D { return .Some(Cell { add: 2, info: 0 }) }
+        next = next & ~VS1_2_3
+    }
+    if next & 0x800 == 0x800 {
+        if cp == 0x200D { return .Some(Cell { add: 0, info: next | 0x400 }) }
+        if is_ligature_transparent(cp) { return .Some(Cell { add: 0, info: next }) }
+    }
+
+    if next == ALEF {
+        if is_lam(cp) { return .Some(Cell { add: 0, info: 0 }) }
+        if lookup(cp).add == 0 && !in_ranges(OPAQUE_ZERO_WIDTHS, cp) { return .Some(Cell { add: 0, info: ALEF }) }
+    } else if next == ZWJ_LAMED {
+        if cp == 0x5D0 { return .Some(Cell { add: 0, info: 0 }) }
+    } else if next == KHMER_LETTER {
+        if cp == 0x17D2 { return .Some(Cell { add: -1, info: 0 }) }
+    } else if next == ZWJ_BUGINESE_YA {
+        if cp == 0x1A17 { return .Some(Cell { add: 0, info: BUGINESE_I_ZWJ_YA }) }
+    } else if next == BUGINESE_I_ZWJ_YA {
+        if cp == 0x1A15 { return .Some(Cell { add: 0, info: 0 }) }
+    } else if next == TIFINAGH || next == ZWJ_TIFINAGH {
+        if cp == 0x2D7F { return .Some(Cell { add: 1, info: TIFINAGH_JOINER }) }
+        if next == ZWJ_TIFINAGH && is_tifinagh(cp) { return .Some(Cell { add: 0, info: 0 }) }
+    } else if next == TIFINAGH_JOINER {
+        if is_tifinagh(cp) { return .Some(Cell { add: -1, info: 0 }) }
+    } else if next == LISU_TONE {
+        if cp >= 0xA4F8 && cp <= 0xA4FB { return .Some(Cell { add: 0, info: 0 }) }
+    } else if next == ZWJ_ORKHON_I {
+        if cp == 0x10C32 { return .Some(Cell { add: 0, info: 0 }) }
+    } else if next == EMOJI_MODIFIER && in_ranges(MODIFIER_BASES, cp) {
+        return .Some(Cell { add: 0, info: EMOJI })
+    } else if (next == REGIONAL || next == SEVERAL_REGIONAL) && is_regional(cp) {
+        return .Some(Cell { add: 1, info: SEVERAL_REGIONAL })
+    } else if cp == 0x200D && (next == EMOJI || next == SEVERAL_REGIONAL || next == EVEN_REGIONAL_ZWJ
+        || next == ODD_REGIONAL_ZWJ || next == EMOJI_MODIFIER) {
+        return .Some(Cell { add: 0, info: ZWJ_EMOJI })
+    } else if next == ZWJ_EMOJI {
+        if cp == 0x20E3 { return .Some(Cell { add: 0, info: KEYCAP_ZWJ_EMOJI }) }
+        if is_regional(cp) { return .Some(Cell { add: 1, info: REGIONAL_ZWJ }) }
+        if cp >= 0x1F3FB && cp <= 0x1F3FF { return .Some(Cell { add: 0, info: EMOJI_MODIFIER }) }
+        if cp == 0xE007F { return .Some(Cell { add: 0, info: TAG_END }) }
+        if lookup(cp).info == EMOJI { return .Some(Cell { add: 0, info: EMOJI }) }
+    } else if next == VS16_ZWJ_EMOJI {
+        if starts_emoji(cp) { return .Some(Cell { add: 0, info: EMOJI }) }
+    } else if next == VS16_KEYCAP_ZWJ_EMOJI {
+        if (cp >= 0x30 && cp <= 0x39) || cp == 0x23 || cp == 0x2A { return .Some(Cell { add: 0, info: EMOJI }) }
+    } else if next == REGIONAL_ZWJ || next == ODD_REGIONAL_ZWJ {
+        if is_regional(cp) { return .Some(Cell { add: -1, info: EVEN_REGIONAL_ZWJ }) }
+    } else if next == EVEN_REGIONAL_ZWJ {
+        if is_regional(cp) { return .Some(Cell { add: 3, info: ODD_REGIONAL_ZWJ }) }
+    } else if next >= TAG_END && next <= TAG_A6 {
+        return tag_cell(cp, next)
+    } else if next == KIRAT_E {
+        if cp == 0x16D63 || cp == 0x16D69 { return .Some(Cell { add: 0, info: 0 }) }
+        if cp == 0x16D67 { return .Some(Cell { add: 0, info: KIRAT_AI }) }
+        if cp == 0x16D68 { return .Some(Cell { add: 1, info: KIRAT_E }) }
+    } else if next == KIRAT_AI && cp == 0x16D63 {
+        return .Some(Cell { add: 0, info: 0 })
+    }
+    .None
+}
+
+/// Tag characters inside a flag of a region, such as the flag of Wales.
+priv fn tag_cell(cp: u32, next: u32) -> Option<Cell> {
+    if cp >= 0xE0061 && cp <= 0xE007A && next != TAG_A6 && (next == TAG_END || next >= TAG_A1) {
+        return .Some(Cell { add: 0, info: if next == TAG_END { TAG_A1 } else { next + 1 } })
+    }
+    if cp >= 0xE0030 && cp <= 0xE0039 {
+        if next == TAG_END || (next >= TAG_A1 && next <= TAG_A4) { return .Some(Cell { add: 0, info: TAG_D1 }) }
+        if next >= TAG_D1 && next < TAG_D3 { return .Some(Cell { add: 0, info: next + 1 }) }
+    }
+    if cp == 0x1F3F4 && (next >= TAG_A3 || next == TAG_D3) { return .Some(Cell { add: 0, info: EMOJI }) }
+    .None
+}
+
+/// The number of terminal cells `s` takes. A control character counts as one cell, as in the crate.
+/// `s` is UTF-8 text.
+@overflow(wrap)
+pub fn text_width(s: [u8]) -> u64 {
+    let at = s.len()
+    let sum: i64 = 0
+    let info: u32 = 0
+    while at > 0 {
+        // Eight printable ASCII bytes at a time.
+        while info == 0 && at >= 8 {
+            let w = std.bytes.load_u64_le(s, at - 8)
+            if (w | (w - 0x2020_2020_2020_2020)) & 0x8080_8080_8080_8080 != 0 { break }
+            sum += 8
+            at -= 8
+        }
+        if at == 0 { break }
+        at -= 1
+        let b = s[at]
+        if b < 0x80 {
+            if info == 0 && b >= 0x20 {
+                sum += 1
+                continue
+            }
+            let cell = cell_of(b.to_u32(), info)
+            sum += cell.add
+            info = cell.info
+            continue
+        }
+        let cp: u32 = (b & 0x3F).to_u32()
+        let shift: u32 = 6
+        while at > 0 {
+            at -= 1
+            let c = s[at]
+            if c >= 0xC0 {
+                let mask: u8 = if c < 0xE0 { 0x1F } else if c < 0xF0 { 0x0F } else { 0x07 }
+                cp |= (c & mask).to_u32() << shift
+                break
+            }
+            cp |= (c & 0x3F).to_u32() << shift
+            shift += 6
+        }
+        let cell = cell_of(cp, info)
+        sum += cell.add
+        info = cell.info
+    }
+    sum.to_u64()
+}

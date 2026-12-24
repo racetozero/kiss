@@ -1,0 +1,304 @@
+/// The bash tool: it runs a shell command, shows its output while it runs, and keeps only the end
+/// of a long output in memory. The rest goes to a file while it arrives.
+namespace agent
+
+/// The shortest time between two partial results.
+priv const UPDATE_THROTTLE_NS: u64 = 100_000_000
+
+/// How much is collected before a write to the output file.
+priv const SPILL_CHUNK: u64 = 65_536
+
+/// `BashOutput.tail` grows to this size and is then cut back, so that a long output moves each
+/// byte once and not once for each piece.
+priv const TAIL_ROOM: u64 = 4 * core.DEFAULT_MAX_BYTES
+
+priv const BASH_SCHEMA: str = r#"{"type":"object","properties":{"command":{"type":"string","description":"Command to execute in the shell specified in this tool's description"},"timeout":{"type":"number","description":"Timeout in seconds (optional, no default timeout)"},"cwd":{"type":"string","description":"Working directory (optional, defaults to the session directory)"}},"required":["command"]}"#
+
+pub fn bash_spec(shell: Shell) -> ToolSpec {
+    let syntax = match shell_name(shell) {
+        "pwsh" => "Use PowerShell 7 syntax."
+        "powershell" => "Use Windows PowerShell 5.1 syntax. Do not use && or ||; use ; for unconditional commands and if ($$?) for conditional commands."
+        "cmd" => "Use cmd.exe syntax. Do not use POSIX shell or PowerShell syntax."
+        _ => "Use POSIX shell syntax."
+    }
+    ToolSpec.new("bash", "Execute shell commands using ${shell.path} in the current working directory. $syntax Returns stdout and stderr. Output is truncated to last ${core.DEFAULT_MAX_LINES} lines or ${core.DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.", BASH_SCHEMA)
+}
+
+/// The output of a command as text: the end of it, the counts for all of it, and the file with the
+/// raw bytes once it is long.
+priv struct BashOutput {
+    /// The directory for the output file.
+    temp: str
+    /// The end of the text. It holds more than the limit, so the byte before the shown part is
+    /// always there.
+    tail: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The start of a character whose other bytes have not arrived.
+    partial: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Raw bytes that are not in the file yet: all of them until there is a file.
+    unsaved: std.bytes.Bytes = std.bytes.Bytes.new()
+    file: Option<std.os.Fd> = .None
+    path: str = ""
+    /// Why the full output could not be saved. Once set, no file is written.
+    save_error: Option<str> = .None
+    total_bytes: u64 = 0
+    breaks: u64 = 0
+    last_line_bytes: u64 = 0
+    /// The last line has a character that is not a space.
+    last_line_has_text: bool = false
+    /// The size of the last finished line with such a character.
+    text_line_bytes: u64 = 0
+}
+
+/// Whether text has nothing but spaces, as Rust's `trim` counts them.
+priv fn is_space_only(b: [u8]) -> bool {
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == ' ' || (c >= '\t' && c <= '\r') {
+            i += 1
+        } else {
+            if c < 128 { return false }
+            let std.text.Decoded { c: scalar, len } = std.bytes.decode_utf8_at(b, i) ?? { return false }
+            if !std.text.is_whitespace(scalar) { return false }
+            i += len
+        }
+    }
+    true
+}
+
+priv fn append_output(mut o: BashOutput, piece: [u8]) needs { std.sys.Fs, std.sys.Random } {
+    if piece.is_empty() { return }
+    if o.save_error is .None { o.unsaved.push_bytes(piece) }
+    if o.partial.is_empty() {
+        let whole = std.bytes.utf8_safe_prefix_len(piece, piece.len())
+        record(mut o, piece[..whole])
+        o.partial.push_bytes(piece[whole..])
+    } else {
+        let joined = std.mem.replace(mut o.partial, std.bytes.Bytes.new())
+        joined.push_bytes(piece)
+        let whole = std.bytes.utf8_safe_prefix_len(joined, joined.len())
+        record(mut o, joined.view_range(0, whole))
+        o.partial.push_bytes(joined.view_range(whole, joined.len()))
+    }
+    if o.file is .Some(_) {
+        if o.unsaved.len() >= SPILL_CHUNK { save(mut o) }
+    } else if o.save_error is .None && (o.total_bytes + (if o.partial.is_empty() { 0 } else { 3 }) > core.DEFAULT_MAX_BYTES || o.breaks >= core.DEFAULT_MAX_LINES) {
+        open_output_file(mut o)
+        save(mut o)
+    }
+}
+
+/// Counts and keeps bytes that end with a whole character.
+priv fn record(mut o: BashOutput, bytes: [u8]) {
+    if !std.bytes.is_valid_utf8(bytes) {
+        let text = std.text.from_utf8_lossy(bytes)
+        record_text(mut o, text)
+        return
+    }
+    record_text(mut o, bytes)
+}
+
+priv fn record_text(mut o: BashOutput, b: [u8]) {
+    o.total_bytes += b.len()
+    let last = std.bytes.rfind_byte(b, '\n')
+    if last is .Some(at) {
+        o.breaks += std.bytes.count_byte(b, '\n')
+        // Only the last finished line with text counts, so the search starts at the end.
+        let end = at
+        loop {
+            let start: u64 = if std.bytes.rfind_byte(b[..end], '\n') is .Some(i) { i + 1 } else { 0 }
+            let has_text = !is_space_only(b[start..end])
+            if start == 0 {
+                if has_text || o.last_line_has_text { o.text_line_bytes = o.last_line_bytes + end }
+                break
+            }
+            if has_text {
+                o.text_line_bytes = end - start
+                break
+            }
+            end = start - 1
+        }
+        o.last_line_bytes = b.len() - at - 1
+        o.last_line_has_text = !is_space_only(b[at + 1..])
+    } else {
+        o.last_line_bytes += b.len()
+        if !o.last_line_has_text { o.last_line_has_text = !is_space_only(b) }
+    }
+    // Of a piece that is longer than the limit only the end can stay.
+    if b.len() > TAIL_ROOM {
+        o.tail.clear()
+        o.tail.push_bytes(b[b.len() - TAIL_ROOM..])
+    } else {
+        if o.tail.len() + b.len() > TAIL_ROOM { o.tail.consume(o.tail.len().saturating_sub(core.DEFAULT_MAX_BYTES + 8)) }
+        o.tail.push_bytes(b)
+    }
+}
+
+/// Closes the file and puts `next` in its place.
+priv fn set_file(mut o: BashOutput, move next: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move std.mem.replace(mut o.file, move next) is .Some(old) { std.sys.Fs.close_quiet(move old) }
+}
+
+/// Creates the file for the full output, which only the user can read.
+priv fn open_output_file(mut o: BashOutput) needs { std.sys.Fs, std.sys.Random } {
+    let letters: [u8] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    let why = ""
+    for _ in 0..16 {
+        let name = std.bytes.of_str("kiss-bash-")
+        for b in std.sys.Random.bytes(6) ?? [] { name.push(letters[b.to_u64() % letters.len()]) }
+        let path = std.path.join(o.temp, "${std.text.from_utf8_lossy(name)}.txt")
+        let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o600)
+        match move opened {
+            .Ok(fd) => {
+                set_file(mut o, .Some(move fd))
+                o.path = move path
+                return
+            }
+            .Err(e) => {
+                why = "${ai.io_text(e)} at path ${std.text.fmt_quoted(path)}"
+                if !(e.kind is .Exists) { break }
+            }
+        }
+    }
+    drop_output_file(mut o, why)
+}
+
+/// Writes what is not in the file yet. A full disk does not fail the command: the file goes away
+/// and the end of the output stays.
+priv fn save(mut o: BashOutput) needs { std.sys.Fs } {
+    let .Some(fd) = o.file else { return }
+    let why = ""
+    std.sys.Fs.write_all(fd, o.unsaved) catch { e => { why = ai.io_text(e) } }
+    if why.is_empty() { o.unsaved.clear() } else { drop_output_file(mut o, why) }
+}
+
+priv fn drop_output_file(mut o: BashOutput, why: str) needs { std.sys.Fs } {
+    set_file(mut o, .None)
+    if !o.path.is_empty() { std.sys.Fs.remove(o.path) ?? () }
+    o.unsaved = std.bytes.Bytes.new()
+    o.save_error = .Some("$why. Free disk space or make the temporary directory ${o.temp} writable")
+}
+
+/// Takes the last bytes and closes the file.
+priv fn finish_output(mut o: BashOutput) needs { std.sys.Fs } {
+    if !o.partial.is_empty() {
+        record_text(mut o, "\u{fffd}")
+        o.partial.clear()
+    }
+    save(mut o)
+    set_file(mut o, .None)
+}
+
+/// What is shown of the output: the same as [[core.truncate_tail]] of all of it.
+priv fn shown(o: BashOutput) -> core.Truncation {
+    let b = o.tail.view_of()
+    let from: u64 = 0
+    let is_cut_line = false
+    if b.len() > core.DEFAULT_MAX_BYTES + 1 {
+        from = b.len() - core.DEFAULT_MAX_BYTES - 1
+        while from < b.len() && b[from] & 0xc0 == 0x80 { from += 1 }
+        is_cut_line = b[from - 1] != '\n'
+    }
+    // The cut first line shows only when nothing but blank lines follow it.
+    if is_cut_line {
+        let next = std.bytes.find_byte(b, from, b.len(), '\n')
+        if next < b.len() && !is_space_only(b[next + 1..]) {
+            from = next + 1
+            is_cut_line = false
+        }
+    }
+    let text = std.text.from_utf8_lossy(b[from..])
+    let t = core.truncate_tail(text, core.DEFAULT_MAX_LINES, core.DEFAULT_MAX_BYTES)
+    t.total_lines = o.breaks + 1
+    t.total_bytes = o.total_bytes
+    t.last_line_partial = is_cut_line
+    t.truncated_by = if t.output_lines < t.total_lines || t.output_bytes < t.total_bytes { .Some(core.limit_after(t.output_lines, core.DEFAULT_MAX_LINES)) } else { .None }
+    t
+}
+
+/// A number as Rust prints it: all digits and never an exponent.
+priv fn number_text(x: f64) -> str {
+    let out = std.bytes.Bytes.new()
+    core.push_f64(mut out, x)
+    let text = out.into_str() ?? ""
+    let at = text.find("e") ?? { return if text.ends_with(".0") { text[..text.len() - 2].clone() } else { text } }
+    // `d.ddde+N` is the digits with the point N places to the right.
+    let mantissa = text[..at].clone()
+    let exponent = text[at + 1..].clone()
+    let digits = mantissa.replace(".", "")
+    let shift = std.num.parse_i64(exponent.replace("+", "")) ?? 0
+    if shift < 0 { return "0.${"0".repeat((0 - shift).to_u64() - 1)}$digits" }
+    "$digits${"0".repeat(shift.to_u64() + 1 - digits.len())}"
+}
+
+pub fn bash(place: Place, shell: Shell, call: Call, update: ToolResult -> ()) -> ToolResult needs { Proc, std.sys.Fs, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { ai.Error } {
+    let command = shell.command(call.args.get_str("command") ?? "")
+    let timeout: Option<f64> = if call.args.get("timeout") is .Some(t) { t.as_f64() } else { .None }
+    if timeout is .Some(t) && !(std.f64.is_finite(t) && t > 0.0) { fail ai.Error.new("Invalid timeout: must be a finite number of seconds") }
+    let cwd = if call.args.get_str("cwd") is .Some(path) { place.resolve(path) } else { place.cwd.clone() }
+
+    let output = BashOutput { temp: place.temp.clone() }
+    let next_update: u64 = 0
+    let limit: Option<u64> = if timeout is .Some(t) { .Some((t * 1e9).to_u64()) } else { .None }
+    let ended = try run_shell(command, cwd, call.cancel, limit, { piece =>
+        append_output(mut output, piece)
+        let now = std.sync.wait_clock_ns()
+        if now >= next_update {
+            next_update = now + UPDATE_THROTTLE_NS
+            update(ToolResult.text(shown(output).content))
+        }
+    })
+    finish_output(mut output)
+    let result = report(output, ended, timeout)
+    let BashOutput { file, .. } = move output
+    if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    match move result {
+        .Ok(r) => r
+        .Err(e) => fail e
+    }
+}
+
+/// The result that the model reads.
+priv fn report(o: BashOutput, ended: Result<ShellResult, ai.Error>, timeout: Option<f64>) -> Result<ToolResult, ai.Error> {
+    let run = match ended {
+        .Ok(run) => run
+        .Err(e) => return .Err(e.clone())
+    }
+    let t = shown(o)
+    let text = t.content.clone()
+    let details: core.Json = .Null
+    if t.is_truncated() {
+        details = cut_details(t)
+        let saved = if o.save_error is .Some(why) {
+            details.set_str("fullOutputError", why)
+            "Could not save the full output: $why"
+        } else {
+            details.set_str("fullOutputPath", o.path)
+            "Full output: ${o.path}"
+        }
+        let first = t.total_lines - t.output_lines + 1
+        if t.last_line_partial {
+            // Only blank lines can follow the cut line.
+            let size = if o.last_line_has_text { o.last_line_bytes } else { o.text_line_bytes }
+            text.push("\n\n[Showing last ${core.format_size(t.output_bytes)} of line $first (line is ${core.format_size(size)}). $saved]")
+        } else {
+            let limit = if t.truncated_by is .Some(.Lines) { "" } else { " (${core.format_size(core.DEFAULT_MAX_BYTES)} limit)" }
+            text.push("\n\n[Showing lines $first-${t.total_lines} of ${t.total_lines}$limit. $saved]")
+        }
+    }
+    let status = match run.end {
+        .Cancelled => "Command aborted"
+        .TimedOut => {
+            let status = "Command timed out after ${number_text(timeout ?? 0.0)} seconds"
+            // Both facts matter: the real result of the command, and that its background
+            // processes kept writing until the timeout.
+            if run.shell_ns is .Some(ns) && run.exit_code is .Some(code) {
+                status.push(". The shell exited with code $code after ${std.text.fmt_f64_fixed_ties_even(ns.to_f64() / 1e9, 1)} seconds, but background processes it started kept writing output until the timeout.")
+            }
+            status
+        }
+        .Closed => if run.exit_code is .Some(code) && code != 0 { "Command exited with code $code" } else { "" }
+    }
+    if !status.is_empty() { return .Err(ai.Error.new(if text.is_empty() { status } else { "$text\n\n$status" })) }
+    .Ok(ToolResult { details: move details, ..ToolResult.text(if text.is_empty() { "(no output)" } else { text }) })
+}

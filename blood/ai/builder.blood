@@ -1,0 +1,555 @@
+/// What every adapter shares: the growing assistant message with its events, cost and output
+/// limits, provider headers, and error texts.
+namespace ai
+
+/// The text of a stream that broke or ended early. Session retry treats a message that starts
+/// this way as transient, so every adapter uses it.
+priv fn stream_error(detail: str) -> str { "stream error: $detail" }
+
+/// A provider's error body, short enough to show.
+priv fn truncate_err(body: str) -> str {
+    let text = trim(body).to_owned()
+    if text.len() <= 600 { return text }
+    let end: u64 = 600
+    while !text.is_char_boundary(end) { end += 1 }
+    "${text[..end]}…"
+}
+
+/// `429 Too Many Requests`, as reqwest prints a status.
+priv fn status_text(status: u16) -> str {
+    let reason = match status {
+        400 => "Bad Request"
+        401 => "Unauthorized"
+        402 => "Payment Required"
+        403 => "Forbidden"
+        404 => "Not Found"
+        405 => "Method Not Allowed"
+        406 => "Not Acceptable"
+        407 => "Proxy Authentication Required"
+        408 => "Request Timeout"
+        409 => "Conflict"
+        410 => "Gone"
+        411 => "Length Required"
+        412 => "Precondition Failed"
+        413 => "Payload Too Large"
+        414 => "URI Too Long"
+        415 => "Unsupported Media Type"
+        416 => "Range Not Satisfiable"
+        417 => "Expectation Failed"
+        418 => "I'm a teapot"
+        421 => "Misdirected Request"
+        422 => "Unprocessable Entity"
+        423 => "Locked"
+        424 => "Failed Dependency"
+        425 => "Too Early"
+        426 => "Upgrade Required"
+        428 => "Precondition Required"
+        429 => "Too Many Requests"
+        431 => "Request Header Fields Too Large"
+        451 => "Unavailable For Legal Reasons"
+        500 => "Internal Server Error"
+        501 => "Not Implemented"
+        502 => "Bad Gateway"
+        503 => "Service Unavailable"
+        504 => "Gateway Timeout"
+        505 => "HTTP Version Not Supported"
+        506 => "Variant Also Negotiates"
+        507 => "Insufficient Storage"
+        508 => "Loop Detected"
+        510 => "Not Extended"
+        511 => "Network Authentication Required"
+        300 => "Multiple Choices"
+        301 => "Moved Permanently"
+        302 => "Found"
+        303 => "See Other"
+        304 => "Not Modified"
+        305 => "Use Proxy"
+        307 => "Temporary Redirect"
+        308 => "Permanent Redirect"
+        _ => "<unknown status code>"
+    }
+    "$status $reason"
+}
+
+/// `HTTP <status>: <body>` for a failed reply. A 429 also carries the provider's reset hint as
+/// ` (retry-after: Ns)`, so account failover can record when the account is usable again.
+priv fn http_error_text(status: u16, headers: net.Headers, body: str) -> str needs { std.sys.Clock } {
+    let out = "HTTP ${status_text(status)}: ${truncate_err(body)}"
+    if status == 429 && retry_after_seconds(headers) is .Some(seconds) { out.push(" (retry-after: ${seconds}s)") }
+    out
+}
+
+/// Whether an error text reports the HTTP status `code`: in the `HTTP <code>` form, in the forms
+/// that SDKs and proxies print, or in a JSON body's `"status"` or `"code"` member.
+pub fn mentions_status(error: str, code: u16) -> bool {
+    let text = std.text.ascii_lower_str(error)
+    for marker in ["http $code", "status $code", "status: $code", "status code $code", "$code too many requests"] {
+        if text.contains(marker) { return true }
+    }
+    let compact = without_spaces(text)
+    compact.contains("\"status\":$code") || compact.contains("\"code\":$code")
+}
+
+priv fn without_spaces(text: str) -> str {
+    let out = std.text.with_capacity(text.len())
+    for c in text.chars() {
+        if !std.text.is_whitespace(c) { out.push_scalar(c) }
+    }
+    out
+}
+
+priv fn header_number(headers: net.Headers, name: str) -> Option<f64> {
+    let .Some(text) = headers.get(name) else { return .None }
+    let .Some(x) = (try std.num.parse_f64(trim(text))).ok() else { return .None }
+    if std.f64.is_finite(x) && x >= 0.0 { .Some(x) } else { .None }
+}
+
+priv fn retry_after_seconds(headers: net.Headers) -> Option<u64> needs { std.sys.Clock } {
+    let seconds = if header_number(headers, "retry-after") is .Some(x) {
+        x
+    } else if header_number(headers, "anthropic-ratelimit-unified-reset") is .Some(reset) {
+        // Claude subscription limits report the reset as Unix seconds.
+        reset - (now_ms() / 1000).to_f64()
+    } else {
+        return .None
+    }
+    if seconds > 0.0 { .Some(std.f64.ceil(seconds).to_u64()) } else { .None }
+}
+
+/// Maps a tool call ID onto the `^[a-zA-Z0-9_-]+$` pattern (64 at most) of Anthropic and Bedrock.
+/// They reject IDs of other providers, such as `call_x|fc_y`, after a switch of the model.
+priv fn anthropic_tool_id(id: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in id.chars() {
+        if n == 64 { break }
+        n += 1
+        if c < 128 && (std.text.is_ascii_alnum(c.to_u8()) || c == '_' || c == '-') { out.push_scalar(c) } else { out.push("_") }
+    }
+    out
+}
+
+/// Grows the assistant message of one stream and emits an event for each change.
+pub struct Builder {
+    pub message: AssistantMessage
+    /// Tool calls that still receive arguments: the content index and the raw JSON.
+    priv tool_args: Vec<(u64, str)> = []
+    priv started: bool = false
+    priv cost_multiplier: f64 = 1.0
+}
+
+pub fn Builder.new(model: Model) -> Builder needs { std.sys.Clock } {
+    Builder { message: AssistantMessage.empty(model.api, model.provider, model.id) }
+}
+
+pub fn Builder.start(mut b: Builder, emit: Event -> ()) {
+    if b.started { return }
+    b.started = true
+    emit(.Start(b.message))
+}
+
+/// Uses the reported tier when there is one, otherwise the requested tier.
+pub fn Builder.set_service_tier(mut b: Builder, tier: str) {
+    if b.message.provider != "openai" && b.message.provider != "openai-codex" { return }
+    b.cost_multiplier = match tier {
+        "flex" => 0.5
+        "priority" | "fast" => if b.message.model == "gpt-5.5" { 2.5 } else { 2.0 }
+        _ => 1.0
+    }
+}
+
+priv fn Builder.finalize_usage(mut b: Builder, model: Model) {
+    finalize_cost(mut b.message.usage, model)
+    let c = b.message.usage.cost
+    c.input *= b.cost_multiplier
+    c.output *= b.cost_multiplier
+    c.cache_read *= b.cost_multiplier
+    c.cache_write *= b.cost_multiplier
+    c.total = c.input + c.output + c.cache_read + c.cache_write
+    b.message.usage.cost = c
+}
+
+pub fn Builder.begin_text(mut b: Builder, emit: Event -> ()) -> u64 {
+    b.start(emit)
+    b.message.content.push(ContentBlock.text(""))
+    let index = b.message.content.len() - 1
+    emit(.TextStart(index))
+    index
+}
+
+/// Takes block `index` out of the message. The caller puts it back: a pattern cannot lend a
+/// payload for a change, and moving the block copies no text.
+priv fn Builder.take(mut b: Builder, index: u64) -> ContentBlock {
+    std.mem.replace(mut b.message.content[index], .Text(TextContent { text: "" }))
+}
+
+pub fn Builder.append_text(mut b: Builder, index: u64, delta: view str, emit: Event -> ()) {
+    match move b.take(index) {
+        .Text(block) => {
+            let t = move block
+            t.text.push(delta)
+            b.message.content[index] = .Text(move t)
+        }
+        other => { b.message.content[index] = move other }
+    }
+    emit(.TextDelta { index, delta })
+}
+
+pub fn Builder.end_text(b: Builder, index: u64, emit: Event -> ()) {
+    if b.message.content[index] is .Text(t) { emit(.TextEnd { index, content: t.text }) }
+}
+
+pub fn Builder.set_text_signature(mut b: Builder, index: u64, signature: view str) {
+    match move b.take(index) {
+        .Text(block) => {
+            let t = move block
+            t.signature = .Some(signature.to_owned())
+            b.message.content[index] = .Text(move t)
+        }
+        other => { b.message.content[index] = move other }
+    }
+}
+
+pub fn Builder.begin_thinking(mut b: Builder, emit: Event -> ()) -> u64 {
+    b.start(emit)
+    b.message.content.push(.Thinking(ThinkingContent { thinking: "" }))
+    let index = b.message.content.len() - 1
+    emit(.ThinkingStart(index))
+    index
+}
+
+pub fn Builder.append_thinking(mut b: Builder, index: u64, delta: view str, emit: Event -> ()) {
+    match move b.take(index) {
+        .Thinking(block) => {
+            let t = move block
+            t.thinking.push(delta)
+            b.message.content[index] = .Thinking(move t)
+        }
+        other => { b.message.content[index] = move other }
+    }
+    emit(.ThinkingDelta { index, delta })
+}
+
+pub fn Builder.set_thinking_signature(mut b: Builder, index: u64, signature: view str) {
+    match move b.take(index) {
+        .Thinking(block) => {
+            let t = move block
+            t.signature = .Some(signature.to_owned())
+            b.message.content[index] = .Thinking(move t)
+        }
+        other => { b.message.content[index] = move other }
+    }
+}
+
+/// Marks a thinking block as one whose text the provider hides.
+pub fn Builder.set_redacted(mut b: Builder, index: u64) {
+    match move b.take(index) {
+        .Thinking(block) => {
+            let t = move block
+            t.redacted = true
+            b.message.content[index] = .Thinking(move t)
+        }
+        other => { b.message.content[index] = move other }
+    }
+}
+
+pub fn Builder.end_thinking(b: Builder, index: u64, emit: Event -> ()) {
+    if b.message.content[index] is .Thinking(t) { emit(.ThinkingEnd { index, content: t.thinking }) }
+}
+
+pub fn Builder.begin_tool_call(mut b: Builder, id: view str, name: view str, emit: Event -> ()) -> u64 {
+    b.start(emit)
+    b.message.content.push(.ToolCall(ToolCall { id: id.to_owned(), name: name.to_owned(), arguments: core.Json.object() }))
+    let index = b.message.content.len() - 1
+    b.tool_args.push((index, ""))
+    if b.message.content[index] is .ToolCall(call) { emit(.ToolCallStart { index, call }) }
+    index
+}
+
+pub fn Builder.append_tool_args(mut b: Builder, index: u64, delta: view str, emit: Event -> ()) {
+    for i in 0..b.tool_args.len() {
+        if b.tool_args[i].0 == index {
+            b.tool_args[i].1.push(delta)
+            break
+        }
+    }
+    emit(.ToolCallDelta { index, delta })
+}
+
+/// Finishes a tool call: parses the complete raw arguments, unless the provider already sent
+/// structured ones.
+pub fn Builder.end_tool_call(mut b: Builder, index: u64, move structured: Option<core.Json>, emit: Event -> ()) {
+    b.finalize_tool_call(index, move structured, true, emit)
+}
+
+/// `complete` is false for a call that the end of the stream cut off. Its JSON is salvaged for
+/// display; the agent loop never runs it.
+priv fn Builder.finalize_tool_call(mut b: Builder, index: u64, move structured: Option<core.Json>, complete: bool, emit: Event -> ()) {
+    // A provider can send a second end event for a finished call.
+    let at = for i in 0..b.tool_args.len() { if b.tool_args[i].0 == index { break i } } else { return }
+    let raw = std.mem.take(mut b.tool_args[at].1)
+    b.tool_args.retain { open => open.0 != index }
+    match move b.take(index) {
+        .ToolCall(block) => {
+            let call = move block
+            if move structured is .Some(arguments) {
+                call.arguments = move arguments
+            } else if complete {
+                try { call.arguments = parse_tool_arguments(raw)? } catch { e => { call.arguments_error = .Some(e.text) } }
+            } else {
+                call.arguments = parse_salvage(raw) ?? core.Json.object()
+            }
+            b.message.content[index] = .ToolCall(move call)
+        }
+        other => { b.message.content[index] = move other }
+    }
+    if b.message.content[index] is .ToolCall(call) { emit(.ToolCallEnd { index, call }) }
+}
+
+pub fn Builder.set_tool_thought_signature(mut b: Builder, index: u64, signature: view str) {
+    match move b.take(index) {
+        .ToolCall(block) => {
+            let call = move block
+            call.thought_signature = .Some(signature.to_owned())
+            b.message.content[index] = .ToolCall(move call)
+        }
+        other => { b.message.content[index] = move other }
+    }
+}
+
+/// Closes every tool call that never got its end event.
+priv fn Builder.close_open_blocks(mut b: Builder, emit: Event -> ()) {
+    while b.tool_args.len() > 0 { b.finalize_tool_call(b.tool_args[0].0, .None, false, emit) }
+}
+
+/// Ends the stream with `Done` and returns the message.
+pub fn Builder.finish(move b: Builder, reason: StopReason, model: Model, emit: Event -> ()) -> AssistantMessage {
+    b.start(emit)
+    b.close_open_blocks(emit)
+    b.finalize_usage(model)
+    b.message.stop_reason = if reason is .Stop && b.message.has_tool_calls() { .ToolUse } else { reason }
+    let Builder { message, .. } = move b
+    emit(.Done { reason: message.stop_reason, message })
+    move message
+}
+
+/// Ends the stream with `Error` and returns the message.
+pub fn Builder.fail(move b: Builder, error: str, aborted: bool, model: Model, emit: Event -> ()) -> AssistantMessage {
+    b.start(emit)
+    b.close_open_blocks(emit)
+    b.message.stop_reason = if aborted { .Aborted } else { .Error }
+    let text = error.clone()
+    if model.provider == "openai" && text.contains("subscription_sharing_usage_limit_exceeded") {
+        text.push("\nCheck your ChatGPT usage: https://chatgpt.com/settings/usage")
+    }
+    b.message.error_message = .Some(move text)
+    b.finalize_usage(model)
+    let Builder { message, .. } = move b
+    emit(.Error { reason: message.stop_reason, message })
+    move message
+}
+
+priv fn billed(v: Option<view core.Json>) -> Option<f64> {
+    let .Some(x) = v else { return .None }
+    let .Some(n) = x.as_f64() else { return .None }
+    if std.f64.is_finite(n) && n >= 0.0 { .Some(n) } else { .None }
+}
+
+/// Uses OpenRouter's billed cost as the total when its accounting is complete. With the user's own
+/// upstream key (BYOK), the charge leaves out the upstream inference cost, so the total adds it.
+priv fn apply_openrouter_cost(mut usage: Usage, reported: core.Json) {
+    let .Some(cost) = billed(reported.get("cost")) else { return }
+    let .Some(byok) = reported.get_bool("is_byok") else { return }
+    let total = cost
+    if byok {
+        let .Some(details) = reported.get("cost_details") else { return }
+        let .Some(whole) = details.get("upstream_inference_cost") else { return }
+        if whole.is_null() {
+            let .Some(prompt) = billed(details.get("upstream_inference_prompt_cost")) else { return }
+            let .Some(completion) = billed(details.get("upstream_inference_completions_cost")) else { return }
+            total = cost + (prompt + completion)
+        } else {
+            let .Some(upstream) = billed(.Some(whole)) else { return }
+            total = cost + upstream
+        }
+    }
+    usage.cost.total = total
+    usage.cost.total_from_provider = true
+}
+
+/// Prices the tokens. A total that the provider billed replaces the catalog estimate.
+pub fn finalize_cost(mut usage: Usage, model: Model) {
+    let c = model.cost
+    let rates = ModelCostTier { input_tokens_above: 0, input: c.input, output: c.output, cache_read: c.cache_read, cache_write: c.cache_write }
+    let input_tokens = usage.input + usage.cache_read + usage.cache_write
+    for tier in c.tiers {
+        if input_tokens > tier.input_tokens_above && tier.input_tokens_above >= rates.input_tokens_above { rates = tier }
+    }
+    let input = usage.input.to_f64() * rates.input / 1_000_000.0
+    let output = usage.output.to_f64() * rates.output / 1_000_000.0
+    let cache_read = usage.cache_read.to_f64() * rates.cache_read / 1_000_000.0
+    let cache_write = less(usage.cache_write, usage.cache_write_1h).to_f64() * rates.cache_write / 1_000_000.0
+        + usage.cache_write_1h.to_f64() * (rates.input * 2.0) / 1_000_000.0
+    let reported = usage.cost.total_from_provider
+    usage.cost = Cost {
+        input, output, cache_read, cache_write,
+        total: if reported { usage.cost.total } else { input + output + cache_read + cache_write },
+        total_from_provider: reported,
+    }
+    usage.total_tokens = usage.input + usage.output + usage.cache_read + usage.cache_write
+}
+
+priv fn block_chars(blocks: Vec<ContentBlock>) -> u64 {
+    let n: u64 = 0
+    for block in blocks {
+        n += match block {
+            .Text(t) => t.text.len()
+            .Thinking(t) => t.thinking.len()
+            .ToolCall(call) => call.name.len() + call.arguments.dump().len()
+            .Image(_) => 4800
+        }
+    }
+    n
+}
+
+/// About 3.5 characters for each token.
+priv fn message_tokens(m: Message) -> u64 {
+    let chars = match m {
+        .User(u) => match u.content {
+            .Text(t) => t.len()
+            .Blocks(blocks) => block_chars(blocks)
+        }
+        .Assistant(a) => block_chars(a.content)
+        .ToolResult(r) => block_chars(r.content)
+    }
+    std.f64.ceil(chars.to_f64() / 3.5).to_u64()
+}
+
+/// Estimated input tokens of a request, as Pi's `estimateContextTokens`: the usage of the newest
+/// reply that still describes the prefix, plus an estimate for the messages after it. A message
+/// newer than a reply, such as a compaction summary put before it, means that the usage of that
+/// reply no longer applies.
+priv fn estimate_context_tokens(messages: Vec<Message>) -> u64 {
+    let latest = std.i64.MIN
+    let tokens: u64 = 0
+    let from: u64 = 0
+    for i in 0..messages.len() {
+        if messages[i] is .Assistant(a) && a.timestamp >= latest && !(a.stop_reason is .Aborted | .Error) {
+            let u = a.usage
+            let used = if u.total_tokens > 0 { u.total_tokens } else { u.input + u.output + u.cache_read + u.cache_write }
+            if used > 0 {
+                tokens = used
+                from = i + 1
+            }
+        }
+        if messages[i].timestamp() > latest { latest = messages[i].timestamp() }
+    }
+    for i in from..messages.len() { tokens += message_tokens(messages[i]) }
+    tokens
+}
+
+/// The output limit of a request, fitted into the context window; see [[fit_max_tokens]].
+pub fn request_max_tokens(model: Model, context: Context, options: StreamOptions) -> u64 {
+    fit_max_tokens(model, estimate_context_tokens(context.messages), options.max_tokens ?? model.max_tokens)
+}
+
+/// `max_tokens` fitted into the context window after `input` tokens, as Pi's
+/// `clampMaxTokensToContext`. OpenRouter counts input up to about 12% above the provider and
+/// rejects input plus `max_tokens` above the window. So the larger of 4096 tokens and 15% of the
+/// input stays free while that leaves at least 32768 tokens of output. Otherwise only 4096 tokens
+/// stay free, and the output is capped at 32768.
+pub fn fit_max_tokens(model: Model, input: u64, max_tokens: u64) -> u64 {
+    let wanted = std.num.max(max_tokens, 1)
+    if model.context_window == 0 { return wanted }
+    let left = model.context_window.to_i64() - input.to_i64()
+    let margin = std.num.max(4096, std.f64.ceil(input.to_f64() * 0.15).to_i64())
+    let room = left - margin
+    if room < 32768 { room = std.num.min(32768, left - 4096) }
+    std.num.min(wanted, std.num.max(room, 1).to_u64())
+}
+
+/// Thinking budgets in tokens, for Anthropic and Google.
+pub fn thinking_budget(level: ThinkingLevel, max_tokens: u64) -> Option<u64> {
+    let budget: u64 = match level {
+        .Off => return .None
+        .Minimal => 1024
+        .Low => 4096
+        .Medium => 10_240
+        .High => 32_768
+        .Xhigh => 65_536
+        .Max => 131_072
+    }
+    .Some(std.num.min(budget, std.num.max(less(max_tokens, 1024), 1024)))
+}
+
+/// The reasoning effort of providers in the OpenAI style.
+pub fn reasoning_effort(level: ThinkingLevel) -> Option<str> {
+    match level {
+        .Off => .None
+        .Minimal => .Some("minimal")
+        .Low => .Some("low")
+        .Medium => .Some("medium")
+        .High | .Xhigh | .Max => .Some("high")
+    }
+}
+
+/// The base URL of the model. A GitHub Copilot token names the endpoint of its account.
+pub fn provider_base_url(model: Model, api_key: str) -> str {
+    if model.provider == "github-copilot" {
+        for part in api_key.split(";") {
+            if part.starts_with("proxy-ep=") {
+                let host = part[9..].clone()
+                if (try host.find("proxy.")).ok() is .Some(at) { host = "${host[..at]}api.${host[at + 6..]}" }
+                return "https://$host"
+            }
+        }
+    }
+    model.base_url.clone()
+}
+
+priv fn has_image(blocks: Vec<ContentBlock>) -> bool {
+    for block in blocks {
+        if block is .Image(_) { return true }
+    }
+    false
+}
+
+/// Adds the session and routing headers that the provider of `model` expects.
+pub fn apply_provider_headers(mut headers: net.Headers, model: Model, context: Context, options: StreamOptions) {
+    if options.session_id is .Some(session) {
+        if model.provider == "opencode" || model.provider == "opencode-go" { headers.push("x-opencode-session", session) }
+        let openrouter = model.provider == "openrouter" || model.base_url.contains("openrouter.ai")
+        let format = model.compat.session_affinity_format ?? (if openrouter { "openrouter" } else { "" })
+        if model.api == "openai-responses" || model.api == "azure-openai-responses" {
+            if format == "openrouter" {
+                headers.push("x-session-id", session)
+            } else {
+                if format == "openai" { headers.push("session-id", session) }
+                headers.push("x-client-request-id", session)
+            }
+        } else if model.compat.send_session_affinity_headers ?? openrouter {
+            if format == "openrouter" {
+                headers.push("x-session-id", session)
+            } else {
+                if format == "openai" { headers.push("session_id", session) }
+                if format == "openai" || format == "openai-nosession" { headers.push("x-client-request-id", session) }
+                headers.push("x-session-affinity", session)
+            }
+        }
+    }
+    if model.provider != "github-copilot" { return }
+    let n = context.messages.len()
+    headers.push("x-initiator", if n > 0 && context.messages[n - 1] is .User(_) { "user" } else { "agent" })
+    headers.push("openai-intent", "conversation-edits")
+    for message in context.messages {
+        let found = match message {
+            .User(u) => if u.content is .Blocks(blocks) { has_image(blocks) } else { false }
+            .ToolResult(r) => has_image(r.content)
+            .Assistant(_) => false
+        }
+        if found {
+            headers.push("copilot-vision-request", "true")
+            break
+        }
+    }
+}

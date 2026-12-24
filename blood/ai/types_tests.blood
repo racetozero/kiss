@@ -1,0 +1,65 @@
+namespace ai
+
+priv fn usage_text(u: Usage) -> str {
+    let out = std.bytes.Bytes.new()
+    u.write_json(mut out)
+    out.into_str() ?? ""
+}
+
+test "summed usage is provider reported only when every part is" {
+    let reported = Usage { cost: Cost { total: 1.0, total_from_provider: true } }
+    let estimated = Usage { cost: Cost { total: 1.0 } }
+    let sum = Usage {}
+    sum.add(reported)
+    sum.add(reported)
+    assert sum.cost.total_from_provider
+    sum.add(estimated)
+    assert !sum.cost.total_from_provider
+    sum.add(reported)
+    assert !sum.cost.total_from_provider
+    assert sum.cost.total == 4.0
+    assert !usage_text(estimated).contains("totalFromProvider")
+}
+
+test "message json shape matches pi" {
+    let m: Message = .ToolResult(ToolResultMessage {
+        tool_call_id: "call_1", tool_name: "bash", content: [ContentBlock.text("hi")], is_error: false, timestamp: 123,
+    })
+    assert m.dump() == "{\"role\":\"toolResult\",\"toolCallId\":\"call_1\",\"toolName\":\"bash\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}],\"isError\":false,\"timestamp\":123}"
+    let call: ContentBlock = .ToolCall(ToolCall { id: "1", name: "read", arguments: json("{\"path\":\"x\"}") })
+    let out = std.bytes.Bytes.new()
+    call.write_json(mut out)
+    assert out.to_str()? == "{\"type\":\"toolCall\",\"id\":\"1\",\"name\":\"read\",\"arguments\":{\"path\":\"x\"}}"
+    let a = reply_from(test_model("anthropic-messages", "anthropic"))
+    a.provider_thinking_level = .Some("xhigh")
+    assert Message.Assistant(move a).dump().contains(",\"providerThinkingLevel\":\"xhigh\",\"usage\":{\"input\":0,")
+}
+
+test "stop reason camel case" {
+    assert StopReason.ToolUse.as_str() == "toolUse"
+}
+
+test "cache metric availability is optional and accumulates" {
+    assert !usage_text(Usage {}).contains("cacheReadAvailable")
+    let total = Usage {}
+    total.add(Usage { cache_read_available: true })
+    assert total.cache_read_available
+    assert usage_text(total).contains("\"cacheReadAvailable\":true")
+}
+
+test "a message reads back what it wrote" {
+    let text = "{\"role\":\"assistant\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"a\",\"thinkingSignature\":\"s\",\"redacted\":true},{\"type\":\"text\",\"text\":\"é\\n\",\"textSignature\":\"t\"},{\"type\":\"image\",\"data\":\"AA==\",\"mimeType\":\"image/png\"},{\"type\":\"toolCall\",\"id\":\"1\",\"name\":\"n\",\"arguments\":{\"b\":1,\"a\":[1.5]},\"thoughtSignature\":\"x\",\"argumentsError\":\"y\"}],\"api\":\"a\",\"provider\":\"p\",\"model\":\"m\",\"responseModel\":\"r\",\"responseId\":\"i\",\"usage\":{\"input\":1,\"output\":2,\"cacheRead\":3,\"cacheWrite\":4,\"cacheWrite1h\":5,\"reasoning\":6,\"totalTokens\":7,\"cost\":{\"input\":0.1,\"output\":1e-7,\"cacheRead\":0.0,\"cacheWrite\":2.0,\"total\":3.0,\"totalFromProvider\":true}},\"stopReason\":\"toolUse\",\"errorMessage\":\"e\",\"rawStopReason\":\"tool_use\",\"timestamp\":-5}"
+    assert Message.from_json(json(text))?.dump() == text
+    let user = "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"a\"}],\"timestamp\":1}"
+    assert Message.from_json(json(user))?.dump() == user
+    let result = "{\"role\":\"toolResult\",\"toolCallId\":\"c\",\"toolName\":\"t\",\"content\":[],\"details\":{\"z\":1,\"a\":null},\"isError\":true,\"timestamp\":9}"
+    assert Message.from_json(json(result))?.dump() == result
+}
+
+test "a message that lacks a member names it" {
+    let why = ""
+    try { let _ = Message.from_json(json("{\"role\":\"user\",\"content\":\"a\"}"))? } catch { e => { why = e.text } }
+    assert why == "missing field `timestamp`"
+    try { let _ = Message.from_json(json("{\"role\":\"user\",\"content\":\"a\",\"timestamp\":\"x\"}"))? } catch { e => { why = e.text } }
+    assert why == "invalid type: string \"x\", expected i64"
+}

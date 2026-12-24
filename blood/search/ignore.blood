@@ -1,0 +1,274 @@
+/// The rules of one ignore file, as the Rust crate `ignore` 0.4.35 reads `.gitignore` files.
+namespace search
+
+/// What the last rule that matches a path says.
+@derive(Copy, Eq)
+pub enum Verdict {
+    None
+    Ignore
+    /// A rule with `!` takes the path back in, also when it is hidden.
+    Keep
+}
+
+@derive(Copy)
+priv struct RuleKind {
+    keeps: bool
+    only_dirs: bool
+}
+
+pub struct Rules {
+    priv kinds: Vec<RuleKind>
+    /// Rule numbers by last component, by extension and by whole path.
+    priv names: Map<Vec<u8>, Vec<u32>>
+    priv extensions: Map<Vec<u8>, Vec<u32>>
+    priv paths: Map<Vec<u8>, Vec<u32>>
+    /// The rules that need a real glob, last one first.
+    priv globs: Vec<(u32, Glob)>
+}
+
+pub fn Rules.new() -> Rules {
+    Rules { kinds: [], names: Map.new(), extensions: Map.new(), paths: Map.new(), globs: [] }
+}
+
+pub fn Rules.is_empty(r: Rules) -> bool { r.kinds.is_empty() }
+
+/// Reads the text of an ignore file. A line that is not UTF-8 or not a glob is left out.
+pub fn Rules.parse(text: [u8]) -> Rules {
+    let r = Rules.new()
+    let from: u64 = 0
+    let is_first = true
+    while from < text.len() {
+        let to = std.bytes.find_byte(text, from, text.len(), '\n')
+        let line: [u8] = text[from..to]
+        if to < text.len() && line.ends_with(b"\r") { line = line[..line.len() - 1] }
+        while is_first && line.starts_with(b"\xEF\xBB\xBF") { line = line[3..] }
+        if (try std.bytes.to_str(line)) is .Ok(good) { r.add_line(good) }
+        is_first = false
+        from = to + 1
+    }
+    r.globs.reverse()
+    r
+}
+
+priv fn Rules.add_line(mut r: Rules, text: str) {
+    if text.starts_with("#") { return }
+    let line = without_trailing_spaces(text)
+    let keeps = false
+    let is_rooted = false
+    if line.starts_with("\\!") || line.starts_with("\\#") {
+        line = line[1..].clone()
+    } else {
+        if line.starts_with("!") {
+            keeps = true
+            line = line[1..].clone()
+        }
+        if line.starts_with("/") {
+            is_rooted = true
+            line = line[1..].clone()
+        }
+    }
+    if line.is_empty() { return }
+    let only_dirs = line.ends_with("/")
+    if only_dirs {
+        line = line[..line.len() - 1].clone()
+        // The slash was escaped, so its escape goes too.
+        if line.ends_with("\\") { line = line[..line.len() - 1].clone() }
+    }
+    // Without a slash inside, a rule holds at every depth.
+    if !is_rooted && !line.contains("/") && line != "**" { line = "**/$line" }
+    // `dir/**` means what is inside `dir`, not `dir` itself.
+    if line.ends_with("/**") { line = "$line/*" }
+    let options = GlobOptions { literal_separator: true, allow_unclosed_class: true }
+    let tokens = parse_glob(line, options) catch { GlobError { .. } => return }
+    let number = r.kinds.len().to_u32()
+    r.kinds.push(RuleKind { keeps, only_dirs })
+    match simple_glob(tokens) {
+        .Some(.Name(key)) => r.names.push_entry(key.clone(), number)
+        .Some(.Extension(key)) => r.extensions.push_entry(key.clone(), number)
+        .Some(.Path(key)) => r.paths.push_entry(key.clone(), number)
+        .None => r.globs.push((number, Glob.of(tokens, options)))
+    }
+}
+
+/// Cuts spaces at the end, except after a backslash.
+priv fn without_trailing_spaces(line: str) -> str {
+    let b: [u8] = line
+    let end: u64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '\\' {
+            if i + 1 >= b.len() { return line.clone() }
+            i += 2
+            end = i
+        } else {
+            i += 1
+            if b[i - 1] != ' ' { end = i }
+        }
+    }
+    line[..std.num.min(end, b.len())].clone()
+}
+
+/// The verdict on `path`, which is relative to the directory of the ignore file. Its last
+/// component starts at `name_at`.
+pub fn Rules.verdict(r: Rules, path: [u8], name_at: u64, is_dir: bool) -> Verdict {
+    if r.kinds.is_empty() { return .None }
+    // The number of the last rule that matches, plus one.
+    let best: u32 = 0
+    let name: [u8] = path[name_at..]
+    r.improve(mut best, r.names, name, is_dir)
+    if !r.extensions.is_empty() && name.rfind_byte('.') is .Some(dot) {
+        r.improve(mut best, r.extensions, name[dot..], is_dir)
+    }
+    r.improve(mut best, r.paths, path, is_dir)
+    for g in r.globs {
+        if g.0 < best { break }
+        if (is_dir || !r.kinds[g.0.to_u64()].only_dirs) && g.1.is_match(path) {
+            best = g.0 + 1
+            break
+        }
+    }
+    if best == 0 { return .None }
+    if r.kinds[best.to_u64() - 1].keeps { .Keep } else { .Ignore }
+}
+
+priv fn Rules.improve(r: Rules, mut best: u32, table: Map<Vec<u8>, Vec<u32>>, key: [u8], is_dir: bool) {
+    if table.is_empty() { return }
+    let .Some(i) = table.index_of_slice_opt(key) else { return }
+    for number in table.values_view()[i] {
+        if number >= best && (is_dir || !r.kinds[number.to_u64()].only_dirs) { best = number + 1 }
+    }
+}
+
+/// Rules that hold everywhere: git's `core.excludesFile`. They are relative to the working
+/// directory of the process, because the Rust crate reads them so.
+pub struct GlobalRules {
+    priv rules: Rules
+    priv root: str
+}
+
+/// The environment that decides where git's configuration is. Read it once, at the start.
+pub struct GitEnv {
+    cwd: str = ""
+    home: Option<str> = .None
+    xdg_config_home: Option<str> = .None
+    git_config_global: Option<str> = .None
+    git_config_system: Option<str> = .None
+}
+
+/// Reads the variables of the process. `cwd` is its working directory.
+pub fn GitEnv.read(cwd: str) -> GitEnv needs { std.sys.Env } {
+    GitEnv {
+        cwd: cwd.clone()
+        home: std.sys.Env.var("HOME")
+        xdg_config_home: std.sys.Env.var("XDG_CONFIG_HOME")
+        git_config_global: std.sys.Env.var("GIT_CONFIG_GLOBAL")
+        git_config_system: std.sys.Env.var("GIT_CONFIG_SYSTEM")
+    }
+}
+
+pub fn GlobalRules.none() -> GlobalRules { GlobalRules { rules: Rules.new(), root: "" } }
+
+/// Finds and reads the global ignore file.
+pub fn GlobalRules.load(env: GitEnv) -> GlobalRules needs { std.sys.Fs } {
+    let config: Option<str> = if env.xdg_config_home is .Some(x) && !x.is_empty() {
+        .Some(x.clone())
+    } else if env.home is .Some(h) {
+        .Some(join_path(h, ".config"))
+    } else {
+        .None
+    }
+    let sources: Vec<str> = []
+    if env.git_config_global is .Some(p) && !p.is_empty() { sources.push(p.clone()) }
+    if env.home is .Some(h) { sources.push(join_path(h, ".gitconfig")) }
+    if config is .Some(c) { sources.push(join_path(c, "git/config")) }
+    if env.git_config_system is .Some(p) && !p.is_empty() { sources.push(p.clone()) } else { sources.push("/etc/gitconfig") }
+    let file: Option<str> = if config is .Some(c) { .Some(join_path(c, "git/ignore")) } else { .None }
+    for source in sources {
+        let data = std.sys.Fs.read(source) catch { std.sys.IoError { .. } => continue }
+        if excludes_file(data) is .Some(path) {
+            file = .Some(expand_tilde(path, env.home))
+            break
+        }
+    }
+    let .Some(path) = file else { return GlobalRules.none() }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return GlobalRules.none() }
+    let root = if env.cwd.starts_with("./") { env.cwd[2..].clone() } else { env.cwd.clone() }
+    GlobalRules { rules: Rules.parse(data), root }
+}
+
+/// `~` and `~/..` name the home directory; `~user` does not.
+priv fn expand_tilde(path: str, home: Option<str>) -> str {
+    if home is .Some(h) && (path == "~" || path.starts_with("~/")) { return "$h${path[1..]}" }
+    path.clone()
+}
+
+/// The value of `excludesFile` in git configuration text. This follows the loose expression that
+/// the Rust crate uses, not git's syntax: `^\s*excludesfile\s*=\s*"?\s*(\S+?)\s*"?\s*$`.
+priv fn excludes_file(data: [u8]) -> Option<str> {
+    let key = "excludesfile"
+    let at: u64 = 0
+    while at + key.len() <= data.len() {
+        let start = at
+        at += 1
+        let is_key = for i in 0..key.len() {
+            let c = data[start + i]
+            if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != key.byte(i) { break false }
+        } else {
+            true
+        }
+        if !is_key { continue }
+        // Only white space stands between the start of a line and the key.
+        let back = start
+        while back > 0 && data[back - 1] != '\n' && is_space(data[back - 1]) { back -= 1 }
+        if back > 0 && data[back - 1] != '\n' { continue }
+        let i = skip_space(data, start + key.len())
+        if i >= data.len() || data[i] != '=' { continue }
+        i = skip_space(data, i + 1)
+        if i < data.len() && data[i] == '"' {
+            if excludes_value(data, skip_space(data, i + 1)) is .Some(v) { return (try std.bytes.to_str(v)).ok() }
+        }
+        if excludes_value(data, i) is .Some(v) { return (try std.bytes.to_str(v)).ok() }
+    }
+    .None
+}
+
+/// The text without white space at `from`, when only a quote and white space follow on its line.
+priv fn excludes_value(data: [u8], from: u64) -> Option<[u8]> from { data } {
+    let to = from
+    while to < data.len() && !is_space(data[to]) { to += 1 }
+    if to == from || !ends_line(data, to) { return .None }
+    if to - from > 1 && data[to - 1] == '"' { return .Some(data[from..to - 1]) }
+    .Some(data[from..to])
+}
+
+priv fn ends_line(data: [u8], from: u64) -> bool {
+    let i = from
+    while i < data.len() && data[i] != '\n' && is_space(data[i]) { i += 1 }
+    if i < data.len() && data[i] == '"' {
+        i += 1
+        while i < data.len() && data[i] != '\n' && is_space(data[i]) { i += 1 }
+    }
+    i >= data.len() || data[i] == '\n'
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+priv fn skip_space(data: [u8], from: u64) -> u64 {
+    let i = from
+    while i < data.len() && is_space(data[i]) { i += 1 }
+    i
+}
+
+/// The verdict of the global rules on a full path.
+pub fn GlobalRules.verdict(g: GlobalRules, full: [u8], is_dir: bool) -> Verdict {
+    if g.rules.is_empty() { return .None }
+    let path: [u8] = full
+    if path.starts_with(b"./") { path = path[2..] }
+    let slash = path.rfind_byte('/')
+    if slash is .Some(_) && g.root != "." && path.starts_with(g.root) && path.len() > g.root.len() {
+        path = path[g.root.len()..]
+        if path.starts_with(b"/") { path = path[1..] }
+    }
+    let name_at: u64 = if path.rfind_byte('/') is .Some(i) { i + 1 } else { 0 }
+    g.rules.verdict(path, name_at, is_dir)
+}

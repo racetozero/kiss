@@ -1,0 +1,203 @@
+/// Anthropic message threads, as in Pi v1.5.1.
+///
+/// The server keeps the conversation of a thread, so a request can continue from the last reply
+/// and send only the new messages. KISS still builds the full request. [[prepare_thread]] compares
+/// it with the last request of the session, and sends only the new part when nothing earlier
+/// changed.
+namespace ai
+
+priv const THREADS_BETA: str = "message-threads-2026-08-12"
+
+/// Sessions kept at most. A dropped session starts a new thread with its next request; the server
+/// has most likely forgotten its old one.
+priv const MAX_THREAD_SESSIONS: u64 = 10_000
+
+/// Where the next request of a session can continue.
+priv enum ThreadState {
+    Ready {
+        /// The messages of the last full request and its reply.
+        count: u64
+        /// [[thread_hash]] over the settings and those messages.
+        hash: str
+        reply_id: str
+    }
+    /// The endpoint refused threads. Requests still send the beta header, which the full resend was
+    /// accepted with, but no `thread` member.
+    Off
+}
+
+priv struct ThreadSessions {
+    /// The state for each session ID, and when it was set, for the limit.
+    states: Map<str, (ThreadState, u64)> = Map.new()
+    clock: u64 = 0
+}
+
+priv fn set_thread(c: Client, session: str, move state: ThreadState) {
+    c.threads.with { mut t =>
+        t.clock += 1
+        t.states.insert(session.clone(), (move state, t.clock))
+        if t.states.len() > MAX_THREAD_SESSIONS {
+            let oldest = ""
+            let least = std.u64.MAX
+            t.states.for_each { id, entry =>
+                if entry.1 < least {
+                    least = entry.1
+                    oldest = id.clone()
+                }
+            }
+            let _ = t.states.remove(oldest)
+        }
+    }
+}
+
+/// Whether requests for `model` may use threads. A gateway that drops unknown members would turn a
+/// `continue` into a request without the earlier conversation, so only Anthropic's own endpoint
+/// has them by default, for any provider.
+priv fn supports_threads(model: Model) -> bool {
+    model.compat.supports_message_threads ?? model.base_url.contains("api.anthropic.com")
+}
+
+/// Writes `v` so that messages which mean the same to the API have the same text: cache markers
+/// move between requests and are left out, and a string content equals one text block.
+priv fn write_normalized(v: core.Json, mut out: std.bytes.Bytes) {
+    match v {
+        .Object(o) => {
+            out.push_byte('{')
+            let lead = false
+            for i in 0..o.len() {
+                let key = o.key_at(i)
+                if key == "cache_control" { continue }
+                if lead { out.push_byte(',') }
+                lead = true
+                core.push_json_str(mut out, key)
+                out.push_byte(':')
+                let member = o.value_at(i)
+                if key == "content" && member is .Str(text) {
+                    out.push_str("[{\"type\":\"text\",\"text\":")
+                    core.push_json_str(mut out, text)
+                    out.push_str("}]")
+                } else {
+                    write_normalized(member, mut out)
+                }
+            }
+            out.push_byte('}')
+        }
+        .Array(items) => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write_normalized(items[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        _ => v.dump_into(mut out)
+    }
+}
+
+/// A hash of everything that a `continue` builds on: the settings that must stay the same within a
+/// thread, and the first `count` messages with `reply`. A `continue` leaves out `system` and
+/// `tools`, and the server keeps those of the thread, so only this check can notice a change.
+priv fn thread_hash(model: Model, body: core.Json, betas: str, count: u64, reply: Option<core.Json>) -> str {
+    let out = std.bytes.Bytes.new()
+    core.push_json_str(mut out, model.provider)
+    core.push_json_str(mut out, model.base_url)
+    for key in ["model", "system", "tools", "thinking", "output_config", "tool_choice"] {
+        if body.get(key) is .Some(v) { v.dump_into(mut out) }
+        out.push_byte('\n')
+    }
+    core.push_json_str(mut out, betas)
+    if body.get("messages") is .Some(.Array(messages)) {
+        for i in 0..count { write_normalized(messages[i], mut out) }
+    }
+    if reply is .Some(r) { write_normalized(r, mut out) }
+    std.enc.hex_32(std.crypto.sha256(out))[..24].clone()
+}
+
+/// The body to send for `body`, the full request of `session`: a `continue` with only the new
+/// messages when the request starts with the last request and its reply, otherwise a new thread.
+/// `.None` when the endpoint refused threads for the session.
+priv fn prepare_thread(c: Client, model: Model, session: str, body: core.Json, betas: str) -> Option<core.Json> {
+    let state: Option<(ThreadState, u64)> = c.threads.with { mut t => t.states.get_cloned(session) }
+    match state {
+        .Some((.Off, _)) => return .None
+        .Some((.Ready { count, hash, reply_id }, _)) => {
+            let total = if body.get("messages") is .Some(messages) { messages.count() } else { 0 }
+            if total > count && thread_hash(model, body, betas, count, .None) == hash {
+                // A reply can be continued once. The first request that removes the state has it.
+                let mine = c.threads.with { mut t => t.states.remove(session) is .Some(_) }
+                if mine { return .Some(continued_thread(body, count, reply_id)) }
+            }
+        }
+        .None => {}
+    }
+    .Some(created_thread(body))
+}
+
+priv fn continued_thread(body: core.Json, count: u64, reply_id: str) -> core.Json {
+    let out = core.Json.object()
+    let .Object(members) = body else { return out }
+    for i in 0..members.len() {
+        let key = members.key_at(i).to_owned()
+        if key == "messages" && members.value_at(i) is .Array(messages) {
+            let rest = core.Json.array()
+            for k in count..messages.len() { rest.push(messages[k].clone()) }
+            out.set(key, move rest)
+        } else {
+            out.set(key, if key == "system" || key == "tools" { .Null } else { members.value_at(i).to_owned() })
+        }
+    }
+    let _ = out.remove("system")
+    let _ = out.remove("tools")
+    let thread = core.Json.object()
+    thread.set_str("type", "continue")
+    thread.set_str("previous_message_id", reply_id)
+    out.set("thread", move thread)
+    out
+}
+
+/// `body` as the first request of a new thread.
+priv fn created_thread(body: core.Json) -> core.Json {
+    let thread = core.Json.object()
+    thread.set_str("type", "create")
+    let out = body.clone()
+    out.set("thread", move thread)
+    out
+}
+
+/// What to do after the endpoint refused a request with a thread.
+@derive(Eq, Copy)
+priv enum ThreadFallback {
+    /// Send in full, as a new thread.
+    NewThread
+    /// Send in full without `thread`, and use no threads for the session any more.
+    WithoutThread
+}
+
+/// `.None` means that the error is not about the thread, so sending again would only fail again.
+priv fn thread_fallback(status: u16, body: str) -> Option<ThreadFallback> {
+    let code = pick_text(core.parse_json(body) ?? .Null, "error", "details", "error_code")
+    match code {
+        // The thread expired or raced, or a fixed setting changed.
+        "thread_not_found" | "thread_already_continued" | "thread_continue_in_flight" | "thread_fingerprint_mismatch" => .Some(.NewThread)
+        "thread_unsupported_request" => .Some(.WithoutThread)
+        // An endpoint that does not know the member refuses it without a code ("thread: Extra
+        // inputs are not permitted").
+        "" => if status == 400 && body.contains("thread") { .Some(.WithoutThread) } else { .None }
+        _ => .None
+    }
+}
+
+/// The text three members deep, or `""`.
+priv fn pick_text(v: core.Json, a: str, b: str, c: str) -> str {
+    let .Some(x) = v.get(a) else { return "" }
+    let .Some(y) = x.get(b) else { return "" }
+    (y.get_str(c) ?? "").to_owned()
+}
+
+/// Records where the next request of the session can continue: after `reply`, the converted message
+/// that answered `body`.
+priv fn record_thread(c: Client, model: Model, session: str, body: core.Json, betas: str, reply: Option<core.Json>, reply_id: str) {
+    let sent = if body.get("messages") is .Some(messages) { messages.count() } else { 0 }
+    let hash = thread_hash(model, body, betas, sent, reply)
+    set_thread(c, session, .Ready { count: if reply is .Some(_) { sent + 1 } else { sent }, hash: move hash, reply_id: reply_id.clone() })
+}

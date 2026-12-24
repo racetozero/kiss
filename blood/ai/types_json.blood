@@ -1,0 +1,443 @@
+/// The JSON form of the message model. Writing appends straight to a byte buffer, so a session line
+/// needs no JSON tree. The packages above read and write their own records with the same helpers.
+namespace ai
+
+/// What a function could not do. `text` is for the user; `cause` is the reason underneath it.
+@derive(Eq)
+pub struct Error {
+    pub text: str
+    pub cause: str = ""
+    /// Another process holds the lock that this operation needs.
+    pub busy: bool = false
+}
+
+pub fn Error.new(text: str) -> Error { Error { text: text.clone() } }
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) { s.push(e.text) }
+}
+
+/// The text with its cause, as anyhow's `{:#}` prints it.
+pub fn Error.full(e: Error) -> str {
+    if e.cause.len() > 0 { "${e.text}: ${e.cause}" } else { e.text.clone() }
+}
+
+/// Puts `text` in front of `e`.
+pub fn Error.context(e: Error, text: str) -> Error {
+    Error { text: text.clone(), cause: e.full(), busy: e.busy }
+}
+
+/// How serde names a value that has the wrong type.
+priv fn unexpected(v: core.Json) -> str {
+    match v {
+        .Null => "null"
+        .Bool(b) => "boolean `$b`"
+        .Int(n) => "integer `$n`"
+        .UInt(n) => "integer `$n`"
+        .Float(_) => "floating point `${v.dump()}`"
+        .Str(s) => {
+            let out = std.bytes.Bytes.new()
+            core.push_json_str(mut out, s)
+            "string ${out.into_str() ?? ""}"
+        }
+        .Array(_) => "sequence"
+        .Object(_) => "map"
+    }
+}
+
+pub fn wrong_type(v: core.Json, expected: str) -> Error {
+    Error { text: "invalid type: ${unexpected(v)}, expected $expected" }
+}
+
+/// The member `key`, which the format requires.
+pub fn need(v: core.Json, key: str) -> view core.Json fails { Error } {
+    let .Some(x) = v.get(key) else { fail Error { text: "missing field `$key`" } }
+    x
+}
+
+/// The member `key`, or `.None` when it is absent or `null`.
+pub fn given(v: core.Json, key: str) -> Option<view core.Json> {
+    let .Some(x) = v.get(key) else { return .None }
+    if x.is_null() { .None } else { .Some(x) }
+}
+
+/// The variant name of an enum that serde tags with the member `key`. Inside a list serde also
+/// knows a variant by its number, so `variants` is how many there are, or 0 at the top.
+pub fn need_tag(v: core.Json, key: str, owner: str, variants: u64) -> str fails { Error } {
+    // serde reads a list as the members in order, so an empty one lacks the tag.
+    if !v.is_object() && !(v.is_array() && v.count() == 0) { fail wrong_type(v, "internally tagged enum $owner") }
+    let x = need(v, key)?
+    if x is .Str(s) { return s.clone() }
+    if variants > 0 && x.as_u64() is .Some(n) { fail Error { text: "invalid value: integer `$n`, expected variant index 0 <= i < $variants" } }
+    fail wrong_type(x, "variant identifier")
+}
+
+priv fn need_struct(v: core.Json, key: str, owner: str) -> view core.Json fails { Error } {
+    let x = need(v, key)?
+    check_struct(x, owner)?
+    x
+}
+
+/// `owner` is the name of the Rust type and how many members it has.
+priv fn check_struct(v: core.Json, owner: str) fails { Error } {
+    // serde reads a list as the members in order. All the first ones are numbers.
+    if v is .Array(items) && items.all({ x => x.as_u64() is .Some(_) }) {
+        fail Error { text: "invalid length ${items.len()}, expected struct $owner elements" }
+    }
+    if !v.is_object() { fail wrong_type(v, "struct ${owner.split(" ")[0]}") }
+}
+
+priv fn as_text(x: core.Json) -> str from {} fails { Error } {
+    if x is .Str(s) { s.clone() } else { fail wrong_type(x, "a string") }
+}
+
+priv fn as_count(x: core.Json) -> u64 fails { Error } {
+    if x is .Int(n) && n < 0 { fail Error { text: "invalid value: integer `$n`, expected u64" } }
+    let .Some(n) = x.as_u64() else { fail wrong_type(x, "u64") }
+    n
+}
+
+priv fn as_number(x: core.Json) -> f64 fails { Error } {
+    let .Some(n) = x.as_f64() else { fail wrong_type(x, "f64") }
+    n
+}
+
+pub fn as_flag(x: core.Json) -> bool fails { Error } {
+    let .Some(b) = x.as_bool() else { fail wrong_type(x, "a boolean") }
+    b
+}
+
+pub fn need_text(v: core.Json, key: str) -> str fails { Error } { as_text(need(v, key)?)? }
+pub fn need_count(v: core.Json, key: str) -> u64 fails { Error } { as_count(need(v, key)?)? }
+priv fn need_number(v: core.Json, key: str) -> f64 fails { Error } { as_number(need(v, key)?)? }
+
+pub fn opt_text(v: core.Json, key: str) -> Option<str> fails { Error } {
+    if given(v, key) is .Some(x) { .Some(as_text(x)?) } else { .None }
+}
+
+/// A flag that defaults to false when it is absent. serde refuses `null` here.
+pub fn flag(v: core.Json, key: str) -> bool fails { Error } {
+    if v.get(key) is .Some(x) { as_flag(x)? } else { false }
+}
+
+pub fn need_timestamp(v: core.Json, key: str) -> i64 fails { Error } {
+    let x = need(v, key)?
+    let .Some(n) = x.as_i64() else { fail wrong_type(x, "i64") }
+    n
+}
+
+/// `,"key":"text"` when there is a text.
+pub fn push_opt(mut out: std.bytes.Bytes, key: str, value: Option<str>) {
+    if value is .Some(text) {
+        out.push_str(",\"")
+        out.push_str(key)
+        out.push_str("\":")
+        core.push_json_str(mut out, text)
+    }
+}
+
+/// `"key":"text"` behind `lead`, which is `{` or `,`.
+pub fn push_text(mut out: std.bytes.Bytes, lead: str, key: str, value: str) {
+    out.push_str(lead)
+    out.push_byte('"')
+    out.push_str(key)
+    out.push_str("\":")
+    core.push_json_str(mut out, value)
+}
+
+priv fn push_count(mut out: std.bytes.Bytes, lead: str, value: u64) {
+    out.push_str(lead)
+    out.push_u64(value)
+}
+
+pub fn ToolCall.write_json(c: ToolCall, mut out: std.bytes.Bytes) {
+    push_text(mut out, "{", "id", c.id)
+    c.write_members(mut out)
+}
+
+/// The members after `id`, and the closing brace.
+priv fn ToolCall.write_members(c: ToolCall, mut out: std.bytes.Bytes) {
+    push_text(mut out, ",", "name", c.name)
+    out.push_str(",\"arguments\":")
+    c.arguments.dump_into(mut out)
+    push_opt(mut out, "thoughtSignature", c.thought_signature)
+    push_opt(mut out, "argumentsError", c.arguments_error)
+    out.push_byte('}')
+}
+
+pub fn ToolCall.from_json(v: core.Json) -> ToolCall fails { Error } {
+    ToolCall {
+        id: need_text(v, "id")?
+        name: need_text(v, "name")?
+        arguments: need(v, "arguments")?.to_owned()
+        thought_signature: opt_text(v, "thoughtSignature")?
+        arguments_error: opt_text(v, "argumentsError")?
+    }
+}
+
+pub fn ContentBlock.write_json(b: ContentBlock, mut out: std.bytes.Bytes) {
+    match b {
+        .Text(t) => {
+            push_text(mut out, "{\"type\":\"text\",", "text", t.text)
+            push_opt(mut out, "textSignature", t.signature)
+            out.push_byte('}')
+        }
+        .Thinking(t) => {
+            push_text(mut out, "{\"type\":\"thinking\",", "thinking", t.thinking)
+            push_opt(mut out, "thinkingSignature", t.signature)
+            if t.redacted { out.push_str(",\"redacted\":true") }
+            out.push_byte('}')
+        }
+        .Image(i) => {
+            push_text(mut out, "{\"type\":\"image\",", "data", i.data)
+            push_text(mut out, ",", "mimeType", i.mime_type)
+            out.push_byte('}')
+        }
+        .ToolCall(c) => {
+            push_text(mut out, "{\"type\":\"toolCall\",", "id", c.id)
+            c.write_members(mut out)
+        }
+    }
+}
+
+pub fn ContentBlock.from_json(v: core.Json) -> ContentBlock fails { Error } {
+    let kind = need_tag(v, "type", "ContentBlock", 4)?
+    match kind {
+        "text" => .Text(TextContent { text: need_text(v, "text")?, signature: opt_text(v, "textSignature")? })
+        "thinking" => .Thinking(ThinkingContent {
+            thinking: need_text(v, "thinking")?
+            signature: opt_text(v, "thinkingSignature")?
+            redacted: flag(v, "redacted")?
+        })
+        "image" => .Image(ImageContent { data: need_text(v, "data")?, mime_type: need_text(v, "mimeType")? })
+        "toolCall" => .ToolCall(ToolCall.from_json(v)?)
+        _ => fail Error { text: "unknown variant `$kind`, expected one of `text`, `thinking`, `image`, `toolCall`" }
+    }
+}
+
+pub fn write_blocks(blocks: Vec<ContentBlock>, mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for i in 0..blocks.len() {
+        if i > 0 { out.push_byte(',') }
+        blocks[i].write_json(mut out)
+    }
+    out.push_byte(']')
+}
+
+pub fn blocks_from_json(v: core.Json) -> Vec<ContentBlock> fails { Error } {
+    let .Array(items) = v else { fail wrong_type(v, "a sequence") }
+    let blocks: Vec<ContentBlock> = Vec.with_capacity(items.len())
+    for item in items { blocks.push(ContentBlock.from_json(item)?) }
+    blocks
+}
+
+pub fn Cost.write_json(c: Cost, mut out: std.bytes.Bytes) {
+    out.push_str("{\"input\":")
+    push_number(mut out, c.input)
+    out.push_str(",\"output\":")
+    push_number(mut out, c.output)
+    out.push_str(",\"cacheRead\":")
+    push_number(mut out, c.cache_read)
+    out.push_str(",\"cacheWrite\":")
+    push_number(mut out, c.cache_write)
+    out.push_str(",\"total\":")
+    push_number(mut out, c.total)
+    if c.total_from_provider { out.push_str(",\"totalFromProvider\":true") }
+    out.push_byte('}')
+}
+
+/// serde_json writes an infinite or undefined number as `null`.
+priv fn push_number(mut out: std.bytes.Bytes, x: f64) {
+    if std.f64.is_finite(x) { core.push_f64(mut out, x) } else { out.push_str("null") }
+}
+
+pub fn Usage.write_json(u: Usage, mut out: std.bytes.Bytes) {
+    push_count(mut out, "{\"input\":", u.input)
+    push_count(mut out, ",\"output\":", u.output)
+    push_count(mut out, ",\"cacheRead\":", u.cache_read)
+    push_count(mut out, ",\"cacheWrite\":", u.cache_write)
+    push_count(mut out, ",\"cacheWrite1h\":", u.cache_write_1h)
+    if u.cache_read_available { out.push_str(",\"cacheReadAvailable\":true") }
+    if u.reasoning is .Some(n) { push_count(mut out, ",\"reasoning\":", n) }
+    push_count(mut out, ",\"totalTokens\":", u.total_tokens)
+    out.push_str(",\"cost\":")
+    u.cost.write_json(mut out)
+    out.push_byte('}')
+}
+
+pub fn Usage.from_json(v: core.Json) -> Usage fails { Error } {
+    check_struct(v, "Usage with 9")?
+    Usage {
+        input: need_count(v, "input")?
+        output: need_count(v, "output")?
+        cache_read: need_count(v, "cacheRead")?
+        cache_write: need_count(v, "cacheWrite")?
+        cache_write_1h: if v.get("cacheWrite1h") is .Some(n) { as_count(n)? } else { 0 }
+        cache_read_available: flag(v, "cacheReadAvailable")?
+        reasoning: if given(v, "reasoning") is .Some(n) { .Some(as_count(n)?) } else { .None }
+        total_tokens: need_count(v, "totalTokens")?
+        cost: Cost.from_json(need_struct(v, "cost", "Cost with 6")?)?
+    }
+}
+
+pub fn Cost.from_json(v: core.Json) -> Cost fails { Error } {
+    Cost {
+        input: need_number(v, "input")?
+        output: need_number(v, "output")?
+        cache_read: need_number(v, "cacheRead")?
+        cache_write: need_number(v, "cacheWrite")?
+        total: need_number(v, "total")?
+        total_from_provider: flag(v, "totalFromProvider")?
+    }
+}
+
+pub fn StopReason.parse(s: str) -> StopReason fails { Error } {
+    match s {
+        "pending" => .Pending
+        "stop" => .Stop
+        "length" => .Length
+        "toolUse" => .ToolUse
+        "error" => .Error
+        "aborted" => .Aborted
+        _ => fail Error { text: "unknown variant `$s`, expected one of `pending`, `stop`, `length`, `toolUse`, `error`, `aborted`" }
+    }
+}
+
+pub fn StopReason.from_json(v: core.Json) -> StopReason fails { Error } {
+    match v {
+        .Str(s) => StopReason.parse(s)?
+        .Object(o) if o.len() == 1 => StopReason.parse(o.key_at(0).to_owned())?
+        .Object(_) => fail Error { text: "invalid value: map, expected map with a single key" }
+        _ => fail wrong_type(v, "string or map")
+    }
+}
+
+pub fn UserContent.write_json(c: UserContent, mut out: std.bytes.Bytes) {
+    match c {
+        .Text(t) => core.push_json_str(mut out, t)
+        .Blocks(blocks) => write_blocks(blocks, mut out)
+    }
+}
+
+pub fn UserContent.from_json(v: core.Json) -> UserContent fails { Error } {
+    if v is .Str(s) { return .Text(s.clone()) }
+    .Blocks(blocks_from_json(v) ?? fail Error { text: "data did not match any variant of untagged enum UserContent" })
+}
+
+pub fn Message.write_json(m: Message, mut out: std.bytes.Bytes) {
+    match m {
+        .User(u) => {
+            out.push_str("{\"role\":\"user\",\"content\":")
+            u.content.write_json(mut out)
+            push_timestamp(mut out, u.timestamp)
+        }
+        .Assistant(a) => {
+            out.push_str("{\"role\":\"assistant\",")
+            a.write_members(mut out)
+        }
+        .ToolResult(r) => {
+            out.push_str("{\"role\":\"toolResult\",")
+            r.write_members(mut out)
+        }
+    }
+}
+
+/// The message without the `role` tag, as events carry it.
+pub fn ToolResultMessage.write_json(r: ToolResultMessage, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    r.write_members(mut out)
+}
+
+/// The members without the opening brace, for a caller that writes its own tag first.
+pub fn ToolResultMessage.write_members(r: ToolResultMessage, mut out: std.bytes.Bytes) {
+    push_text(mut out, "", "toolCallId", r.tool_call_id)
+    push_text(mut out, ",", "toolName", r.tool_name)
+    out.push_str(",\"content\":")
+    write_blocks(r.content, mut out)
+    if r.details is .Some(d) {
+        out.push_str(",\"details\":")
+        d.dump_into(mut out)
+    }
+    if r.usage is .Some(u) {
+        out.push_str(",\"usage\":")
+        u.write_json(mut out)
+    }
+    out.push_str(if r.is_error { ",\"isError\":true" } else { ",\"isError\":false" })
+    push_timestamp(mut out, r.timestamp)
+}
+
+/// The last member of every message, and the closing brace.
+pub fn push_timestamp(mut out: std.bytes.Bytes, timestamp: i64) {
+    out.push_str(",\"timestamp\":")
+    out.push_i64(timestamp)
+    out.push_byte('}')
+}
+
+/// The message without the `role` tag, as events carry it.
+pub fn AssistantMessage.write_json(a: AssistantMessage, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    a.write_members(mut out)
+}
+
+/// The members without the opening brace, for a caller that writes its own tag first.
+pub fn AssistantMessage.write_members(a: AssistantMessage, mut out: std.bytes.Bytes) {
+    out.push_str("\"content\":")
+    write_blocks(a.content, mut out)
+    push_text(mut out, ",", "api", a.api)
+    push_text(mut out, ",", "provider", a.provider)
+    push_text(mut out, ",", "model", a.model)
+    push_opt(mut out, "responseModel", a.response_model)
+    push_opt(mut out, "responseId", a.response_id)
+    push_opt(mut out, "providerThinkingLevel", a.provider_thinking_level)
+    out.push_str(",\"usage\":")
+    a.usage.write_json(mut out)
+    push_text(mut out, ",", "stopReason", a.stop_reason.as_str())
+    push_opt(mut out, "errorMessage", a.error_message)
+    push_opt(mut out, "rawStopReason", a.raw_stop_reason)
+    push_timestamp(mut out, a.timestamp)
+}
+
+pub fn AssistantMessage.from_json(v: core.Json) -> AssistantMessage fails { Error } {
+    AssistantMessage {
+        content: blocks_from_json(need(v, "content")?)?
+        api: need_text(v, "api")?
+        provider: need_text(v, "provider")?
+        model: need_text(v, "model")?
+        response_model: opt_text(v, "responseModel")?
+        response_id: opt_text(v, "responseId")?
+        provider_thinking_level: opt_text(v, "providerThinkingLevel")?
+        usage: Usage.from_json(need(v, "usage")?)?
+        stop_reason: StopReason.from_json(need(v, "stopReason")?)?
+        error_message: opt_text(v, "errorMessage")?
+        raw_stop_reason: opt_text(v, "rawStopReason")?
+        timestamp: need_timestamp(v, "timestamp")?
+    }
+}
+
+pub fn Message.from_json(v: core.Json) -> Message fails { Error } {
+    let role = need_tag(v, "role", "Message", 0)?
+    match role {
+        "user" => .User(UserMessage {
+            content: UserContent.from_json(need(v, "content")?)?
+            timestamp: need_timestamp(v, "timestamp")?
+        })
+        "assistant" => .Assistant(AssistantMessage.from_json(v)?)
+        "toolResult" => .ToolResult(ToolResultMessage {
+            tool_call_id: need_text(v, "toolCallId")?
+            tool_name: need_text(v, "toolName")?
+            content: blocks_from_json(need(v, "content")?)?
+            details: if given(v, "details") is .Some(d) { .Some(d.to_owned()) } else { .None }
+            usage: if given(v, "usage") is .Some(u) { .Some(Usage.from_json(u)?) } else { .None }
+            is_error: as_flag(need(v, "isError")?)?
+            timestamp: need_timestamp(v, "timestamp")?
+        })
+        _ => fail Error { text: "unknown variant `$role`, expected one of `user`, `assistant`, `toolResult`" }
+    }
+}
+
+/// The compact JSON text of a message.
+pub fn Message.dump(m: Message) -> str {
+    let out = std.bytes.Bytes.new()
+    m.write_json(mut out)
+    out.into_str() ?? ""
+}

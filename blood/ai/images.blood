@@ -1,0 +1,165 @@
+/// Scales images down to a size that every supported provider accepts.
+///
+/// The Claude API refuses an image with a side over 3000 px when a request holds more than 20
+/// images, and it counts the images of earlier turns. Amazon Bedrock refuses an image over 5 MB of
+/// base64. The read tool, attachments and MCP results scale images when they enter a conversation.
+/// The Anthropic and Bedrock adapters scale any image that is still too large, such as one from an
+/// SDK client or from a session saved before this rule.
+namespace ai
+
+/// The longest side of an image that kiss sends.
+pub const MAX_IMAGE_SIDE: u32 = 2000
+
+/// The largest image file that kiss sends. Its base64 form is 5 MB, the smallest limit of the
+/// supported providers.
+pub const MAX_IMAGE_BYTES: u64 = 3_750_000
+
+/// An image encoded again after it was scaled down.
+pub struct FittedImage {
+    pub bytes: Vec<u8>
+    pub mime_type: str
+}
+
+priv fn image_error(e: image.Error) -> Error {
+    Error { text: match e {
+        .Malformed => "the image file is damaged"
+        .Unsupported => "the image format is not supported"
+        .PixelLimit { w, h } => "the image is too large to decode ($w x $h pixels)"
+    } }
+}
+
+priv const IMAGE_CAPS: image.Caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
+
+/// The size and format of a file in one of the formats that the providers take.
+priv fn image_header(bytes: [u8]) -> Option<image.Header> {
+    let .Some(h) = image.probe(bytes, IMAGE_CAPS) else { return .None }
+    if h.format is .Png | .Jpeg | .Gif | .Webp { .Some(h) } else { .None }
+}
+
+/// Scales a PNG, JPEG, GIF or WebP file down when a side is over [[MAX_IMAGE_SIDE]] or the file is
+/// over [[MAX_IMAGE_BYTES]]. `.None` means that it fits already. Bytes under the limit that cannot
+/// be read as an image are left to the provider.
+pub fn fit_image(bytes: [u8]) -> Option<FittedImage> fails { Error } {
+    let small = bytes.len() <= MAX_IMAGE_BYTES
+    let header = image_header(bytes)
+    if small {
+        let .Some(h) = header else { return .None }
+        if std.num.max(h.w, h.h) <= MAX_IMAGE_SIDE { return .None }
+    }
+    let .Some(found) = header else { fail image_error(.Unsupported) }
+    let jpeg = found.format is .Jpeg
+    let pixels = try { image.decode(bytes, IMAGE_CAPS)? } catch { e => fail image_error(e) }
+    // The new file has no EXIF data, so the pixels are turned the way a phone photo asks for.
+    if jpeg { pixels = turned(pixels, jpeg_orientation(bytes)) }
+    .Some(encode_fitted(pixels, jpeg)?)
+}
+
+/// Encodes pixels no longer than [[MAX_IMAGE_SIDE]] on a side and no larger than
+/// [[MAX_IMAGE_BYTES]], scaled down as far as needed. Photos stay JPEG; the rest becomes PNG.
+pub fn encode_fitted(source: image.Image, jpeg: bool) -> FittedImage fails { Error } {
+    let limit = std.num.min(MAX_IMAGE_SIDE, std.num.max(source.w, source.h))
+    let own = scaled(source, limit, limit)?
+    while true {
+        let bytes = try { if jpeg { image.jpeg_encode(own, 85)? } else { image.png_encode(own)? } } catch { e => fail image_error(e) }
+        if bytes.len() <= MAX_IMAGE_BYTES {
+            return FittedImage { bytes: move bytes, mime_type: if jpeg { "image/jpeg" } else { "image/png" } }
+        }
+        // Each step keeps three quarters of each side, which is about half of the pixels.
+        own = scaled(own, std.num.max(own.w * 3 / 4, 1), std.num.max(own.h * 3 / 4, 1))?
+    }
+    fail Error { text: "the image cannot be scaled down" }
+}
+
+/// `source` scaled to fit into `w` by `h` with its proportions, as the Rust `image` crate does.
+priv fn scaled(source: image.Image, w: u32, h: u32) -> image.Image fails { Error } {
+    let ratio = std.num.min(w.to_f64() / source.w.to_f64(), h.to_f64() / source.h.to_f64())
+    let nw = std.num.max(std.f64.round(source.w.to_f64() * ratio).to_u32(), 1)
+    let nh = std.num.max(std.f64.round(source.h.to_f64() * ratio).to_u32(), 1)
+    if nw == source.w && nh == source.h { return source.clone() }
+    try { image.resample(source, nw, nh, .Bilinear)? } catch { e => fail image_error(e) }
+}
+
+/// The EXIF orientation of a JPEG file, from 1 (upright) to 8.
+priv fn jpeg_orientation(b: [u8]) -> u32 {
+    let at: u64 = 2
+    while at + 4 <= b.len() && b[at] == 0xff {
+        let len = b[at + 2].to_u64() * 256 + b[at + 3].to_u64()
+        let end = at + 2 + len
+        if b[at + 1] == 0xda || len < 2 || end > b.len() { break }
+        if b[at + 1] == 0xe1 && len > 16 && b[at + 4..at + 10] == b"Exif\x00\x00" { return exif_orientation(b[at + 10..end]) }
+        at = end
+    }
+    1
+}
+
+priv fn exif_orientation(b: [u8]) -> u32 {
+    let little = b[0] == 'I'
+    let first = exif_number(b, 4, 4, little)
+    let count = exif_number(b, first, 2, little)
+    for i in 0..count {
+        let entry = first + 2 + i * 12
+        if exif_number(b, entry, 2, little) == 0x0112 {
+            let value = exif_number(b, entry + 8, 2, little)
+            return if value >= 1 && value <= 8 { value.to_u32() } else { 1 }
+        }
+    }
+    1
+}
+
+/// A number of `size` bytes at `at`, or 0 past the end.
+priv fn exif_number(b: [u8], at: u64, size: u64, little: bool) -> u64 {
+    if at + size > b.len() { return 0 }
+    let n: u64 = 0
+    for i in 0..size { n = n * 256 + b[if little { at + size - 1 - i } else { at + i }].to_u64() }
+    n
+}
+
+/// `source` turned upright from its EXIF orientation.
+priv fn turned(source: image.Image, orientation: u32) -> image.Image {
+    if orientation <= 1 { return source.clone() }
+    let swaps = orientation >= 5
+    let (w, h) = if swaps { (source.h, source.w) } else { (source.w, source.h) }
+    let out: Vec<u8> = Vec.with_capacity(source.pixels.len())
+    let (sw, sh) = (source.w.to_u64(), source.h.to_u64())
+    for y in 0..h.to_u64() {
+        for x in 0..w.to_u64() {
+            let (sx, sy) = match orientation {
+                2 => (sw - 1 - x, y)
+                3 => (sw - 1 - x, sh - 1 - y)
+                4 => (x, sh - 1 - y)
+                5 => (y, x)
+                6 => (y, sh - 1 - x)
+                7 => (sw - 1 - y, sh - 1 - x)
+                _ => (sw - 1 - y, x)
+            }
+            let at = (sy * sw + sx) * 4
+            for k in 0..4 { out.push(source.pixels[at + k]) }
+        }
+    }
+    image.Image { w, h, pixels: move out }
+}
+
+/// Scales the base64 image of a message down when it is over the limits, and answers its data and
+/// MIME type. `.None` means that it fits or cannot be read. A request sends the whole history each
+/// turn, so scaled images are kept for later requests, and the check of the size reads only the
+/// start of the data.
+pub fn Client.fit_base64_image(c: Client, data: str) -> Option<(str, str)> {
+    if data.len() / 4 * 3 <= MAX_IMAGE_BYTES {
+        // 256 KiB of base64 holds the header of a JPEG with a large EXIF block.
+        let text: [u8] = data
+        let head = std.enc.base64_decode_vec(text[..std.num.min(text.len(), 262_144)], .Standard) ?? []
+        if image_header(head) is .Some(h) && std.num.max(h.w, h.h) <= MAX_IMAGE_SIDE { return .None }
+    }
+    let key = std.hash.xxh64(data, 0)
+    let kept: Option<(str, str)> = c.fitted.with { mut known => known.get_cloned(key) }
+    if kept is .Some(_) { return kept }
+    let bytes = std.enc.base64_decode_vec(data, .Standard) ?? { return .None }
+    let .Some(fitted) = fit_image(bytes) ?? .None else { return .None }
+    let pair = (std.enc.base64_str(fitted.bytes, .Standard), fitted.mime_type.clone())
+    c.fitted.with { mut known =>
+        // Old sessions hold few oversized images; the bound only stops growth.
+        if known.len() >= 256 { known = Map.new() }
+        known.insert(key, pair.clone())
+    }
+    .Some(pair)
+}

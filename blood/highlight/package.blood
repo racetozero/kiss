@@ -1,0 +1,8 @@
+/// Syntax highlighting for fenced code: the Sublime Text syntaxes of `two-face`, `syntect`'s parser
+/// and theme rules, and a matcher for Oniguruma's regular expression dialect.
+///
+/// The output is byte-identical to the Rust renderer's; `oracle/rust-highlight` proves it.
+Package {
+    name: "highlight"
+    caps: []
+}

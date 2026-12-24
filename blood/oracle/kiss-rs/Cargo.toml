@@ -1,0 +1,22 @@
+[package]
+name = "kiss-oracle"
+version = "0.0.51"
+edition = "2024"
+
+[dependencies]
+anstream = "1"
+clap = { version = "4", features = ["derive", "wrap_help"] }
+ignore = "0.4"
+kiss-ai = { package = "kiss-agent-ai", path = "../../../crates/kiss-ai" }
+kiss-coding = { path = "../../../crates/kiss-coding" }
+kiss-tui = { path = "../../../crates/kiss-tui" }
+mimalloc = "0.1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+[workspace]

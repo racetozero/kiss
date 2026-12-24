@@ -1,0 +1,227 @@
+/// Terminal cells as the Rust crate `unicode-width` 0.2.3 counts them. `std.text.str_width` measures
+/// grapheme clusters and so gives other numbers for joined emoji, Arabic ligatures and tones.
+///
+/// The width of a text is a fold from its last character to its first. What a character adds depends
+/// on what follows it, which the fold carries as one of the `NEXT_*` states. Their bit patterns are
+/// the crate's: some transitions set or clear single bits.
+namespace diagrams
+
+priv const NEXT_DEFAULT: u32 = 0
+priv const NEXT_LINE_FEED: u32 = 0x0001
+priv const NEXT_EMOJI_MODIFIER: u32 = 0x0002
+priv const NEXT_REGIONAL: u32 = 0x0003
+priv const NEXT_REGIONALS: u32 = 0x0004
+priv const NEXT_EMOJI: u32 = 0x0005
+priv const NEXT_ZWJ_EMOJI: u32 = 0x1006
+priv const NEXT_VS16_ZWJ_EMOJI: u32 = 0x9006
+priv const NEXT_KEYCAP: u32 = 0x1007
+priv const NEXT_VS16_KEYCAP: u32 = 0x9007
+priv const NEXT_REGIONAL_ZWJ: u32 = 0x0009
+priv const NEXT_EVEN_REGIONAL_ZWJ: u32 = 0x000A
+priv const NEXT_ODD_REGIONAL_ZWJ: u32 = 0x000B
+priv const NEXT_TAG_END: u32 = 0x0010
+priv const NEXT_TAG_D1: u32 = 0x0011
+priv const NEXT_TAG_D3: u32 = 0x0013
+priv const NEXT_TAG_A1: u32 = 0x0019
+priv const NEXT_TAG_A3: u32 = 0x001B
+priv const NEXT_TAG_A4: u32 = 0x001C
+priv const NEXT_TAG_A6: u32 = 0x001E
+priv const NEXT_KIRAT_E: u32 = 0x0020
+priv const NEXT_KIRAT_AI: u32 = 0x0021
+priv const NEXT_VS1_2_3: u32 = 0x0200
+priv const NEXT_VS15: u32 = 0x4000
+priv const NEXT_VS16: u32 = 0x8000
+priv const NEXT_ALEF: u32 = 0x30FF
+priv const NEXT_LAMED: u32 = 0x3800
+priv const NEXT_ZWJ_LAMED: u32 = 0x3C00
+priv const NEXT_BUGINESE_YA: u32 = 0x3801
+priv const NEXT_ZWJ_BUGINESE_YA: u32 = 0x3C01
+priv const NEXT_BUGINESE_I: u32 = 0x3C02
+priv const NEXT_TIFINAGH: u32 = 0x3803
+priv const NEXT_ZWJ_TIFINAGH: u32 = 0x3C03
+priv const NEXT_TIFINAGH_JOINER: u32 = 0x3C04
+priv const NEXT_LISU_TONE: u32 = 0x3C05
+priv const NEXT_ORKHON_I: u32 = 0x3806
+priv const NEXT_ZWJ_ORKHON_I: u32 = 0x3C06
+priv const NEXT_KHMER: u32 = 0x3C07
+
+priv const LIGATURE_TRANSPARENT: u32 = 0x2000
+
+@derive(Copy)
+priv struct Cells {
+    add: i64
+    next: u32
+}
+
+/// The cells `s` takes on a terminal line.
+pub fn str_width(s: str) -> u64 {
+    let b: [u8] = s
+    let plain = for x in b { if x < 32 || x > 126 { break false } } else { true }
+    if plain { return b.len() }
+    let sum: i64 = 0
+    let next = NEXT_DEFAULT
+    let end = b.len()
+    while end > 0 {
+        let at = end - 1
+        while b[at] & 0xC0 == 0x80 { at -= 1 }
+        let cell = width_before(std.text.decode_char(s, at).c, next)
+        sum += cell.add
+        next = cell.next
+        end = at
+    }
+    if sum < 0 { 0 } else { sum.to_u64() }
+}
+
+/// The cells of `c` alone, or `.None` for a control character.
+pub fn char_width(c: u32) -> Option<u64> {
+    if c < 0x7F { return if c >= 0x20 { .Some(1) } else { .None } }
+    if c >= 0xA0 { .Some(lookup_width(c).add.to_u64()) } else { .None }
+}
+
+priv fn lookup_width(c: u32) -> Cells {
+    let row: u64 = WIDTH_ROOT[(c >> 13).to_u64()].to_u64()
+    let leaf: u64 = WIDTH_MIDDLE[row * 64 + (c >> 7 & 0x3F).to_u64()].to_u64()
+    let packed: u32 = WIDTH_LEAVES[leaf * 32 + (c >> 2 & 0x1F).to_u64()].to_u32()
+    let width = packed >> (2 * (c & 3)) & 3
+    if width < 3 { return Cells { add: width.to_i64(), next: NEXT_DEFAULT } }
+    let (add, next): (i64, u32) = if c == 0xA { (1, NEXT_LINE_FEED) }
+        else if c == 0x5DC { (1, NEXT_LAMED) }
+        else if c >= 0x622 && c <= 0x882 { (1, NEXT_ALEF) }
+        else if c >= 0x1780 && c <= 0x17AF { (1, NEXT_KHMER) }
+        else if c == 0x17D8 { (3, NEXT_DEFAULT) }
+        else if c == 0x1A10 { (1, NEXT_BUGINESE_YA) }
+        else if c >= 0x2D31 && c <= 0x2D6F { (1, NEXT_TIFINAGH) }
+        else if c == 0xA4FC || c == 0xA4FD { (1, NEXT_LISU_TONE) }
+        else if c == 0xFE01 { (0, NEXT_VS1_2_3) }
+        else if c == 0xFE0E { (0, NEXT_VS15) }
+        else if c == 0xFE0F { (0, NEXT_VS16) }
+        else if c == 0x10C03 { (1, NEXT_ORKHON_I) }
+        else if c == 0x16D67 { (1, NEXT_KIRAT_E) }
+        else if c == 0x16D68 { (1, NEXT_KIRAT_AI) }
+        else if c >= 0x1F1E6 && c <= 0x1F1FF { (1, NEXT_REGIONAL) }
+        else if c >= 0x1F3FB && c <= 0x1F3FF { (2, NEXT_EMOJI_MODIFIER) }
+        else { (2, NEXT_EMOJI) }
+    Cells { add, next }
+}
+
+/// Whether `c` lies in one of the sorted ranges `pairs`.
+priv fn in_ranges(pairs: [u32], c: u32) -> bool {
+    let lo: u64 = 0
+    let hi = pairs.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if c < pairs[mid * 2] { hi = mid } else if c > pairs[mid * 2 + 1] { lo = mid + 1 } else { return true }
+    }
+    false
+}
+
+priv fn starts_emoji_presentation(c: u32) -> bool {
+    let leaf: u64 = match c >> 10 {
+        0x0 => 0
+        0x8 => 1
+        0x9 => 2
+        0xA => 3
+        0xC => 4
+        0x7C => 5
+        0x7D => 6
+        _ => return false
+    }
+    EMOJI_PRESENTATION[leaf * 128 + (c >> 3 & 0x7F).to_u64()] >> (c & 7).to_u8() & 1 == 1
+}
+
+/// What `c` adds when the text after it left the state `after`.
+priv fn width_before(c: u32, after: u32) -> Cells {
+    let next = after
+    if next & NEXT_VS16 != 0 {
+        if starts_emoji_presentation(c) {
+            return Cells { add: if next & 0xB000 == 0x9000 { 0 } else { 2 }, next: NEXT_EMOJI }
+        }
+        next = if next & LIGATURE_TRANSPARENT != 0 { next & ~NEXT_VS16 } else { NEXT_DEFAULT }
+    }
+    if c <= 0xA0 {
+        return if c == '\n' { Cells { add: 1, next: NEXT_LINE_FEED } }
+            else if c == '\r' && next == NEXT_LINE_FEED { Cells { add: 0, next: NEXT_DEFAULT } }
+            else { Cells { add: 1, next: NEXT_DEFAULT } }
+    }
+    if next != NEXT_DEFAULT {
+        let joins = next & LIGATURE_TRANSPARENT != 0
+        if c == 0xFE0F {
+            let keep = joins || next & 0x9000 == 0x1000
+            return Cells { add: 0, next: if keep { next | NEXT_VS16 } else { NEXT_VS16 } }
+        }
+        if c == 0xFE01 { return Cells { add: 0, next: if joins { next | NEXT_VS1_2_3 } else { NEXT_VS1_2_3 } } }
+        if c == 0xFE0E { return Cells { add: 0, next: if joins { next | NEXT_VS15 } else { NEXT_VS15 } } }
+        if next & NEXT_VS15 != 0 {
+            if in_ranges(TEXT_PRESENTATION, c) { return Cells { add: 1, next: NEXT_DEFAULT } }
+            next = next & ~NEXT_VS15
+        }
+        if next & NEXT_VS1_2_3 != 0 {
+            if c == 0x2018 || c == 0x2019 || c == 0x201C || c == 0x201D { return Cells { add: 2, next: NEXT_DEFAULT } }
+            next = next & ~NEXT_VS1_2_3
+        }
+        if next & 0x0800 != 0 {
+            if c == 0x200D { return Cells { add: 0, next: next | 0x0400 } }
+            if c == 0x34F || c == 0x17B4 || c == 0x17B5 || c >= 0x180B && c <= 0x180D || c == 0x180F
+                || c >= 0xFE00 && c <= 0xFE0F || c >= 0xE0100 && c <= 0xE01EF {
+                return Cells { add: 0, next }
+            }
+        }
+        if width_joined(c, next) is .Some(cell) { return cell }
+    }
+    lookup_width(c)
+}
+
+/// The special pairs: ligatures, joined emoji, flags and tags.
+priv fn width_joined(c: u32, next: u32) -> Option<Cells> {
+    let regional = c >= 0x1F1E6 && c <= 0x1F1FF
+    let tag_letter = c >= 0xE0061 && c <= 0xE007A
+    let tag_digit = c >= 0xE0030 && c <= 0xE0039
+    let modified = next == NEXT_EMOJI_MODIFIER && in_ranges(EMOJI_MODIFIER_BASE, c)
+    let shown_as_emoji = next == NEXT_VS16_ZWJ_EMOJI && starts_emoji_presentation(c)
+    let tifinagh = c >= 0x2D31 && c <= 0x2D65 || c == 0x2D6F
+    let (add, then): (i64, u32) = match next {
+        NEXT_ALEF => {
+            if c == 0x644 || c >= 0x6B5 && c <= 0x6B8 || c == 0x76A || c == 0x8A6 || c == 0x8C7 { (0, NEXT_DEFAULT) }
+            else if lookup_width(c).add == 0 && !in_ranges(NON_TRANSPARENT, c) { (0, NEXT_ALEF) }
+            else { return .None }
+        }
+        NEXT_ZWJ_LAMED if c == 0x5D0 => (0, NEXT_DEFAULT)
+        NEXT_KHMER if c == 0x17D2 => (-1, NEXT_DEFAULT)
+        NEXT_ZWJ_BUGINESE_YA if c == 0x1A17 => (0, NEXT_BUGINESE_I)
+        NEXT_BUGINESE_I if c == 0x1A15 => (0, NEXT_DEFAULT)
+        NEXT_TIFINAGH | NEXT_ZWJ_TIFINAGH if c == 0x2D7F => (1, NEXT_TIFINAGH_JOINER)
+        NEXT_ZWJ_TIFINAGH if tifinagh => (0, NEXT_DEFAULT)
+        NEXT_TIFINAGH_JOINER if tifinagh => (-1, NEXT_DEFAULT)
+        NEXT_LISU_TONE if c >= 0xA4F8 && c <= 0xA4FB => (0, NEXT_DEFAULT)
+        NEXT_ZWJ_ORKHON_I if c == 0x10C32 => (0, NEXT_DEFAULT)
+        _ if modified => (0, NEXT_EMOJI)
+        NEXT_REGIONAL | NEXT_REGIONALS if regional => (1, NEXT_REGIONALS)
+        NEXT_EMOJI | NEXT_REGIONALS | NEXT_EVEN_REGIONAL_ZWJ | NEXT_ODD_REGIONAL_ZWJ | NEXT_EMOJI_MODIFIER if c == 0x200D => (0, NEXT_ZWJ_EMOJI)
+        NEXT_ZWJ_EMOJI => {
+            if c == 0x20E3 { (0, NEXT_KEYCAP) }
+            else if regional { (1, NEXT_REGIONAL_ZWJ) }
+            else if c >= 0x1F3FB && c <= 0x1F3FF { (0, NEXT_EMOJI_MODIFIER) }
+            else if c == 0xE007F { (0, NEXT_TAG_END) }
+            else if lookup_width(c).next == NEXT_EMOJI { (0, NEXT_EMOJI) }
+            else { return .None }
+        }
+        _ if shown_as_emoji => (0, NEXT_EMOJI)
+        NEXT_VS16_KEYCAP if c >= '0' && c <= '9' || c == '#' || c == '*' => (0, NEXT_EMOJI)
+        NEXT_REGIONAL_ZWJ | NEXT_ODD_REGIONAL_ZWJ if regional => (-1, NEXT_EVEN_REGIONAL_ZWJ)
+        NEXT_EVEN_REGIONAL_ZWJ if regional => (3, NEXT_ODD_REGIONAL_ZWJ)
+        NEXT_TAG_END if tag_letter => (0, NEXT_TAG_A1)
+        _ if next >= NEXT_TAG_A1 && next < NEXT_TAG_A6 && tag_letter => (0, next + 1)
+        _ if (next == NEXT_TAG_END || next >= NEXT_TAG_A1 && next <= NEXT_TAG_A4) && tag_digit => (0, NEXT_TAG_D1)
+        _ if next >= NEXT_TAG_D1 && next < NEXT_TAG_D3 && tag_digit => (0, next + 1)
+        _ if (next == NEXT_TAG_D3 || next >= NEXT_TAG_A3 && next <= NEXT_TAG_A6) && c == 0x1F3F4 => (0, NEXT_EMOJI)
+        NEXT_KIRAT_E => {
+            if c == 0x16D63 || c == 0x16D69 { (0, NEXT_DEFAULT) }
+            else if c == 0x16D67 { (0, NEXT_KIRAT_AI) }
+            else if c == 0x16D68 { (1, NEXT_KIRAT_E) }
+            else { return .None }
+        }
+        NEXT_KIRAT_AI if c == 0x16D63 => (0, NEXT_DEFAULT)
+        _ => return .None
+    }
+    .Some(Cells { add, next: then })
+}

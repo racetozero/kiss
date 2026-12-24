@@ -1,0 +1,311 @@
+/// The kinds that are drawn line by line: `pie`, `journey`, `timeline` and `mindmap`. From the
+/// modules of those names in `mermaid-text` 0.58.0.
+namespace diagrams
+
+/// The lines of a diagram that are not blank, trimmed and without comments.
+priv fn statement_lines(source: view str) -> Vec<view str> {
+    let out: Vec<view str> = []
+    for raw in lines(source) {
+        let line = trim(without_comment(raw))
+        if !line.is_empty() { out.push(line) }
+    }
+    out
+}
+
+/// `text`, or its start and `…` when it has more than `width` cells.
+priv fn shortened(text: view str, width: u64) -> str {
+    if str_width(text) <= width { return text.to_owned() }
+    let out = fitting(text, less(width, 1)).to_owned()
+    out.push("…")
+    out
+}
+
+priv fn push_spaces(mut out: str, count: u64) {
+    for _ in 0..count { out.push(" ") }
+}
+
+priv struct Slice {
+    label: str
+    value: f64
+}
+
+priv fn draw_pie(source: str, width: u64) -> str fails { Refusal } {
+    let rows = statement_lines(source)
+    if rows.is_empty() { fail .Broken("missing `pie` header line") }
+    let head = first_word(rows[0])
+    if !head.eq_ignore_ascii_case("pie") { fail broken("expected `pie` header, got ", head) }
+    let rest = trim(cut(rows[0], head.len(), rows[0].len()))
+    let show_data = first_word(rest).eq_ignore_ascii_case("showData")
+    if show_data { rest = trim(cut(rest, 8, rest.len())) }
+    let word = first_word(rest)
+    let title: view str = trim(cut(rest, word.len(), rest.len()))
+    if !word.is_empty() && !word.eq_ignore_ascii_case("title") { fail broken("unexpected token after `pie` header: ", word) }
+
+    let slices: Vec<Slice> = []
+    let total: f64 = 0.0
+    let label_cells: u64 = 0
+    for i in 1..rows.len() {
+        let slice = parse_slice(rows[i])?
+        total += slice.value
+        label_cells = std.num.max(label_cells, str_width(slice.label))
+        slices.push(slice)
+    }
+    if slices.is_empty() { fail .Broken("pie chart must have at least one slice") }
+
+    let values: Vec<str> = []
+    let value_cells: u64 = 0
+    for slice in slices {
+        values.push(if show_data { "(${short_float(slice.value)})" } else { "" })
+        value_cells = std.num.max(value_cells, values[values.len() - 1].len())
+    }
+    let chrome = label_cells + 10 + if value_cells > 0 { value_cells + 2 } else { 0 }
+    let bar = std.num.max(less(width, chrome), 10)
+    let out = ""
+    if !title.is_empty() {
+        push_spaces(mut out, less(chrome + bar, str_width(title)) / 2)
+        out.push(title)
+        out.push("\n\n")
+    }
+    for i in 0..slices.len() {
+        let share = slices[i].value / total
+        let filled = std.num.min(std.f64.round(share * bar.to_f64()).to_u64(), bar)
+        out.push(padded(slices[i].label, label_cells))
+        out.push("  ")
+        out.push(std.text.repeat("█", filled))
+        out.push(std.text.repeat("░", bar - filled))
+        out.push("  ")
+        let percent = std.text.fmt_f64_fixed_ties_even(share * 100.0, 1)
+        push_spaces(mut out, less(5, percent.len()))
+        out.push(percent)
+        out.push("%")
+        if show_data {
+            push_spaces(mut out, 2 + value_cells - values[i].len())
+            out.push(values[i])
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// `"label" : value`.
+priv fn parse_slice(line: view str) -> Slice fails { Refusal } {
+    if !line.starts_with("\"") { fail broken("pie slice must start with a quoted label: ", line) }
+    let close = line.find_from("\"", 1) ?? 0
+    if close == 0 { fail broken("pie slice label is missing closing quote: ", line) }
+    let after = trim_start(cut(line, close + 1, line.len()))
+    if !after.starts_with(":") { fail broken("pie slice missing `:` between label and value: ", line) }
+    let text = trim(cut(after, 1, after.len()))
+    let .Some(value) = parse_float(text) else { fail broken_in("pie slice value is not numeric: ", text, line) }
+    if !std.f64.is_finite(value) || value <= 0.0 {
+        fail .Broken("pie slice value must be a positive finite number: ${float_text(value)} in ${debug_text(line)}")
+    }
+    Slice { label: cut(line, 1, close).to_owned(), value }
+}
+
+priv fn draw_journey(source: str) -> str fails { Refusal } {
+    let rows = statement_lines(source)
+    if rows.is_empty() { fail .Broken("missing `journey` header line") }
+    if !rows[0].eq_ignore_ascii_case("journey") { fail broken("expected `journey` header, got ", rows[0]) }
+    let title: view str = ""
+    let titled = false
+    let names: Vec<view str> = []
+    let sections: Vec<Vec<Visit>> = []
+    for i in 1..rows.len() {
+        if after_keyword(rows[i], "title") is .Some(rest) {
+            title = rest
+            titled = true
+        } else if after_keyword(rows[i], "section") is .Some(rest) {
+            names.push(trim(rest))
+            sections.push([])
+        } else {
+            let visit = parse_visit(rows[i])?
+            if sections.is_empty() {
+                names.push(cut("", 0, 0))
+                sections.push([])
+            }
+            sections[sections.len() - 1].push(visit)
+        }
+    }
+    let out = if titled { "Journey: $title\n" } else { "" }
+    for i in 0..sections.len() {
+        out.push("\n")
+        // A section without a name has no line of its own; `section` always gives one.
+        if !names[i].is_empty() { out.push("  ${names[i]}\n") }
+        let cells: u64 = 0
+        for v in sections[i] { cells = std.num.max(cells, str_width(v.title)) }
+        for k in 0..sections[i].len() {
+            let v = sections[i][k]
+            out.push(if k + 1 == sections[i].len() { "   └─ " } else { "   ├─ " })
+            out.push(padded(v.title, cells))
+            out.push("    [")
+            out.push(std.text.repeat("★", v.score))
+            out.push(std.text.repeat("☆", 5 - v.score))
+            out.push("] (${v.score}/5) — ${v.actors}\n")
+        }
+    }
+    out
+}
+
+priv struct Visit {
+    title: str
+    score: u64
+    actors: str
+}
+
+/// `title: score: actor, actor`.
+priv fn parse_visit(line: view str) -> Visit fails { Refusal } {
+    let first = line.find(":") ?? line.len()
+    let title = trim(cut(line, 0, first))
+    if title.is_empty() { fail broken("task line missing title: ", line) }
+    if first == line.len() { fail broken("task line missing score: ", line) }
+    let second = line.find_from(":", first + 1) ?? line.len()
+    let text = trim(cut(line, first + 1, second))
+    let .Some(score) = parse_int(text, 2_147_483_647) else { fail broken_in("task score is not an integer: ", text, line) }
+    if score < 1 || score > 5 { fail .Broken("task score must be between 1 and 5, got $score in ${debug_text(line)}") }
+    if second == line.len() { fail broken("task line missing actors: ", line) }
+    let actors = ""
+    let list: view str = cut(line, second + 1, line.len())
+    for part in parts_of(list, ',') {
+        let actor = trim(part)
+        if actor.is_empty() { continue }
+        if !actors.is_empty() { actors.push(", ") }
+        actors.push(actor)
+    }
+    if actors.is_empty() { fail broken("task line has no actors: ", line) }
+    Visit { title: title.to_owned(), score: score.to_u64(), actors }
+}
+
+priv fn draw_timeline(source: str, width: u64) -> str fails { Refusal } {
+    let rows = statement_lines(source)
+    if rows.is_empty() { fail .Broken("missing `timeline` header line") }
+    if !rows[0].eq_ignore_ascii_case("timeline") { fail broken("expected `timeline` header, got ", rows[0]) }
+    let title: view str = ""
+    let names: Vec<view str> = []
+    // For each section its lines: a period, `:` and events between more of them.
+    let sections: Vec<Vec<str>> = []
+    for i in 1..rows.len() {
+        let line: view str = rows[i]
+        if line.starts_with("accTitle") || line.starts_with("accDescr") { continue }
+        if after_keyword(line, "title") is .Some(rest) {
+            title = rest
+        } else if after_keyword(line, "section") is .Some(rest) {
+            names.push(trim(rest))
+            sections.push([])
+        } else if line.contains(":") && !line.starts_with(":") {
+            if sections.is_empty() {
+                names.push(cut("", 0, 0))
+                sections.push([])
+            }
+            sections[sections.len() - 1].push(line.to_owned())
+        }
+    }
+    let out = if title.is_empty() { "" } else { "Timeline: $title\n" }
+    for i in 0..sections.len() {
+        out.push("\n")
+        if !names[i].is_empty() {
+            out.push("── ${names[i]} ")
+            out.push(std.text.repeat("─", std.num.max(less(46, str_width(names[i])), 4)))
+            out.push("\n")
+        }
+        let cells: u64 = 0
+        for line in sections[i] { cells = std.num.max(cells, str_width(trim(cut(line, 0, line.find(":") ?? 0)))) }
+        for line in sections[i] {
+            let colon = line.find(":") ?? 0
+            out.push("  ")
+            out.push(padded(trim(cut(line, 0, colon)), cells))
+            out.push(" ●── ")
+            let rest: view str = cut(line, colon + 1, line.len())
+            let first = true
+            for part in parts_of(rest, ':') {
+                let event = trim(part)
+                if event.is_empty() { continue }
+                if !first {
+                    push_spaces(mut out, 2 + cells)
+                    out.push(" └── ")
+                }
+                first = false
+                out.push(shortened(event, less(width, cells + 7)))
+                out.push("\n")
+            }
+            if first { out.push("\n") }
+        }
+    }
+    out
+}
+
+priv fn draw_mindmap(source: str, width: u64) -> str fails { Refusal } {
+    let started = false
+    let indents: Vec<u64> = []
+    let texts: Vec<view str> = []
+    for raw in lines(source) {
+        let line = trim(without_comment(raw))
+        if line.is_empty() { continue }
+        if !started {
+            if !line.eq_ignore_ascii_case("mindmap") { fail broken("expected `mindmap` header, got ", line) }
+            started = true
+            continue
+        }
+        if line.starts_with("accTitle") || line.starts_with("accDescr") || line.starts_with("::icon(") { continue }
+        let indent: u64 = 0
+        for c in raw.chars() {
+            if c == ' ' { indent += 1 } else if c == '\t' { indent += 4 } else { break }
+        }
+        // Only the first tree is drawn; everything after another root belongs to that.
+        if !indents.is_empty() && indent <= indents[0] { break }
+        indents.push(indent)
+        texts.push(without_shape(line))
+    }
+    if !started { fail .Broken("missing `mindmap` header line") }
+    if indents.is_empty() { fail .Broken("mindmap has no nodes (at least a root node is required)") }
+
+    let n = indents.len()
+    let parents: Vec<u64> = [NONE]
+    let last_child: Vec<u64> = Vec.filled(n, NONE)
+    let path: Vec<u64> = [0]
+    for i in 1..n {
+        while indents[path[path.len() - 1]] >= indents[i] { let _ = path.try_pop() }
+        let parent = path[path.len() - 1]
+        parents.push(parent)
+        last_child[parent] = i
+        path.push(i)
+    }
+
+    let root = shortened(texts[0], less(width, 4))
+    let cells = str_width(root)
+    let trunk = cells / 2 + 1
+    let out = "╭${std.text.repeat("─", cells + 2)}╮\n│ $root │\n╰${std.text.repeat("─", trunk)}┬${std.text.repeat("─", cells + 1 - trunk)}╯\n"
+    if !root.is_empty() {
+        push_spaces(mut out, trunk + 1)
+        out.push("│\n")
+    }
+    // What the children of each node start with.
+    let prefixes: Vec<str> = [std.text.repeat(" ", trunk + 1)]
+    for i in 1..n {
+        let prefix = prefixes[parents[i]].clone()
+        let last = last_child[parents[i]] == i
+        out.push(prefix)
+        out.push(if last { "└── " } else { "├── " })
+        out.push(shortened(texts[i], less(width, str_width(prefix) + 4)))
+        out.push("\n")
+        prefix.push(if last { "    " } else { "│   " })
+        prefixes.push(prefix)
+    }
+    out
+}
+
+/// The text of a mindmap node inside of its brackets. A name before them is dropped.
+priv fn without_shape(s: view str) -> view str {
+    let body: view str = s
+    for at in 0..s.len() {
+        let c = s.byte(at)
+        if c != '[' && c != '(' && c != '{' && c != ')' { continue }
+        if at > 0 && find_space(s, 0) >= at { body = cut(s, at, s.len()) }
+        break
+    }
+    for (open, close) in [("((", "))"), ("))", "(("), (")", "("), ("(", ")"), ("{{", "}}"), ("[", "]")] {
+        if body.len() >= open.len() + close.len() && body.starts_with(open) && body.ends_with(close) {
+            return trim(cut(body, open.len(), body.len() - close.len()))
+        }
+    }
+    body
+}

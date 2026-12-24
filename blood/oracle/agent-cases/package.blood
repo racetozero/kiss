@@ -1,0 +1,18 @@
+/// Prints what the `agent` package makes of the oracle cases. `blood/oracle/rust-agent` prints the
+/// same lines from the Rust crate, and `blood/oracle/agent_check.sh` compares them.
+///
+/// It is also the example of a package that adds its own tools: see `ScriptTools`.
+Package {
+    name: "oracle.agent"
+    entry: "oracle.agent.main"
+    caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio]
+    test_caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "net", caps: [.Clock, .Random, .Net, .Scheduler, .Env], allow_ffi: true }
+        Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "agent", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+    ]
+    // Lets a function other than `main` provide a layer that needs a C service.
+    ffi: Ffi {}
+}

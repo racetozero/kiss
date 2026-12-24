@@ -1,0 +1,10 @@
+/// JSON Schema validation with the errors that the model reads, as the Rust crate `jsonschema`
+/// 0.64.1 reports them, and the coercion of loosely typed tool arguments.
+///
+/// It knows drafts 4, 6, 7, 2019-09 and 2020-12 and never fetches anything: a schema that refers
+/// to an unknown document is broken, and a broken schema accepts every call.
+Package {
+    name: "schema"
+    deps: [Dep { name: "core" }, Dep { name: "rx" }]
+    caps: []
+}

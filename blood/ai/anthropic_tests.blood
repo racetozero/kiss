@@ -1,0 +1,272 @@
+namespace ai
+
+priv fn claude(compat: Compat) -> Model {
+    Model {
+        id: "claude-test", name: "Claude Test", api: "anthropic-messages", provider: "anthropic",
+        base_url: "https://api.anthropic.com", reasoning: true, context_window: 1_000_000, max_tokens: 128_000,
+        compat: compat.clone(), has_compat: true,
+    }
+}
+
+priv fn managed_compat() -> Compat { Compat { supports_mid_convo_effort: .Some(true), force_adaptive_thinking: .Some(true) } }
+
+/// The request for a context, from a client without files.
+priv fn claude_body(model: Model, context: Context, options: StreamOptions) -> core.Json needs { Io } {
+    let c = bare_client()
+    defer c.release()
+    anthropic_request(c, model, context, options)
+}
+
+/// Feeds named events to a builder and answers what the last one did, as text.
+priv fn feed_anthropic(mut b: Builder, mut state: AnthropicState, events: Vec<(str, str)>) -> str {
+    let out = ""
+    for e in events {
+        out = match anthropic_event(true, e.0, e.1, mut b, mut state, { _ => {} }) {
+            .Continue => "continue"
+            .Done => "done"
+            .Aborted => "aborted"
+            .Failed(why) => "failed $why"
+        }
+    }
+    out
+}
+
+test "message delta updates final cache usage" {
+    provide { Io } {
+        let b = Builder.new(claude(Compat {}))
+        let state = AnthropicState {}
+        let _ = feed_anthropic(mut b, mut state, [
+            ("message_start", "{\"message\":{\"usage\":{\"input_tokens\":10,\"cache_read_input_tokens\":20,\"cache_creation_input_tokens\":30,\"cache_creation\":{\"ephemeral_1h_input_tokens\":12}}}}"),
+            ("message_delta", "{\"usage\":{\"input_tokens\":12,\"cache_read_input_tokens\":40,\"cache_creation_input_tokens\":5,\"cache_creation\":{\"ephemeral_1h_input_tokens\":2},\"output_tokens\":7}}"),
+        ])
+        let u = b.message.usage
+        assert u.input == 12 && u.cache_read == 40 && u.cache_write == 5 && u.cache_write_1h == 2 && u.output == 7
+        assert u.cache_read_available
+    }
+}
+
+test "a refusal ends the stream as an error" {
+    provide { Io } {
+        let b = Builder.new(claude(Compat {}))
+        let state = AnthropicState {}
+        let flow = feed_anthropic(mut b, mut state, [("message_delta", "{\"delta\":{\"stop_reason\":\"refusal\"}}")])
+        assert flow.starts_with("failed ") && flow.contains("refusal")
+    }
+}
+
+/// A local server for `replies`, and what `f` makes of its URL. The requests that it saw follow.
+priv fn against(replies: Vec<Vec<net.Step>>, f: (Client, str) -> str) -> (str, Vec<str>) needs { Io, std.sys.Net } fails { std.sys.IoError } {
+    let s = net.ScriptServer.new()?
+    let c = bare_client()
+    defer c.release()
+    let out = ""
+    scope {
+        let t = fork { try s.serve(replies) }
+        out = f(c, s.url(""))
+        let _ = t.join_ok()
+    }
+    (out, s.close())
+}
+
+test "federated token uses bearer auth and the oauth beta" {
+    provide { Io, std.sys.Net.Live } {
+        let (_, seen) = against([net.reply("400 Bad Request", "content-type: application/json\r\nconnection: close\r\n", "{\"type\":\"error\",\"error\":{\"message\":\"stop\"}}")]) { c, url =>
+            let m = claude(Compat {})
+            m.base_url = url.clone()
+            let options = StreamOptions { credential: .Some(.Bearer("${FEDERATION_TOKEN_PREFIX}workload-token")) }
+            stream(c, m, Context {}, options, { _ => {} }).error_message ?? ""
+        }?
+        let head = seen[0].lower()
+        assert head.contains("authorization: bearer workload-token")
+        assert head.contains("anthropic-beta: oauth-2025-04-20")
+        assert !head.contains("x-api-key") && !head.contains("claude-cli")
+    }
+}
+
+/// A short reply as Anthropic streams it.
+priv fn claude_reply(id: str) -> Vec<net.Step> {
+    let body = ""
+    for e in [
+        ("message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"$id\",\"model\":\"claude-test\",\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}"),
+        ("content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}"),
+        ("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"hello\"}}"),
+        ("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}"),
+        ("message_delta", "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}"),
+        ("message_stop", "{\"type\":\"message_stop\"}"),
+    ] { body.push("event: ${e.0}\ndata: ${e.1}\n\n") }
+    net.reply("200 OK", "content-type: text/event-stream\r\nconnection: close\r\n", body)
+}
+
+/// The JSON body of a request that the test server saw.
+priv fn body_of(request: str) -> core.Json {
+    let at = (try request.find("\r\n\r\n")).ok() ?? 0
+    json(request[at + 4..])
+}
+
+test "message threads continue and resend a rejected continue as a new thread" {
+    provide { Io, std.sys.Net.Live } {
+        let rejected = net.reply("400 Bad Request", "content-type: application/json\r\nconnection: close\r\n",
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"thread expired\",\"details\":{\"error_code\":\"thread_not_found\"}}}")
+        let (ids, seen) = against([claude_reply("msg_1"), rejected, claude_reply("msg_2")]) { c, url =>
+            let m = claude(Compat { supports_message_threads: .Some(true) })
+            m.base_url = url.clone()
+            let options = StreamOptions { credential: .Some(.ApiKey("key")), session_id: .Some("threads-end-to-end") }
+            let context = Context { system_prompt: .Some("system"), messages: [Message.user("hi", 0)] }
+            let first = stream(c, m, context, options, { _ => {} })
+            let ids = "${first.response_id ?? "none"}"
+            context.messages.push(.Assistant(move first))
+            context.messages.push(Message.user("next", 0))
+            let second = stream(c, m, context, options, { _ => {} })
+            "$ids ${second.response_id ?? "none"}"
+        }?
+        assert ids == "msg_1 msg_2"
+        for request in seen { assert request.contains(THREADS_BETA) }
+        assert pick(body_of(seen[0]), "thread").dump() == "{\"type\":\"create\"}"
+        let continued = body_of(seen[1])
+        assert pick(continued, "thread").dump() == "{\"type\":\"continue\",\"previous_message_id\":\"msg_1\"}"
+        assert pick(continued, "messages").count() == 1 && continued.get("system") is .None
+        assert pick(body_of(seen[2]), "thread").dump() == "{\"type\":\"create\"}"
+        assert pick(body_of(seen[2]), "messages").count() == 3
+    }
+}
+
+priv fn tool_result(id: str, is_error: bool, move content: Vec<ContentBlock>) -> Message {
+    .ToolResult(ToolResultMessage { tool_call_id: id.clone(), tool_name: "read", content: move content, is_error, timestamp: 0 })
+}
+
+test "oversized history images are scaled before sending" {
+    provide { Io } {
+        let png = std.enc.base64_str(image.png_encode(plain_image(4032, 3024))?, .Standard)
+        let context = Context { messages: [tool_result("a", false, [.Image(ImageContent { data: move png, mime_type: "image/png" })])] }
+        let body = claude_body(claude(Compat {}), context, StreamOptions {})
+        let sent = std.enc.base64_decode_vec(pick_str(body, "messages.0.content.0.content.0.source.data"), .Standard) ?? []
+        assert image.probe(sent, IMAGE_CAPS) is .Some(h) && h.w == 2000 && h.h == 1500
+    }
+}
+
+test "error tool result images follow the tool results" {
+    provide { Io } {
+        let content: Vec<ContentBlock> = [ContentBlock.text("failed"), .Image(ImageContent { data: "aW1n", mime_type: "image/png" })]
+        let context = Context { messages: [tool_result("a", true, content.clone()), tool_result("b", false, content.clone())] }
+        let sent = pick(claude_body(claude(Compat {}), context, StreamOptions {}), "messages.0.content")
+        let kinds = std.text.join([pick_str(sent, "$i.type") for i in 0..sent.count()], ",")
+        assert kinds == "tool_result,tool_result,text,image"
+        assert pick_str(sent, "0.content.1.text") == ERROR_IMAGE_PLACEHOLDER
+        assert pick_str(sent, "1.content.1.type") == "image"
+    }
+}
+
+test "foreign tool ids are sanitized" {
+    provide { Io } {
+        let a = reply_from(test_model("openai-codex-responses", "openai-codex"))
+        a.content.push(.ToolCall(ToolCall { id: "call_abc|fc_123", name: "bash", arguments: core.Json.object() }))
+        let context = Context { messages: [.Assistant(move a), tool_result("call_abc|fc_123", false, [ContentBlock.text("ok")])] }
+        let body = claude_body(claude(Compat {}), context, StreamOptions {})
+        assert pick_str(body, "messages.0.content.0.id") == "call_abc_fc_123"
+        assert pick_str(body, "messages.1.content.0.tool_use_id") == "call_abc_fc_123"
+    }
+}
+
+test "empty signature compat replays unsigned thinking" {
+    provide { Io } {
+        let a = reply_from(test_model("anthropic-messages", "relay"))
+        a.content.push(.Thinking(ThinkingContent { thinking: "reasoning" }))
+        let body = claude_body(claude(Compat { allow_empty_signature: .Some(true) }), Context { messages: [.Assistant(move a)] }, StreamOptions {})
+        assert pick(body, "messages.0.content.0.signature").dump() == "\"\""
+    }
+}
+
+test "a managed effort conversation continues its thread" {
+    provide { Io } {
+        let c = bare_client()
+        defer c.release()
+        let m = claude(managed_compat())
+        let options = StreamOptions { reasoning: .High }
+        let context = Context { system_prompt: .Some("system"), messages: [Message.user("first", 1)] }
+        let first = anthropic_request(c, m, context, options)
+        let a = reply_from(m)
+        a.content.push(ContentBlock.text("answer"))
+        a.provider_thinking_level = .Some(adaptive_effort(m, options.reasoning))
+        let reply = WireMessage { role: "assistant", content: assistant_blocks(m, a) }
+        record_thread(c, m, "threads-managed-effort", first, "betas", .Some(wire_json(move reply)), "msg_1")
+        context.messages.push(.Assistant(move a))
+        context.messages.push(Message.user("next", 1))
+        let second = anthropic_request(c, m, context, options)
+        let sent = prepare_thread(c, m, "threads-managed-effort", second, "betas") ?? .Null
+        assert pick_str(sent, "thread.type") == "continue"
+        // The new user message and its effort marker.
+        assert pick(sent, "messages").count() == 2
+    }
+}
+
+test "managed effort replays historical and active levels" {
+    provide { Io } {
+        let m = claude(managed_compat())
+        let a = reply_from(m)
+        a.content.push(ContentBlock.text("answer"))
+        a.provider_thinking_level = .Some("low")
+        let context = Context { messages: [Message.user("first", 1), .Assistant(move a), Message.user("next", 2)] }
+        let body = claude_body(m, context, StreamOptions { reasoning: .Xhigh })
+        assert pick_str(body, "thinking.type") == "adaptive"
+        assert pick_str(body, "thinking.block_binding.prefix_mismatch_behavior") == "drop_block"
+        assert pick_str(body, "output_config.effort") == "low"
+        assert pick_str(body, "messages.1.role") == "system" && pick_str(body, "messages.1.output_config.effort") == "low"
+        assert pick_str(body, "messages.3.content.0.cache_control.type") == "ephemeral"
+        assert pick_str(body, "messages.4.role") == "system" && pick_str(body, "messages.4.output_config.effort") == "xhigh"
+        let features = beta_features(m, false, false)
+        assert features.contains(EFFORT_BETA) && features.contains(THINKING_BINDING_BETA)
+    }
+}
+
+test "adaptive and budget models keep distinct request shapes" {
+    provide { Io } {
+        let options = StreamOptions { reasoning: .Max, temperature: .Some(0.5) }
+        let adaptive = claude_body(claude(Compat { force_adaptive_thinking: .Some(true), supports_temperature: .Some(false) }), Context {}, options)
+        assert pick_str(adaptive, "thinking.type") == "adaptive" && pick_str(adaptive, "output_config.effort") == "max"
+        assert adaptive.get("temperature") is .None
+        let budget = claude_body(claude(Compat {}), Context {}, options)
+        assert pick_str(budget, "thinking.type") == "enabled"
+        assert pick(budget, "thinking.budget_tokens").as_u64() is .Some(_)
+    }
+}
+
+test "fast mode adds speed and beta for supported models" {
+    provide { Io } {
+        let m = claude(Compat {})
+        m.id = "claude-opus-4-6"
+        assert claude_body(m, Context {}, StreamOptions {}).get("speed") is .None
+        assert !beta_features(m, false, false).contains(FAST_MODE_BETA)
+        assert pick_str(claude_body(m, Context {}, StreamOptions { fast_mode: true }), "speed") == "fast"
+        assert beta_features(m, false, true).contains(FAST_MODE_BETA)
+    }
+}
+
+/// Cancels a stream at its first delta. Answers the text of the message and the events.
+priv fn cancelled_stream(c: Client, url: str) -> str needs { Io } {
+    let m = claude(Compat {})
+    m.base_url = url.clone()
+    let options = StreamOptions { credential: .Some(.ApiKey("key")) }
+    let cancel = core.Cancel.new()
+    defer cancel.release()
+    let lines: Vec<str> = []
+    let text = ""
+    cancel.run() {
+        let message = stream(c, m, Context {}, options, { e =>
+            lines.push(event_line(e))
+            if e is .TextDelta { .. } { cancel.cancel() }
+        })
+        text = message.text()
+    }
+    "$text|${std.text.join(lines, "|")}"
+}
+
+test "cancelling keeps the partial message" {
+    provide { Io, std.sys.Net.Live } {
+        let steps: Vec<net.Step> = [
+            .Send("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\nevent: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\nevent: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half \\u00e9\"}}\n\n"),
+            .Wait(400), .Hangup,
+        ]
+        let (out, _) = against([move steps]) { c, url => cancelled_stream(c, url) }?
+        assert out == "half é|start|text+ 0|text 0 half é|error aborted Request aborted"
+    }
+}

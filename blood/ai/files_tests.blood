@@ -1,0 +1,44 @@
+namespace ai
+
+priv fn save_through_link(dir: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let target = "$dir/dotfiles-settings.json"
+        let link = "$dir/settings.json"
+        std.sys.write_text(target, "{}")?
+        let ln = std.sys.command("/bin/ln")
+        for word in ["-s", target.clone(), link.clone()] { std.sys.arg(mut ln, word) }
+        let _ = std.sys.Process.run(ln)?
+        write_atomic(link, "{\"theme\":\"light\"}")?
+        "${std.sys.Fs.lstat(link)?.kind is .Symlink} ${std.sys.Fs.read_text(target)?}"
+    } catch {
+        Error { text, .. } => text
+        std.sys.IoError { path, .. } => "io $path"
+        std.Malformed { .. } => "malformed"
+        std.sys.Nonzero { .. } => "ln failed"
+    }
+}
+
+test "a save through a symlink keeps the link" {
+    provide { std.sys.SystemFs, std.sys.Env.Snapshot, std.sys.SystemProcess } {
+        let dir = std.r#test.TempDir.with_prefix("ai-files")?
+        let got = save_through_link(dir.path())
+        std.r#test.TempDir.close_quiet(move dir)
+        assert got == "true {\"theme\":\"light\"}"
+    }
+}
+
+test "the home directory is written as a tilde and read back" {
+    let env = Environment.empty("/home/u")
+    assert env.expand_home("~/a/b") == "/home/u/a/b"
+    assert env.expand_home("~x/a") == "~x/a"
+    assert env.abbreviate_home("/home/u/a") == "~/a"
+    assert env.abbreviate_home("/home/u") == "~"
+    assert env.abbreviate_home("/home/user/a") == "/home/user/a"
+    assert env.agent_dir() == .Some("/home/u/.kiss/agent")
+}
+
+test "a deep merge replaces everything but objects" {
+    let base = json("{\"a\":{\"b\":1,\"c\":[1]},\"d\":1}")
+    deep_merge(mut base, json("{\"a\":{\"c\":[2],\"e\":null},\"d\":{\"x\":1}}"))
+    assert base.dump() == "{\"a\":{\"b\":1,\"c\":[2],\"e\":null},\"d\":{\"x\":1}}"
+}

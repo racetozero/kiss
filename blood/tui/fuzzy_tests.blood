@@ -1,0 +1,47 @@
+namespace tui
+
+test "ranks boundary matches higher" {
+    assert fuzzy_rank("sm", ["src/main.rs", "somefile.txt"])[0] == 0
+}
+
+test "contiguous matches beat letters scattered over an earlier part" {
+    let ranked = fuzzy_rank("opus", ["openrouter/openai/gpt-oss-120b", "github-copilot/claude-sonnet-4.5", "anthropic/claude-opus-4.1"])
+    assert ranked[0] == 2
+    assert fuzzy_rank("astra", ["radius/gpt-6-sol", "openai/gpt-6-astra"])[0] == 1
+    assert fuzzy_rank("ÖL", ["öffentlich/datei-l", "src/öl.rs"])[0] == 1
+}
+
+test "model word followed by its version finds that model" {
+    let ranked = fuzzy_rank("opus55", ["anthropic/claude-sonnet-5-5", "anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-6"])
+    assert ranked[0] == 1
+}
+
+test "equal candidates keep their own positions" {
+    assert fuzzy_rank("cont", ["continue", "continue"]) == [0, 1]
+}
+
+test "non match dropped" {
+    assert fuzzy_score("xyz", "abc") is .None
+    assert fuzzy_score("ab", "acb") is .Some(_)
+}
+
+test "prepared query is case insensitive without candidate allocation" {
+    let query = PreparedFuzzyQuery.new("ÄR")
+    assert query.score("src/ärger.rs") is .Some(_)
+    assert query.score("src/main.rs") is .None
+    let ascii = PreparedFuzzyQuery.new("MAIN")
+    let before = std.perf.heap_allocs()
+    let score = ascii.score("src/a/long/path/to/a/file/named/Main.rs")
+    assert std.perf.heap_allocs() == before
+    assert score is .Some(_)
+}
+
+test "ascii fast path matches unicode path scores" {
+    for query in ["sm", "MAIN", "42", "src.rs", ""] {
+        let prepared = PreparedFuzzyQuery.new(query)
+        let unicode_only = PreparedFuzzyQuery { ascii: false, ..prepared.clone() }
+        for candidate in ["src/main.rs", "some_file-42.rs", "README.md", ""] {
+            assert prepared.score(candidate) == unicode_only.score(candidate)
+        }
+    }
+}
