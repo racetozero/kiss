@@ -199,11 +199,15 @@ fn print_request(request: &[u8], split: usize) {
     let head = String::from_utf8_lossy(&request[..split]).into_owned();
     let mut lines = head.lines();
     println!("> {}", lines.next().unwrap());
+    let signed = head.to_ascii_lowercase().contains("\nx-amz-date:");
     let mut headers: Vec<String> = lines
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string()))
         .filter(|(name, value)| {
-            !matches!(name.as_str(), "host" | "accept-encoding" | "connection")
+            // The check of an AWS signature needs the host and leaves out what only the AWS SDK sends.
+            !matches!(name.as_str(), "accept-encoding" | "connection" | "amz-sdk-invocation-id" | "amz-sdk-request" | "x-amz-user-agent")
+                && (signed || name != "host")
+                && !(name == "user-agent" && value.starts_with("aws-sdk-rust"))
                 && !(name == "accept" && value == "*/*")
         })
         .map(|(name, value)| {
@@ -237,7 +241,10 @@ async fn socket_step(socket: &mut tokio::net::TcpStream, head: &[u8], step: &ser
         out.extend_from_slice(body);
         out
     };
-    let out = if let Some(more) = step.get("upgrade") {
+    let out = if let Some(raw) = step.get("raw") {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(raw.as_str().unwrap()).unwrap()
+    } else if let Some(more) = step.get("upgrade") {
         let head = String::from_utf8_lossy(head);
         let key = head.lines().find_map(|line| line.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))).unwrap().1.trim();
         let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
@@ -514,7 +521,7 @@ async fn main() {
         "models" => models(),
         "patterns" => patterns(path),
         "texts" => texts(path),
-        "streams" | "rest" | "sockets" => streams(path).await,
+        "streams" | "rest" | "bedrock" | "sockets" => streams(path).await,
         "accounts" => accounts_file(),
         "bench" => bench(path),
         "bench-stream" => bench_stream(path).await,

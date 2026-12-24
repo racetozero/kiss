@@ -9,7 +9,9 @@
 import base64
 import json
 import random
+import struct
 import sys
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -155,7 +157,7 @@ def model(r: random.Random, api: str) -> dict:
 def options(r: random.Random, number: int) -> dict:
     out: dict = {}
     maybe(r, out, "credential", lambda: r.choice(["key", "key", "bearer token", "bearer anthropic-wif:tok", "oauth-token", "tid=1;proxy-ep=;x"]), 0.97)
-    maybe(r, out, "temperature", lambda: r.choice([0, 0.5, 1]))
+    maybe(r, out, "temperature", lambda: r.choice([0, 0.5, 0.7, 1]))
     maybe(r, out, "samplingParams", lambda: {"min_p": 0.05, "stop": ["x"], "seed": 3}, 0.2)
     maybe(r, out, "maxTokens", lambda: r.choice([1, 2000, 32000]))
     maybe(r, out, "reasoning", lambda: r.choice(["off", "minimal", "low", "medium", "high", "xhigh", "max"]), 0.7)
@@ -508,6 +510,91 @@ def rest_cases(r: random.Random, count: int) -> list[dict]:
     return cases
 
 
+def frame(headers: dict, payload: bytes) -> bytes:
+    """One message of `application/vnd.amazon.eventstream`."""
+    head = b"".join(bytes([len(k)]) + k.encode() + b"\x07" + struct.pack(">H", len(v)) + v.encode() for k, v in headers.items())
+    prelude = struct.pack(">II", 16 + len(head) + len(payload), len(head))
+    start = prelude + struct.pack(">I", zlib.crc32(prelude)) + head + payload
+    return start + struct.pack(">I", zlib.crc32(start))
+
+
+def event(kind: str, data) -> bytes:
+    return frame({":event-type": kind, ":content-type": "application/json", ":message-type": "event"}, json.dumps(data).encode())
+
+
+def bedrock_events(r: random.Random) -> list[bytes]:
+    out = [event("messageStart", {"role": "assistant", "p": "abc"})]
+    for index in range(r.randint(0, 4)):
+        kind = r.choice(["text", "text", "tool", "reasoning"])
+        if kind == "tool":
+            out.append(event("contentBlockStart", {"contentBlockIndex": index, "start": {"toolUse": {"toolUseId": f"t{index}", "name": "read"}}}))
+            out += [event("contentBlockDelta", {"contentBlockIndex": index, "delta": {"toolUse": {"input": piece}}}) for piece in r.choice([['{"a"', ":1}"], [""], ["{"], []])]
+        elif kind == "text":
+            out += [event("contentBlockDelta", {"contentBlockIndex": index, "delta": {"text": text(r)}}) for _ in range(r.randint(0, 3))]
+        else:
+            out += [event("contentBlockDelta", {"contentBlockIndex": index, "delta": {"reasoningContent": r.choice([{"text": text(r)}, {"signature": "sig"}, {"redactedContent": "AAEC"}])}}) for _ in range(r.randint(0, 3))]
+        if r.random() < 0.9:
+            out.append(event("contentBlockStop", {"contentBlockIndex": index}))
+    if r.random() < 0.9:
+        out.append(event("messageStop", {"stopReason": r.choice(["end_turn", "tool_use", "max_tokens", "stop_sequence", "guardrail_intervened", "content_filtered", "brand_new"])}))
+    if r.random() < 0.8:
+        counts = {"inputTokens": r.randint(0, 900), "outputTokens": r.randint(0, 900), "totalTokens": 5}
+        maybe(r, counts, "cacheReadInputTokens", lambda: r.randint(0, 90))
+        maybe(r, counts, "cacheWriteInputTokens", lambda: r.randint(0, 90))
+        maybe(r, counts, "cacheDetails", lambda: [{"ttl": "1h", "inputTokens": 5}, {"ttl": "5m", "inputTokens": 3}])
+        out.append(event("metadata", {"usage": counts, "metrics": {"latencyMs": 5}}))
+    if r.random() < 0.15:
+        name = r.choice(["throttlingException", "validationException", "modelStreamErrorException", "internalServerException", "serviceUnavailableException", "oddException"])
+        out.insert(r.randint(0, len(out)), frame({":exception-type": name, ":content-type": "application/json", ":message-type": "exception"}, json.dumps({"message": "Slow \"down\""}).encode()))
+    if r.random() < 0.05:
+        out.insert(r.randint(0, len(out)), event("brandNewEvent", {"x": 1}))
+    if r.random() < 0.04:
+        out.insert(r.randint(0, len(out)), frame({":error-code": "InternalError", ":error-message": "broke", ":message-type": "error"}, b""))
+    return out
+
+
+def bedrock_cases(r: random.Random, count: int) -> list[dict]:
+    cases = []
+    ids = [("anthropic.claude-x-v1:0", "C"), ("us.openai.gpt-6", "G"), ("openai.gpt-oss-120b-1:0", "O"), ("us.moonshotai.kimi-k3.1", "K"), ("arn:aws:bedrock:eu-west-1:1:inference-profile/x", "Claude")]
+    for number in range(count):
+        m = model(r, "bedrock-converse-stream")
+        m["id"], m["name"] = r.choice(ids)
+        m["provider"] = "amazon-bedrock"
+        m["baseUrl"] = r.choice(["", "/", "/stage", "/stage/"])
+        if "compat" in m:
+            maybe(r, m["compat"], "supportsReasoningReplay", lambda: r.random() < 0.5, 0.4)
+        chosen = options(r, number)
+        chosen["credential"] = r.choice(["key", "bearer token"])
+        if r.random() < 0.6:
+            del chosen["credential"]
+        case = {"model": m, "messages": [rest_message(r, m) for _ in range(r.randint(0, 6))], "tools": [], "options": chosen}
+        for one in case["messages"]:
+            for part in one["content"] if isinstance(one["content"], list) else []:
+                if part["type"] == "image" and part["data"] == "aW1n" and r.random() < 0.9:
+                    part["data"] = image(random.Random(1))["data"]
+        maybe(r, case, "system", lambda: text(r))
+        if r.random() < 0.5:
+            case["tools"] = [{"name": "read", "description": "d" + text(r), "parameters": {"type": "object", "n": r.choice([1, -1, 1.5, 2**63]), "x": [None, True]}}]
+        kind = r.random()
+        if kind < 0.12:
+            status = r.choice(["400 Bad Request", "403 Forbidden", "404 Not Found", "424 Failed Dependency"])
+            name = r.choice(["ValidationException", "AccessDeniedException", "ResourceNotFoundException", "ModelErrorException", "OddException", "x#ValidationException:http://y"])
+            body = r.choice(['{"message":"no \\"such\\" model"}', '{"Message":"upper"}', "{}", "", "plain", '{"message":5}', '{"__type":"y#ValidationException","message":"m"}'])
+            head = r.choice([f"x-amzn-errortype: {name}\r\n", ""])
+            case["replies"] = [[f"HTTP/1.1 {status}\r\n{head}x-amzn-requestid: r-1\r\nconnection: close\r\ncontent-length: {len(body)}\r\n\r\n{body}"]]
+        else:
+            body = b"".join(bedrock_events(r))
+            if r.random() < 0.12:
+                body = body[: r.randint(0, len(body))]
+            elif r.random() < 0.06 and body:
+                at = r.randint(0, len(body) - 1)
+                body = body[:at] + bytes([body[at] ^ 1]) + body[at + 1 :]
+            cut = r.randint(0, len(body))
+            case["replies"] = [["HTTP/1.1 200 OK\r\ncontent-type: application/vnd.amazon.eventstream\r\nconnection: close\r\n\r\n"] + [{"raw": base64.b64encode(piece).decode()} for piece in [body[:cut], body[cut:]] if piece]]
+        cases.append(case)
+    return cases
+
+
 def socket_cases(r: random.Random, count: int) -> list[dict]:
     """Conversations over a WebSocket: continuations, refusals, broken connections and the fallback to HTTP."""
     cases = []
@@ -690,6 +777,7 @@ def main() -> None:
     r = random.Random(seed)
     (folder / "streams.jsonl").write_text("".join(json.dumps(case) + "\n" for case in stream_cases(r, streams)))
     (folder / "rest.jsonl").write_text("".join(json.dumps(case) + "\n" for case in rest_cases(random.Random(seed + 1), streams)))
+    (folder / "bedrock.jsonl").write_text("".join(json.dumps(case) + "\n" for case in bedrock_cases(random.Random(seed + 3), streams)))
     (folder / "sockets.jsonl").write_text("".join(json.dumps(case) + "\n" for case in socket_cases(random.Random(seed + 2), max(streams // 5, 20))))
     (folder / "texts.bin").write_bytes(b"\0".join(text_cases(r, texts)))
     (folder / "patterns.tsv").write_text("\n".join(patterns(r, 1500)))

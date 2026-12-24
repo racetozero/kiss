@@ -1,0 +1,292 @@
+/// Requests to AWS: Signature Version 4, and the retries and error texts of the AWS SDK for Rust.
+/// `aws_credentials.blood` finds the keys.
+namespace ai
+
+/// A pair of keys, and the token of a temporary pair.
+priv struct AwsKeys {
+    id: str
+    secret: str
+    token: str = ""
+}
+
+/// One request. A request without keys goes out unsigned.
+priv struct AwsCall {
+    method: str
+    url: str
+    headers: Vec<(str, str)> = []
+    body: str = ""
+    keys: Option<AwsKeys> = .None
+    service: str = ""
+    /// The AWS region. (`region` is a keyword.)
+    area: str = ""
+    /// The exception names of the operation, which get their own form in an error text.
+    exceptions: Vec<str> = []
+    /// The reply is XML, as from the Security Token Service.
+    xml: bool = false
+    attempts: u64 = 3
+}
+
+/// The unreserved characters of RFC 3986 stay; every other byte becomes `%XX`.
+priv fn push_aws_encoded(mut out: str, text: str) {
+    for b in std.bytes.of_str(text) {
+        if std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == '~' {
+            out.push_scalar(b.to_u32())
+        } else {
+            out.push("%")
+            out.push(std.enc.hex_str_in([b], .Upper))
+        }
+    }
+}
+
+priv fn aws_encoded(text: str) -> str {
+    let out = ""
+    push_aws_encoded(mut out, text)
+    out
+}
+
+/// The path as it is signed: without empty and dot segments, and with the bytes of the sent path
+/// encoded once more.
+priv fn aws_canonical_path(path: str) -> str {
+    let kept: Vec<str> = []
+    for segment in path.split("/") {
+        if segment == ".." { let _ = try kept.pop() } else if !segment.is_empty() && segment != "." { kept.push(aws_encoded(segment)) }
+    }
+    let out = "/${std.text.join(kept, "/")}"
+    if path.ends_with("/") && !out.ends_with("/") { out.push("/") }
+    out
+}
+
+/// The query with its parameters encoded and in order.
+priv fn aws_canonical_query(query: str) -> str {
+    let pairs: Vec<str> = []
+    for part in query.split("&") {
+        if part.is_empty() { continue }
+        let at = (try part.find("=")).ok() ?? part.len()
+        let name = ""
+        std.enc.push_percent_decode_lossy(mut name, part[..at])
+        let value = ""
+        if at < part.len() { std.enc.push_percent_decode_lossy(mut value, part[at + 1..]) }
+        pairs.push("${aws_encoded(name)}=${aws_encoded(value)}")
+    }
+    pairs.sort()
+    std.text.join(pairs, "&")
+}
+
+/// `20130524T000000Z` for a time in Unix milliseconds.
+priv fn aws_date(ms: i64) -> str {
+    let text = std.time.format_rfc3339(std.time.Timestamp { ns: ms / 1000 * 1_000_000_000 })
+    "${text[..4]}${text[5..7]}${text[8..10]}T${text[11..13]}${text[14..16]}${text[17..19]}Z"
+}
+
+/// Adds the headers of Signature Version 4 to `headers`, and signs all of them. `url` is the
+/// address as it is sent.
+priv fn aws_sign(method: str, url: std.url.Url, mut headers: Vec<(str, str)>, body: [u8], keys: AwsKeys, service: str, area: str, date: str) {
+    let port = if url.port is .Some(p) { ":$p" } else { "" }
+    headers.push(("x-amz-date", date.clone()))
+    if !keys.token.is_empty() { headers.push(("x-amz-security-token", keys.token.clone())) }
+    let signed = [(h.0.lower(), trim(h.1).to_owned()) for h in headers]
+    signed.push(("host", "${url.host}$port"))
+    signed.sort_by { a, b => a.0.cmp(b.0) }
+    let names = std.text.join([h.0.clone() for h in signed], ";")
+    let canonical = "$method\n${aws_canonical_path(url.path)}\n${aws_canonical_query(url.query ?? "")}\n"
+    for h in signed { canonical.push("${h.0}:${h.1}\n") }
+    canonical.push("\n$names\n${std.enc.hex_32(std.crypto.sha256(body))}")
+    let day = date[..8].clone()
+    let scope = "$day/$area/$service/aws4_request"
+    let to_sign = "AWS4-HMAC-SHA256\n$date\n$scope\n${std.enc.hex_32(std.crypto.sha256(canonical))}"
+    let key = std.crypto.hmac_sha256("AWS4${keys.secret}", day)
+    for part in [area.clone(), service.clone(), "aws4_request"] { key = std.crypto.hmac_sha256(key, part) }
+    let signature = std.enc.hex_32(std.crypto.hmac_sha256(key, to_sign))
+    headers.push(("authorization", "AWS4-HMAC-SHA256 Credential=${keys.id}/$scope, SignedHeaders=$names, Signature=$signature"))
+}
+
+/// Why AWS gave no reply, in the words of the SDK.
+priv struct AwsFault {
+    text: str
+    aborted: bool = false
+}
+
+/// The code and the message of an error reply.
+priv struct AwsError {
+    code: str = ""
+    message: Option<str> = .None
+    /// The reply is not an error in the form of the protocol; the text says why.
+    broken: str = ""
+    /// A member has a wrong type, which counts only for the errors that the operation declares.
+    mistyped: str = ""
+}
+
+/// The name in `prefix#Name:http://more`.
+priv fn aws_error_name(raw: view str) -> str {
+    let from = if (try raw.find("#")).ok() is .Some(at) { at + 1 } else { 0 }
+    let to = (try raw.find_from(":", from)).ok() ?? raw.len()
+    raw[from..to].clone()
+}
+
+/// Reads an error in the JSON form. `message` counts in both spellings.
+priv fn aws_json_error(header: str, body: str) -> AwsError {
+    let out = AwsError { code: aws_error_name(header) }
+    if trim(body).is_empty() { return out }
+    let v = core.parse_json(body) ?? {
+        let first = body[..body.floor_char_boundary(1)].clone()
+        out.broken = if first == "{" {
+            "invalid input: expected object key or end of object in error body"
+        } else {
+            "invalid input: malformed JSON error body: Error at offset 0: unexpected token '$first'. Expected one of '{', '[', '\"', 'null', 'true', 'false', <number>"
+        }
+        return out
+    }
+    let .Object(members) = v else {
+        out.mistyped = "type mismatch: expected object"
+        return out
+    }
+    for i in 0..members.len() {
+        let key = members.key_at(i)
+        let value = members.value_at(i)
+        if key.eq_ignore_ascii_case("message") || key == "errorMessage" {
+            if value is .Str(text) { out.message = .Some(text.clone()) } else if !value.is_null() { out.mistyped = "type mismatch: expected string" }
+        }
+    }
+    for key in ["code", "__type"] {
+        if out.code.is_empty() && v.get_str(key) is .Some(text) { out.code = aws_error_name(text) }
+    }
+    out
+}
+
+/// The text of the first element `name` of an XML reply, with its entities resolved.
+priv fn xml_text(xml: str, name: str) -> Option<str> {
+    let .Some(at) = (try xml.find("<$name>")).ok() else { return .None }
+    let from = at + name.len() + 2
+    let .Some(to) = (try xml.find_from("</$name>", from)).ok() else { return .None }
+    let raw = xml[from..to].clone()
+    .Some(raw.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&#xA;", "\n").replace("&#39;", "'").replace("&#34;", "\"").replace("&amp;", "&"))
+}
+
+/// The form that Rust's `{:?}` gives a string.
+priv fn rust_quoted(text: str) -> str {
+    let out = "\""
+    for c in text.chars() {
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '\t' => out.push("\\t")
+            0 => out.push("\\0")
+            _ if c < 32 || c == 127 => out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 0)}}")
+            _ => out.push_scalar(c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// The error text of a refused operation.
+priv fn aws_error_text(e: AwsError, exceptions: [str], request_id: str) -> str {
+    if !e.broken.is_empty() { return "response error: ${e.broken}" }
+    if exceptions.any({ name => name == e.code }) {
+        if !e.mistyped.is_empty() { return "response error: ${e.mistyped}" }
+        return if e.message is .Some(message) { "service error: ${e.code}: $message" } else { "service error: ${e.code}" }
+    }
+    let parts: Vec<str> = []
+    if !e.code.is_empty() { parts.push("code: ${rust_quoted(e.code)}") }
+    if e.message is .Some(message) { parts.push("message: ${rust_quoted(message)}") }
+    if !request_id.is_empty() { parts.push("aws_request_id: ${rust_quoted(request_id)}") }
+    let detail = if parts.len() == 0 { "Error" } else { "Error { ${std.text.join(parts, ", ")} }" }
+    if e.code.is_empty() { "response error: unhandled error: $detail" } else { "service error: unhandled error (${e.code}): $detail" }
+}
+
+priv fn is_aws_throttle(code: str) -> bool {
+    match code {
+        "Throttling" | "ThrottlingException" | "ThrottledException" | "RequestThrottledException" | "TooManyRequestsException" | "ProvisionedThroughputExceededException"
+            | "TransactionInProgressException" | "RequestLimitExceeded" | "BandwidthLimitExceeded" | "LimitExceededException" | "RequestThrottled" | "SlowDown"
+            | "PriorRequestNotComplete" | "EC2ThrottledException" => true
+        _ => false
+    }
+}
+
+/// The compact text of `v` with the SDK's form of large numbers: `1e21`, where serde_json has
+/// `1e+21`.
+priv fn aws_dump(v: core.Json, mut out: std.bytes.Bytes) {
+    match v {
+        .Float(x) => {
+            let digits = std.bytes.Bytes.new()
+            core.push_f64(mut digits, x)
+            for b in digits.view_of() { if b != '+' { out.push_byte(b) } }
+        }
+        .Array(xs) => {
+            out.push_byte('[')
+            for i in 0..xs.len() {
+                if i > 0 { out.push_byte(',') }
+                aws_dump(xs[i], mut out)
+            }
+            out.push_byte(']')
+        }
+        .Object(o) => {
+            out.push_byte('{')
+            for i in 0..o.len() {
+                if i > 0 { out.push_byte(',') }
+                core.push_json_str(mut out, o.key_at(i))
+                out.push_byte(':')
+                aws_dump(o.value_at(i), mut out)
+            }
+            out.push_byte('}')
+        }
+        _ => v.dump_into(mut out)
+    }
+}
+
+/// Sends the request, and again after a passing failure, as the SDK's standard retry does: up to
+/// three times, with a random part of 1 s, 2 s, ... between them. Answers the reply when its status
+/// is a success.
+priv fn aws_open(c: Client, call: AwsCall) -> net.Exchange needs { Io } fails { AwsFault } {
+    let attempt: u64 = 0
+    loop {
+        attempt += 1
+        let (fault, again) = match move aws_once(c, call) {
+            .Opened(x) => return x
+            .Failed { fault, again } => (fault, again)
+        }
+        if !again || attempt >= call.attempts { fail fault }
+        if !aws_pause(attempt) { fail AwsFault { text: "", aborted: true } }
+    }
+}
+
+/// Waits before the next attempt. The answer is `false` when the task was cancelled.
+priv fn aws_pause(attempt: u64) -> bool needs { Io } {
+    let most = std.num.min(1000u64 << (attempt - 1), 20_000)
+    let random = std.sys.Random.bytes(2) ?? [128, 0]
+    let part = most * (random[0].to_u64() * 256 + random[1].to_u64()) / 65_536
+    try { std.tasks.sleep(std.time.millis(part.to_i64()))? } catch { _ => return false }
+    true
+}
+
+priv linear enum AwsTry {
+    Opened(net.Exchange)
+    Failed { fault: AwsFault, again: bool }
+}
+
+priv fn aws_once(c: Client, call: AwsCall) -> AwsTry needs { Io } {
+    let url = std.url.parse(call.url) ?? return .Failed { fault: AwsFault { text: "failed to construct request: the endpoint ${call.url} is not a URL" }, again: false }
+    let req = net.Request { method: call.method.clone(), url: call.url.clone(), headers: net.Headers.new(), connect_ms: 3_100, redirects: 0 }
+    if !call.body.is_empty() || call.method == "POST" { req.body = .Some(std.bytes.of_str(call.body)) }
+    let headers = call.headers.clone()
+    if call.keys is .Some(keys) { aws_sign(call.method, url, mut headers, std.bytes.of_str(call.body), keys, call.service, call.area, aws_date(now_ms())) }
+    for h in headers { req.headers.push(h.0, h.1) }
+    let x = match move (try c.pool.open(move req)) {
+        .Ok(x) => move x
+        .Err(e) => {
+            if e.kind is .Cancelled { return .Failed { fault: AwsFault { text: "", aborted: true }, again: false } }
+            return .Failed { fault: AwsFault { text: "dispatch failure: $e" }, again: true }
+        }
+    }
+    if x.status >= 200 && x.status <= 299 { return .Opened(move x) }
+    let status = x.status
+    let header = "${x.headers.get("x-amzn-errortype") ?? ""}"
+    let id = "${x.headers.get("x-amzn-requestid") ?? x.headers.get("x-amz-request-id") ?? ""}"
+    let body = refused_body(c, move x)
+    let e = if call.xml { AwsError { code: xml_text(body, "Code") ?? "", message: xml_text(body, "Message") } } else { aws_json_error(header, body) }
+    let passing = status == 429 || status == 500 || status == 502 || status == 503 || status == 504
+        || is_aws_throttle(e.code) || e.code == "RequestTimeout" || e.code == "RequestTimeoutException" || e.code == "ModelNotReadyException"
+    .Failed { fault: AwsFault { text: aws_error_text(e, call.exceptions, id) }, again: passing }
+}

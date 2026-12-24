@@ -31,8 +31,7 @@ check() {
             echo "$side $mode failed: $(head -c 300 "$work/$mode-$home.$side.err")"
             failed=1
         }
-        # The Google adapters make random call IDs.
-        LC_ALL=C sed -E 's/call_[0-9a-f]{32}/call_random/g' "$work/$mode-$home.$side.raw" >"$work/$mode-$home.$side"
+        python3 "$here/ai_normalize.py" <"$work/$mode-$home.$side.raw" >"$work/$mode-$home.$side"
     done
     if cmp -s "$work/$mode-$home.rust" "$work/$mode-$home.blood"; then
         echo "ok   $mode ($home): $(wc -l <"$work/$mode-$home.rust" | tr -d ' ') equal lines"
@@ -48,6 +47,19 @@ check patterns patterns.tsv home OPENAI_API_KEY=k
 check texts texts.bin empty
 check streams streams.jsonl home
 check rest rest.jsonl home GOOGLE_CLOUD_PROJECT=p GOOGLE_CLOUD_LOCATION=l
+check bedrock bedrock.jsonl home AWS_ACCESS_KEY_ID=AKID AWS_SECRET_ACCESS_KEY=secret AWS_EC2_METADATA_DISABLED=true
 check sockets sockets.jsonl home
 check accounts - empty
+
+for side in rust blood; do
+    program=$target/release/ai-oracle
+    [ "$side" = blood ] && program=$work/ai-cases
+    python3 "$here/ai_aws_credentials.py" "$program" >"$work/aws.$side"
+done
+if cmp -s "$work/aws.rust" "$work/aws.blood"; then
+    echo "ok   AWS credentials: $(grep -c '^==' "$work/aws.rust") equal setups"
+else
+    echo "DIFF AWS credentials: diff $work/aws.rust $work/aws.blood"
+    failed=1
+fi
 exit $failed

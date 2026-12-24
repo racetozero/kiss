@@ -178,6 +178,10 @@ int32_t kc_begin(struct kc *k, const char *url, const char *method, const char *
     free(line);
     headers += n + (end ? 1 : 0);
   }
+  /* curl calls a body without a type a form. Like reqwest, send no type then. */
+  int typed = 0;
+  for (struct curl_slist *h = k->headers; h; h = h->next) typed |= !strncasecmp(h->data, "content-type:", 13);
+  if (!typed) k->headers = curl_slist_append(k->headers, "Content-Type:");
   curl_easy_setopt(e, CURLOPT_URL, url);
   curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(e, CURLOPT_NOPROGRESS, 1L);

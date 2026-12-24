@@ -169,7 +169,7 @@ fn request_text(request: str) -> str {
         let .Some(at) = (try lines[i].find(":")).ok() else { continue }
         let name = lines[i][..at].lower()
         let value = lines[i][at + 1..].trim()
-        if name == "host" || name == "accept-encoding" || name == "connection" || (name == "accept" && value == "*/*") { continue }
+        if name == "host" && !lines.any({ l => l.lower().starts_with("x-amz-date:") }) || name == "accept-encoding" || name == "connection" || (name == "accept" && value == "*/*") { continue }
         let random = name == "x-client-request-id" && (value.len() == 36 || value.len() == 32) || name == "session-id" && value.len() == 32 || name == "sec-websocket-key"
         if random { value = "random" }
         headers.push("> $name: $value")
@@ -187,6 +187,7 @@ fn read_replies(v: core.Json) -> Vec<Vec<net.Step>> {
         for step in reply.as_array() ?? { return out } {
             steps.push(if step.as_u64() is .Some(ms) { .Wait(ms) }
                 else if step.get_str("upgrade") is .Some(more) { .Upgrade(more.to_owned()) }
+                else if step.get_str("raw") is .Some(raw) { .Bytes(std.enc.base64_decode_vec(raw, .Standard) ?? []) }
                 else if step.get_str("frame") is .Some(text) { .Frame(text.to_owned()) }
                 else if step.get("expect") is .Some(_) { .Expect }
                 else if step.get("close") is .Some(.Array(close)) { .Close { code: (close[0].as_u64() ?? 0).to_u16(), reason: close[1].text().to_owned() } }
@@ -417,7 +418,7 @@ fn run(c: ai.Client, mode: str, path: str) needs { ai.Io, std.sys.Net, std.sys.S
         "models" => models(c)
         "patterns" => patterns(c, path)?
         "texts" => texts(path)?
-        "streams" | "rest" => streams(c, path, false)?
+        "streams" | "rest" | "bedrock" => streams(c, path, false)?
         "sockets" => streams(c, path, true)?
         "accounts" => accounts(c)?
         "bench" => bench(c, path)?

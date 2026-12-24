@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 kiss-agent-ai = { path = "../../../crates/kiss-ai" }
+base64 = "0.22"
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"

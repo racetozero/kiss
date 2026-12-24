@@ -6,10 +6,6 @@ priv fn not_ported(model: Model, emit: Event -> ()) -> AssistantMessage needs { 
     Builder.new(model).fail("the ${model.api} API is not ported to this build yet. Choose a model with another API, or use the Rust build of kiss", false, model, emit)
 }
 
-priv fn stream_bedrock(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
-    not_ported(model, emit)
-}
-
 priv fn stream_cursor(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
     not_ported(model, emit)
 }

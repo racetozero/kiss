@@ -125,15 +125,12 @@ test "thinking from another model is dropped" {
     assert lengths == [1, 2]
 }
 
-test "an api that is not ported and an unknown one end as errors" {
+test "an unknown api ends as an error" {
     provide { Io } {
         let c = bare_client()
         defer c.release()
         let lines: Vec<str> = []
-        for api in ["google-vertex", "nope"] {
-            let _ = stream(c, test_model(api, "p"), Context {}, StreamOptions {}, { e => lines.push(event_line(e)) })
-        }
-        assert lines[0] == "start" && lines[1].starts_with("error error the google-vertex API is not ported to this build yet.")
-        assert lines[3] == "error error unsupported api: nope"
+        let _ = stream(c, test_model("nope", "p"), Context {}, StreamOptions {}, { e => lines.push(event_line(e)) })
+        assert std.text.join(lines, "|") == "start|error error unsupported api: nope"
     }
 }

@@ -1,0 +1,199 @@
+namespace ai
+
+priv fn claude_on_bedrock() -> Model {
+    Model {
+        id: "anthropic.claude-test-v1:0", name: "test", api: "bedrock-converse-stream", provider: "amazon-bedrock"
+        base_url: "https://bedrock-runtime.us-west-2.amazonaws.com", reasoning: true, context_window: 1000, max_tokens: 100
+    }
+}
+
+test "bedrock scales oversized images before sending" {
+    provide { Io } {
+        let c = bare_client()
+        defer c.release()
+        let jpeg = image.jpeg_encode(plain_image(4000, 1000), 75)?
+        let out: Vec<core.Json> = []
+        bedrock_user_blocks(c, [.Image(ImageContent { data: core.base64(jpeg, .Standard), mime_type: "image/jpeg" })], mut out)?
+        let sent = std.enc.base64_decode_vec(pick_str(out[0], "image.source.bytes"), .Standard)?
+        assert pick_str(out[0], "image.format") == "jpeg"
+        let size = if image.probe(sent, IMAGE_CAPS) is .Some(h) { "${h.w} ${h.h}" } else { "unreadable" }
+        assert size == "2000 500"
+    }
+}
+
+test "region comes from standard endpoint" {
+    assert (endpoint_region(claude_on_bedrock().base_url) ?? "") == "us-west-2"
+    assert endpoint_region("https://proxy.example/x") is .None
+    assert (arn_region("arn:aws:bedrock:ca-central-1:123:inference-profile/x") ?? "") == "ca-central-1"
+    assert arn_region("arn:aws:s3:x") is .None
+}
+
+test "kimi takes the mapped effort and no earlier reasoning" {
+    provide { Io } {
+        let c = bare_client()
+        defer c.release()
+        let kimi = model_of(Registry.from_builtin(c), c, "amazon-bedrock/us.moonshotai.kimi-k3.1")
+        assert kimi.provider != "missing"
+        for pair in [(ThinkingLevel.Off, "none"), (ThinkingLevel.High, "high")] {
+            assert (bedrock_reasoning_fields(kimi, pair.0, kimi.max_tokens) ?? .Null).dump() == "{\"reasoning_effort\":\"${pair.1}\"}"
+        }
+        let reply = reply_from(kimi)
+        reply.content = [.Thinking(ThinkingContent { thinking: "earlier reasoning", signature: .Some("sig") }), ContentBlock.text("answer")]
+        let context = Context { messages: [.Assistant(move reply)] }
+        assert core.Json.Array(bedrock_messages(c, kimi, context)?).dump() == "[{\"role\":\"assistant\",\"content\":[{\"text\":\"answer\"}]}]"
+        assert pick(bedrock_messages(c, claude_on_bedrock(), context)?[0], "content").count() == 2
+    }
+}
+
+test "bedrock fast mode uses priority service tier" {
+    let c = bare_client()
+    let plain = bedrock_request(c, claude_on_bedrock(), Context {}, StreamOptions {}) ?? .Null
+    let fast = bedrock_request(c, claude_on_bedrock(), Context {}, StreamOptions { fast_mode: true }) ?? .Null
+    provide { Io } { c.release() }
+    assert plain.get("serviceTier") is .None && pick(fast, "serviceTier").dump() == "{\"type\":\"priority\"}"
+}
+
+test "converts messages and tools to the wire form" {
+    provide { Io } {
+        let c = bare_client()
+        defer c.release()
+        let context = Context {
+            system_prompt: .Some("system"), messages: [Message.user("hello", 1)]
+            tools: [ToolDef { name: "read", description: "read a file", parameters: json("{\"type\":\"object\"}") }]
+        }
+        let body = bedrock_request(c, claude_on_bedrock(), context, StreamOptions { temperature: .Some(0.5) })?
+        assert body.dump() == "{\"messages\":[{\"role\":\"user\",\"content\":[{\"text\":\"hello\"}]}],\"system\":[{\"text\":\"system\"}],\"inferenceConfig\":{\"maxTokens\":1,\"temperature\":0.5},\"toolConfig\":{\"tools\":[{\"toolSpec\":{\"name\":\"read\",\"description\":\"read a file\",\"inputSchema\":{\"json\":{\"type\":\"object\"}}}}]}}"
+    }
+}
+
+test "openai models use reasoning effort" {
+    let gpt = claude_on_bedrock()
+    gpt.id = "global.openai.gpt-6.1-sol"
+    assert (bedrock_reasoning_fields(gpt, .Xhigh, 100) ?? .Null).dump() == "{\"reasoning\":{\"effort\":\"xhigh\"}}"
+    gpt.id = "openai.gpt-oss-120b-1:0"
+    assert (bedrock_reasoning_fields(gpt, .Max, 100) ?? .Null).dump() == "{\"reasoning_effort\":\"high\"}"
+    assert bedrock_reasoning_fields(gpt, .Off, 100) is .None
+    assert pick(bedrock_reasoning_fields(claude_on_bedrock(), .High, 100) ?? .Null, "thinking").is_object()
+}
+
+test "maps all common stop reasons" {
+    assert bedrock_stop_reason("end_turn") is .Stop && bedrock_stop_reason("max_tokens") is .Length
+    assert bedrock_stop_reason("tool_use") is .ToolUse && bedrock_stop_reason("guardrail_intervened") is .Error
+}
+
+test "the signature matches the example of AWS" {
+    // From the documentation of Signature Version 4, "GET iam ListUsers".
+    let headers: Vec<(str, str)> = [("content-type", "application/x-www-form-urlencoded; charset=utf-8")]
+    let url = std.url.parse("https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08")?
+    let keys = AwsKeys { id: "AKIDEXAMPLE", secret: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY" }
+    aws_sign("GET", url, mut headers, [], keys, "iam", "us-east-1", "20150830T123600Z")
+    assert headers[headers.len() - 1].1 == "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/iam/aws4_request, SignedHeaders=content-type;host;x-amz-date, Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7"
+    assert aws_date(1_440_938_160_000) == "20150830T123600Z"
+    // The path is encoded again for the signature.
+    assert aws_canonical_path("/model/a%3Ab/x//./") == "/model/a%253Ab/x/"
+}
+
+/// One frame of an event stream with these headers.
+priv fn aws_frame(headers: Vec<(str, str)>, payload: str) -> Vec<u8> {
+    let head = std.bytes.Bytes.new()
+    for h in headers {
+        head.push_byte(h.0.len().to_u8())
+        head.push_str(h.0)
+        head.push_byte(7)
+        head.push_u16_be(h.1.len().to_u16())
+        head.push_str(h.1)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be((16 + head.len() + payload.len()).to_u32())
+    out.push_u32_be(head.len().to_u32())
+    out.push_u32_be(std.hash.crc32(out.view_of()))
+    out.push_bytes(head)
+    out.push_str(payload)
+    out.push_u32_be(std.hash.crc32(out.view_of()))
+    out.into_vec()
+}
+
+test "frames arrive in pieces and a changed byte is found" {
+    let raw = aws_frame([(":event-type", "messageStop")], "{}")
+    let buffer = std.bytes.Bytes.new()
+    for i in 0..raw.len() - 1 {
+        buffer.push_byte(raw[i])
+        assert next_aws_frame(mut buffer)? is .None
+    }
+    buffer.push_byte(raw[raw.len() - 1])
+    let f = next_aws_frame(mut buffer)? ?? AwsFrame { headers: [], payload: [] }
+    assert (frame_header(f, ":event-type") ?? "") == "messageStop" && f.payload == b"{}" && buffer.len() == 0
+    raw[20] = raw[20] ^ 1
+    buffer.push_bytes(raw)
+    let why = ""
+    try { let _ = next_aws_frame(mut buffer)? } catch { e => { why = e.text } }
+    assert why.starts_with("message checksum 0x")
+}
+
+/// A reply with these events of an event stream.
+priv fn bedrock_reply(events: Vec<(str, str)>) -> Vec<net.Step> {
+    let steps: Vec<net.Step> = [.Send("HTTP/1.1 200 OK\r\ncontent-type: application/vnd.amazon.eventstream\r\nconnection: close\r\n\r\n")]
+    for e in events { steps.push(.Bytes(aws_frame([(":event-type", e.0.clone()), (":message-type", "event")], e.1))) }
+    steps.push(.Hangup)
+    steps
+}
+
+/// The events of a Bedrock stream with keys from the environment, and the requests.
+priv fn on_bedrock(vars: Vec<(str, str)>, credential: Option<Credential>, replies: Vec<Vec<net.Step>>) -> (str, Vec<str>) needs { Io, std.sys.Net } fails { std.sys.IoError } {
+    against_with(vars, replies) { c, url =>
+        let m = claude_on_bedrock()
+        m.base_url = url.clone()
+        let lines: Vec<str> = []
+        let _ = stream(c, m, Context { messages: [Message.user("hi", 0)] }, StreamOptions { credential: credential.clone() }, { e => lines.push(event_line(e)) })
+        std.text.join(lines, "|")
+    }?
+}
+
+test "a signed request streams its events, and a passing failure is tried again" {
+    provide { Io, std.sys.Net.Live } {
+        let busy = net.reply("503 Service Unavailable", "x-amzn-errortype: ServiceUnavailableException\r\nconnection: close\r\n", "{\"message\":\"busy\"}")
+        let good = bedrock_reply([
+            ("messageStart", "{\"role\":\"assistant\"}"), ("contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"text\":\"a\"}}"), ("contentBlockStop", "{\"contentBlockIndex\":0}"),
+            ("contentBlockStart", "{\"contentBlockIndex\":1,\"start\":{\"toolUse\":{\"toolUseId\":\"t\",\"name\":\"read\"}}}"), ("contentBlockDelta", "{\"contentBlockIndex\":1,\"delta\":{\"toolUse\":{\"input\":\"{}\"}}}"),
+            ("contentBlockStop", "{\"contentBlockIndex\":1}"), ("messageStop", "{\"stopReason\":\"tool_use\"}"),
+        ])
+        let vars: Vec<(str, str)> = [("AWS_ACCESS_KEY_ID", "AKID"), ("AWS_SECRET_ACCESS_KEY", "secret"), ("AWS_SESSION_TOKEN", "st")]
+        let (out, seen) = on_bedrock(vars, .None, [busy.clone(), move good])?
+        assert out == "start|text+ 0|text 0 a|text- 0 a|call+ 1 read|call 1 {}|call- 1 {}|done toolUse"
+        assert seen.len() == 2 && seen[1].starts_with("POST /model/anthropic.claude-test-v1%3A0/converse-stream HTTP/1.1")
+        let head = seen[1].lower()
+        assert head.contains("credential=akid/") && head.contains("/us-east-1/bedrock/aws4_request") && head.contains("x-amz-security-token: st")
+        // A bearer token needs no keys, and a wrong request is not tried again.
+        let refused = net.reply("400 Bad Request", "x-amzn-errortype: ValidationException:http://x\r\nconnection: close\r\n", "{\"message\":\"no\"}")
+        let (why, plain) = on_bedrock([("AWS_BEARER_TOKEN_BEDROCK", "key")], .Some(.ApiKey("key")), [move refused])?
+        assert why == "start|error error Bedrock request failed: service error: ValidationException: no"
+        assert plain[0].lower().contains("authorization: bearer key")
+    }
+}
+
+/// The keys that a profile file gives, as `id secret token`, or the failure.
+priv fn profile_keys(config: str, credentials: str, profile: str) -> str needs { Io, std.sys.Env } {
+    in_temp_dir { dir =>
+        std.sys.Fs.make_dir_all("$dir/.aws") ?? ()
+        std.sys.write_text("$dir/.aws/config", config) ?? ()
+        std.sys.write_text("$dir/.aws/credentials", credentials) ?? ()
+        let c = Client.new(Environment.empty(dir))
+        defer c.release()
+        try {
+            let keys = keys_from_profile(c, "us-east-1", if profile.is_empty() { .None } else { .Some(profile.clone()) })?
+            "${keys.id} ${keys.secret} ${keys.token}"
+        } catch { f => key_fault_text(f) }
+    } ?? "no directory"
+}
+
+test "keys come from the profile files" {
+    provide { Io, std.sys.Env.Snapshot } {
+        assert profile_keys("[default]\naws_access_key_id = C\naws_secret_access_key = s # note\n", "", "") == "C s "
+        assert profile_keys("[default]\naws_access_key_id = C\naws_secret_access_key = s\n", "[default]\naws_access_key_id = F\n", "") == "F s "
+        assert profile_keys("[profile p]\nAWS_ACCESS_KEY_ID=P\naws_secret_access_key=s;x\naws_session_token = t\n[p]\naws_access_key_id=no\n", "", "p") == "P s;x t"
+        assert profile_keys("[default]\ncredential_process = printf '{\"Version\":1,\"AccessKeyId\":\"A\",\"SecretAccessKey\":\"B\"}'\n", "", "") == "A B "
+        assert profile_keys("", "", "") == "the credential provider was not enabled"
+        assert profile_keys("[default]\nnonsense\n", "", "").contains("could not parse profile file")
+        assert profile_keys("[profile a]\nrole_arn=x\nsource_profile=b\n[profile b]\nrole_arn=y\nsource_profile=a\n", "", "a").contains("infinite loop. first we loaded [\"a\", \"b\"], then attempted to reload a")
+    }
+}
