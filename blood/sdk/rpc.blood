@@ -54,7 +54,9 @@ priv fn serve_client(s: Session, l: Link, output: std.os.Fd, kind: LinkKind, rea
         let pump = fork { pump_events(events, l) }
         let slow = fork { serve_waiting(s, l, waiting) }
         let is_answered = read(waiting)
-        pump.cancel()
+        // To cancel one task would cancel all of the scope, and commands still have to answer.
+        events.end()
+        pump.join_ok()
         std.sync.Channel.close(waiting)
         if is_answered { slow.join_ok() } else { slow.cancel() }
         l.finish()
@@ -227,6 +229,8 @@ priv fn serve_messages(s: Session, fd: std.os.Fd) needs { Io, agent.Tools } fail
                     }
                     .Ok(.Some(.Close { code, reason })) => {
                         farewell = if code == 1005 || is_close_code(code) { .Close { code, reason: reason.clone() } } else { .Close { code: 1002, reason: "Protocol violation" } }
+                        // Nothing may follow the answer to a close, so later answers are dropped.
+                        l.finish()
                         return false
                     }
                 }

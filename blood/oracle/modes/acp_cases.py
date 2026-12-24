@@ -219,6 +219,7 @@ def end_while_running(e: Editor) -> None:
 def two_sessions(e: Editor) -> None:
     one = e.open()
     two = str(e.ask("session/new", {"cwd": e.work + "/other", "mcpServers": []})["result"]["sessionId"])  # type: ignore[index]
+    e.ask("initialize", INIT)
     e.prompt(one, "in one")
     e.prompt(two, "in two")
     e.ask("session/list", {})

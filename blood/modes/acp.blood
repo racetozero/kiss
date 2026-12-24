@@ -72,13 +72,10 @@ priv struct AcpServer {
 
 /// What only the task that reads the input knows.
 priv struct AcpDesk {
-    /// Whether `initialize` was answered. A client may repeat it until its next request.
-    handshake: Handshake = .Missing
+    /// Whether `initialize` was answered. A client may repeat it at any time.
+    is_initialized: bool = false
     list: coding.SessionList
 }
-
-@derive(Copy, Eq)
-priv enum Handshake { Missing, Repeatable, Done }
 
 priv fn new_acp_server(env: ai.Environment, options: sdk.SessionOptions) -> AcpServer {
     AcpServer { env: env.clone(), options: options.clone(), link: sdk.Link.new(), sessions: Mutex.new(Vec.new_linear<Shared<AcpSession>>()), opened: std.sync.Channel.unbounded<Shared<AcpSession>>() }
@@ -275,15 +272,9 @@ priv fn take_message(server: AcpServer, mut desk: AcpDesk, m: AcpMessage) needs 
     match m {
         .Ignored => {}
         .Invalid(error) => server.link.put(error_line("null", error))
-        .Notification { method, params } => if method == "session/cancel" && desk.handshake != .Missing {
-            let _ = try with_session(server, param(params, "sessionId")) { s =>
-                s.lifecycle.with { mut l => if l is .Open { l = .CancelRequested } }
-                s.built.agent.abort()
-            }
-        }
+        .Notification { method, params } => if method == "session/cancel" && desk.is_initialized { cancel_session(server, param(params, "sessionId")) }
         .Request { id, method, params } => {
-            if method == "session/prompt" && desk.handshake != .Missing {
-                desk.handshake = .Done
+            if method == "session/prompt" && desk.is_initialized {
                 accept_prompt(server, id, params) catch { error => server.link.put(error_line(id, error)) }
                 return
             }
@@ -305,6 +296,16 @@ priv fn with_session<R>(server: AcpServer, id: str, use_session: AcpSession -> R
     result
 }
 
+/// Stops the prompt that runs or waits. A notification has no answer, so a wrong id is ignored.
+priv fn cancel_session(server: AcpServer, id: str) needs { coding.Io } {
+    let found = find_session_handle(server, id)
+    let .Some(shared) = move found else { return }
+    shared.with { s =>
+        s.lifecycle.with { mut l => if l is .Open { l = .CancelRequested } }
+        s.built.agent.abort()
+    }
+    release_session(move shared)
+}
 
 /// The handle of an open session.
 priv fn find_session_handle(server: AcpServer, id: str) -> Option<Shared<AcpSession>> {
@@ -333,8 +334,7 @@ priv fn queue_prompt(s: AcpSession, id: str, blocks: Vec<core.Json>) -> Result<(
 /// Answers the JSON text of the result.
 priv fn answer_request(server: AcpServer, mut desk: AcpDesk, method: str, params: core.Json) -> str needs { sdk.Io } fails { AcpError } {
     if method == "initialize" { return initialize(server, mut desk, params)? }
-    if desk.handshake is .Missing { fail invalid_request("ACP initialization must complete before `$method` can be used") }
-    desk.handshake = .Done
+    if !desk.is_initialized { fail invalid_request("ACP initialization must complete before `$method` can be used") }
     let keeps_files = server.options.session != .InMemory
     match method {
         "session/new" => {
@@ -400,8 +400,7 @@ priv fn answer_request(server: AcpServer, mut desk: AcpDesk, method: str, params
 priv fn initialize(server: AcpServer, mut desk: AcpDesk, params: core.Json) -> str fails { AcpError } {
     let version = params.get_u64("protocolVersion")
     if version is .None || (version ?? 0) > 65_535 { fail invalid_params("initialize.protocolVersion must be a valid ACP protocol version") }
-    if desk.handshake is .Done { fail invalid_request("ACP initialization cannot be repeated after any other request; reconnect to initialize again") }
-    desk.handshake = .Repeatable
+    desk.is_initialized = true
     let keeps_files = server.options.session != .InMemory
     let more = if keeps_files { "\"list\":{},\"delete\":{}," } else { "" }
     "{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":${keeps_files},\"promptCapabilities\":{\"image\":true,\"audio\":false,\"embeddedContext\":true},\"mcpCapabilities\":{\"http\":true,\"sse\":false},\"sessionCapabilities\":{$more\"resume\":{},\"close\":{}},\"auth\":{}},\"authMethods\":[],\"agentInfo\":{\"name\":\"kiss\",\"title\":\"KISS\",\"version\":\"${cmdline.VERSION}\"}}"

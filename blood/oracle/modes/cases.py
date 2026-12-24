@@ -249,6 +249,7 @@ RPC_CASES: list[Case] = [
     Case("rpc-end-while-running", RPC, SLOW, script=rpc_end_while_running),
     Case("rpc-not-text", [*RPC, "--no-session"], script=rpc_not_text),
     Case("rpc-last-line-without-end", [*RPC, "--no-session"], stdin=b'{"id":"1","type":"ping"}\n\n{"id":"2","type":"get_tools"}'),
+    Case("rpc-command-after-end", [*RPC, "--no-session"], stdin=b'{"id":"1","type":"bash","command":"sleep 0.3; echo x"}\n'),
     Case("rpc-no-input", [*RPC, "--no-session"]),
     Case("rpc-unknown-model", ["--model", "mock/nothing-like-this", "--mode", "rpc"]),
     Case("rpc-bad-address", [*RPC, "--rpc-listen", "nowhere"]),
@@ -295,6 +296,26 @@ def ws_break(payload: bytes | str = "x", opcode: int = 1, is_masked: bool = True
     return script
 
 
+def ws_close_while_busy(c: SocketClient) -> None:
+    c.connect()
+    c.send('{"id":"1","type":"bash","command":"sleep 0.4; exit 5"}')
+    c.send(b"\x03\xe8", opcode=8)
+    c.until("never")
+
+
+def ws_fragments(c: SocketClient) -> None:
+    c.connect()
+    c.send("a", is_last=False)
+    c.send("b")
+    c.until("never")
+
+
+def ws_split_ping(c: SocketClient) -> None:
+    c.connect()
+    c.send("a", opcode=9, is_last=False)
+    c.until("never")
+
+
 def ws_vanish(c: SocketClient) -> None:
     c.connect()
     c.send('{"id":"1","type":"ping"}')
@@ -333,6 +354,10 @@ SOCKETS: dict[str, object] = {
     "reserved-opcode": ws_break(opcode=3),
     "stray-continuation": ws_break(opcode=0),
     "bad-text": ws_break(payload=b"\xff"),
+    "big-ping": ws_break(payload="x" * 126, opcode=9),
+    "close-while-busy": ws_close_while_busy,
+    "fragments": ws_fragments,
+    "split-ping": ws_split_ping,
     "vanish": ws_vanish,
     "two-clients": ws_two,
     "post": ws_request("POST / HTTP/1.1", "Host: x", "Connection: Upgrade", "Upgrade: websocket", "Sec-WebSocket-Version: 13", KEY),
