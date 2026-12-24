@@ -1,0 +1,21 @@
+/// The only calls into the packages `schema` (arguments against a JSON schema) and `textdiff`
+/// (the edit tool's text logic).
+namespace agent
+
+priv fn coerce_arguments(parameters: core.Json, move args: core.Json) -> core.Json { schema.coerce_arguments(parameters, move args) }
+
+/// The text of the failure goes to the model.
+priv fn validate_arguments(parameters: core.Json, args: core.Json) fails { ai.Error } {
+    schema.validate_arguments(parameters, args) catch { schema.InvalidArguments { message } => fail ai.Error.new(message) }
+}
+
+priv fn prepare_edit_arguments(move args: core.Json) -> core.Json { textdiff.prepare_arguments(move args) }
+
+/// The tool checks the edits before it reads the file.
+priv fn check_edits(args: core.Json) fails { ai.Error } {
+    let _ = textdiff.parse_edits(args) catch { textdiff.EditError { message } => fail ai.Error.new(message) }
+}
+
+priv fn apply_edits(raw: str, args: core.Json, path: str) -> textdiff.Edited fails { ai.Error } {
+    try { textdiff.apply(raw, textdiff.parse_edits(args)?, path)? } catch { textdiff.EditError { message } => fail ai.Error.new(message) }
+}

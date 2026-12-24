@@ -44,7 +44,7 @@ pub fn find(request: FindRequest, global: GlobalRules, cancel: core.Cancel) -> A
     if found.is_empty() { return Answer { text: "No files found" } }
     let limit_reached = found.len() > request.limit
     if limit_reached { found.truncate(request.limit) }
-    let text = truncate_head(std.text.join(found, "\n"), DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES).content
+    let text = core.truncate_head(std.text.join(found, "\n"), core.DEFAULT_MAX_LINES, core.DEFAULT_MAX_BYTES).content
     if limit_reached { text.push("\n\n[Result limit of ${request.limit} reached.]") }
     let details = core.Json.object()
     details.set("resultLimitReached", if limit_reached { core.Json.from_u64(request.limit) } else { .Null })
@@ -102,7 +102,7 @@ pub fn ls(request: LsRequest) -> Answer needs { std.os.Libc } fails { SearchErro
     dirs.append_move(move files)
     let limit_reached = total > request.limit
     if limit_reached { dirs.truncate(request.limit) }
-    let text = truncate_head(std.text.join(dirs, "\n"), DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES).content
+    let text = core.truncate_head(std.text.join(dirs, "\n"), core.DEFAULT_MAX_LINES, core.DEFAULT_MAX_BYTES).content
     if limit_reached { text.push("\n\n[Entry limit of ${request.limit} reached ($total total).]") }
     let details = core.Json.object()
     details.set("entryLimitReached", if limit_reached { core.Json.from_u64(request.limit) } else { .Null })

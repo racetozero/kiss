@@ -212,7 +212,7 @@ priv fn search_file(
             if !found.is_valid_utf8() { return }
             let is_match = re.is_line_free() || matcher.is_match(re, found)
             let end = if found.ends_with(b"\n") { found.len() - 1 } else { found.len() }
-            let (shown, was_cut) = truncate_line(text_of(found[..end]), GREP_MAX_LINE_LENGTH)
+            let (shown, was_cut) = core.truncate_line(text_of(found[..end]), core.GREP_MAX_LINE_LENGTH)
             out.push(Record { file, line, text: move shown, is_match, was_cut })
             if is_match {
                 left -= 1
@@ -323,13 +323,13 @@ priv fn Report.finish(move r: Report) -> Answer {
     let limit_reached = r.is_full
     let limit = r.limit
     let has_cut_lines = r.has_cut_lines
-    let cut = truncate_head(r.out.into_str_lossy(), DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
+    let cut = core.truncate_head(r.out.into_str_lossy(), core.DEFAULT_MAX_LINES, core.DEFAULT_MAX_BYTES)
     let text = cut.content.clone()
     if limit_reached { text.push("\n\n[Match limit of $limit reached. Narrow the pattern or raise limit.]") }
-    if cut.truncated { text.push("\n\n[Output truncated. Narrow the search or use a more specific path.]") }
+    if cut.is_truncated() { text.push("\n\n[Output truncated. Narrow the search or use a more specific path.]") }
     let details = core.Json.object()
     details.set("matchLimitReached", if limit_reached { core.Json.from_u64(limit) } else { .Null })
     details.set("linesTruncated", .Bool(has_cut_lines))
-    details.set("truncation", if cut.truncated { cut.to_json() } else { .Null })
+    details.set("truncation", if cut.is_truncated() { cut.to_json() } else { .Null })
     Answer { text, details }
 }

@@ -95,15 +95,15 @@ priv fn truncate(request: core.Json) -> core.Json {
     let text = (request.get_str("text") ?? "").to_owned()
     let lines = request.get_u64("lines") ?? 0
     let bytes = request.get_u64("bytes") ?? 0
-    let (line, was_cut) = search.truncate_line(text, bytes)
+    let (line, was_cut) = core.truncate_line(text, bytes)
     let pair = core.Json.array()
     pair.push(.Str(line))
     pair.push(.Bool(was_cut))
     let v = core.Json.object()
-    v.set("head", search.truncate_head(text, lines, bytes).to_json())
-    v.set("tail", search.truncate_tail(text, lines, bytes).to_json())
+    v.set("head", core.truncate_head(text, lines, bytes).to_json())
+    v.set("tail", core.truncate_tail(text, lines, bytes).to_json())
     v.set("line", move pair)
-    v.set_str("size", search.format_size(request.get_u64("size") ?? 0))
+    v.set_str("size", core.format_size(request.get_u64("size") ?? 0))
     v
 }
 

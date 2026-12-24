@@ -1,0 +1,249 @@
+namespace agent
+
+test "a credential error fails the turn with its message" {
+    provide { Io } {
+        let s = script([answer("unreachable", .Stop)], Settings { credential_error: .Some("token refresh failed: invalid_grant") })
+        let messages = run_script(s, "hi", fake_config())
+        let _ = close_script(move s)
+        assert messages.len() == 2
+        assert if messages[1] is .Assistant(a) { a.stop_reason is .Error && a.error_message == .Some("token refresh failed: invalid_grant") } else { false }
+    }
+}
+
+test "simple turn no tools" {
+    provide { Io } {
+        let s = script([answer("hello!", .Stop)], Settings {})
+        let messages = run_script(s, "hi", fake_config())
+        let log = close_script(move s)
+        assert messages.len() == 2
+        assert log == [
+            "agent_start", "turn_start", "message_start:user", "message_end:user", "request hi off", "message_start:assistant"
+            "message_end:assistant", "turn_end", "next continues=false", "agent_end"
+        ]
+    }
+}
+
+test "returned tool errors preserve content and details" {
+    provide { Io } {
+        let s = script([answer_call("echo", r#"{"value":"error"}"#, .ToolUse), answer("handled", .Stop)], Settings {})
+        let results = results_of(run_script(s, "find an item", fake_config()))
+        let _ = close_script(move s)
+        assert results.len() == 1
+        assert results[0].is_error
+        assert results[0].details == .Some(json(r#"{"code":"not_found"}"#))
+        assert ai.join_text(results[0].content, "") == "No matching item."
+    }
+}
+
+test "tool call roundtrip" {
+    provide { Io } {
+        let s = script([answer_call("echo", r#"{"value":"x"}"#, .ToolUse), answer("done", .Stop)], Settings {})
+        let messages = run_script(s, "go", fake_config())
+        let calls = s.calls.load(.SeqCst)
+        let log = close_script(move s)
+        assert calls == 1
+        assert roles_of(messages) == "user assistant toolResult assistant"
+        assert ai.join_text(results_of(messages)[0].content, "") == "echo: x"
+        assert log.contains("tool_start:echo")
+        assert log.contains("tool_end:err=false")
+    }
+}
+
+test "prepare next turn replaces context before the next request" {
+    provide { Io } {
+        let s = script([answer_call("echo", r#"{"value":"large"}"#, .ToolUse), answer("done", .Stop)], Settings { compact: true })
+        let messages = run_script(s, "original context", fake_config())
+        let requests = close_script(move s)
+        requests.retain { line => line.starts_with("request") }
+        assert requests == ["request original context off", "request compacted context off"]
+        assert roles_of(messages) == "user assistant toolResult assistant"
+    }
+}
+
+test "prepare next turn knows when a tool terminates the loop" {
+    provide { Io } {
+        let s = script([answer_call("finish", "{}", .ToolUse)], Settings {})
+        let messages = run_script(s, "finish", fake_config())
+        let log = close_script(move s)
+        log.retain { line => line.starts_with("next") }
+        assert log == ["next continues=false"]
+        assert messages.len() == 3
+    }
+}
+
+test "prepare generation runs before first and following model calls" {
+    provide { Io } {
+        let s = script([answer_call("echo", r#"{"value":"x"}"#, .ToolUse), answer("done", .Stop)], Settings { raise_level: true })
+        let _ = run_script(s, "inspect", fake_config())
+        let log = close_script(move s)
+        log.retain { line => line.starts_with("prepare") || line.starts_with("applied") || line.starts_with("request") }
+        assert log == ["prepare", "applied low", "request inspect low", "prepare", "applied high", "request inspect||echo high"]
+    }
+}
+
+test "cancellation during generation preparation reports aborted message" {
+    provide { Io } {
+        let s = script([answer("", .Aborted)], Settings { cancel_in: "generation", raise_level: true })
+        let messages = run_script(s, "stop", fake_config())
+        let log = close_script(move s)
+        assert if messages[1] is .Assistant(a) { a.stop_reason is .Aborted } else { false }
+        assert log.contains("message_end:assistant")
+        // The update of a cancelled run does not apply.
+        assert !log.contains("applied low")
+    }
+}
+
+test "unknown tool yields error result" {
+    provide { Io } {
+        let s = script([answer_call("missing", "{}", .ToolUse), answer("recovered", .Stop)], Settings {})
+        let results = results_of(run_script(s, "go", fake_config()))
+        let _ = close_script(move s)
+        assert results[0].is_error
+        assert ai.join_text(results[0].content, "") == "Tool missing not found"
+    }
+}
+
+test "length stop fails tool calls without executing" {
+    provide { Io } {
+        let s = script([answer_call("echo", r#"{"value":"trunc"}"#, .Length), answer("retry ok", .Stop)], Settings {})
+        let messages = run_script(s, "go", fake_config())
+        let calls = s.calls.load(.SeqCst)
+        let _ = close_script(move s)
+        assert calls == 0
+        let results = results_of(messages)
+        assert results[0].is_error
+        assert ai.join_text(results[0].content, "").contains("output token limit")
+        assert messages.len() == 4
+    }
+}
+
+test "error stop ends run" {
+    provide { Io } {
+        let broken = answer("", .Error)
+        broken.error_message = .Some("boom")
+        let s = script([move broken], Settings {})
+        let messages = run_script(s, "go", fake_config())
+        let log = close_script(move s)
+        assert messages.len() == 2
+        assert if messages[1] is .Assistant(a) { a.stop_reason is .Error } else { false }
+        assert log[log.len() - 1] == "agent_end"
+    }
+}
+
+test "interrupted response closes tool calls without executing them" {
+    provide { Io } {
+        let stops: [ai.StopReason; 2] = [.Aborted, .Error]
+        for stop in stops {
+            let s = script([answer_batch("echo", 3, stop)], Settings {})
+            let messages = run_script(s, "go", fake_config())
+            let calls = s.calls.load(.SeqCst)
+            let _ = close_script(move s)
+            assert calls == 0
+            assert messages.len() == 5
+            let results = results_of(messages)
+            assert results.len() == 3
+            for i in 0..results.len() {
+                assert results[i].tool_call_id == "call_$i"
+                assert results[i].is_error
+            }
+        }
+    }
+}
+
+test "cancelled batch closes every tool call" {
+    provide { Io } {
+        for case in [(true, true), (false, true), (true, false)] {
+            let (sequential, during_preflight) = case
+            let s = script([answer_batch("echo", 3, .ToolUse)], Settings { cancel_in: if during_preflight { "before" } else { "after" } })
+            let messages = run_script(s, "go", Config { sequential_tools: sequential, ..fake_config() })
+            let calls = s.calls.load(.SeqCst)
+            let _ = close_script(move s)
+            let results = results_of(messages)
+            assert calls == if during_preflight { 0u64 } else { 1u64 }
+            assert results.len() == 3
+            for i in 0..results.len() {
+                assert results[i].tool_call_id == "call_$i"
+                assert results[i].is_error == (during_preflight || i > 0)
+            }
+        }
+    }
+}
+
+test "steering injected between turns" {
+    provide { Io } {
+        let s = script([answer_call("echo", r#"{"value":"1"}"#, .ToolUse), answer("done with both", .Stop)], Settings {})
+        let also = AgentMessage.user("also do Y")
+        s.steering.with { mut q => q.push(also.clone()) }
+        let messages = run_script(s, "do X", fake_config())
+        let _ = close_script(move s)
+        assert roles_of(messages) == "user assistant toolResult user assistant"
+    }
+}
+
+test "follow ups drained at stop" {
+    provide { Io } {
+        let s = script([answer("first answer", .Stop), answer("second answer", .Stop)], Settings {})
+        let more = AgentMessage.user("follow up")
+        s.follow_ups.with { mut q => q.push(more.clone()) }
+        let messages = run_script(s, "q", fake_config())
+        let _ = close_script(move s)
+        assert roles_of(messages) == "user assistant user assistant"
+    }
+}
+
+test "before hook blocks tool" {
+    provide { Io } {
+        let s = script([answer_call("echo", r#"{"value":"z"}"#, .ToolUse), answer("ok", .Stop)], Settings { block_with: .Some("policy says no") })
+        let results = results_of(run_script(s, "go", fake_config()))
+        let calls = s.calls.load(.SeqCst)
+        let _ = close_script(move s)
+        assert calls == 0
+        assert results[0].is_error
+        assert ai.join_text(results[0].content, "") == "policy says no"
+    }
+}
+
+test "parallel tool limit applies backpressure and keeps result order" {
+    provide { Io } {
+        let s = script([answer_batch("measured", 12, .ToolUse), answer("done", .Stop)], Settings { delay_ms: 1 })
+        let results = results_of(run_script(s, "go", Config { max_concurrent_tools: 3, ..fake_config() }))
+        let peak = s.peak.load(.SeqCst)
+        let _ = close_script(move s)
+        assert peak == 3
+        assert [r.tool_call_id.clone() for r in results] == ["call_$i" for i in 0u64..12]
+    }
+}
+
+test "zero parallel tool limit runs one call at a time" {
+    provide { Io } {
+        let s = script([answer_batch("measured", 2, .ToolUse), answer("done", .Stop)], Settings {})
+        let _ = run_script(s, "go", Config { max_concurrent_tools: 0, ..fake_config() })
+        let peak = s.peak.load(.SeqCst)
+        let calls = s.calls.load(.SeqCst)
+        let _ = close_script(move s)
+        assert peak == 1
+        assert calls == 2
+    }
+}
+
+test "cancellation does not start queued parallel tools" {
+    provide { Io } {
+        let s = script([answer_batch("measured", 12, .ToolUse)], Settings { delay_ms: 20 })
+        let messages: Vec<AgentMessage> = []
+        scope {
+            let soon = fork {
+                // The first three calls run now, and none of them ends before 20 ms.
+                while s.calls.load(.SeqCst) < 3 { pause(1) }
+                s.cancel.cancel()
+            }
+            messages = run_script(s, "go", Config { max_concurrent_tools: 3, ..fake_config() })
+            soon.join_ok()
+        }
+        let calls = s.calls.load(.SeqCst)
+        let _ = close_script(move s)
+        assert calls == 3
+        let results = results_of(messages)
+        results.retain { r => r.is_error }
+        assert results.len() == 9
+    }
+}
