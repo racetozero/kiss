@@ -95,7 +95,7 @@ priv fn checked_pin(route: net.Route, base: std.url.Url, u: std.url.Url) -> str 
         return ""
     }
     if !route.proxy_for(u.text).is_empty() { return "" }
-    let found = std.sys.Dns.resolve(u.host) ?? { fail ai.Error { text: "error sending request for url (${u.text})", cause: "client error (Connect): dns error" } }
+    let found = std.sys.Dns.resolve(u.host) ?? { fail ai.Error { text: "error sending request for url (${u.text})", cause: "client error (Connect): dns error: error resolving DNS: failed to lookup address information: nodename nor servname provided, or not known" } }
     let good: Vec<str> = []
     for a in found {
         if literal_class(a) is .Some(c) && is_allowed_class(c, own) { good.push(if a.contains(":") { "[$a]" } else { a.clone() }) }

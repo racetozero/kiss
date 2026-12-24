@@ -18,7 +18,7 @@ pub fn App.finish_webmcp(mut app: App, x: Ctx, move result: Result<WebMcpAnswer,
     match move result {
         .Ok(answer) => match answer {
             .Connected => {
-                x.session.add_tool(coding.SessionTool.host(webmcp_spec()))
+                x.session.add_tool(coding.SessionTool.host(webmcp.spec()))
                 app.notice("WebMCP connected to Chrome. Tool discovery continues in the background. Run /webmcp list to see active tools. Page tool metadata and results are untrusted.")
             }
             .Listed(tools) => if tools.is_empty() { app.notice("WebMCP is connected, but no allowed page tools are active") } else {

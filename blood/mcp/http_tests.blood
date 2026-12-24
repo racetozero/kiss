@@ -91,7 +91,15 @@ priv fn fixture_answer(f: Fixture, fd: std.os.Fd) needs { std.sys.Net, std.tasks
     let message = core.parse_json(rx.into_str_lossy()) ?? .Null
     if message.is_object() { f.seen.with { mut s => s.push(message.clone()) } }
     let answer = if f.kind is .SignIn { sign_in_reply("http://127.0.0.1:${f.port}", kept[0]) } else if message.is_object() { fixture_reply(f, shown, message) } else { fixture_stream(shown) }
-    if message.get("params") is .Some(p) && p.get_str("name") == .Some("slow") { let _ = try std.tasks.sleep(std.time.millis(250)) }
+    let tool = if message.get("params") is .Some(p) { (p.get_str("name") ?? "").to_owned() } else { "" }
+    if tool == "slow" { let _ = try std.tasks.sleep(std.time.millis(250)) }
+    if tool == "endless" {
+        // A stream that says nothing until the client leaves.
+        std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")?
+        let more = std.bytes.Bytes.new()
+        let _ = std.sys.Net.recv(fd, mut more)?
+        return
+    }
     std.sys.Net.send(fd, answer)?
 }
 
@@ -226,6 +234,17 @@ test "http fixture supports proxy tools resources and prompts" {
             error: MCP tool call cancelled (connected)
             0 false
             """
+    }
+}
+
+test "a stopped call over http leaves the connection in place" {
+    provide { Io, std.sys.Env.Snapshot, std.sys.Net.Live } {
+        let got = with_http(.Plain, .None) { m, f =>
+            let first = show_call(try m.call_tool("demo", "echo", .Null))
+            let stopped = stopped_call(m, "endless")
+            "$first; $stopped; ${show_call(try m.call_tool("demo", "echo", .Null))}; ${methods_of(f)}"
+        }
+        assert got == "hello from MCP; error: MCP tool call cancelled; hello from MCP; initialize,notifications/initialized,tools/call,tools/call,notifications/cancelled,tools/call"
     }
 }
 

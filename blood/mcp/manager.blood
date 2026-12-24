@@ -10,6 +10,7 @@ priv const DEFAULT_TIMEOUT_MS: u64 = 60_000
 /// request does not hold up the error.
 priv const DISCOVER_SECONDS: u64 = 10
 
+@derive(Copy)
 priv enum Job {
     /// Start a connection for a server.
     Connect { slot: u64, epoch: u64 }
@@ -65,24 +66,24 @@ pub fn Manager.run(m: Manager, client: ai.Client) needs { Io } {
         let workers = Vec.new_linear<Worker>()
         while (try m.jobs.recv()).ok() is .Some(job) {
             match job {
-                .Connect { slot, epoch } => workers.push_linear(Worker { slot, epoch, task: fork { connection(m, client, slot, epoch) } })
-                .Stop { slot, epoch } => if take_worker(mut workers, slot, epoch) is .Some(t) { std.tasks.Task.cancel(move t) }
-                .Done { slot, epoch } => if take_worker(mut workers, slot, epoch) is .Some(t) { t.join_ok() }
+                .Connect { slot, epoch } => {
+                    m.slots[slot].stops.add(epoch)
+                    workers.push_linear(Worker { slot, epoch, task: fork { connection(m, client, m.slots[slot], slot, epoch) } })
+                }
+                .Stop { slot, epoch } => m.slots[slot].stops.stop(epoch)
+                .Done { slot, epoch } => {
+                    let at = workers.find_index { w => w.slot == slot && w.epoch == epoch }
+                    if at is .Some(i) && move (try workers.remove(i)) is .Ok(w) { end_worker(move w) }
+                }
             }
         }
-        Vec.drain_with(move workers) { move w =>
-            let Worker { task, .. } = move w
-            task.join_ok()
-        }
+        Vec.drain_with(move workers) { move w => end_worker(move w) }
     }
 }
 
-priv fn take_worker(mut workers: Vec<Worker>, slot: u64, epoch: u64) -> Option<std.tasks.Task<(), std.tasks.NoError>> {
-    let .Some(at) = workers.find_index { w => w.slot == slot && w.epoch == epoch } else { return .None }
-    let found = (try workers.remove(at)).ok()
-    let .Some(w) = move found else { return .None }
+priv fn end_worker(move w: Worker) needs { std.tasks.Tasks } {
     let Worker { task, .. } = move w
-    .Some(move task)
+    task.join_ok()
 }
 
 /// Asks every connection to end, and [[Manager.run]] to return after them. Later calls fail.
@@ -92,9 +93,10 @@ pub fn Manager.close(m: Manager) {
 }
 
 /// The task of one connection.
-priv fn connection(m: Manager, client: ai.Client, slot: u64, epoch: u64) needs { Io } {
-    let why = connect(m, client, m.slots[slot])
-    ended(m.slots[slot], why)
+priv fn connection(m: Manager, client: ai.Client, s: Slot, slot: u64, epoch: u64) needs { Io } {
+    let why: Option<ai.Error> = .None
+    s.stops.run(epoch) { why = connect(m, client, s) }
+    ended(s, why)
     let _ = m.jobs.try_send(.Done { slot, epoch })
 }
 
@@ -186,7 +188,7 @@ priv fn Manager.enter(m: Manager, i: u64) -> u64 fails { ai.Error, CallFault } {
         match move door {
             .In(epoch) => return epoch
             .Wait(bell) => {
-                let _ = try bell.recv()
+                bell.recv() ?? ()
                 std.sync.Channel.release(move bell)
                 if std.tasks.scope_cancelled() { fail CallFault.Cancelled }
             }
@@ -226,7 +228,7 @@ priv fn Manager.request<R>(m: Manager, name: str, label: str, work: (Slot, u64, 
         .Ok(v) => v
         .Err(why) => fail ai.Error { text: match why {
             .Cancelled => "$label cancelled"
-            .TimedOut => "$label timed out after $ms ms"
+            .TimedOut => "$label timed out after $ms ms: deadline has elapsed"
             _ => hide_secrets(s.secrets, call_fault_text(why))
         } }
     }
@@ -473,7 +475,7 @@ pub fn Manager.disconnect(m: Manager, name: str) -> bool fails { ai.Error } {
             }
         }
         let .Some(b) = move bell else { return was_open }
-        let _ = try b.recv()
+        b.recv() ?? ()
         std.sync.Channel.release(move b)
         if std.tasks.scope_cancelled() { return was_open }
     }
@@ -482,7 +484,7 @@ pub fn Manager.disconnect(m: Manager, name: str) -> bool fails { ai.Error } {
 pub fn Manager.disconnect_all(m: Manager) {
     // All at once, so that slow servers do not wait for each other.
     for i in 0..m.slots.len() { m.slots[i].state.with { mut st => if st.phase is .Open { post(mut st, .Close) } } }
-    for i in 0..m.slots.len() { let _ = try m.disconnect(m.slots[i].name) }
+    for i in 0..m.slots.len() { let _ = m.disconnect(m.slots[i].name) ?? false }
 }
 
 @derive(Eq, Copy)

@@ -64,15 +64,14 @@ pub struct Desk {
     priv answered: coding.Watch
     priv last_id: Atomic<u64>
     priv closing: core.Cancel
-    /// The connections of the panel for MCP servers.
+    /// The connections to MCP servers.
     pub mcp: McpDesk
 }
 
 pub fn Desk.new() -> Desk {
     Desk {
         inbox: std.sync.Channel.unbounded(), started: std.sync.Channel.unbounded(), running: Mutex.new(Vec.new_linear<Running>()), asks: Mutex.new([])
-        answered: coding.Watch.new(), last_id: Atomic.new(0u64), closing: core.Cancel.new(), mcp: McpDesk.new()
-    }
+        answered: coding.Watch.new(), last_id: Atomic.new(0u64), closing: core.Cancel.new(), mcp: McpDesk.new()    }
 }
 
 pub fn Desk.release(move d: Desk) {
@@ -163,7 +162,7 @@ pub fn Desk.answer(d: Desk, ask: u64, decision: coding.ApprovalDecision) {
 // ----- running --------------------------------------------------------------
 
 /// Runs what is started until [[Desk.close]]. The scope around the UI task forks it once.
-pub fn Desk.serve(d: Desk, s: coding.AgentSession, e: coding.Engine) needs { Work } {
+pub fn Desk.serve(d: Desk, s: coding.AgentSession, e: coding.Engine, browser: webmcp.Bridge) needs { Work } {
     // A task cannot be given a value of its own, so it takes its work from here.
     let handed = std.sync.Channel.unbounded<(u64, Task)>()
     d.closing.run() {
@@ -171,7 +170,7 @@ pub fn Desk.serve(d: Desk, s: coding.AgentSession, e: coding.Engine) needs { Wor
             let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
             while (try d.started.recv()).ok() is .Some(job) {
                 let _ = handed.try_send(move job).is_ok()
-                tasks.push_linear(fork { take_task(d, s, e, handed) })
+                tasks.push_linear(fork { take_task(d, s, e, browser, handed) })
             }
             tasks.drain_with { move t => t.join_ok() }
         }
@@ -179,7 +178,7 @@ pub fn Desk.serve(d: Desk, s: coding.AgentSession, e: coding.Engine) needs { Wor
     std.sync.Channel.release(move handed)
 }
 
-priv fn take_task(d: Desk, s: coding.AgentSession, e: coding.Engine, handed: std.sync.Channel<(u64, Task)>) needs { Work } {
+priv fn take_task(d: Desk, s: coding.AgentSession, e: coding.Engine, browser: webmcp.Bridge, handed: std.sync.Channel<(u64, Task)>) needs { Work } {
     let .Ok(job) = handed.try_recv() else { return }
     let (id, task) = move job
     let shared = d.running.with { mut list =>
@@ -187,7 +186,7 @@ priv fn take_task(d: Desk, s: coding.AgentSession, e: coding.Engine, handed: std
         .None
     }
     let .Some(own) = move shared else { return }
-    run_task(d, s, e, id, move task, own.cancel, own.finish)
+    run_task(d, s, e, browser, id, move task, own.cancel, own.finish)
     release_running(move own)
     let ended = d.running.with { mut list =>
         for i in 0..list.len_linear() { if list[i].id == id { return list.try_remove(i) } }
@@ -198,7 +197,7 @@ priv fn take_task(d: Desk, s: coding.AgentSession, e: coding.Engine, handed: std
     d.report(id, .CommandFinished)
 }
 
-priv fn run_task(d: Desk, s: coding.AgentSession, e: coding.Engine, id: u64, move task: Task, cancel: core.Cancel, finish: core.Cancel) needs { Work } {
+priv fn run_task(d: Desk, s: coding.AgentSession, e: coding.Engine, browser: webmcp.Bridge, id: u64, move task: Task, cancel: core.Cancel, finish: core.Cancel) needs { Work } {
     let c: view ai.Client = e.client
     match move task {
         .StatusLine { run, command, payload, cwd, timeout_ms } => d.post(.StatusLine { run, lines: status_line_output(command, payload, cwd, timeout_ms) })
@@ -233,7 +232,7 @@ priv fn run_task(d: Desk, s: coding.AgentSession, e: coding.Engine, id: u64, mov
         .CheckMcp { server, reconnect } => d.post(.McpChecked(check_mcp(d.mcp, c, move server, reconnect, cancel)))
         .LogInMcp(server) => log_in_mcp(d, id, c, server, cancel)
         .LogOutMcp { name, url } => log_out_mcp(d, id, c, name, url)
-        .WebMcp(command) => d.report(id, .WebMcp(run_webmcp(command)))
+        .WebMcp(command) => d.report(id, .WebMcp(run_webmcp(browser, command)))
         .Share { id: session, jsonl, page, destination } => {
             d.report(id, .CommandDone(share_session(c, session, jsonl, page, destination, cancel)))
             std.sys.Fs.remove(page) ?? ()

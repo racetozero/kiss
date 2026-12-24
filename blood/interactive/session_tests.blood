@@ -366,7 +366,7 @@ priv fn work_beside(s: coding.AgentSession, e: coding.Engine, desk: Desk, x: Ctx
     let seen = Seen {}
     provide { coding.Provider.Live(e.client), agent.Tools.None, Screen(desk) } {
         scope {
-            let work = fork { desk.serve(s, e) }
+            let work = fork { desk.serve(s, e, x.browser) }
             body(mut app, x, mut seen)
             desk.close()
             work.join_ok()

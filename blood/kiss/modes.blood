@@ -1,6 +1,6 @@
-/// The modes that run an agent session: one place for each. [[run_mode]] makes the client, forks its
-/// upkeep, and calls one of them. A mode answers the exit code; a failure prints as `error: ...` and
-/// ends with code 1.
+/// The modes that run an agent session: one place for each. [[run_mode]] opens the [[Services]], runs
+/// their background work, and calls one of these. A mode answers the exit code; a failure prints as
+/// `error: ...` and ends with code 1.
 namespace kiss
 
 priv fn missing(mode: str) -> ai.Error {
@@ -8,16 +8,16 @@ priv fn missing(mode: str) -> ai.Error {
 }
 
 /// `kiss [MESSAGES]`
-priv fn run_interactive(_run: Run, _c: ai.Client) -> u8 needs { Io, Console } fails { ai.Error } { fail missing("interactive") }
+priv fn run_interactive(_run: Run, _s: Services) -> u8 needs { Io, Console } fails { ai.Error } { fail missing("interactive") }
 
 /// `kiss --print [MESSAGES]`
-priv fn run_print(_run: Run, _c: ai.Client) -> u8 needs { Io, Console } fails { ai.Error } { fail missing("print") }
+priv fn run_print(_run: Run, _s: Services) -> u8 needs { Io, Console } fails { ai.Error } { fail missing("print") }
 
 /// `kiss --mode json [MESSAGES]`
-priv fn run_json(_run: Run, _c: ai.Client) -> u8 needs { Io, Console } fails { ai.Error } { fail missing("json") }
+priv fn run_json(_run: Run, _s: Services) -> u8 needs { Io, Console } fails { ai.Error } { fail missing("json") }
 
 /// `kiss --mode rpc [--rpc-listen ADDR]`
-priv fn run_rpc(_run: Run, _c: ai.Client) -> u8 needs { Io, Console } fails { ai.Error } { fail missing("rpc") }
+priv fn run_rpc(_run: Run, _s: Services) -> u8 needs { Io, Console } fails { ai.Error } { fail missing("rpc") }
 
 /// `kiss acp`
-priv fn run_acp(_run: Run, _c: ai.Client) -> u8 needs { Io, Console } fails { ai.Error } { fail missing("acp") }
+priv fn run_acp(_run: Run, _s: Services) -> u8 needs { Io, Console } fails { ai.Error } { fail missing("acp") }

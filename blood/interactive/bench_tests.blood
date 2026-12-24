@@ -24,6 +24,7 @@ pub linear struct Bench {
     engine: coding.Engine
     desk: Desk
     files: filesearch.FileSearch
+    browser: webmcp.Bridge
     args: cmdline.Args
 }
 
@@ -41,7 +42,7 @@ priv fn bench_with(move client: ai.Client, move registry: ai.Registry, move m: c
     let kit = coding.Toolkit.new(no_home(), m.cwd().to_owned(), m.cwd().to_owned(), plain())
     let engine = coding.Engine.new(move client, move registry)
     let session = coding.AgentSession.new(engine, coding.SessionSetup { manager: move m, settings, system_prompt: "test prompt", model, kit, api_key: .None })
-    Bench { session, engine, desk: Desk.new(), files: filesearch.FileSearch.new(search.GitEnv {}), args: no_args() }
+    Bench { session, engine, desk: Desk.new(), files: filesearch.FileSearch.new(search.GitEnv {}), browser: webmcp.Bridge.new(webmcp.Config {}), args: no_args() }
 }
 
 /// The command line `kiss`.
@@ -54,10 +55,11 @@ priv fn no_args() -> cmdline.Args {
     }
 }
 
-pub fn Bench.x(b: view Bench) -> Ctx { Ctx { session: b.session, engine: b.engine, desk: b.desk, files: b.files, args: b.args, cwd: "/synthetic" } }
+pub fn Bench.x(b: view Bench) -> Ctx { Ctx { session: b.session, engine: b.engine, desk: b.desk, files: b.files, browser: b.browser, args: b.args, cwd: "/synthetic" } }
 
 pub fn Bench.release(move b: Bench) needs { TestIo } {
-    let Bench { session, engine, desk, files, .. } = move b
+    let Bench { session, engine, desk, files, browser, .. } = move b
+    browser.release()
     files.release()
     session.release()
     desk.release()

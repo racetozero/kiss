@@ -8,6 +8,7 @@ pub struct Ctx {
     pub engine: view coding.Engine
     pub desk: view Desk
     pub files: view filesearch.FileSearch
+    pub browser: view webmcp.Bridge
     pub args: view cmdline.Args
     /// The working directory of the process.
     pub cwd: view str

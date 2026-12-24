@@ -1,25 +1,25 @@
-/// The place where the package `webmcp` joins. Until it can connect to Chrome, `/webmcp` says that
-/// this build does not have it. The rest of the package only uses the names of this file.
+/// `/webmcp` on the bridge to Chrome that the program root owns and serves.
 namespace interactive
 
 @derive(Copy, Eq)
 pub enum WebMcpCommand { Connect, List, Disconnect }
 
-pub struct WebMcpTool { pub origin: str, pub name: str, pub title: str }
-
 pub enum WebMcpAnswer {
     Connected
-    Listed(Vec<WebMcpTool>)
+    Listed(Vec<webmcp.ToolInfo>)
     Disconnected
 }
 
-priv fn run_webmcp(command: WebMcpCommand) -> Result<WebMcpAnswer, str> {
+priv fn run_webmcp(b: webmcp.Bridge, command: WebMcpCommand) -> Result<WebMcpAnswer, str> {
     match command {
-        .Connect => .Err("this build of kiss has no WebMCP client yet")
-        .List => .Err("not connected. Run /webmcp first")
-        .Disconnect => .Ok(.Disconnected)
+        .Connect => match try b.connect() {
+            .Ok(_) => .Ok(.Connected)
+            .Err(error) => .Err(error.full())
+        }
+        .List => if b.is_connected() { .Ok(.Listed(b.tools())) } else { .Err("not connected. Run /webmcp first") }
+        .Disconnect => {
+            b.disconnect()
+            .Ok(.Disconnected)
+        }
     }
 }
-
-/// What the model reads about the tool.
-priv fn webmcp_spec() -> agent.ToolSpec { agent.ToolSpec.new(webmcp.TOOL_NAME, "", "{\"type\":\"object\"}") }

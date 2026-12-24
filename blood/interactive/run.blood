@@ -118,8 +118,12 @@ priv fn earlier(a: Option<u64>, b: Option<u64>) -> Option<u64> {
 }
 
 /// Runs the interactive mode and answers the exit code. `env` and `cwd` are those of the process, and
-/// `resume_token` is the secret for terminals that bring programs back.
-pub fn run(args: cmdline.Args, env: ai.Environment, cwd: str, resume_token: Option<str>) -> u8 needs { RunIo } fails { ai.Error } {
+/// `resume_token` is the secret for terminals that bring programs back. The caller runs
+/// [[webmcp.Bridge.run]] of `browser`; everything else that works beside the screen is started here.
+///
+/// The first frame waits for nothing: the session and its provider client are made while the user
+/// already types.
+pub fn run(args: cmdline.Args, env: ai.Environment, cwd: str, resume_token: Option<str>, browser: webmcp.Bridge) -> u8 needs { RunIo } fails { ai.Error } {
     let hosts = parts.TerminalHosts.from_env(env, resume_token, cwd)
     let console = Console.open(env) catch { e => {
         hosts.release()
@@ -128,7 +132,7 @@ pub fn run(args: cmdline.Args, env: ai.Environment, cwd: str, resume_token: Opti
     let result: Result<(), ai.Error> = .Ok(())
     scope {
         let reports = fork { hosts.run() }
-        result = run_console(mut console, args, env, cwd, hosts)
+        result = run_console(mut console, args, env, cwd, hosts, browser)
         hosts.shutdown()
         reports.join_ok()
     }
@@ -141,7 +145,7 @@ pub fn run(args: cmdline.Args, env: ai.Environment, cwd: str, resume_token: Opti
 }
 
 /// The start and the loop. A failure shows after the terminal is given back.
-priv fn run_console(mut c: Console, args: cmdline.Args, env: ai.Environment, cwd: str, hosts: parts.TerminalHosts) -> Result<(), ai.Error> needs { RunIo } {
+priv fn run_console(mut c: Console, args: cmdline.Args, env: ai.Environment, cwd: str, hosts: parts.TerminalHosts, browser: webmcp.Bridge) -> Result<(), ai.Error> needs { RunIo } {
     let editor = tui.Editor.new(tui.Theme.dark())
     editor.placeholder = "Ask anything. / for commands, @ for files, ! for shell."
     let notifications = parts.Notifications.from_env(env)
@@ -162,8 +166,8 @@ priv fn run_console(mut c: Console, args: cmdline.Args, env: ai.Environment, cwd
             desk.mcp.session.replace(move servers)
             let files = filesearch.FileSearch.new(git_env(env, cwd))
             let first = FirstState { settings, skills, templates: prompt_templates, context_files: context_file_paths, models: enabled_models, message: initial_message, needs_login, warnings, submits }
-            let x = Ctx { session, engine, desk, files, args, cwd }
-            let ended = with_session(mut c, engine, desk, x, move first, move editor, move notifications, hosts)
+            let x = Ctx { session, engine, desk, files, browser, args, cwd }
+            let ended = with_session(mut c, engine, desk, browser, x, move first, move editor, move notifications, hosts)
             files.release()
             session.release()
             desk.release()
@@ -272,17 +276,17 @@ priv struct FirstState {
     submits: bool
 }
 
-/// Runs the loop with the background work of the session and of the screen around it. `engine` and
-/// `desk` are those of `x`, because a layer borrows from a parameter only.
-priv fn with_session(mut c: Console, engine: coding.Engine, desk: Desk, x: Ctx, move first: FirstState, move editor: tui.Editor, move notifications: parts.Notifications, hosts: parts.TerminalHosts) -> Result<(), ai.Error> needs { RunIo } {
+/// Runs the loop with the background work of the session and of the screen around it. `engine`,
+/// `desk` and `browser` are those of `x`, because a layer borrows from a parameter only.
+priv fn with_session(mut c: Console, engine: coding.Engine, desk: Desk, browser: webmcp.Bridge, x: Ctx, move first: FirstState, move editor: tui.Editor, move notifications: parts.Notifications, hosts: parts.TerminalHosts) -> Result<(), ai.Error> needs { RunIo } {
     let result: Result<(), ai.Error> = .Ok(())
-    provide { coding.Provider.Live(engine.client), agent.Tools.None, SessionServers(desk.mcp.session, engine.client), Screen(desk) } {
+    provide { coding.Provider.Live(engine.client), agent.Tools.None, webmcp.Tools(browser), SessionServers(desk.mcp.session, engine.client), Screen(desk) } {
         let ended = core.Cancel.new()
         scope {
             // Closes idle WebSockets, and keeps the runs of Cursor alive that wait for a tool.
             let upkeep = fork { x.engine.client.upkeep() }
             let life = fork { x.session.live(x.engine) { let _ = ended.wait() } }
-            let work = fork { x.desk.serve(x.session, x.engine) }
+            let work = fork { x.desk.serve(x.session, x.engine, x.browser) }
             let search_ = fork { x.files.run() }
             result = drive(mut c, x, first, move editor, move notifications, hosts)
             // The user gets the terminal back before the last work has ended.
