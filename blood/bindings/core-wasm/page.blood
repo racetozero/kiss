@@ -1,0 +1,130 @@
+/// The functions of `js/kiss_core_wasm.js`, and the clock and the host of the loop that use them.
+///
+/// JavaScript answers a model request or a tool call with a promise. [[Page.wait]] is the one place
+/// where the loop waits for them: there the whole stack goes into a buffer, the export returns to
+/// JavaScript, and it goes on with the next message (Asyncify, a pass of `wasm-opt`). So the loop is
+/// `agent.run`, the same as in the native program.
+namespace kernel
+
+pub shareable extern service Page {
+    /// The answer of the export that runs now.
+    priv fn reply(text: [u8]) = "kiss_reply"
+    /// An event for the callback of the prompt.
+    priv fn event(json: [u8]) = "kiss_event"
+    /// Asks the model provider. Its answer comes through [[Page.wait]].
+    priv fn request(json: [u8]) = "kiss_request"
+    /// Starts a tool. Its answer comes through [[Page.wait]] too.
+    priv fn tool(index: u32, id: [u8], name: [u8], args: [u8]) = "kiss_tool"
+    /// Waits for the next message and answers its [[Kind]].
+    priv fn wait() -> u32 = "kiss_wait"
+    /// The tool that the message belongs to.
+    priv fn index() -> u32 = "kiss_index"
+    /// The length of the message.
+    priv fn size() -> u32 = "kiss_size"
+    priv fn take(mut out: [u8]) = "kiss_take"
+    /// Something for the console of the page.
+    priv fn complain(text: [u8]) = "kiss_complain"
+    /// Milliseconds since 1970.
+    priv fn now() -> f64 = "kiss_now"
+}
+
+/// What a message is. The loader has the same numbers.
+priv const STREAM_EVENT: u32 = 0
+priv const RESPONSE: u32 = 1
+priv const MODEL_FAILED: u32 = 2
+priv const CANCELLED: u32 = 3
+priv const TOOL_UPDATE: u32 = 4
+priv const TOOL_RESULT: u32 = 5
+priv const TOOL_FAILED: u32 = 6
+
+pub layer Page.Clock: std.sys.Clock needs { Page } {
+    fn now() -> u64 { (Page.now() * 1_000_000.0).to_u64() }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: Page.now().to_i64() * 1_000_000 } }
+    fn zone_offset(t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(d: std.time.Duration) {}
+}
+
+/// The text of the message that [[Page.wait]] announced.
+priv fn message_text() -> str needs { Page } {
+    let bytes: Vec<u8> = Vec.filled(Page.size().to_u64(), 0)
+    Page.take(mut bytes)
+    std.text.from_utf8(bytes) ?? ""
+}
+
+/// The host of one run.
+pub layer Page.Host(k: Kernel): agent.Host needs { Page, std.sys.Clock } {
+    fn stream(model: ai.Model, context: ai.Context, options: ai.StreamOptions, emit: ai.Event -> ()) -> Option<ai.AssistantMessage> {
+        let answer = ai.AssistantMessage.empty(model.api, model.provider, model.id)
+        emit(.Start(answer))
+        Page.request(request_json(model, context, options))
+        let kind = Page.wait()
+        while kind == STREAM_EVENT {
+            forward_event(message_text(), emit)
+            kind = Page.wait()
+        }
+        try {
+            if kind == RESPONSE { read_response(message_text(), mut answer)? } else {
+                answer.stop_reason = if kind == CANCELLED { .Aborted } else { .Error }
+                answer.error_message = .Some(if kind == CANCELLED { "Operation aborted" } else { message_text() })
+            }
+        } catch { e => {
+            answer.stop_reason = .Error
+            answer.error_message = .Some(e.text.clone())
+        } }
+        .Some(answer)
+    }
+
+    fn event(e: agent.Event) {
+        if !k.state.with_mutex({ mut s => s.wants_events }) { return }
+        let out = std.bytes.Bytes.new()
+        e.write_json(mut out)
+        Page.event(out)
+    }
+
+    fn steering_messages() -> Vec<agent.AgentMessage> { k.state.with_mutex{ mut s => std.mem.take(mut s.steering) } }
+    fn follow_up_messages() -> Vec<agent.AgentMessage> { k.state.with_mutex{ mut s => std.mem.take(mut s.follow_up) } }
+
+    fn should_stop_after_turn(turn: agent.Turn) -> bool {
+        k.state.with_mutex{ mut s =>
+            s.turns += 1
+            s.turns >= s.max_turns
+        }
+    }
+}
+
+/// The tools of the page. All calls of a batch run at the same time, and the loop waits for the
+/// first that ends.
+pub layer Page.Tools: agent.Tools needs { Page } {
+    fn execute(call: agent.Call, update: agent.ToolResult -> ()) -> agent.ToolResult fails { ai.Error } {
+        Page.tool(0, call.id, call.name, call.args.dump())
+        let ended = wait_for_tool({ _, partial => update(partial) })
+        if ended.failure is .Some(e) { fail e.clone() }
+        ended.result
+    }
+
+    fn start(index: u64, call: agent.Call) -> bool {
+        Page.tool(index.to_u32(), call.id, call.name, call.args.dump())
+        true
+    }
+
+    fn next_ended(update: (u64, agent.ToolResult) -> ()) -> agent.Ended { wait_for_tool(update) }
+}
+
+priv fn wait_for_tool(update: (u64, agent.ToolResult) -> ()) -> agent.Ended needs { Page } {
+    loop {
+        let kind = Page.wait()
+        let index = Page.index().to_u64()
+        let text = message_text()
+        if kind == TOOL_FAILED { return agent.Ended { index, result: agent.ToolResult {}, failure: .Some(ai.Error.new(text)) } }
+        match try read_tool_result(text) {
+            .Ok(result) => {
+                if kind == TOOL_RESULT { return agent.Ended { index, result: result.clone() } }
+                update(index, result)
+            }
+            .Err(e) => {
+                if kind == TOOL_RESULT { return agent.Ended { index, result: agent.ToolResult {}, failure: .Some(e.clone()) } }
+                Page.complain("invalid KISS tool update: ${e.text}")
+            }
+        }
+    }
+}

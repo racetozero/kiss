@@ -265,12 +265,18 @@ priv fn run_parallel(calls: Vec<Asked>, prepared: Vec<Prepared>, limit: u64, can
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let next: u64 = 0
         let active: u64 = 0
+        // The active calls that a layer of `Tools` runs outside of Blood.
+        let outside: u64 = 0
         while next < calls.len() || active > 0 {
             while next < calls.len() && active < limit {
                 let i = next
                 next += 1
-                if prepared[i] is .Ready(_) && !cancel.is_cancelled() {
+                if prepared[i] is .Ready(args) && !cancel.is_cancelled() {
                     active += 1
+                    if Tools.start(i, Call { id: calls[i].call.id, name: calls[i].call.name, args, cancel }) {
+                        outside += 1
+                        continue
+                    }
                     tasks.push_linear(fork { execute_and_send(i, calls[i].call, prepared[i], cancel, done) })
                 } else {
                     results[i] = execute(calls[i].call, prepared[i], cancel)
@@ -278,10 +284,24 @@ priv fn run_parallel(calls: Vec<Asked>, prepared: Vec<Prepared>, limit: u64, can
                 }
             }
             if active > 0 {
-                let ended = done.recv() catch { std.sync.ChannelClosed { .. } => break }
-                let (i, result) = move ended
+                let i: u64 = 0
+                if outside > 0 {
+                    outside -= 1
+                    let Ended { index, result, failure } = Tools.next_ended({ index, partial =>
+                        if prepared[index] is .Ready(args) {
+                            Host.event(.ToolExecutionUpdate { id: calls[index].call.id, name: calls[index].call.name, args, partial })
+                        }
+                    })
+                    i = index
+                    results[i] = if failure is .Some(e) { failed(e.full()) } else { move result }
+                    if prepared[i] is .Ready(args) { finish_call(Call { id: calls[i].call.id, name: calls[i].call.name, args, cancel }, mut results[i]) }
+                } else {
+                    let ended = done.recv() catch { std.sync.ChannelClosed { .. } => break }
+                    let (index, result) = move ended
+                    i = index
+                    results[i] = move result
+                }
                 active -= 1
-                results[i] = move result
                 Host.event(.ToolExecutionEnd { id: calls[i].call.id, name: calls[i].call.name, result: results[i] })
             }
         }
@@ -327,6 +347,12 @@ priv fn execute(tool_call: ai.ToolCall, prepared: Prepared, cancel: core.Cancel)
     let result = Tools.execute(call, { partial =>
         Host.event(.ToolExecutionUpdate { id: call.id, name: call.name, args: call.args, partial })
     }) catch { e => failed(e.full()) }
+    finish_call(call, mut result)
+    result
+}
+
+/// Gives the host its say about the result of a call.
+priv fn finish_call(call: Call, mut result: ToolResult) needs { Host } {
     if Host.after_tool_call(call, result) is .Some(over) {
         if over.content is .Some(content) { result.content = content.clone() }
         if over.details is .Some(details) { result.details = details.clone() }
@@ -334,5 +360,4 @@ priv fn execute(tool_call: ai.ToolCall, prepared: Prepared, cancel: core.Cancel)
         if over.terminate is .Some(terminate) { result.terminate = terminate }
         if over.is_error is .Some(is_error) { result.is_error = is_error }
     }
-    result
 }

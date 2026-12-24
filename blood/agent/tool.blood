@@ -58,6 +58,23 @@ pub shareable service Tools {
     /// Runs one call. A failure becomes an error result that the model reads. `update` may be
     /// called any number of times with the output so far.
     fn execute(call: Call, update: ToolResult -> ()) -> ToolResult from {} fails { ai.Error };
+
+    /// Starts one call of a batch that may run in parallel, and answers whether it did. A layer whose
+    /// tools run outside of Blood does this, where one thread has to wait for all of them: in a web
+    /// page a forked task would run to its end before the next one starts. Without it the loop runs
+    /// [[Tools.execute]] in one task for each call.
+    fn start(index: u64, call: Call) -> bool { false }
+
+    /// Waits until one of the calls that [[Tools.start]] took has ended. `update` gets the output so
+    /// far of any of them, with its index.
+    fn next_ended(update: (u64, ToolResult) -> ()) -> Ended from {} { Ended { index: 0, result: ToolResult {}, failure: .Some(ai.Error.new("no tool call was started")) } }
+}
+
+/// A call that is over, for [[Tools.next_ended]]. `result` counts when there is no failure.
+pub struct Ended {
+    pub index: u64
+    pub result: ToolResult
+    pub failure: Option<ai.Error> = .None
 }
 
 /// The end of the chain of layers, which has no tool.

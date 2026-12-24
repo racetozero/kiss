@@ -1,0 +1,9 @@
+pkg/
+native/build/
+node/native/
+node_modules/
+.venv/
+*.dylib
+*.so
+*.egg-info/
+.pytest_cache/

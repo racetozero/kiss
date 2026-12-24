@@ -1,0 +1,39 @@
+{
+  "name": "kiss-agent-sdk-wasm",
+  "version": "0.0.51",
+  "description": "Full KISS agent kernel running inside browser WebAssembly",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/racetozero/kiss.git",
+    "directory": "blood/bindings/core-wasm"
+  },
+  "files": [
+    "browser.js",
+    "browser.d.ts",
+    "pkg/kiss_core_wasm.js",
+    "pkg/kiss_core_wasm_bg.wasm",
+    "README.md",
+    "LICENSE"
+  ],
+  "type": "module",
+  "sideEffects": [
+    "./pkg/kiss_core_wasm.js"
+  ],
+  "module": "./browser.js",
+  "types": "./browser.d.ts",
+  "exports": {
+    ".": {
+      "types": "./browser.d.ts",
+      "import": "./browser.js"
+    }
+  },
+  "scripts": {
+    "build": "bun ../scripts/build-wasm.mjs kernel kiss_core_wasm env.kiss_wait",
+    "test": "deno test --allow-read --allow-net test/*.ts",
+    "test:size": "node test/size.mjs && node test/wasm_memory.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
