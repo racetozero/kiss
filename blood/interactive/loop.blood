@@ -94,7 +94,11 @@ priv fn drive(mut c: Console, x: Ctx, first: FirstState, move editor: tui.Editor
             break
         } }
         let sources = [inbox.source(), found.source(), c.window, c.keys]
-        let woken = std.sync.wait_any(mut c.slot, sources[..if c.keys_ended { 3 } else { 4 }], next) ?? break
+        // Until a frame that is planned already, more text of an answer changes nothing on the screen,
+        // and waking for each piece costs more than drawing. Only the window and the keys count.
+        let first: u32 = if pace.dirty && next is .Some(_) && app.is_busy(x.session) { 2 } else { 0 }
+        let ready = std.sync.wait_any(mut c.slot, sources[first.to_u64()..if c.keys_ended { 3 } else { 4 }], next) ?? break
+        let woken: Option<u32> = if ready is .Some(i) { .Some(first + i) } else { .None }
         let now = std.sync.wait_clock_ns()
         if c.check_window(woken == .Some(2), now) {
             pace.dirty = true
