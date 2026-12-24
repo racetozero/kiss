@@ -1,0 +1,324 @@
+/// The menus that open while the user types: `/commands` with their arguments, skills, and `@files`.
+namespace interactive
+
+priv const MENU_ROWS: u64 = 8
+
+/// The commands that the editor offers: the built-in ones, then prompt templates, saved workflows
+/// and skills, where a name that is taken hides the later ones.
+priv fn command_items(templates: Vec<coding.PromptTemplate>, skills: Vec<coding.Skill>, workflows: Vec<coding.SavedWorkflow>) -> (Vec<tui.SelectItem>, Vec<Replacement>) {
+    let items: Vec<tui.SelectItem> = []
+    let replacements: Vec<Replacement> = []
+    let used = Set.new<str>()
+    for command in slash.commands() {
+        let detail = if command.argument_hint is .Some(hint) { "$hint  ${command.description}" } else { command.description.clone() }
+        items.push(tui.SelectItem { label: command.name.clone(), detail: .Some(detail), value: items.len() })
+        replacements.push(.CommandName(command.name.clone()))
+        let _ = used.insert(command.name.clone())
+    }
+    for t in templates {
+        items.push(tui.SelectItem { label: t.name.clone(), detail: .Some(if t.description.is_empty() { "Prompt template" } else { "Prompt: ${t.description}" }), value: items.len() })
+        replacements.push(.CommandName(t.name.clone()))
+        let _ = used.insert(t.name.clone())
+    }
+    for w in workflows {
+        if !used.insert(w.name.clone()) { continue }
+        items.push(tui.SelectItem { label: w.name.clone(), detail: .Some(if w.description.is_empty() { "Saved workflow" } else { "Workflow: ${w.description}" }), value: items.len() })
+        replacements.push(.CommandName(w.name.clone()))
+    }
+    for skill in skills {
+        if !used.insert(skill.name.clone()) { continue }
+        items.push(tui.SelectItem { label: skill.name.clone(), detail: .Some("Skill: ${skill.description}"), value: items.len() })
+        replacements.push(.Skill { prefix: "/${skill.name}", sigil: "/", name: skill.name.clone() })
+    }
+    (items, replacements)
+}
+
+/// What follows the slash while the user types the name of a command. Submitting trims the text, so
+/// white space in front still makes a command.
+priv fn command_query(text: str) -> Option<str> {
+    let rest = trim_start(text)
+    if !rest.starts_with("/") || has_whitespace(rest) { return .None }
+    .Some(rest[1..].clone())
+}
+
+priv fn trim_start(text: str) -> str {
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        if !std.text.is_whitespace(c.c) { break }
+        at += c.len
+    }
+    text[at..].clone()
+}
+
+priv fn has_whitespace(text: str) -> bool {
+    for c in text.chars() { if std.text.is_whitespace(c) { return true } }
+    false
+}
+
+priv struct Candidate { label: str, detail: Option<str>, value: str, search: str }
+
+/// The choices for the argument of `command`, best match first. `.None` when it has no choices.
+priv fn command_arguments(app: App, x: Ctx, command: str, query: str) -> Option<(Vec<tui.SelectItem>, Vec<Replacement>)> needs { std.sys.Fs } {
+    let found: Vec<Candidate> = []
+    match command {
+        "model" => {
+            let r: view ai.Registry = x.engine.registry
+            let access = ModelAccess.of(x.engine.client)
+            for i in 0..r.len() {
+                let provider = r.provider(i).to_owned()
+                let id = r.id(i).to_owned()
+                if !access.allows(provider, id) { continue }
+                found.push(Candidate { label: id.clone(), detail: .Some(provider.clone()), value: "$provider/$id", search: "$provider/$id ${r.display_name(i)}" })
+            }
+        }
+        "thinking" => {
+            let model = x.session.model()
+            if model.reasoning {
+                for level in model.supported_thinking_levels() { found.push(Candidate { label: level.as_str(), detail: .None, value: level.as_str(), search: level.as_str() }) }
+            }
+        }
+        "login" => for provider in login_providers() { found.push(Candidate { label: provider.clone(), detail: .Some("provider authentication"), value: provider.clone(), search: provider.clone() }) }
+        "webmcp" => for pair in [("connect", "Connect to Chrome"), ("list", "Show active page tools"), ("disconnect", "Disconnect from Chrome")] {
+            found.push(Candidate { label: pair.0.clone(), detail: .Some(pair.1.clone()), value: pair.0.clone(), search: pair.0.clone() })
+        }
+        _ => return .None
+    }
+    let prepared = tui.PreparedFuzzyQuery.new(query)
+    let ranked: Vec<(u64, i64)> = []
+    for i in 0..found.len() { if prepared.score(found[i].search) is .Some(score) { ranked.push((i, score)) } }
+    ranked.sort_by { a, b =>
+        if a.1 != b.1 { return b.1.cmp(a.1) }
+        // The order of the catalog decides between equal labels.
+        if found[a.0].label != found[b.0].label { found[a.0].label.cmp(found[b.0].label) } else { a.0.cmp(b.0) }
+    }
+    let items: Vec<tui.SelectItem> = []
+    let replacements: Vec<Replacement> = []
+    for pair in ranked {
+        let c = found[pair.0]
+        items.push(tui.SelectItem { label: c.label.clone(), detail: c.detail.clone(), value: items.len() })
+        replacements.push(.CommandArgument { command: command.clone(), value: c.value.clone() })
+    }
+    .Some((move items, move replacements))
+}
+
+/// The word before the cursor when it can name a skill: its text, its sigil, and the name so far.
+/// `/` starts a skill only behind other skills, because the first `/` of a line starts a command.
+priv fn skill_word(editor: tui.Editor, skills: Vec<coding.Skill>) -> Option<(str, str, str)> {
+    let before = editor.line_before_cursor()
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < before.len() {
+        let c = std.text.decode_char(before, at)
+        at += c.len
+        if std.text.is_whitespace(c.c) { start = at }
+    }
+    let word = before[start..].clone()
+    let sigil = if word.starts_with("$") { "$" } else if word.starts_with("/") && start > 0 { "/" } else { return .None }
+    if sigil == "/" {
+        let ahead = ai.trim(before[..start].clone()).to_owned()
+        if !ahead.is_empty() {
+            let .Some(invocation) = coding.parse_invocation(ahead, skills) else { return .None }
+            if !invocation.request.is_empty() { return .None }
+        }
+    }
+    let name = word[1..].clone()
+    .Some((move word, sigil, move name))
+}
+
+/// Opens, updates or closes the command menu after the text changed. [[App.sync_file_menu]] runs
+/// next.
+pub fn App.sync_command_menu(mut app: App, x: Ctx) needs { std.sys.Fs } {
+    app.command_menu = .None
+    let text = app.editor.text()
+    if command_query(text) is .Some(query) {
+        let (items, replacements) = command_items(app.templates, app.skills, app.workflows)
+        for r in mut replacements {
+            if r is .Skill { sigil, name, .. } { r = .Skill { prefix: "/$query", sigil: sigil.clone(), name: name.clone() } }
+        }
+        let list = tui.SelectList.new("Commands", move items, app.theme.clone())
+        list.max_visible = MENU_ROWS
+        list.set_filter(query)
+        app.command_menu = .Some(CommandMenu { list, replacements })
+        return
+    }
+    if skill_word(app.editor, app.skills) is .Some(word) {
+        let items: Vec<tui.SelectItem> = []
+        let replacements: Vec<Replacement> = []
+        for skill in app.skills {
+            items.push(tui.SelectItem { label: skill.name.clone(), detail: .Some(skill.description.clone()), value: items.len() })
+            replacements.push(.Skill { prefix: word.0.clone(), sigil: word.1.clone(), name: skill.name.clone() })
+        }
+        let list = tui.SelectList.new("Skills", move items, app.theme.clone())
+        list.max_visible = MENU_ROWS
+        list.set_filter(word.2)
+        app.command_menu = .Some(CommandMenu { list, replacements })
+        return
+    }
+    if !text.starts_with("/") || text.contains("\n") { return }
+    let space = text.find(" ") ?? return
+    let command = text[1..space].clone()
+    let choices = command_arguments(app, x, command, text[space + 1..].clone())
+    if move choices is .Some(found) {
+        let (items, replacements) = move found
+        if items.is_empty() { return }
+        let list = tui.SelectList.new("/$command", move items, app.theme.clone())
+        list.max_visible = MENU_ROWS
+        app.command_menu = .Some(CommandMenu { list, replacements })
+    }
+}
+
+/// What a key did with the command menu.
+priv enum MenuKey { Ignored, Handled, Submit(tui.EditorSubmission) }
+
+priv fn is_plain(key: tui.KeyEvent) -> bool { !key.ctrl && !key.alt && !key.shift }
+
+pub fn App.command_menu_key(mut app: App, key: tui.KeyEvent) -> MenuKey {
+    let open = std.mem.replace(mut app.command_menu, .None)
+    let .Some(menu) = move open else { return .Ignored }
+    match key.key {
+        .Escape => return .Handled
+        .Up => menu.list.move_selection(-1)
+        .Down => menu.list.move_selection(1)
+        .Tab if is_plain(key) => {
+            if menu.selected() is .Some(chosen) {
+                apply_completion(mut app.editor, chosen)
+                return .Handled
+            }
+        }
+        .Enter if is_plain(key) => {
+            let chosen = menu.selected()
+            if chosen is .Some(r) { apply_completion(mut app.editor, r) }
+            return if chosen is .Some(.Skill { .. }) { .Handled } else { .Submit(app.editor.take_submission()) }
+        }
+        _ => {
+            app.command_menu = .Some(move menu)
+            return .Ignored
+        }
+    }
+    app.command_menu = .Some(move menu)
+    .Handled
+}
+
+pub fn CommandMenu.selected(mut m: CommandMenu) -> Option<Replacement> {
+    let at: Option<u64> = if m.list.current() is .Some(item) { .Some(item.value) } else { .None }
+    m.replacements.get_cloned(at?)
+}
+
+priv fn apply_completion(mut editor: tui.Editor, r: Replacement) {
+    match r {
+        .CommandName(name) => editor.set_text("/$name ")
+        .CommandArgument { command, value } => editor.set_text("/$command $value")
+        .Skill { prefix, sigil, name } => { let _ = editor.replace_prefix_before_cursor(prefix, "$sigil$name ") }
+    }
+}
+
+// ----- files ----------------------------------------------------------------
+
+/// The `@path` before the cursor, or `.None`. It starts at a border between words, may follow an
+/// opening bracket, and may be quoted when it has spaces.
+pub fn file_prefix(editor: tui.Editor) -> Option<str> {
+    let text = editor.line_before_cursor().to_owned()
+    if (try text.rfind("@\"")).ok() is .Some(start) {
+        let before: u8 = if start == 0 { ' ' } else { text.byte(start - 1) }
+        if (is_border(before) || before is '(' | '[' | '{' | '<' | '`') && !text[start + 2..].clone().contains("\"") { return .Some(text[start..].clone()) }
+    }
+    let start: u64 = 0
+    for i in 0..text.len() { if is_border(text.byte(i)) { start = i + 1 } }
+    let word = text[start..].clone()
+    while !word.is_empty() {
+        let closer = match word.byte(0) {
+            '(' => ")"
+            '[' => "]"
+            '{' => "}"
+            '<' => ">"
+            '`' => "`"
+            _ => break
+        }
+        let inner = word[1..].clone()
+        if inner.contains(closer) { break }
+        word = move inner
+    }
+    if word.starts_with("@") { .Some(word) } else { .None }
+}
+
+priv fn is_border(c: u8) -> bool { c is ' ' | '\t' | '"' | '\'' | '=' }
+
+pub fn App.close_file_menu(mut app: App, x: Ctx) {
+    x.files.cancel()
+    app.file_menu = .None
+    app.file_request = .None
+}
+
+/// Starts a search for the `@path` before the cursor, or closes the menu when there is none.
+pub fn App.sync_file_menu(mut app: App, x: Ctx) {
+    if app.command_menu is .None && file_prefix(app.editor) is .Some(prefix) {
+        let query = filesearch.FileSearchQuery.from_prefix(session_cwd(x.session), x.engine.client.env.home, prefix)
+        if query is .Some(q) {
+            app.file_request = .Some(x.files.search(q).request_id)
+            return
+        }
+    }
+    app.close_file_menu(x)
+}
+
+pub fn App.take_files(mut app: App, move found: filesearch.FileSearchResult) {
+    if app.file_request != .Some(found.request_id) || file_prefix(app.editor) != .Some(found.prefix.clone()) { return }
+    app.file_request = .None
+    // An empty result keeps the menu open, so that it does not close and open again while the user
+    // types a name.
+    let items: Vec<tui.SelectItem> = []
+    for match_ in found.values {
+        let path = match_.path.clone()
+        while path.ends_with("/") { path = path[..path.len() - 1].clone() }
+        let name = if (try path.rfind("/")).ok() is .Some(at) { path[at + 1..].clone() } else { path.clone() }
+        items.push(tui.SelectItem { label: if match_.is_directory { "$name/" } else { name }, detail: .Some(path), value: items.len() })
+    }
+    let list = tui.SelectList.new("", move items, app.theme.clone())
+    list.max_visible = FILE_MENU_ROWS
+    let filesearch.FileSearchResult { prefix, values, index_limited, .. } = move found
+    app.file_menu = .Some(FileMenu { prefix, list, values, index_limited })
+}
+
+/// Whether the file menu used the key.
+pub fn App.file_menu_key(mut app: App, x: Ctx, key: tui.KeyEvent) -> bool {
+    let open = std.mem.replace(mut app.file_menu, .None)
+    let .Some(menu) = move open else { return false }
+    if key.key is .Escape {
+        app.close_file_menu(x)
+        return true
+    }
+    // With no matches only Escape belongs to the menu: Enter submits, and the arrows move through
+    // the history.
+    if !menu.values.is_empty() {
+        match key.key {
+            .Up => menu.list.move_selection(-1)
+            .Down => menu.list.move_selection(1)
+            .Tab | .Enter if app.file_request is .Some(_) => {}
+            .Tab | .Enter if is_plain(key) => {
+                let at: Option<u64> = if menu.list.current() is .Some(item) { .Some(item.value) } else { .None }
+                if at is .Some(i) && i < menu.values.len() {
+                    app.editor.replace_prefix_before_cursor(menu.prefix, mention_text(menu.values[i]))
+                    app.sync_file_menu(x)
+                }
+                return true
+            }
+            _ => {
+                app.file_menu = .Some(move menu)
+                return false
+            }
+        }
+        app.file_menu = .Some(move menu)
+        return true
+    }
+    app.file_menu = .Some(move menu)
+    false
+}
+
+/// The text for a chosen file. A directory gets no closing quote and no space, so that the user can
+/// go on into it.
+priv fn mention_text(m: filesearch.FileSearchMatch) -> str {
+    let quoted = m.quoted || m.path.contains(" ")
+    if quoted { return if m.is_directory { "@\"${m.path}" } else { "@\"${m.path}\" " } }
+    if m.is_directory { "@${m.path}" } else { "@${m.path} " }
+}

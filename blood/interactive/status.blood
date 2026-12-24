@@ -1,0 +1,234 @@
+/// The footer, the status line of the user in its place, and the branch of Git.
+namespace interactive
+
+/// A runaway script must not take the whole screen.
+priv const STATUS_LINE_ROWS: u64 = 5
+
+/// The command of the setting `statusLine` and its last output. It runs again when the JSON that it
+/// would get changes, but not more often than the settings allow.
+pub struct StatusLine {
+    config: coding.StatusLineSettings
+    /// The last output, which shows in place of the footer.
+    lines: Vec<str> = []
+    /// What the command got last, so that an unchanged state starts nothing.
+    payload: Option<str> = .None
+    started_at: Option<u64> = .None
+    /// Names the current run, so that the result of an older one counts for nothing.
+    run: u64 = 0
+    is_running: bool = false
+}
+
+pub fn StatusLine.of(settings: coding.Settings) -> Option<StatusLine> {
+    let .Some(config) = settings.status_line else { return .None }
+    if config.command() is .None { return .None }
+    .Some(StatusLine { config: config.clone() })
+}
+
+/// Starts the command when its input changed. Answers when to look again, when a change waits for
+/// the time between two runs.
+pub fn App.refresh_status_line(mut app: App, x: Ctx, now: u64) -> Option<u64> needs { std.sys.Clock } {
+    let payload = ""
+    let command = ""
+    if app.status_line is .Some(line) {
+        if line.is_running { return .None }
+        // The time comes before the payload, so typing builds it seldom.
+        let next = if line.started_at is .Some(last) { last + line.config.debounce() * 1_000_000 } else { 0 }
+        if now < next { return .Some(next) }
+        app.name.refresh(x.session)
+        payload = status_payload(app, x.session)
+        if line.payload == .Some(payload.clone()) { return .None }
+        command = (line.config.command() ?? "").to_owned()
+    } else { return .None }
+    let taken = std.mem.replace(mut app.status_line, .None)
+    let .Some(line) = move taken else { return .None }
+    line.run += 1
+    line.is_running = true
+    line.started_at = .Some(now)
+    line.payload = .Some(payload.clone())
+    let _ = x.desk.start(.StatusLine { run: line.run, command, payload, cwd: session_cwd(x.session), timeout_ms: line.config.timeout() })
+    app.status_line = .Some(move line)
+    .None
+}
+
+pub fn App.take_status_line(mut app: App, run: u64, move lines: Vec<str>) {
+    let taken = std.mem.replace(mut app.status_line, .None)
+    let .Some(line) = move taken else { return }
+    if line.run == run {
+        line.is_running = false
+        if !lines.is_empty() { line.lines = move lines }
+    }
+    app.status_line = .Some(move line)
+}
+
+/// The JSON that a status line of Claude Code reads. Every field that a stock
+/// `~/.claude/statusline.sh` uses has Claude's name and shape; what only kiss has is under `kiss`.
+priv fn status_payload(app: App, s: coding.AgentSession) -> str needs { std.sys.Clock } {
+    let model = s.model()
+    let totals = s.totals()
+    let (used, window) = s.context_usage()
+    let percent = if window > 0 { std.f64.min(std.f64.round(used.to_f64() / window.to_f64() * 100.0), 100.0).to_u64() } else { 0 }
+    let (id, cwd, file) = s.manager.with { mut m =>
+        let path: core.Json = if m.session_file() is .Some(p) { .Str(p.to_owned()) } else { .Null }
+        (m.session_id().to_owned(), m.cwd().to_owned(), path)
+    }
+    object_of([
+        ("hook_event_name", .Str("Status"))
+        ("session_id", .Str(id))
+        ("transcript_path", file.clone())
+        ("cwd", .Str(cwd.clone()))
+        ("version", .Str(cmdline.VERSION))
+        ("model", object_of([("id", .Str(model.id.clone())), ("display_name", .Str(if model.name.is_empty() { model.id.clone() } else { model.name.clone() }))]))
+        ("workspace", object_of([("current_dir", .Str(cwd.clone())), ("project_dir", .Str(cwd.clone()))]))
+        ("output_style", object_of([("name", .Str("default"))]))
+        ("cost", object_of([
+            ("total_cost_usd", core.Json.from_f64(totals.cost.total)), ("total_duration_ms", .Null), ("total_api_duration_ms", .Null)
+            ("total_lines_added", .Null), ("total_lines_removed", .Null)
+        ]))
+        ("context_window", object_of([
+            ("total_input_tokens", core.Json.from_u64(totals.input)), ("total_output_tokens", core.Json.from_u64(totals.output))
+            ("context_window_size", core.Json.from_u64(window)), ("used_percentage", core.Json.from_u64(percent)), ("remaining_percentage", core.Json.from_u64(100 - percent))
+            ("current_usage", object_of([
+                ("input_tokens", core.Json.from_u64(totals.input)), ("output_tokens", core.Json.from_u64(totals.output))
+                ("cache_creation_input_tokens", core.Json.from_u64(totals.cache_write)), ("cache_read_input_tokens", core.Json.from_u64(totals.cache_read))
+            ]))
+        ]))
+        ("exceeds_200k_tokens", .Bool(used > 200_000))
+        ("kiss", object_of([
+            ("session_file", file), ("session_name", text_or_null(app.name.text)), ("git_branch", text_or_null(app.branch))
+            ("provider", .Str(model.provider.clone())), ("thinking_level", .Str(s.thinking_level().as_str()))
+        ]))
+    ]).dump()
+}
+
+priv fn object_of(move members: Vec<(str, core.Json)>) -> core.Json {
+    let out = core.JsonObject.new()
+    for pair in move members {
+        let (key, value) = move pair
+        out.set_owned(move key, move value)
+    }
+    .Object(out)
+}
+
+priv fn text_or_null(text: Option<str>) -> core.Json { if text is .Some(t) { .Str(t.clone()) } else { .Null } }
+
+/// Runs the command with `payload` on its standard input and answers its first lines. A failure of
+/// any kind gives no lines.
+priv fn status_line_output(command: str, payload: str, cwd: str, timeout_ms: u64) -> Vec<str> needs { std.sys.Process } {
+    let end = std.sync.wait_clock_ns() + timeout_ms * 1_000_000
+    let shell = std.sys.command("sh")
+    shell.args = ["-c", command.clone()]
+    shell.cwd = cwd.clone()
+    shell.timeout_ns = timeout_ms * 1_000_000
+    let options = std.sys.SpawnOptions { stdout: .Capture, stderr: .Null, ..std.sys.SpawnOptions.piped() }
+    let child = std.sys.spawn_io(shell, options) ?? return []
+    let text = std.bytes.Bytes.new()
+    // A command that does not read its input is no failure.
+    child.write_all(payload) ?? ()
+    child.close_stdin()
+    loop {
+        let now = std.sync.wait_clock_ns()
+        if now >= end || std.tasks.scope_cancelled() {
+            child.abort()
+            return []
+        }
+        let read = try child.read_stdout_within(mut text, std.num.min(end - now, 100_000_000))
+        match read {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => if !(e.kind is .TimedOut) { break }
+        }
+    }
+    let exit = child.close_exit() ?? return []
+    if !(exit is .Code(0)) { return [] }
+    let shown = std.text.from_utf8_lossy(text)
+    let out: Vec<str> = []
+    for line in lines_of(ai.trim(shown).to_owned()) {
+        if out.len() == STATUS_LINE_ROWS { break }
+        let kept: view str = line
+        while kept.ends_with("\r") { kept = kept[..kept.len() - 1] }
+        out.push(kept.to_owned())
+    }
+    out
+}
+
+/// `999`, `1.2k`, `34k`, `5.6M`, `78M`.
+pub fn format_tokens(n: u64) -> str {
+    if n < 1_000 { return "$n" }
+    if n < 10_000 { return "${fixed(n.to_f64() / 1_000.0, 1)}k" }
+    if n < 1_000_000 { return "${n / 1_000}k" }
+    if n < 10_000_000 { return "${fixed(n.to_f64() / 1_000_000.0, 1)}M" }
+    "${n / 1_000_000}M"
+}
+
+/// `{:.places}` of Rust.
+priv fn fixed(value: f64, places: u64) -> str { std.text.fmt_f64_fixed_ties_even(value, places) }
+
+/// The last rows: the directory and the name of the session, then usage and model.
+pub fn App.footer(app: App, x: Ctx, width: u64) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
+    if app.status_line is .Some(line) && !line.lines.is_empty() {
+        let pad = " ".repeat(line.config.padding ?? 0)
+        return [tui.truncate_to_width("$pad$l", width) for l in line.lines]
+    }
+    let s = x.session
+    let c: view ai.Client = x.engine.client
+    let model = s.model()
+    let totals = s.totals()
+    let (used, window) = s.context_usage()
+    let percent = if window > 0 { std.f64.min(used.to_f64() / window.to_f64() * 100.0, 100.0) } else { 0.0 }
+    let branch = if app.branch is .Some(b) { " ($b)" } else { "" }
+    let name = if app.name.text is .Some(n) { " • $n" } else { "" }
+    let path = "${c.env.abbreviate_home(session_cwd(s))}$branch$name"
+    let cache = if parts.usage_rate(totals) is .Some(rate) { "${fixed(rate, 1)}% cache" } else { "n/a cache" }
+    let left = "↑${format_tokens(totals.input)} ↓${format_tokens(totals.output)} R${format_tokens(totals.cache_read)} W${format_tokens(totals.cache_write)} · ${fixed(percent, 1)}% ctx · $cache · $$${fixed(totals.cost.total, 3)}"
+    let thinking = if model.reasoning { " · thinking ${s.thinking_level().as_str()}" } else { "" }
+    let voice = match app.voice_mode {
+        .Off => ""
+        .Hold => " · voice hold"
+        .Tap => " · voice tap"
+    }
+    let right = "(${model.provider}) ${model.id}$thinking${account_indicator(c, x.engine.registry.credential_provider(model.provider))}$voice"
+    let used_width = tui.display_width(left)
+    let right_width = tui.display_width(right)
+    let stats = if used_width + right_width + 2 <= width {
+        "$left${" ".repeat(width - used_width - right_width)}$right"
+    } else if width > used_width + 2 {
+        let short = tui.truncate_to_width(right, width - used_width - 2)
+        "$left${" ".repeat(width.saturating_sub(used_width + tui.display_width(short)))}$short"
+    } else {
+        tui.truncate_to_width(left, width)
+    }
+    [app.theme.fg("dim", tui.truncate_to_width(path, width)), app.theme.fg("dim", stats)]
+}
+
+/// A note such as ` · ⇄ 2/4 personal` for a provider with two or more accounts.
+priv fn account_indicator(c: ai.Client, provider: str) -> str needs { std.sys.Fs } {
+    let .Some(pool) = c.pool(provider) else { return "" }
+    if pool.accounts.len() < 2 { return "" }
+    let .Some(active) = pool.active() else { return "" }
+    " · ⇄ ${active.index + 1}/${pool.accounts.len()} ${active.label}"
+}
+
+pub fn session_cwd(s: coding.AgentSession) -> str { s.manager.with { mut m => m.cwd().to_owned() } }
+
+/// The branch that `HEAD` of the repository around `cwd` names, or `.None` outside a repository and
+/// for a detached head.
+pub fn read_git_branch(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    for directory in coding.ancestors(cwd) {
+        let dot_git = coding.join(directory, ".git")
+        let stat = std.sys.Fs.stat(dot_git) ?? continue
+        let git_dir = dot_git.clone()
+        if stat.kind is .File {
+            // A worktree or a submodule has a file that points to the real directory.
+            let pointer = std.sys.Fs.read_text(dot_git) ?? return .None
+            let text = ai.trim(pointer)
+            if !text.starts_with("gitdir:") { return .None }
+            git_dir = coding.join(directory, ai.trim(text[7..].clone()).to_owned())
+        } else if !(stat.kind is .Dir) { continue }
+        let head = std.sys.Fs.read_text(coding.join(git_dir, "HEAD")) ?? return .None
+        let reference = ai.trim(head)
+        if !reference.starts_with("ref: refs/heads/") { return .None }
+        return .Some(reference[16..].clone())
+    }
+    .None
+}
+
+pub fn App.refresh_branch(mut app: App, s: coding.AgentSession) needs { std.sys.Fs } { app.branch = read_git_branch(session_cwd(s)) }

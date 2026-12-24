@@ -86,6 +86,11 @@ priv fn Frame.push(mut f: Frame, source: [u8]) {
 
 /// Appends the rows of `more` and leaves it empty, with its storage.
 priv fn Frame.append(mut f: Frame, mut more: Frame) {
+    if f.rows.is_empty() {
+        std.mem.swap(mut f, mut more)
+        more.clear()
+        return
+    }
     let text_from = f.text.len()
     let changed_from = f.changed.len()
     f.text.push_bytes(more.text)
@@ -159,6 +164,8 @@ pub struct DiffRenderer {
 /// Written after every row, so a style cannot continue into the next row.
 priv const ROW_RESET: [u8; 4] = b"\x1b[0m"
 
+/// A frame with more new rows than this gets buffers of the right size at once.
+priv const MANY_ROWS: u64 = 1_000
 /// A replay of a long transcript does not keep a larger output buffer than this.
 priv const KEEP_OUTPUT: u64 = 262_144
 
@@ -169,6 +176,15 @@ pub fn DiffRenderer.new() -> DiffRenderer {
 /// Makes the next frame build the visible screen again from known content. Also call it when the
 /// terminal did not take a whole frame.
 pub fn DiffRenderer.invalidate(mut r: DiffRenderer) { r.invalidated = true }
+
+/// The bytes of the last frame, until [[DiffRenderer.release_storage]] or the next frame.
+pub fn DiffRenderer.output(r: DiffRenderer) -> [u8] { r.out.view_of() }
+
+/// Drops the storage that a very long frame needed. Call it when its bytes are written.
+pub fn DiffRenderer.release_storage(mut r: DiffRenderer) {
+    if r.out.cap() > KEEP_OUTPUT { r.out = std.bytes.Bytes.new() }
+    if r.next.text.cap() > KEEP_OUTPUT { r.next = Frame.new() }
+}
 
 pub fn DiffRenderer.line_count(r: DiffRenderer) -> u64 { r.base + r.held.rows.len() }
 
@@ -343,7 +359,16 @@ priv fn DiffRenderer.prepare<L: Lines>(mut r: DiffRenderer, lines: L, start: u64
     let held = r.held.rows.len()
     let change = Change { first: std.u64.MAX, last: 0, cursor: .None }
     r.next.clear()
-    for i in start..lines.count() {
+    let count = lines.count()
+    if count > start + MANY_ROWS {
+        // The first frame of a long session. Buffers that grow leave as much freed memory behind,
+        // which macOS keeps for the process.
+        let size: u64 = 0
+        for i in start..count { size += lines.line(i).len() }
+        r.next.text.reserve(size)
+        r.next.rows.reserve(count - start)
+    }
+    for i in start..count {
         let line = lines.line(i)
         let b: [u8] = line
         let marker = b.len()
@@ -435,6 +460,8 @@ priv fn DiffRenderer.replay<F: FrozenRows>(mut r: DiffRenderer, frozen: F, froze
     let total = frozen_count + r.held.rows.len()
     let viewport_top = if total > r.height { total - r.height } else { 0 }
     let hidden = std.num.min(frozen_count, viewport_top)
+    // Each row has an end of line and a reset around it.
+    r.out.reserve(r.held.text.len() + r.held.rows.len() * 12 + 64)
     // Clear the visible screen and stale scrollback before the frame is replayed.
     r.out.push_str(if clear { "\u{1b}[?2026h\u{1b}[2J\u{1b}[H\u{1b}[3J" } else { "\u{1b}[?2026h\r" })
     if frozen_count > 0 { r.replay_frozen(frozen, viewport_top) }

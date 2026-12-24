@@ -1,0 +1,409 @@
+namespace interactive
+
+/// Puts `text` in the editor and opens the menu that it asks for.
+priv fn open_menu(mut app: App, text: str) needs { TestIo } {
+    let b = bench(memory())
+    app.editor.set_text(text)
+    app.sync_command_menu(b.x())
+    b.release()
+}
+
+/// The label of the selected row of the command menu, or an empty text.
+priv fn menu_row(mut app: App) -> str {
+    let open = std.mem.replace(mut app.command_menu, .None)
+    let .Some(menu) = move open else { return "" }
+    let label = if menu.list.current() is .Some(item) { item.label.clone() } else { "" }
+    app.command_menu = .Some(move menu)
+    label
+}
+
+/// What a submission from the menu sends.
+priv fn menu_submits(mut app: App, key: tui.Key) -> str {
+    match app.command_menu_key(tui.KeyEvent { key }) {
+        .Submit(s) => if s.display_text == s.text && s.images.is_empty() { s.text.clone() } else { "different texts" }
+        .Handled => "handled"
+        .Ignored => "ignored"
+    }
+}
+
+priv fn skill(name: str, path: str) -> coding.Skill { coding.Skill { name: name.clone(), description: "About $name", file_path: path.clone() } }
+
+test "skill token after a multibyte space does not panic" {
+    let editor = tui.Editor.new(tui.Theme.dark())
+    editor.set_text("3.56.17\u{202f}PM.png $$rev")
+    assert skill_word(editor, []) == .Some(("$$rev", "$$", "rev"))
+    editor.set_text("3.56.17\u{202f}PM.png")
+    assert skill_word(editor, []) == .None
+}
+
+test "slash opens command menu" {
+    provide { TestIo } {
+        let app = test_app()
+        open_menu(mut app, "/")
+        assert menu_row(mut app) == "settings"
+    }
+}
+
+test "command menu filters from editor text" {
+    provide { TestIo } {
+        let app = test_app()
+        open_menu(mut app, "/mod")
+        assert menu_row(mut app) == "model"
+    }
+}
+
+test "command menu filters login and logout" {
+    provide { TestIo } {
+        let app = test_app()
+        open_menu(mut app, "/log")
+        assert menu_row(mut app) == "login"
+        assert menu_submits(mut app, .Down) == "handled"
+        assert menu_row(mut app) == "logout"
+    }
+}
+
+test "command menu includes mcp management" {
+    provide { TestIo } {
+        let app = test_app()
+        open_menu(mut app, "/mcp")
+        assert menu_row(mut app) == "mcp"
+    }
+}
+
+test "command menu moves selection" {
+    provide { TestIo } {
+        let app = test_app()
+        open_menu(mut app, "/")
+        assert menu_submits(mut app, .Down) == "handled"
+        assert menu_row(mut app) == "model"
+        assert menu_submits(mut app, .Up) == "handled"
+        assert menu_row(mut app) == "settings"
+    }
+}
+
+test "tab completes without submitting" {
+    provide { TestIo } {
+        let app = test_app()
+        open_menu(mut app, "/mod")
+        assert menu_submits(mut app, .Tab) == "handled"
+        assert app.editor.text() == "/model "
+        assert app.command_menu is .None
+    }
+}
+
+test "enter submits selected command" {
+    provide { TestIo } {
+        let app = test_app()
+        open_menu(mut app, "/mod")
+        assert menu_submits(mut app, .Enter) == "/model "
+        assert app.editor.is_empty()
+        assert app.command_menu is .None
+        app.editor.history_prev()
+        assert app.editor.text() == "/model "
+    }
+}
+
+test "escape closes menu and keeps text" {
+    provide { TestIo } {
+        let app = test_app()
+        open_menu(mut app, "/mod")
+        assert menu_submits(mut app, .Escape) == "handled"
+        assert app.editor.text() == "/mod"
+        assert app.command_menu is .None
+    }
+}
+
+test "follow up key applies an open menu choice instead of queuing the draft" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        open_menu(mut app, "/thinking hi")
+        assert press(mut app, b.x(), tui.KeyEvent { key: .Enter, ctrl: true }) is .Continue
+        assert app.editor.text() == "/thinking high"
+        assert app.command_menu is .None
+        assert !b.session.is_running()
+    }
+}
+
+test "command arguments complete for pi core commands" {
+    provide { TestIo } {
+        let app = test_app()
+        open_menu(mut app, "/thinking hi")
+        assert menu_row(mut app) == "high"
+        assert menu_submits(mut app, .Tab) == "handled"
+        assert app.editor.text() == "/thinking high"
+
+        open_menu(mut app, "/login anth")
+        assert menu_submits(mut app, .Enter) == "/login anthropic"
+    }
+}
+
+test "commands without argument completion close the menu" {
+    provide { TestIo } {
+        let app = test_app()
+        open_menu(mut app, "/compact preserve details")
+        assert app.command_menu is .None
+    }
+}
+
+test "command menu includes templates and skills" {
+    let template = coding.PromptTemplate { name: "review", description: "Review this change", argument_hint: .None, body: "Review $$@", path: "review.md" }
+    let labels = [item.label.clone() for item in command_items([template], [skill("release", "release/SKILL.md")], []).0]
+    assert labels.contains("review")
+    assert labels.contains("release")
+}
+
+test "command menu includes saved workflows without shadowing core commands" {
+    let saved: Vec<coding.SavedWorkflow> = [
+        coding.SavedWorkflow { name: "audit-routes", description: "Audit every route", path: "audit-routes.js", from_project: true }
+        coding.SavedWorkflow { name: "workflow", description: "Must not shadow /workflow", path: "workflow.js", from_project: true }
+    ]
+    let labels = [item.label.clone() for item in command_items([], [], saved).0]
+    assert labels.contains("audit-routes")
+    assert [l.clone() for l in labels if l == "workflow"].len() == 1
+}
+
+test "workflow keywords match only complete words and phrases" {
+    for text in ["ultracode this audit", "Please USE A WORKFLOW for this", "run a workflow now", "do this as a workflow", "start a dynamic workflow"] {
+        assert coding.workflow_trigger(text) is .Some(_)
+    }
+    for text in ["myworkflow is a variable", "workflow_name is a setting", "src/workflows/run.rs", "mydynamic workflow label", "prefix_ultracode_suffix"] {
+        assert coding.workflow_trigger(text) is .None
+    }
+}
+
+test "dollar completion opens inline and preserves prompt" {
+    provide { TestIo } {
+        let app = test_app()
+        app.skills = [skill("release", "release/SKILL.md")]
+        open_menu(mut app, "hello $$")
+        assert menu_row(mut app) == "release"
+        assert menu_submits(mut app, .Enter) == "handled"
+        assert app.editor.text() == "hello $$release "
+    }
+}
+
+test "slash skill completion uses direct name and allows a chain" {
+    provide { TestIo } {
+        let app = test_app()
+        app.skills = [skill("review", "review/SKILL.md"), skill("tests", "tests/SKILL.md")]
+        open_menu(mut app, "/rev")
+        assert menu_submits(mut app, .Enter) == "handled"
+        assert app.editor.text() == "/review "
+
+        open_menu(mut app, "/review /te")
+        assert menu_submits(mut app, .Tab) == "handled"
+        assert app.editor.text() == "/review /tests "
+    }
+}
+
+test "slash command and template names take priority over skills" {
+    let app = test_app()
+    app.skills = [skill("model", "model/SKILL.md"), skill("review", "review/SKILL.md")]
+    app.templates = [coding.PromptTemplate { name: "review", description: "", argument_hint: .None, body: "template", path: "review.md" }]
+    assert app.slash_skills().is_empty()
+}
+
+test "file prefix requires a token boundary and supports quotes" {
+    let editor = tui.Editor.new(tui.Theme.dark())
+    editor.set_text("review @src/ma")
+    assert file_prefix(editor) == .Some("@src/ma")
+    editor.set_text("review @\"folder with/sp")
+    assert file_prefix(editor) == .Some("@\"folder with/sp")
+    editor.set_text("mail@example.com")
+    assert file_prefix(editor) == .None
+    for wrapper in ["(", "[", "{", "<", "`"] {
+        editor.set_text("review $wrapper@src/ma")
+        assert file_prefix(editor) == .Some("@src/ma")
+    }
+    editor.set_text("review @app/[slug]/page")
+    assert file_prefix(editor) == .Some("@app/[slug]/page")
+}
+
+test "stale file search result does not replace the current menu" {
+    let app = test_app()
+    app.editor.set_text("read @new")
+    app.file_request = .Some(2)
+    app.take_files(filesearch.FileSearchResult { request_id: 1, prefix: "@old", values: [filesearch.FileSearchMatch { path: "old.rs", is_directory: false, quoted: false }], index_limited: false })
+    assert app.file_menu is .None
+    assert app.file_request == .Some(2)
+}
+
+// ----- with a real search ----------------------------------------------------
+
+/// What a case of the file menu saw.
+priv struct MenuNotes { paths: Vec<str> = [], label: str = "", detail: str = "", heights: Vec<u64> = [], text: str = "", history: u64 = 0, prefix: str = "", used: bool = false, frame: str = "" }
+
+priv fn note_menu(mut n: MenuNotes, app: App) {
+    let .Some(menu) = app.file_menu else { return }
+    n.paths = [v.path.clone() for v in menu.values]
+    n.prefix = menu.prefix.clone()
+    if !menu.list.items.is_empty() {
+        n.label = menu.list.items[0].label.clone()
+        n.detail = menu.list.items[0].detail.clone() ?? ""
+    }
+}
+
+/// Types `text` and waits for the answer of the search.
+priv fn search_for(mut app: App, x: Ctx, text: str) needs { TestIo } {
+    app.editor.set_text(text)
+    app.sync_menus(x)
+    take_next(mut app, x)
+}
+
+priv fn take_next(mut app: App, x: Ctx) { if move x.files.results.recv_timeout(5_000_000_000) is .Ok(files) { app.take_files(move files) } }
+
+/// Runs `body` while the file search serves a session in `cwd`.
+priv fn searching(cwd: str, body: (mut App, Ctx, mut MenuNotes) -> ()) -> MenuNotes needs { TestIo } {
+    let b = bench(memory_in(cwd))
+    let n = search_beside(b.files, b.x(), body)
+    b.release()
+    n
+}
+
+priv fn search_beside(files: filesearch.FileSearch, x: Ctx, body: (mut App, Ctx, mut MenuNotes) -> ()) -> MenuNotes needs { TestIo } {
+    let app = test_app()
+    let n = MenuNotes {}
+    scope {
+        let service = fork { files.run() }
+        body(mut app, x, mut n)
+        files.close()
+        service.join_ok()
+    }
+    n
+}
+
+/// Makes files below a new directory and runs `body` with its path.
+priv fn with_files(files: [(str, str)], body: str -> MenuNotes) -> MenuNotes needs { TestIo, std.sys.Env } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("kiss-menu")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    for f in files {
+        let path = "${temp.path()}/${f.0}"
+        std.sys.Fs.make_dir_all(coding.parent(path) ?? "/")?
+        std.sys.Fs.write(path, std.bytes.of_str(f.1))?
+    }
+    body(temp.path().clone())
+}
+
+test "file menu is recursive and respects gitignore" {
+    provide { TestIo, std.sys.SystemEnv } {
+        let n = with_files([(".gitignore", "ignored.rs\n"), ("ignored.rs", "ignored"), ("src/nested/main.rs", "fn main() {}\n")]) { dir =>
+            searching(dir) { mut app, x, mut n =>
+                search_for(mut app, x, "read @main")
+                note_menu(mut n, app)
+            }
+        }?
+        assert n.paths.contains("src/nested/main.rs")
+        assert !n.paths.contains("ignored.rs")
+    }
+}
+
+test "file menu preserves home and parent scopes" {
+    provide { TestIo, std.sys.SystemEnv } {
+        let n = with_files([("home/home-only.rs", "home"), ("work/ancestor-only.rs", "ancestor"), ("work/one/two/x", "")]) { dir =>
+            searching("$dir/work/one/two") { mut app, x, mut n =>
+                for pair in [("read @~/home-only", "@~/home-only"), ("read @../../ancestor-only", "@../../ancestor-only")] {
+                    app.editor.set_text(pair.0)
+                    if filesearch.FileSearchQuery.from_prefix("$dir/work/one/two", .Some("$dir/home"), pair.1) is .Some(query) { app.file_request = .Some(x.files.search(query).request_id) }
+                    take_next(mut app, x)
+                    let before = n.paths.clone()
+                    note_menu(mut n, app)
+                    n.paths.append_move(before)
+                }
+            }
+        }?
+        assert n.paths.contains("~/home-only.rs")
+        assert n.paths.contains("../../ancestor-only.rs")
+    }
+}
+
+test "file menu uses base name as the primary label" {
+    provide { TestIo, std.sys.SystemEnv } {
+        let n = with_files([("a/long/path/complete_file_name.rs", "file")]) { dir =>
+            searching(dir) { mut app, x, mut n =>
+                search_for(mut app, x, "read @complete_file")
+                note_menu(mut n, app)
+            }
+        }?
+        assert n.label == "complete_file_name.rs"
+        assert n.detail == "a/long/path/complete_file_name.rs"
+    }
+}
+
+test "file menu enter inserts path without submitting" {
+    provide { TestIo, std.sys.SystemEnv } {
+        let n = with_files([("main.rs", "fn main() {}\n")]) { dir =>
+            searching(dir) { mut app, x, mut n =>
+                search_for(mut app, x, "read @main")
+                n.used = app.file_menu_key(x, tui.KeyEvent { key: .Enter })
+                n.text = app.editor.text()
+                n.history = app.editor.history_texts().len()
+            }
+        }?
+        assert n.used
+        assert n.text == "read @main.rs "
+        assert n.history == 0
+    }
+}
+
+test "file menu keeps quotes for paths with spaces" {
+    provide { TestIo, std.sys.SystemEnv } {
+        let n = with_files([("folder with/file name.rs", "file")]) { dir =>
+            searching(dir) { mut app, x, mut n =>
+                search_for(mut app, x, "read @\"folder with/file")
+                n.used = app.file_menu_key(x, tui.KeyEvent { key: .Enter })
+                n.text = app.editor.text()
+                n.history = app.editor.history_texts().len()
+            }
+        }?
+        assert n.used
+        assert n.text == "read @\"folder with/file name.rs\" "
+        assert n.history == 0
+    }
+}
+
+test "file menu keeps old results while a new search runs" {
+    provide { TestIo, std.sys.SystemEnv } {
+        let later = MenuNotes {}
+        let n = with_files([("alpha.rs", "alpha"), ("beta.rs", "beta")]) { dir =>
+            searching(dir) { mut app, x, mut n =>
+                search_for(mut app, x, "read @alpha")
+                app.editor.set_text("read @beta")
+                app.sync_file_menu(x)
+                note_menu(mut n, app)
+                n.used = app.file_request is .Some(_) && app.file_menu_key(x, tui.KeyEvent { key: .Enter })
+                n.text = app.editor.text()
+                take_next(mut app, x)
+                note_menu(mut later, app)
+            }
+        }?
+        assert n.prefix == "@alpha"
+        assert n.paths.contains("alpha.rs")
+        assert n.used
+        assert n.text == "read @beta"
+        assert later.paths.contains("beta.rs")
+    }
+}
+
+test "file menu height is stable while the user types" {
+    provide { TestIo, std.sys.SystemEnv } {
+        let n = with_files([("foo.py", ""), ("foobar.py", ""), ("food.rs", ""), ("fool.md", "")]) { dir =>
+            searching(dir) { mut app, x, mut n =>
+                for text in ["read @foo", "read @foob", "read @foobar.py", "read @foobar.pyz"] {
+                    app.editor.set_text(text)
+                    app.sync_menus(x)
+                    n.heights.push(app.whole_frame(x, 80).len())
+                    take_next(mut app, x)
+                    n.heights.push(app.whole_frame(x, 80).len())
+                }
+                n.frame = visible_frame(mut app, x, 80)
+                // Enter must submit when no file matches.
+                n.used = app.file_menu_key(x, tui.KeyEvent { key: .Enter })
+            }
+        }?
+        for h in n.heights { assert h == n.heights[0] }
+        assert n.frame.contains("No matching files")
+        assert !n.used
+    }
+}

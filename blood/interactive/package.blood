@@ -1,0 +1,44 @@
+/// The interactive mode: the conversation, the editor and the footer over the differential renderer
+/// of `tui`, with slash commands, queues and dialogs. The counterpart of `modes/interactive.rs` in
+/// the Rust crate `kiss`.
+///
+/// # Who owns what
+///
+/// One task, the UI task in [[interactive.run]], owns the whole state, [[App]]. It alone reads keys
+/// and writes to the terminal. Everything that takes time is a [[Job]] that the [[Desk]] runs in a
+/// task of its own, and that task reaches the state only with a [[Msg]] in the inbox of the desk.
+/// The session reports its events the same way, through the layer [[Screen]].
+///
+/// # Files
+///
+/// `state` has the state, `message` and `desk` the messages and the background work, `cell` and
+/// `transcript` the conversation, `frame` and `status` the drawing, `input` and `completion` the
+/// keys, `commands` the slash commands, and `picker` the lists with one file for each group of them.
+Package {
+    name: "interactive"
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "net", caps: [.Clock, .Random, .Net, .Scheduler, .Env], allow_ffi: true }
+        Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "workflow", caps: [.Scheduler] }
+        Dep { name: "agent", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "mcp", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "webmcp", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "coding", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "tui", caps: [.Fs, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "slash" }
+        Dep { name: "search", caps: [.Fs, .Env, .Scheduler], allow_ffi: true }
+        Dep { name: "filesearch", caps: [.Fs, .Env, .Scheduler, .Clock, .Stdio], allow_ffi: true }
+        Dep { name: "cli", caps: [.Env, .Stdio, .Fs, .Clock, .Net, .Scheduler, .Random, .Process], allow_ffi: true }
+        Dep { name: "sdk", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio], allow_ffi: true }
+        Dep { name: "modes", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio], allow_ffi: true }
+        Dep { name: "parts", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio], allow_ffi: true }
+        Dep { name: "lz4", source: .Blood }
+    ]
+    caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio, .Tty]
+    test_caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio, .Tty]
+    ffi: Ffi {
+        symbols: ["kw_*"]
+        common: Link { c_sources: ["winch.c"] }
+    }
+}

@@ -1,0 +1,151 @@
+/// What other tasks tell the UI task, and the layer that turns the events of the session into it.
+namespace interactive
+
+/// A message to the UI task.
+pub struct Msg {
+    /// The job that sent it when only the holder of the command slot may be heard: such a message
+    /// is dropped when the slot belongs to nobody or to a newer job. 0 for every other message.
+    pub slot: u64 = 0
+    pub event: Event
+}
+
+/// What a model chosen from the catalog becomes.
+@derive(Copy, Eq)
+pub enum ModelPurpose {
+    /// The model of the session, `/model`.
+    Session
+    /// The model that the tool `advisor` asks, `/advisor`.
+    Advisor
+}
+
+pub struct ShellRun {
+    pub output: str
+    pub exit_code: Option<i32>
+    pub cancelled: bool
+}
+
+pub enum Event {
+    // ----- the session -----
+    /// Something changed that the next frame reads itself, such as the progress of a workflow.
+    Refresh
+    PromptEnd { cancelled: bool }
+    AgentStart
+    AgentEnd
+    /// A message of the user that a run delivers, as the user sees it.
+    UserMessage(str)
+    AnswerStart
+    TextDelta(str)
+    /// The whole text of a block, for a provider that sends no pieces.
+    TextEnd(str)
+    ThinkingStart
+    ThinkingDelta(str)
+    ThinkingEnd(str)
+    AnswerEnd { text: str, reason: ai.StopReason, error: Option<str> }
+    ToolStart { id: str, title: str }
+    ToolOutput { id: str, text: str }
+    /// `changes_files` when the tool can have changed the project.
+    ToolEnd { id: str, text: str, failed: bool, changes_files: bool }
+    Queues { steering: Vec<str>, follow_up: Vec<str> }
+    CompactionStart { auto: bool }
+    CompactionEnd { tokens_before: u64, error: Option<str> }
+    Retry { attempt: u32, max: u32, delay_ms: u64, error: str }
+    ModelChanged { provider: str, model: str }
+    EffortChanged { decision_model: str, level: ai.ThinkingLevel, generations: u8 }
+    EffortFallback { level: ai.ThinkingLevel, reason: str }
+    WorkflowOutcome { run: Option<u64>, name: str, status: coding.WorkflowTurnStatus }
+    SaveFailed(str)
+    AccountSwitched(ai.AccountSwitch)
+    /// A line of the session file that was skipped.
+    Warning(str)
+    /// A workflow waits for the user. The answer goes to [[Desk.answer]] with this number.
+    Approval { plan: coding.WorkflowPlan, ask: u64 }
+
+    // ----- jobs of the desk -----
+    /// The holder of the command slot has ended.
+    CommandFinished
+    NotificationSent(Option<str>)
+    Clipboard(Result<parts.ClipboardContent, str>)
+    LoginUrl { url: str, opened: bool }
+    LoginFinished { provider: str, error: Option<str> }
+    DeviceCode { provider: str, url: str, code: str, opened: bool }
+    /// The model list with every account list that loaded. `warnings` name those that did not.
+    Catalog { registry: ai.Registry, warnings: Vec<str>, pattern: Option<str>, purpose: ModelPurpose }
+    LlamaModels(Result<Vec<LlamaModel>, str>)
+    ShellOutput(str)
+    ShellFinished(Result<ShellRun, str>)
+    /// A command whose result is one line to show, or an error that says all by itself.
+    CommandDone(Result<str, str>)
+    TreeMoved(Result<coding.TreeNavigation, str>)
+    BtwFinished { job: u64, result: Result<str, str> }
+    RecapFinished { job: u64, result: Result<str, str> }
+    TitleFinished { session: str, title: Option<str> }
+    WorkflowStarted { run: u64, name: str }
+    WorkflowFinished { name: str, result: Result<str, str> }
+    McpChecked(McpServer)
+    McpLoginUrl { name: str, url: str, opened: bool }
+    McpDone { name: str, action: str, result: Result<str, str> }
+    WebMcp(Result<WebMcpAnswer, str>)
+    VoicePreview { capture: u64, text: str }
+    VoiceFinished { capture: u64, result: Result<str, str> }
+    /// No lines mean that the command failed or printed nothing, which keeps the old ones.
+    StatusLine { run: u64, lines: Vec<str> }
+}
+
+/// Sends the events of the session to the inbox. It runs in the task that causes an event and
+/// copies only what the screen shows.
+pub layer Screen(desk: Desk): coding.Frontend {
+    fn event(e: coding.SessionEvent) { if screen_event(e) is .Some(event) { desk.post(event.clone()) } }
+    fn warning(text: str) { desk.post(.Warning(text.clone())) }
+    fn approve(plan: coding.WorkflowPlan) -> coding.ApprovalDecision { desk.ask_approval(plan) }
+}
+
+/// The message for an event of the session, or `.None` when the screen does not show it.
+pub fn screen_event(e: coding.SessionEvent) -> Option<Event> {
+    match e {
+        .Agent(inner) => agent_event(inner)
+        .PromptEnd { cancelled } => .Some(.PromptEnd { cancelled })
+        .QueueUpdate { steering, follow_up } => .Some(.Queues { steering: steering.to_vec(), follow_up: follow_up.to_vec() })
+        .CompactionStart { auto } => .Some(.CompactionStart { auto })
+        .CompactionEnd { tokens_before, error, .. } => .Some(.CompactionEnd { tokens_before, error: owned(error) })
+        .Retry { attempt, max, delay_ms, error } => .Some(.Retry { attempt, max, delay_ms, error: error.to_owned() })
+        .ModelChanged { provider, model_id } => .Some(.ModelChanged { provider: provider.to_owned(), model: model_id.to_owned() })
+        .ReasoningEffortChanged { decision_model, level, generations } => .Some(.EffortChanged { decision_model: decision_model.to_owned(), level, generations })
+        .ReasoningEffortFallback { level, reason } => .Some(.EffortFallback { level, reason: reason.to_owned() })
+        .Workflow { .. } | .Iterative { .. } => .Some(.Refresh)
+        .WorkflowOutcome { run, name, status } => .Some(.WorkflowOutcome { run, name: name.to_owned(), status })
+        .SaveFailed(error) => .Some(.SaveFailed(error.to_owned()))
+        .AccountSwitched(change) => .Some(.AccountSwitched(change.to_owned()))
+    }
+}
+
+priv fn owned(text: Option<view str>) -> Option<str> { if text is .Some(t) { .Some(t.to_owned()) } else { .None } }
+
+priv fn agent_event(e: agent.Event) -> Option<Event> {
+    match e {
+        .AgentStart => .Some(.AgentStart)
+        .AgentEnd(_) => .Some(.AgentEnd)
+        .MessageStart(message) => match message {
+            .User(user) => .Some(.UserMessage(visible_user_text(user.content.as_text())))
+            .Assistant(_) => .Some(.AnswerStart)
+            _ => .None
+        }
+        .MessageUpdate(piece) => match piece {
+            .TextDelta { delta, .. } => .Some(.TextDelta(delta.to_owned()))
+            .TextEnd { content, .. } => .Some(.TextEnd(content.to_owned()))
+            .ThinkingStart(_) => .Some(.ThinkingStart)
+            .ThinkingDelta { delta, .. } => .Some(.ThinkingDelta(delta.to_owned()))
+            .ThinkingEnd { content, .. } => .Some(.ThinkingEnd(content.to_owned()))
+            _ => .None
+        }
+        .MessageEnd(message) => {
+            let .Assistant(answer) = message else { return .None }
+            .Some(.AnswerEnd { text: answer.text(), reason: answer.stop_reason, error: answer.error_message.clone() })
+        }
+        .ToolExecutionStart { id, name, args } => .Some(.ToolStart { id: id.to_owned(), title: tool_title(name.to_owned(), args) })
+        .ToolExecutionUpdate { id, partial, .. } => .Some(.ToolOutput { id: id.to_owned(), text: partial.output_text() })
+        .ToolExecutionEnd { id, name, result } => .Some(.ToolEnd { id: id.to_owned(), text: result.output_text(), failed: result.is_error, changes_files: name is "write" | "edit" | "bash" })
+        // A new turn can end the wait before a retry, which the frame shows.
+        .TurnStart => .Some(.Refresh)
+        .TurnEnd { .. } => .None
+    }
+}

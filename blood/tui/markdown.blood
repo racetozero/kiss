@@ -35,6 +35,10 @@ pub struct MarkdownRenderer {
     pub code_indent: str = "  "
     /// The local date in days from 1970-01-01, where a Gantt chart without a start date starts.
     pub today: Option<i64> = .None
+    /// A flowchart with more links than this shows as its source, and one that still arrives with
+    /// more than half as many. The time for a layout grows fast: 100 links between 50 nodes take
+    /// two seconds, 200 take half a minute. Nothing is too large unless the caller says so.
+    pub max_links: u64 = std.u64.MAX
 }
 
 pub fn MarkdownRenderer.new(theme: Theme) -> MarkdownRenderer {
@@ -353,18 +357,40 @@ priv fn MarkdownRenderer.code_block(mut r: MarkdownRenderer, mut out: Vec<str>, 
     let indent = r.code_indent.len()
     let inner = std.num.max(if width > indent { width - indent } else { 0 }, 10)
     let notice: str = ""
-    match diagrams.draw_mermaid(source, inner, complete, r.today) {
+    let limit = if streaming { r.max_links / 2 } else { r.max_links }
+    let links = if limit == std.u64.MAX { 0 } else { flow_links(source) }
+    if links > limit {
+        notice.push("Mermaid diagram not rendered: it has $links links, and more than $limit take too long to lay out. The source is shown above. Split the diagram into smaller ones to see them.")
+    } else { match diagrams.draw_mermaid(source, inner, complete, r.today) {
         .Drawn(text) => if !text.is_empty() {
             r.plain_code(mut out, text)
             return
         }
         .TooWide(needed) => notice.push("Mermaid diagram needs $needed columns, but only $inner are available. Widen the terminal to see the diagram.")
         .Failed(why) => notice.push("Mermaid diagram not rendered: $why. The source is shown above. Fix the diagram syntax, or set Mermaid rendering to \"off\" in /settings to show Mermaid blocks as code.")
-    }
+    } }
     r.plain_code(mut out, source[0..end])
     // An unfinished diagram is often invalid, so it keeps its source without a notice.
     if notice.is_empty() || streaming || !complete { return }
     for line in wrap_text(notice, inner) { out.push("${r.code_indent}${colored(r.codes.warning, line)}") }
+}
+
+/// About how many links a flowchart or a state diagram has: its runs of `--`, `==` and `-.`. 0 for
+/// every other kind, whose layouts are quick.
+priv fn flow_links(source: str) -> u64 {
+    let b: [u8] = source
+    let from: u64 = 0
+    while from < b.len() && b[from] is ' ' | '\n' | '\t' | '\r' { from += 1 }
+    let kind = source[from..].clone()
+    if !kind.starts_with("graph") && !kind.starts_with("flowchart") && !kind.starts_with("stateDiagram") { return 0 }
+    let links: u64 = 0
+    let inside = false
+    for i in from..b.len() {
+        let dash = b[i] is '-' | '='
+        if dash && !inside && i + 1 < b.len() && b[i + 1] is '-' | '=' | '.' { links += 1 }
+        inside = dash || inside && b[i] == '.'
+    }
+    links
 }
 
 /// Every line of `text` in the code color.
@@ -733,6 +759,9 @@ pub struct StreamingMarkdownCache {
 pub fn StreamingMarkdownCache.new() -> StreamingMarkdownCache { StreamingMarkdownCache { lines: [], ends: [] } }
 
 pub fn StreamingMarkdownCache.clear(mut c: StreamingMarkdownCache) { c = StreamingMarkdownCache.new() }
+
+/// The lines of the last call of [[StreamingMarkdownCache.render]].
+pub fn StreamingMarkdownCache.rows(c: StreamingMarkdownCache) -> [str] { c.lines.view_of() }
 
 /// Renders a growing document and reuses its complete top-level blocks. The lines stay valid until
 /// the next call.

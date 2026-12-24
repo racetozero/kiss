@@ -27,7 +27,7 @@ priv fn with_browser(run: Run, env: ai.Environment) -> u8 needs { Io, Console } 
     let ended: Result<u8, ai.Error> = .Ok(0)
     scope {
         let bridge = fork { browser.run(local) }
-        ended = try run_interactive(run, env, browser)
+        ended = try interactive.run(run.args, env, run.cwd, run.resume_token, browser)
         browser.close()
         bridge.join_ok()
     }
@@ -37,9 +37,4 @@ priv fn with_browser(run: Run, env: ai.Environment) -> u8 needs { Io, Console } 
         .Ok(code) => code
         .Err(e) => fail e.clone()
     }
-}
-
-/// `kiss [MESSAGES]`
-priv fn run_interactive(_run: Run, _env: ai.Environment, _browser: webmcp.Bridge) -> u8 needs { Io, Console } fails { ai.Error } {
-    fail ai.Error.new("this build of kiss has no interactive mode yet. Run one prompt with `kiss -p`, or use the Rust build")
 }

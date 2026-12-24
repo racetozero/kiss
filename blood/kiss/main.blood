@@ -6,7 +6,10 @@ namespace kiss
 pub bundle Io = { parts.Io, sdk.Io }
 
 /// The terminal and the signals. Only the task that runs [[main]] has them.
-pub bundle Console = { TtyCalls, std.sys.Signals.Live }
+pub bundle Console = { TtyCalls, std.sys.Signals.Live, interactive.RunIo }
+
+/// Everything together. The bundles share services, which only one bundle may do.
+priv bundle Root = { Io, Console, Environ }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.FsSys } {
     let args = cmdline.Args.parse(cmdline.argv(), cmdline.terminal_width()) catch { stop => return stop.print() }
@@ -16,7 +19,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.FsS
         return 1
     } }
     let env = ai.Environment.read()
-    provide { Io, Console, Environ } {
+    provide { Root } {
         let resume_token = take_program_resume_token(mut env)
         let run = Run { args: move args, cwd: move cwd, resume_token }
         try {

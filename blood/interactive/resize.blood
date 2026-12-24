@@ -1,0 +1,47 @@
+/// A window that is dragged sends a burst of sizes. A frame waits until the size has been quiet, and
+/// a second look finds a size that changed without a signal.
+namespace interactive
+
+@derive(Copy, Eq, Show)
+pub struct Size { pub width: u64, pub height: u64 }
+
+priv const SETTLE_NS: u64 = 75_000_000
+
+@derive(Copy)
+pub struct Resize {
+    /// The size that frames have.
+    pub accepted: Size
+    priv observed: Size
+    priv settle_at: Option<u64> = .None
+    priv recheck_at: Option<u64> = .None
+}
+
+pub fn Resize.new(size: Size) -> Resize { Resize { accepted: size, observed: size } }
+
+pub fn Resize.observe(mut r: Resize, size: Size, now: u64) {
+    if size == r.observed { return }
+    r.observed = size
+    r.settle_at = .Some(now + SETTLE_NS)
+    r.recheck_at = .None
+}
+
+/// Accepts the size once it was quiet. Answers whether the frame must be drawn again.
+pub fn Resize.settle(mut r: Resize, now: u64) -> bool {
+    if !(r.settle_at is .Some(at) && now >= at) { return false }
+    r.settle_at = .None
+    if r.accepted == r.observed { return false }
+    r.accepted = r.observed
+    r.recheck_at = .Some(now + SETTLE_NS)
+    true
+}
+
+pub fn Resize.recheck(mut r: Resize, size: Size, now: u64) {
+    if !(r.recheck_at is .Some(at) && now >= at) { return }
+    r.recheck_at = .None
+    r.observe(size, now)
+}
+
+pub fn Resize.deadline(r: Resize) -> Option<u64> { if r.settle_at is .Some(_) { r.settle_at } else { r.recheck_at } }
+
+/// Whether the size still changes, so that a frame would be drawn in vain.
+pub fn Resize.is_pending(r: Resize) -> bool { r.settle_at is .Some(_) }

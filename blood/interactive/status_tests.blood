@@ -1,0 +1,166 @@
+namespace interactive
+
+/// A session whose one answer read three quarters of its input from the cache.
+priv fn with_cache_usage() -> coding.SessionManager needs { TestIo } {
+    let m = memory()
+    let answer = ai.AssistantMessage { api: "openai-responses", provider: "openai", model: "gpt-5", stop_reason: .Stop, timestamp: 0 }
+    answer.usage = ai.Usage { input: 25, cache_read: 75, cache_read_available: true }
+    let _ = m.append_message(.Assistant(answer))
+    m
+}
+
+priv fn status_line_of(command: str) -> Option<StatusLine> {
+    let layer = core.parse_json("{\"statusLine\":{\"type\":\"command\",\"command\":\"$command\",\"padding\":2}}") ?? .Null
+    StatusLine.of(coding.Settings.from_layers(layer, .None, ""))
+}
+
+test "a status line replaces the footer only once it has output" {
+    provide { TestIo } {
+        let b = bench(with_cache_usage())
+        defer b.release()
+        let app = test_app()
+        app.status_line = status_line_of("true")
+        // No output yet: the default footer shows.
+        assert std.text.join(app.footer(b.x(), 160), "\n").contains("cache")
+
+        app.take_status_line(0, ["\u{1b}[35mgpt-5\u{1b}[0m | ctx 1%", "second"])
+        let footer = app.footer(b.x(), 160)
+        assert footer.len() == 2
+        // Padding applies and ANSI colors pass through.
+        assert footer[0].starts_with("  \u{1b}[35m")
+        assert footer[1] == "  second"
+        // Lines are cut to the width of the terminal.
+        assert tui.display_width(app.footer(b.x(), 5)[0]) <= 5
+    }
+}
+
+test "the status line payload keeps claude code field names" {
+    provide { TestIo } {
+        let b = bench(with_cache_usage())
+        defer b.release()
+        let payload = core.parse_json(status_payload(test_app(), b.session)) ?? .Null
+        for pair in [("hook_event_name", "\"Status\""), ("cwd", "\"/synthetic\""), ("workspace.current_dir", "\"/synthetic\""), ("exceeds_200k_tokens", "false"), ("kiss.thinking_level", "\"off\"")] {
+            assert member(payload, pair.0) == pair.1
+        }
+        for path in ["session_id", "model.id", "model.display_name"] { assert member(payload, path).len() > 2 }
+        for path in ["cost.total_cost_usd", "context_window.used_percentage"] { assert (try std.num.parse_f64(member(payload, path))).is_ok() }
+        assert !(member(payload, "context_window.context_window_size") is "0" | "null")
+    }
+}
+
+/// The member at a path such as `model.id`, as JSON.
+priv fn member(v: core.Json, path: str) -> str {
+    let at = v.clone()
+    for key in path.split(".") { at = if at.get(key) is .Some(x) { x.to_owned() } else { .Null } }
+    at.dump()
+}
+
+priv fn is_running(app: App) -> bool { if app.status_line is .Some(line) { line.is_running } else { false } }
+
+test "status line refreshes run once per payload and debounce" {
+    provide { TestIo } {
+        let b = bench(with_cache_usage())
+        defer b.release()
+        let app = test_app()
+        let second: u64 = 1_000_000_000
+        // Without a configuration there is nothing to do and nothing to wait for.
+        assert app.refresh_status_line(b.x(), second) == .None
+
+        app.status_line = status_line_of("true")
+        // The first refresh starts a run.
+        assert app.refresh_status_line(b.x(), second) == .None
+        assert is_running(app)
+        // The result of another run does not touch the current one.
+        app.take_status_line(2, ["stale"])
+        assert is_running(app)
+        app.take_status_line(1, [])
+        assert !is_running(app)
+
+        // Between two runs the loop only hears when to look again.
+        assert app.refresh_status_line(b.x(), second + 1) is .Some(_)
+        assert !is_running(app)
+        // Later, an unchanged payload starts nothing.
+        assert app.refresh_status_line(b.x(), second * 3) == .None
+        assert !is_running(app)
+        // A changed one does.
+        app.branch = .Some("feature")
+        assert app.refresh_status_line(b.x(), second * 3) == .None
+        assert is_running(app)
+    }
+}
+
+test "a status line command feeds stdin and caps output" {
+    provide { TestIo } {
+        let lines = status_line_output("read -r line; echo \"$$line\"; for i in 1 2 3 4 5 6 7 8 9; do echo $$i; done", "{\"cwd\":\"/synthetic\"}\n", ".", 10_000)
+        assert lines.len() == STATUS_LINE_ROWS
+        assert lines[0] == "{\"cwd\":\"/synthetic\"}"
+        // Failure and silence give no lines.
+        assert status_line_output("exit 3", "{}", ".", 10_000).is_empty()
+        assert status_line_output("printf ''", "{}", ".", 10_000).is_empty()
+        // A command that hangs ends at its time limit.
+        let from = std.sync.wait_clock_ns()
+        assert status_line_output("sleep 30", "{}", ".", 100).is_empty()
+        assert std.sync.wait_clock_ns() - from < 5_000_000_000
+    }
+}
+
+test "footer shows cache rate before cost" {
+    provide { TestIo } {
+        let b = bench(with_cache_usage())
+        defer b.release()
+        let footer = tui.strip_ansi(std.text.join(test_app().footer(b.x(), 160), "\n"))
+        let cache = footer.find("75.0% cache") ?? 1000
+        assert cache < (footer.find("$$") ?? 0)
+    }
+}
+
+test "cache usage slash command shows current session history" {
+    provide { TestIo } {
+        let b = bench(with_cache_usage())
+        defer b.release()
+        let app = test_app()
+        command(mut app, b.x(), "cache-usage")
+        let report = last_notice(app)
+        assert report.contains("Cache rate: session")
+        assert report.contains("75.0%")
+        assert report.contains("Provider history")
+    }
+}
+
+/// The branch that `git_dir` and `pointer`, a file `.git`, give for `cwd` below a new directory.
+priv fn branch_in(files: [(str, str)], cwd: str) -> Option<str> needs { TestIo, std.sys.Env } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("kiss-branch")?
+    defer std.r#test.TempDir.close_quiet(move temp)
+    std.sys.Fs.make_dir_all("${temp.path()}/$cwd")?
+    for f in files {
+        let path = "${temp.path()}/${f.0}"
+        std.sys.Fs.make_dir_all(coding.parent(path) ?? "/")?
+        std.sys.Fs.write(path, std.bytes.of_str(f.1.replace("$$DIR", temp.path())))?
+    }
+    read_git_branch("${temp.path()}/$cwd")
+}
+
+test "git branch is read from a nested repository" {
+    provide { TestIo, std.sys.SystemEnv } { assert branch_in([(".git/HEAD", "ref: refs/heads/feature/footer\n")], "src/deep")? == .Some("feature/footer") }
+}
+
+test "git branch supports worktree pointer files and detached head" {
+    provide { TestIo, std.sys.SystemEnv } {
+        let pointer = "gitdir: $$DIR/main/.git/worktrees/topic\n"
+        assert branch_in([("worktree/.git", pointer.clone()), ("main/.git/worktrees/topic/HEAD", "ref: refs/heads/topic\n")], "worktree")? == .Some("topic")
+        assert branch_in([("worktree/.git", pointer), ("main/.git/worktrees/topic/HEAD", "0123456789abcdef\n")], "worktree")? == .None
+    }
+}
+
+test "context usage cache is invalidated by session changes" {
+    provide { TestIo } {
+        let m = memory()
+        let _ = m.append_message(agent.AgentMessage.user("small message"))
+        let b = bench(move m)
+        defer b.release()
+        assert b.session.context_usage().0 == 4
+        assert b.session.context_usage().0 == 4
+        b.session.manager.with { mut m => { let _ = m.append_message(agent.AgentMessage.user("larger message ".repeat(500))) } }
+        assert b.session.context_usage().0 == 1879
+    }
+}

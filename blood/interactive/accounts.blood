@@ -1,0 +1,412 @@
+/// `/accounts`, `/login` and `/logout`.
+namespace interactive
+
+/// Providers that come first when the user adds an account.
+priv const FEATURED_PROVIDERS: [str; 6] = ["openai-codex", "anthropic", "cursor", "google", "meta", "xai"]
+
+/// The value of the row that adds an account.
+pub const ADD_ACCOUNT: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The page that an OAuth login of this provider ends on when nothing listens there.
+priv const GOOGLE_REDIRECT: str = "http://127.0.0.1:8085/oauth2callback"
+priv const OPENROUTER_REDIRECT: str = "http://127.0.0.1/oauth/callback"
+
+/// `/accounts [list|add|use|remove] [PROVIDER] [NUMBER|LABEL]`
+pub fn App.accounts_command(mut app: App, x: Ctx, arguments: str) needs { Ui } {
+    let words = words_of(arguments)
+    let action: AccountAction = .Manage
+    let from: u64 = 0
+    if !words.is_empty() {
+        from = 1
+        match words[0] {
+            "list" => {}
+            "add" => action = .Add
+            "use" => action = .Use
+            "remove" => action = .Remove
+            _ => from = 0
+        }
+    }
+    let rest = [w.clone() for w in words.view_of()[from..]]
+    if rest.is_empty() || !ai.builtin_provider_ids().contains(rest[0]) { return app.open_account_providers(x, action, rest.get_cloned(0)) }
+    let provider = rest[0].clone()
+    if action is .Add {
+        let label: Option<str> = if rest.len() > 1 { .Some(std.text.join(rest.view_of()[1..].to_vec(), " ")) } else { .None }
+        return app.start_account_add(x, provider, label)
+    }
+    if action is .Use | .Remove && rest.len() > 1 {
+        let number = std.num.parse_u64(rest[1]) ?? 0
+        if number > 0 { return app.change_account(x, provider, number - 1, action is .Use) }
+    }
+    app.open_accounts(x, provider, action)
+}
+
+pub fn App.open_account_providers(mut app: App, x: Ctx, action: AccountAction, filter: Option<str>) needs { std.sys.Fs } {
+    let pools = x.engine.client.pools()
+    let providers = [p.provider.clone() for p in pools]
+    if action is .Manage | .Add {
+        for p in FEATURED_PROVIDERS { if !providers.contains(p) { providers.push(p.clone()) } }
+        for p in ai.builtin_provider_ids() { if !providers.contains(p) { providers.push(p.clone()) } }
+    }
+    if providers.is_empty() { return app.notice("no accounts yet. Run /accounts add to log in the first one") }
+    let items: Vec<tui.SelectItem> = []
+    for provider in providers {
+        let detail = "no accounts"
+        for pool in pools {
+            if pool.provider != provider { continue }
+            let count = pool.accounts.len()
+            detail = "$count account${if count == 1 { "" } else { "s" }} · active: ${if pool.active() is .Some(a) { a.label.clone() } else { "none" }}"
+        }
+        items.push(row(provider, .Some(detail), items.len()))
+    }
+    let title = match action {
+        .Manage => "Accounts · rate-limited accounts fail over to the next one"
+        .Add => "Add an account to which provider?"
+        .Use => "Switch the active account for which provider?"
+        .Remove => "Remove an account from which provider?"
+    }
+    let list = tui.SelectList.new(title, move items, app.theme.clone())
+    list.max_visible = 14
+    if filter is .Some(f) { list.set_filter(f) }
+    app.show(.AccountProviders { providers, action }, move list)
+}
+
+/// How an account stands, such as `active · rate limited · ready in 12m`.
+priv fn account_state(a: ai.AccountInfo) -> str needs { std.sys.Clock } {
+    if !a.is_limited() { return if a.active { "active" } else { "ready" } }
+    let seconds = ((a.limited_until ?? 0) - ai.now_ms()).to_u64() / 1000
+    "${if a.active { "active · " } else { "" }}rate limited · ready in ${format_seconds(seconds)}"
+}
+
+pub fn App.open_accounts(mut app: App, x: Ctx, provider: str, action: AccountAction) needs { std.sys.Fs, std.sys.Clock } {
+    let accounts: Vec<ai.AccountInfo> = if x.engine.client.pool(provider) is .Some(pool) { pool.accounts.clone() } else { [] }
+    if accounts.is_empty() && !(action is .Manage) { return app.notice("$provider has no accounts. Run /accounts add $provider") }
+    let items = [row("${if a.active { "▸" } else { " " }} ${a.index + 1}. ${a.label}", .Some(account_state(a)), a.index) for a in accounts]
+    if action is .Manage { items.push(row("+ Add account", .Some("Log in another account; the active one stays in use"), ADD_ACCOUNT)) }
+    let title = match action {
+        .Use => "Make which $provider account active?"
+        .Remove => "Remove which $provider account?"
+        _ => "$provider accounts"
+    }
+    app.show_rows(.Accounts { provider: provider.clone(), action }, title, move items, 12)
+}
+
+pub fn App.open_account_actions(mut app: App, x: Ctx, provider: str, index: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let label = ""
+    let found = false
+    if x.engine.client.pool(provider) is .Some(pool) && index < pool.accounts.len() {
+        label = pool.accounts[index].label.clone()
+        found = true
+    }
+    if !found { return app.open_accounts(x, provider, .Manage) }
+    let items: Vec<tui.SelectItem> = [row("Use this account", .Some("Make it the active account"), 0), row("Remove this account", .Some("Forget its saved credential"), 1), row("Back", .Some("Return to the account list"), 2)]
+    app.show_rows(.AccountActions { provider: provider.clone(), index }, "$provider · ${index + 1}. $label", move items, 10)
+}
+
+/// Makes account `index` active, or removes it.
+pub fn App.change_account(mut app: App, x: Ctx, provider: str, index: u64, activate: bool) needs { Ui } {
+    let c: view ai.Client = x.engine.client
+    match if activate { try c.activate_account(provider, index) } else { try c.remove_account(provider, index) } {
+        .Ok(a) => {
+            if activate { app.credentials_changed(provider) }
+            app.notice(if activate { "$provider: account ${index + 1} (${a.label}) is active" } else { "$provider: removed account ${index + 1} (${a.label})" })
+        }
+        .Err(error) => app.error(error.full())
+    }
+}
+
+/// Lets the next login for `provider` become one more account.
+pub fn App.start_account_add(mut app: App, x: Ctx, provider: str, label: Option<str>) needs { Ui } {
+    if app.command_blocks("adding an account") { return }
+    if (try x.engine.client.begin_add(provider)) is .Err(error) { return app.error("could not add an account: ${error.full()}") }
+    app.adding = .Some(PendingAccount { provider: provider.clone(), label: label.clone() })
+    app.notice("log in to the $provider account to add. The current account stays active")
+    app.open_login_methods(x, provider)
+}
+
+/// Ends `/accounts add` after a login for `provider`.
+pub fn App.complete_account_add(mut app: App, x: Ctx, provider: str, succeeded: bool) needs { Ui } {
+    if !(app.adding is .Some(a) && a.provider == provider) { return }
+    if !succeeded { return app.cancel_account_add(x) }
+    let label: Option<str> = if app.adding is .Some(a) { a.label.clone() } else { .None }
+    app.adding = .None
+    match try x.engine.client.finish_add(provider, label) {
+        .Ok(added) => if added is .Some(account) { app.notice(x.engine.client.added_message(provider, account)) } else { app.notice("$provider: that account is already in the pool") }
+        .Err(error) => app.error("could not add the $provider account: ${error.full()}")
+    }
+}
+
+pub fn App.cancel_account_add(mut app: App, x: Ctx) needs { Ui } {
+    let provider = if app.adding is .Some(a) { a.provider.clone() } else { return }
+    app.adding = .None
+    if (try x.engine.client.cancel_owned_add(provider)) is .Err(error) { app.error("could not cancel the $provider account add: ${error.full()}") }
+}
+
+/// After a login, a logout or a change of the account, what came from the account is old: the lists
+/// of its models. [[ModelAccess]] reads the models of Copilot each time.
+pub fn App.credentials_changed(mut app: App, provider: str) { if ai.is_dynamic_provider(provider) { app.catalog = .None } }
+
+pub fn App.log_out(mut app: App, x: Ctx, provider: str) needs { Ui } {
+    match try x.engine.client.remove_api_key(provider) {
+        .Ok(removed) => {
+            if removed { app.credentials_changed(provider) }
+            app.notice(if removed { "removed stored credentials for $provider" } else { "no stored credentials for $provider" })
+        }
+        .Err(error) => app.error("logout failed: ${error.full()}")
+    }
+}
+
+// ----- the lists for a login -------------------------------------------------
+
+/// Every provider that `/login` offers: the catalog, the services of the decision models, and a
+/// local llama.cpp server. Preferred partners come first.
+pub fn login_providers() -> Vec<str> {
+    let out = ai.builtin_provider_ids()
+    for p in ["typesafe", "liquid", "llama.cpp"] { out.push(p.clone()) }
+    ai.sort_providers(mut out)
+    out
+}
+
+/// The id of a provider, with `✦` behind a preferred partner.
+priv fn provider_label(provider: str) -> str {
+    for p in ai.PREFERRED_PROVIDER_IDS { if p == provider { return "$provider ✦" } }
+    provider.clone()
+}
+
+/// `/login [PROVIDER]`
+pub fn App.login_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
+    // A login on its way may belong to an account add. It ends first, or its credential would take
+    // the place of the active account.
+    if app.command_blocks("login") { return }
+    app.cancel_account_add(x)
+    let wanted = ai.canonical_provider_id(rest)
+    if wanted.is_empty() { return app.open_login_providers(x, .None) }
+    for p in login_providers() { if std.text.ascii_lower_str(p) == std.text.ascii_lower_str(wanted) { return app.open_login_methods(x, p) } }
+    app.open_login_providers(x, .Some(wanted))
+}
+
+pub fn App.open_login_providers(mut app: App, x: Ctx, filter: Option<str>) needs { std.sys.Fs } {
+    let providers = login_providers()
+    let items: Vec<tui.SelectItem> = []
+    for provider in providers {
+        let detail = "Router URL and optional API key"
+        if provider != "llama.cpp" {
+            let status = if x.engine.client.stored_auth_kind(provider) is .Some(kind) {
+                match kind {
+                    .OAuth => "saved OAuth"
+                    .AzureEntraId => "saved Microsoft Entra ID"
+                    .ApiKey => "saved API key"
+                }
+            } else { "not configured" }
+            detail = "${std.text.join([m.label() for m in ai.login_methods(provider)], " / ")} · $status"
+        }
+        items.push(row(provider_label(provider), .Some(detail), items.len()))
+    }
+    let list = tui.SelectList.new("Configure provider authentication", move items, app.theme.clone())
+    list.max_visible = 14
+    if filter is .Some(f) { list.set_filter(f) }
+    app.show(.LoginProviders(providers), move list)
+}
+
+pub fn App.open_login_methods(mut app: App, x: Ctx, provider: str) needs { Ui } {
+    if provider == "llama.cpp" {
+        app.prompt = .Some(Prompt { kind: .Llama, value: "http://127.0.0.1:8080" })
+        return
+    }
+    if !(app.adding is .Some(a) && a.provider == provider) {
+        if (try x.engine.client.cancel_add(provider)) is .Err(error) { return app.error("could not start login for $provider: ${error.full()}") }
+    }
+    // An identity of the machine is no account of its own, so an account add offers only real
+    // credentials.
+    let adding = app.adding is .Some(_)
+    let choices: Vec<LoginChoice> = []
+    let items: Vec<tui.SelectItem> = []
+    for method in ai.login_methods(provider) {
+        if adding && !(method is .BrowserOAuth | .DeviceOAuth | .ManualOAuth | .ApiKey) { continue }
+        let detail = match method {
+            .BrowserOAuth => "Uses a local browser callback"
+            .DeviceOAuth => "Works on a remote or headless host"
+            .ManualOAuth => "Paste the final callback into Kiss"
+            .ApiKey => "Stores a provider API key"
+            .AzureEntraId => "Uses the Microsoft Entra default credential chain"
+            .GoogleApplicationDefault => "Uses gcloud application-default credentials"
+            .AwsProfile => "Uses a named AWS SDK profile"
+            .AwsAmbient => "Uses the AWS SDK default chain"
+        }
+        items.push(row(method.label(), .Some(detail), items.len()))
+        choices.push(.Method(method))
+    }
+    for source in x.engine.client.external_logins() {
+        if source.provider != provider { continue }
+        items.push(row("Import from ${source.application}", .Some(source.location.clone()), items.len()))
+        choices.push(.External(source.clone()))
+    }
+    app.show_rows(.LoginMethods { provider: provider.clone(), choices }, "Authentication for $provider", move items, 12)
+}
+
+pub fn App.open_logout(mut app: App, x: Ctx) needs { std.sys.Fs } {
+    let providers = x.engine.client.stored_provider_ids()
+    ai.sort_providers(mut providers)
+    if providers.is_empty() { return app.notice("no stored credentials. Environment variables are unchanged") }
+    let items = [row(provider_label(providers[i]), .Some("Stored credential"), i) for i in 0..providers.len()]
+    app.show_rows(.Logout(providers), "Remove provider authentication", move items, 10)
+}
+
+// ----- logging in ------------------------------------------------------------
+
+pub fn App.start_login(mut app: App, x: Ctx, provider: str, method: ai.LoginMethod) needs { Ui } {
+    let c: view ai.Client = x.engine.client
+    match method {
+        .ApiKey => app.prompt = .Some(Prompt { kind: if provider is "google-vertex" | "cloudflare-workers-ai" | "cloudflare-ai-gateway" | "databricks-unity-gateway" | "snowflake-cortex" { .ProviderConfig(provider.clone()) } else { .ApiKey(provider.clone()) } })
+        .AzureEntraId => app.report_saved(try c.store_azure_entra_id(), "enabled Microsoft Entra ID default credentials for Azure OpenAI", "could not save Azure authentication")
+        .BrowserOAuth => {
+            if !app.begin(x, "logging in to $provider", .LoggingIn, .BrowserLogin(provider.clone())) { return app.cancel_account_add(x) }
+            if provider == "google-ai-ultra" { app.notice(ai.UNPAID_SERVICES_NOTICE) }
+        }
+        .DeviceOAuth => if provider == "github-copilot" { app.prompt = .Some(Prompt { kind: .GitHubDomain }) } else { app.start_device_login(x, provider, "") }
+        .ManualOAuth => app.start_manual_login(x, provider, method)
+        .GoogleApplicationDefault => app.prompt = .Some(Prompt { kind: .GoogleDefault })
+        .AwsProfile => app.prompt = .Some(Prompt { kind: .AwsProfile })
+        .AwsAmbient => app.report_saved(try c.store_api_key_with_env("amazon-bedrock", "", env_of([("AWS_AMBIENT", "true")])), "enabled the AWS SDK default credential chain", "could not save AWS authentication")
+    }
+}
+
+pub fn App.start_device_login(mut app: App, x: Ctx, provider: str, github_domain: str) needs { Ui } {
+    if !app.begin(x, "starting device login for $provider", .LoggingIn, .DeviceLogin { provider: provider.clone(), github_domain: github_domain.clone() }) { app.cancel_account_add(x) }
+}
+
+/// A login whose last page the user pastes here.
+pub fn App.start_manual_login(mut app: App, x: Ctx, provider: str, method: ai.LoginMethod) needs { Ui } {
+    let env: view ai.Environment = x.engine.client.env
+    let google = ai.GoogleUltraLogin {}
+    match provider {
+        "anthropic" => match try ai.AnthropicLogin.from_env(env).start() {
+            .Ok(pending) => {
+                app.notice(if parts.open_browser(env, pending.authorization_url) { "finish Anthropic authentication, then paste the callback here" } else { "open this URL, then paste the callback here: ${pending.authorization_url}" })
+                app.prompt = .Some(Prompt { kind: .AnthropicManual(pending.clone()) })
+            }
+            .Err(error) => app.refuse_login(x, "could not start Anthropic login: ${error.full()}")
+        }
+        "google-ai-ultra" => match try google.start(GOOGLE_REDIRECT) {
+            .Ok(pending) => {
+                app.notice(if parts.open_browser(env, pending.authorization_url) { "continue with Google in the browser, then paste the final URL from its address bar here" } else { "open this URL, continue with Google, then paste the final URL from the address bar here: ${pending.authorization_url}" })
+                app.notice(ai.UNPAID_SERVICES_NOTICE)
+                app.prompt = .Some(Prompt { kind: .GoogleManual(pending.clone()) })
+            }
+            .Err(error) => app.refuse_login(x, "could not start Google AI Ultra login: ${error.full()}")
+        }
+        "openrouter" => match try ai.OpenRouterLogin.from_env(env).start(OPENROUTER_REDIRECT) {
+            .Ok(pending) => {
+                app.notice(if parts.open_browser(env, pending.authorization_url) { "finish OpenRouter authentication, then paste the final redirect URL" } else { "open this URL, then paste the final redirect URL: ${pending.authorization_url}" })
+                app.prompt = .Some(Prompt { kind: .OpenRouterManual(pending.clone()) })
+            }
+            .Err(error) => app.refuse_login(x, "could not start OpenRouter login: ${error.full()}")
+        }
+        _ => app.refuse_login(x, "${method.label()} is not available for $provider")
+    }
+}
+
+pub fn App.refuse_login(mut app: App, x: Ctx, why: view str) needs { Ui } {
+    app.cancel_account_add(x)
+    app.error(why)
+}
+
+pub fn App.import_login(mut app: App, x: Ctx, provider: str, source: ai.ExternalSource) needs { Ui } {
+    match try x.engine.client.import_external(source) {
+        .Ok(_) => {
+            app.credentials_changed(provider)
+            app.notice("imported $provider credentials from ${source.application}")
+            app.complete_account_add(x, provider, true)
+        }
+        .Err(error) => {
+            app.complete_account_add(x, provider, false)
+            app.error("credential import failed: ${error.full()}")
+        }
+    }
+}
+
+/// The end of a login in the background.
+pub fn App.finish_login(mut app: App, x: Ctx, provider: str, error: Option<str>) needs { Ui } {
+    app.command = .None
+    if error is .Some(why) {
+        app.complete_account_add(x, provider, false)
+        app.error("login failed for $provider: $why")
+    } else {
+        app.credentials_changed(provider)
+        app.notice("logged in to $provider")
+        app.complete_account_add(x, provider, true)
+    }
+}
+
+pub fn App.report_saved(mut app: App, saved: Result<(), ai.Error>, done: view str, failed: view str) { if saved is .Err(error) { app.error("$failed: ${error.full()}") } else { app.notice(done) } }
+
+priv fn env_of(pairs: Vec<(str, str)>) -> ai.Dict<str> {
+    let out = ai.Dict.new<str>()
+    for p in pairs { out.set(p.0, p.1.clone()) }
+    out
+}
+
+/// Takes the line that the user typed or pasted for a login. It is not empty, except for the domain
+/// of GitHub.
+pub fn App.submit_login(mut app: App, x: Ctx, move kind: PromptKind, text: str) needs { Ui } {
+    let c: view ai.Client = x.engine.client
+    match move kind {
+        .ApiKey(provider) => if (try c.store_api_key(provider, text)) is .Err(error) {
+            app.complete_account_add(x, provider, false)
+            app.error("could not save API key: ${error.full()}")
+        } else {
+            app.credentials_changed(provider)
+            app.notice("saved API key for $provider")
+            app.complete_account_add(x, provider, true)
+        }
+        .ProviderConfig(provider) => if (try store_provider_values(c, provider, split_fields(text))) is .Err(error) {
+            app.complete_account_add(x, provider, false)
+            app.error("could not save authentication: ${error.full()}")
+        } else {
+            app.notice("saved authentication for $provider. Run /reload to apply endpoint settings")
+            app.complete_account_add(x, provider, true)
+        }
+        .Llama => {
+            let bar = text.find("|") ?? text.len()
+            let url = ai.trim(text[..bar].clone()).to_owned()
+            let key = if bar < text.len() { ai.trim(text[bar + 1..].clone()).to_owned() } else { "llama.cpp" }
+            app.report_saved(try c.store_api_key_with_env("llama.cpp", key, env_of([("LLAMA_BASE_URL", url)])), "saved llama.cpp settings", "could not save llama.cpp settings")
+        }
+        .AnthropicManual(pending) => { let _ = app.begin(x, "finishing Anthropic login", .LoggingIn, .FinishAnthropic { pending, input: text.clone() }) }
+        .OpenRouterManual(pending) => { let _ = app.begin(x, "finishing OpenRouter login", .LoggingIn, .FinishOpenRouter { pending, input: text.clone() }) }
+        .GoogleManual(pending) => { let _ = app.begin(x, "finishing Google AI Ultra login", .LoggingIn, .FinishGoogle { pending, input: text.clone() }) }
+        .GitHubDomain => match try ai.github_domain(text) {
+            .Ok(domain) => app.start_device_login(x, "github-copilot", domain)
+            .Err(error) => app.error("invalid GitHub Enterprise domain: ${error.full()}")
+        }
+        .GoogleDefault => {
+            let fields = split_fields(text)
+            if fields.len() != 2 || fields[0].is_empty() || fields[1].is_empty() { return app.error("use PROJECT|LOCATION for Google credentials") }
+            let env = env_of([("GOOGLE_CLOUD_PROJECT", fields[0].clone()), ("GOOGLE_CLOUD_LOCATION", fields[1].clone())])
+            app.report_saved(try c.store_api_key_with_env("google-vertex", "google-application-default-credentials", env), "saved Google Application Default Credentials settings", "could not save Google settings")
+        }
+        .AwsProfile => {
+            let fields = split_fields(text)
+            if fields[0].is_empty() || fields.len() > 2 { return app.error("use PROFILE or PROFILE|REGION") }
+            let env = env_of([("AWS_PROFILE", fields[0].clone())])
+            if fields.len() == 2 && !fields[1].is_empty() { env.set("AWS_REGION", fields[1].clone()) }
+            app.report_saved(try c.store_api_key_with_env("amazon-bedrock", "", env), "saved AWS profile settings", "could not save AWS profile")
+        }
+        .TreeLabel(_) | .BranchSummary(_) | .WorkflowName { .. } => {}
+    }
+}
+
+priv fn split_fields(text: str) -> Vec<str> { [ai.trim(part).to_owned() for part in text.split("|")] }
+
+/// Saves the values of a provider that needs more than a key.
+priv fn store_provider_values(c: ai.Client, provider: str, fields: Vec<str>) needs { ai.Io } fails { ai.Error } {
+    let count = fields.len()
+    match provider {
+        "google-vertex" if count == 3 => c.store_api_key_with_env(provider, fields[0], env_of([("GOOGLE_CLOUD_PROJECT", fields[1].clone()), ("GOOGLE_CLOUD_LOCATION", fields[2].clone())]))?
+        "cloudflare-workers-ai" if count == 2 => c.store_api_key_with_env(provider, fields[0], env_of([("CLOUDFLARE_ACCOUNT_ID", fields[1].clone())]))?
+        "cloudflare-ai-gateway" if count == 3 => c.store_api_key_with_env(provider, fields[0], env_of([("CLOUDFLARE_ACCOUNT_ID", fields[1].clone()), ("CLOUDFLARE_GATEWAY_ID", fields[2].clone())]))?
+        "databricks-unity-gateway" | "snowflake-cortex" if count == 2 => c.store_gateway_credential(provider, fields[0], fields[1])?
+        "databricks-unity-gateway" => fail ai.Error.new("Databricks login needs TOKEN|WORKSPACE_URL. Enter a non-empty bearer token and an HTTP or HTTPS workspace root")
+        "snowflake-cortex" => fail ai.Error.new("Snowflake login needs PAT|ACCOUNT_OR_GATEWAY_URL. Enter a non-empty PAT and an HTTP or HTTPS account, Cortex, or AI Gateway URL")
+        _ => fail ai.Error.new("invalid value format for $provider")
+    }
+}

@@ -1,0 +1,64 @@
+/// The transcript benchmarks of the Rust module as tests with small inputs, so that the paths that
+/// they measure stay correct. `blood/oracle/interactive/speed.py` measures the programs.
+namespace interactive
+
+priv const PARAGRAPH: str = "A deterministic assistant paragraph has **styled text**, a source/path.rs name, and enough words to wrap across terminal rows."
+
+/// A screen with `count` answers.
+priv fn long_screen(count: u64) -> App {
+    let app = test_app()
+    for i in 0..count { app.cells.push(Cell.of(.Answer, "## Result $i\n\n$PARAGRAPH\n\n$PARAGRAPH")) }
+    app
+}
+
+test "a spinner frame of a long transcript writes few bytes" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = long_screen(360)
+        let r = tui.DiffRenderer.new()
+        let first = frame_bytes(mut app, mut r, b.x(), 100, 40).len()
+        // All but the cells at the end of the screen are frozen.
+        assert app.cells.frozen_cells() > 340
+        let run = hold(b.session)
+        let _ = frame_bytes(mut app, mut r, b.x(), 100, 40)
+        app.spinner += 1
+        let turn = frame_bytes(mut app, mut r, b.x(), 100, 40).len()
+        assert first > 100_000
+        assert turn < 1_000
+        // Nothing changed, so nothing is written but the place of the cursor.
+        assert frame_bytes(mut app, mut r, b.x(), 100, 40).len() < 100
+        let_go(move run, b.session, b.desk)
+    }
+}
+
+test "a restored transcript renders the same after its history left memory" {
+    provide { TestIo, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("kiss-restored")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let writer = coding.SessionManager.create("/synthetic", temp.path().clone())
+        for i in 0u64..200 {
+            let text = "$i ${"A restored paragraph with **styled text** and a source/path.rs name.\n\n".repeat(4)}"
+            let _ = writer.append_message(if i % 2 == 0 { agent.AgentMessage.user(text) } else {
+                .Assistant(ai.AssistantMessage { api: "test", provider: "test", model: "test", stop_reason: .Stop, timestamp: 0, content: [ai.ContentBlock.text(text)] })
+            })
+        }
+        let _ = writer.append_compaction("earlier work", 1, [], .None, .None)
+        let path = (writer.session_file() ?? "").to_owned()
+        let env = no_home()
+        let whole = coding.SessionManager.open(env, path, .Hold)?
+        let paged = coding.SessionManager.open(env, path, .Hold)?
+        paged.release_history()
+        let one = bench(move whole)
+        defer one.release()
+        let two = bench(move paged)
+        defer two.release()
+        let a = test_app()
+        let c = test_app()
+        a.cells.replace(session_cells(one.session))
+        c.cells.replace(session_cells(two.session))
+        let rows = a.whole_frame(one.x(), 100)
+        assert rows.len() > 1_000
+        assert rows == c.whole_frame(two.x(), 100)
+    }
+}

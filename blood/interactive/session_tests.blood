@@ -1,0 +1,515 @@
+/// Input, prompts, shell commands and the changes of the session.
+namespace interactive
+
+priv const ENTER: tui.KeyEvent = tui.KeyEvent { key: .Enter }
+priv const ESCAPE: tui.KeyEvent = tui.KeyEvent { key: .Escape }
+
+// ----- input -----------------------------------------------------------------
+
+test "dropped files become mentions unless the draft is a command" {
+    provide { TestIo, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("kiss-drop")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = "${temp.path()}/notes.txt"
+        std.sys.Fs.write(file, std.bytes.of_str("x"))?
+        let b = bench(memory_in(temp.path()))
+        defer b.release()
+        let app = test_app()
+        let _ = give(mut app, b.x(), b.desk, .Paste(file.clone()))
+        assert app.editor.text() == "@notes.txt "
+        for draft in ["!cat ", "/review "] {
+            app.editor.set_text(draft)
+            let _ = give(mut app, b.x(), b.desk, .Paste(file.clone()))
+            assert app.editor.text() == "$draft$file"
+        }
+    }
+}
+
+test "enter waits for a pending clipboard read" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        app.editor.set_text("describe")
+        app.clipboard_reads = 1
+        let _ = press(mut app, b.x(), ENTER)
+        assert app.editor.text() == "describe"
+        assert last_notice(app).starts_with("still reading")
+        hear(mut app, b.x(), .Clipboard(.Ok(.Nothing)))
+        assert app.clipboard_reads == 0
+    }
+}
+
+test "clipboard files attach and clipboard errors are shown" {
+    provide { TestIo, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("kiss-clip")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let file = "${temp.path()}/notes.txt"
+        std.sys.Fs.write(file, std.bytes.of_str("x"))?
+        let b = bench(memory_in(temp.path()))
+        defer b.release()
+        let app = test_app()
+        hear(mut app, b.x(), .Clipboard(.Ok(.Files([file]))))
+        assert app.editor.text() == "@notes.txt "
+        hear(mut app, b.x(), .Clipboard(.Err("no clipboard")))
+        assert last_error(app) == "no clipboard"
+    }
+}
+
+test "thinking border tokens and shell override match pi" {
+    let tokens: [(ai.ThinkingLevel, str); 7] = [
+        (.Off, "thinkingOff"), (.Minimal, "thinkingMinimal"), (.Low, "thinkingLow"), (.Medium, "thinkingMedium"), (.High, "thinkingHigh"), (.Xhigh, "thinkingXhigh"), (.Max, "thinkingMax"),
+    ]
+    for pair in tokens { assert thinking_color(pair.0) == pair.1 }
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        app.update_border(b.session)
+        assert app.editor.border_color_token == "thinkingOff"
+        app.editor.set_text("!git status")
+        app.update_border(b.session)
+        assert app.editor.border_color_token == "bashMode"
+    }
+}
+
+test "only a draft for the model requests the root certificates" {
+    let editor = tui.Editor.new(tui.Theme.dark())
+    for text in ["", "   ", "/model", "  /clone", "!ls", "!!cat file"] {
+        editor.set_text(text)
+        assert !is_prompt_draft(editor)
+    }
+    for text in ["fix the test", "$$review this", "@src/lib.rs explain"] {
+        editor.set_text(text)
+        assert is_prompt_draft(editor)
+    }
+}
+
+test "startup editor keeps draft until setup is ready" {
+    let editor = tui.Editor.new(tui.Theme.dark())
+    assert startup_input(mut editor, .Paste("fix tests")) == .Continue
+    assert editor.text() == "fix tests"
+    assert startup_input(mut editor, .Key(ENTER)) == .Submit
+    assert editor.text() == "fix tests"
+}
+
+test "skill preparation hides bodies from display and expands pastes" {
+    provide { TestIo, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("kiss-skill")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.write("${temp.path()}/review.md", std.bytes.of_str("PRIVATE REVIEW BODY"))?
+        std.sys.Fs.write("${temp.path()}/tests.md", std.bytes.of_str("PRIVATE TEST BODY"))?
+        let app = test_app()
+        app.skills = [skill("review", "${temp.path()}/review.md"), skill("tests", "${temp.path()}/tests.md")]
+        let editor = tui.Editor.new(tui.Theme.dark())
+        editor.insert("$$review /tests ")
+        editor.paste("line one\nline two")
+        let sent = editor.take_submission()
+        let model_text = expanded(app, sent)
+        assert sent.display_text == "$$review /tests [Pasted text #1 17 chars]"
+        assert !sent.display_text.contains("PRIVATE")
+        assert model_text.contains("PRIVATE REVIEW BODY")
+        assert model_text.contains("PRIVATE TEST BODY")
+        assert model_text.ends_with("<user_request>\nline one\nline two\n</user_request>")
+
+        let inline = expanded(app, tui.EditorSubmission { display_text: "please inspect this $$review", text: "please inspect this $$review", images: [] })
+        assert inline.contains("PRIVATE REVIEW BODY")
+        assert inline.ends_with("<user_request>\nplease inspect this $$review\n</user_request>")
+
+        let stored = stored_user_text(sent.display_text, model_text)
+        assert visible_user_text(stored) == sent.display_text
+        assert stored.contains("PRIVATE REVIEW BODY")
+    }
+}
+
+priv fn expanded(app: App, s: tui.EditorSubmission) -> str needs { std.sys.Fs } {
+    match app.expand_skills(s) {
+        .Ok(text) => text ?? "no skill"
+        .Err(error) => error.clone()
+    }
+}
+
+// ----- voice -----------------------------------------------------------------
+
+test "voice command and keyboard transitions" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        command(mut app, b.x(), "voice nope")
+        assert !last_error(app).is_empty()
+        command(mut app, b.x(), "voice off")
+        assert app.voice_mode is .Off
+        assert app.voice_capture == 1
+        // A held key records, so its release ends the recording. Off, Space types.
+        app.voice_mode = .Hold
+        app.voice = .Recording { job: 1, preview: "" }
+        let _ = give(mut app, b.x(), b.desk, .Key(SPACE))
+        assert app.voice is .Recording { .. }
+        let _ = give(mut app, b.x(), b.desk, .KeyRelease(SPACE))
+        assert app.voice is .Transcribing { .. }
+    }
+}
+
+test "voice result edits draft without sending" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        app.editor.set_text("before ")
+        app.voice = .Transcribing { job: 1, preview: "" }
+        hear(mut app, b.x(), .VoiceFinished { capture: 0, result: .Ok("hello") })
+        assert app.editor.text() == "before hello"
+        assert app.voice is .Idle
+        app.voice_capture = 1
+        hear(mut app, b.x(), .VoiceFinished { capture: 0, result: .Ok("old") })
+        assert app.editor.text() == "before hello"
+    }
+}
+
+test "cancelling a transcription returns the space key to the editor" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        app.voice_mode = .Tap
+        app.voice = .Recording { job: 1, preview: "" }
+        app.stop_voice(b.x())
+        let _ = press(mut app, b.x(), ESCAPE)
+        // A draft that starts with a slash always takes a space.
+        app.editor.set_text("/voice")
+        let _ = press(mut app, b.x(), SPACE)
+        assert app.editor.text() == "/voice "
+    }
+}
+
+// ----- names and sessions ----------------------------------------------------
+
+test "name without an argument shows the current session name" {
+    provide { TestIo } {
+        let m = memory()
+        let _ = m.append_session_info("parity audit")
+        let b = bench(move m)
+        defer b.release()
+        let app = test_app()
+        command(mut app, b.x(), "name")
+        assert last_notice(app) == "session name: parity audit"
+    }
+}
+
+test "generated session title persists without overwriting manual name" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let id = id_of(b.session)
+        let app = test_app()
+        app.titling = true
+        hear(mut app, b.x(), .TitleFinished { session: id.clone(), title: .Some("Fix login flow") })
+        assert app.title == .Some("Fix login flow")
+        assert b.session.manager.with({ mut m => m.session_name() }) == .Some("Fix login flow")
+        command(mut app, b.x(), "name Manual title")
+        hear(mut app, b.x(), .TitleFinished { session: id, title: .Some("Late automatic title") })
+        assert app.title == .Some("Manual title")
+        assert b.session.manager.with({ mut m => m.session_name() }) == .Some("Manual title")
+    }
+}
+
+priv fn id_of(s: coding.AgentSession) -> str { s.manager.with { mut m => m.session_id().to_owned() } }
+
+test "path commands accept quoted paths" {
+    let env = ai.Environment.empty("/home/tester")
+    assert path_argument(env, "\"folder with spaces/session.jsonl\" ignored") == .Some("folder with spaces/session.jsonl")
+    assert path_argument(env, "folder/session.jsonl ignored") == .Some("folder/session.jsonl")
+    assert path_argument(env, "~/x.html") == .Some("/home/tester/x.html")
+}
+
+test "expands native home paths and keeps literal names" {
+    let env = ai.Environment.empty("/home/tester")
+    // As in Rust, this is the home joined with nothing.
+    assert env.expand_home("~") == "/home/tester/"
+    assert env.expand_home("~/sessions with spaces") == "/home/tester/sessions with spaces"
+    assert env.expand_home("~alice") == "~alice"
+}
+
+test "export jsonl and import switch active session" {
+    provide { TestIo, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("kiss-export")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        std.sys.Fs.make_dir_all("${temp.path()}/project")?
+        let m = coding.SessionManager.create("${temp.path()}/project", "${temp.path()}/sessions")
+        let _ = m.append_message(agent.AgentMessage.user("portable"))
+        let expected = m.session_id().to_owned()
+        let b = bench(move m)
+        defer b.release()
+        let app = test_app()
+        let exported = "${temp.path()}/exported.jsonl"
+        command(mut app, b.x(), "export $exported")
+        assert std.sys.Fs.stat(exported)?.kind is .File
+
+        command(mut app, b.x(), "new")
+        assert id_of(b.session) != expected
+        command(mut app, b.x(), "import $exported")
+        assert app.picker is .Some(p) && p.kind is .ImportConfirm(_)
+        let _ = press(mut app, b.x(), ENTER)
+        assert id_of(b.session) != expected
+        let (file, texts) = b.session.manager.with { mut m => ((m.session_file() ?? "").to_owned(), [if message is .User(user) { user.content.as_text() } else { "" } for message in m.context_messages()]) }
+        assert file != exported
+        assert texts == ["portable"]
+    }
+}
+
+test "a new session request keeps an active prompt in its original session" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let original = id_of(b.session)
+        let run = hold(b.session)
+        let app = test_app()
+        command(mut app, b.x(), "new")
+        assert id_of(b.session) == original
+        assert last_error(app).contains("active prompt")
+        let_go(move run, b.session, b.desk)
+        command(mut app, b.x(), "new")
+        assert id_of(b.session) != original
+    }
+}
+
+// ----- the command slot ------------------------------------------------------
+
+test "a command task that ends without a result frees the slot" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        assert app.begin(b.x(), "working", .Uncancellable, .ServeMcpPanel)
+        let slot = if app.command is .Some(c) { c.id } else { 0 }
+        hear_msg(mut app, b.x(), b.desk, Msg { slot, event: .CommandFinished })
+        assert app.command is .None
+        assert app.begin(b.x(), "next", .Uncancellable, .ServeMcpPanel)
+    }
+}
+
+test "a second background command does not replace the first" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        app.run_shell(b.x(), "sleep 30")
+        app.run_shell(b.x(), "sleep 31")
+        let frame = visible_frame(mut app, b.x(), 200)
+        assert frame.contains("running !sleep 30 (esc")
+        assert !frame.contains("running !sleep 31 (esc")
+        assert app.editor.text() == "!sleep 31"
+
+        // A cancelled command keeps the slot until its task reports back, so that its late end
+        // cannot clear a newer command.
+        let slot = if app.command is .Some(c) { c.id } else { 0 }
+        let _ = press(mut app, b.x(), ESCAPE)
+        app.editor.clear()
+        app.run_shell(b.x(), "sleep 32")
+        frame = visible_frame(mut app, b.x(), 200)
+        assert frame.contains("stopping")
+        assert !frame.contains("running !sleep 32 (esc")
+        hear_msg(mut app, b.x(), b.desk, Msg { slot, event: .ShellFinished(.Err("cancelled")) })
+        app.run_shell(b.x(), "sleep 32")
+        assert visible_frame(mut app, b.x(), 200).contains("running !sleep 32 (esc")
+    }
+}
+
+test "an abandoned command cannot finish a newer command" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        app.run_shell(b.x(), "sleep 30")
+        let slot = if app.command is .Some(c) { c.id } else { 0 }
+        assert app.cancel_command(b.x())
+        assert app.cancel_command(b.x())
+        app.run_shell(b.x(), "sleep 31")
+        hear_msg(mut app, b.x(), b.desk, Msg { slot, event: .ShellFinished(.Err("cancelled")) })
+        hear_msg(mut app, b.x(), b.desk, Msg { slot, event: .CommandFinished })
+        assert visible_frame(mut app, b.x(), 200).contains("running !sleep 31 (esc")
+    }
+}
+
+test "a background mcp check does not end a running command" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        app.run_shell(b.x(), "sleep 30")
+        hear(mut app, b.x(), .McpChecked(McpServer { name: "example", entry: mcp.ServerEntry {}, state: .Connected }))
+        assert visible_frame(mut app, b.x(), 200).contains("running !sleep 30 (esc")
+    }
+}
+
+// ----- with the tasks of the desk --------------------------------------------
+
+/// What the tasks need beside the services of the screen.
+priv bundle WorkIo = { TestIo, parts.Pasteboard, mcp.Io }
+
+/// What a case saw. The tasks of a scope cannot reach `assert`, so the bodies take notes.
+priv struct Seen { faults: Vec<str> = [], text: str = "" }
+
+priv fn expect(mut seen: Seen, holds: bool, what: str) { if !holds { seen.faults.push(what.clone()) } }
+
+/// Runs `body` while the desk works.
+priv fn working(move m: coding.SessionManager, body: (mut App, Ctx, mut Seen) -> ()) -> Seen needs { WorkIo } {
+    let b = bench(move m)
+    let seen = work_beside(b.session, b.engine, b.desk, b.x(), body)
+    b.release()
+    seen
+}
+
+priv fn work_beside(s: coding.AgentSession, e: coding.Engine, desk: Desk, x: Ctx, body: (mut App, Ctx, mut Seen) -> ()) -> Seen needs { WorkIo } {
+    let app = test_app()
+    let seen = Seen {}
+    provide { coding.Provider.Live(e.client), agent.Tools.None, Screen(desk) } {
+        scope {
+            let work = fork { desk.serve(s, e, x.browser) }
+            body(mut app, x, mut seen)
+            desk.close()
+            work.join_ok()
+        }
+    }
+    seen
+}
+
+/// Hears messages until the command slot is free. False after five seconds.
+priv fn until_free(mut app: App, x: Ctx) -> bool needs { TestIo } {
+    let end = std.sync.wait_clock_ns() + 5_000_000_000
+    while app.command is .Some(_) {
+        let now = std.sync.wait_clock_ns()
+        if now >= end { return false }
+        if move x.desk.inbox.recv_timeout(end - now) is .Ok(msg) { hear_msg(mut app, x, x.desk, move msg) }
+    }
+    true
+}
+
+/// Hears messages until a shell cell shows `wanted`. False after five seconds.
+priv fn until_output(mut app: App, x: Ctx, wanted: str) -> bool needs { TestIo } {
+    let end = std.sync.wait_clock_ns() + 5_000_000_000
+    loop {
+        if last_shell_cell(app) is .Some(i) && app.cells.cell(i).text.contains(wanted) { return true }
+        let now = std.sync.wait_clock_ns()
+        if now >= end { return false }
+        if move x.desk.inbox.recv_timeout(end - now) is .Ok(msg) { hear_msg(mut app, x, x.desk, move msg) }
+    }
+}
+
+test "shell command merges output and keeps context mode" {
+    provide { WorkIo, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("kiss-shell")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let seen = working(memory_in(temp.path())) { mut app, x, mut seen =>
+            app.run_shell(x, "!printf stdout; printf stderr >&2; exit 7")
+            expect(mut seen, until_free(mut app, x), "the command ends")
+            let messages = x.session.manager.with { mut m => m.context_messages() }
+            expect(mut seen, x.session.manager.with({ mut m => m.entry_count() }) == 1, "one entry")
+            expect(mut seen, messages.is_empty() || !(messages[0] is .BashExecution(run) && !run.exclude_from_context), "outside the context")
+            if last_shell_cell(app) is .Some(i) { seen.text = app.cells.cell(i).text.clone() }
+            expect(mut seen, last_notice(app) == "shell command exited with 7", last_notice(app))
+        }
+        assert seen.faults == []
+        assert seen.text.contains("stdout")
+        assert seen.text.contains("stderr")
+    }
+}
+
+test "shell command can be cancelled" {
+    provide { WorkIo, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("kiss-shell")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        // The second command ignores SIGTERM, and so does its child.
+        for line in ["printf started; sleep 30", "trap '' TERM; printf started; sleep 30"] {
+            let seen = working(memory_in(temp.path())) { mut app, x, mut seen =>
+                app.run_shell(x, line)
+                expect(mut seen, until_output(mut app, x, "started"), "the command starts")
+                let from = std.sync.wait_clock_ns()
+                expect(mut seen, app.cancel_command(x), "Esc has an effect")
+                expect(mut seen, until_free(mut app, x), "the command ends")
+                expect(mut seen, std.sync.wait_clock_ns() - from < 3_000_000_000, "the command ends soon")
+            }
+            assert seen.faults == []
+        }
+    }
+}
+
+test "shell completion does not write into a replacement session" {
+    provide { WorkIo, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("kiss-shell")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let dir = temp.path().clone()
+        let seen = working(coding.SessionManager.create(dir, "$dir/sessions")) { mut app, x, mut seen =>
+            app.run_shell(x, "printf started; while [ ! -e release-shell ]; do sleep 0.01; done")
+            expect(mut seen, until_output(mut app, x, "started"), "the command starts")
+            command(mut app, x, "new")
+            std.sys.Fs.write("$dir/release-shell", std.bytes.of_str("")) ?? ()
+            expect(mut seen, until_free(mut app, x), "the command ends")
+            expect(mut seen, x.session.manager.with({ mut m => m.entry_count() }) == 0, "the new session stays empty")
+        }
+        assert seen.faults == []
+    }
+}
+
+/// A provider that is always overloaded.
+priv layer Overloaded: coding.Provider {
+    fn stream(model: ai.Model, context: ai.Context, options: ai.StreamOptions, emit: ai.Event -> ()) -> ai.AssistantMessage {
+        let m = ai.AssistantMessage { api: "test", provider: "test", model: "test", stop_reason: .Error, timestamp: 0, error_message: .Some("HTTP 503") }
+        emit(.Error { reason: .Error, message: m })
+        m
+    }
+}
+
+/// Prompts a session that fails, and answers how long the run went on after Esc. 0 when no retry
+/// came.
+priv fn stop_retry(s: coding.AgentSession, e: coding.Engine, desk: Desk, x: Ctx) -> u64 needs { WorkIo } {
+    let app = test_app()
+    let took: u64 = 0
+    provide { Overloaded, agent.Tools.None, Screen(desk) } {
+        scope {
+            let run = fork { s.prompt(e, [agent.AgentMessage.user("hello")]) }
+            let end = std.sync.wait_clock_ns() + 5_000_000_000
+            let waits = false
+            while !waits && std.sync.wait_clock_ns() < end {
+                if move desk.inbox.recv_timeout(100_000_000) is .Ok(msg) {
+                    waits = msg.event is .Retry { .. }
+                    hear_msg(mut app, x, desk, move msg)
+                }
+            }
+            let from = std.sync.wait_clock_ns()
+            let _ = press(mut app, x, ESCAPE)
+            if !waits { std.tasks.scope_token().cancel() }
+            run.join_ok()
+            if waits { took = std.sync.wait_clock_ns() - from }
+        }
+    }
+    took
+}
+
+test "escape stops a retry wait" {
+    provide { WorkIo } {
+        let settings = coding.Settings.from_layers(core.parse_json("{\"compaction\":{\"enabled\":false},\"retry\":{\"baseDelayMs\":60000}}") ?? .Null, .None, "")
+        let client = ai.Client.new(no_home())
+        let registry = ai.Registry.from_builtin(client)
+        let b = bench_with(move client, move registry, memory(), move settings)
+        let took = stop_retry(b.session, b.engine, b.desk, b.x())
+        b.release()
+        assert took > 0
+        assert took < 2_000_000_000
+    }
+}
+
+test "update command uses the shared updater" {
+    provide { WorkIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        command(mut app, b.x(), "update")
+        assert app.command is .Some(c) && c.status == "updating KISS"
+        let slot = if app.command is .Some(c) { c.id } else { 0 }
+        hear_msg(mut app, b.x(), b.desk, Msg { slot, event: .CommandDone(.Err("update failed: no network")) })
+        assert app.command is .None
+        assert last_error(app).starts_with("update failed:")
+    }
+}

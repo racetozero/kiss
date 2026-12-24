@@ -1,0 +1,169 @@
+namespace interactive
+
+/// Restored cells read their text from the session; they must show the rows that cells with their
+/// own copy of the text show.
+test "restored cells render the rows of copied text" {
+    provide { TestIo } {
+        let m = memory()
+        let _ = m.append_message(agent.AgentMessage.user("a **restored** question"))
+        let answer = ai.AssistantMessage { api: "test", provider: "test", model: "test", stop_reason: .Stop, timestamp: 0 }
+        answer.content.push(.Thinking(ai.ThinkingContent { thinking: "a plan" }))
+        answer.content.push(ai.ContentBlock.text("an answer with `code`\n\n- and a list"))
+        let _ = m.append_message(.Assistant(answer))
+        let _ = m.append_message(.BashExecution(agent.BashExecution { command: "ls", output: "one\ntwo", exit_code: .Some(0), cancelled: false, truncated: false, full_output_path: .None, exclude_from_context: true, timestamp: 0 }))
+        let b = bench(move m)
+        defer b.release()
+
+        let restored = session_cells(b.session)
+        // The user, the thinking, the answer and the shell.
+        assert restored.len() == 4
+        let copied: Vec<Cell> = []
+        for cell in restored {
+            let own = cell.clone()
+            if own.open(b.session.manager) is .Some(opened) { copied.push(opened.clone()) }
+        }
+        assert copied.len() == 4
+        let one = test_app()
+        let two = test_app()
+        one.cells.replace(restored)
+        two.cells.replace(copied)
+        assert one.whole_frame(b.x(), 70) == two.whole_frame(b.x(), 70)
+    }
+}
+
+test "a restored cell without its entry says so" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        app.cells.push(Cell.saved(.Answer, "missing0"))
+        assert visible_frame(mut app, b.x(), 80).contains("saved message missing0 is not in this session")
+    }
+}
+
+/// xorshift64
+@derive(Copy)
+priv struct Dice { seed: u64 }
+
+pub fn Dice.next(mut d: Dice, bound: u64) -> u64 {
+    d.seed = d.seed ^ (d.seed << 13)
+    d.seed = d.seed ^ (d.seed >> 7)
+    d.seed = d.seed ^ (d.seed << 17)
+    d.seed % bound
+}
+
+priv fn random_text(mut d: Dice) -> str {
+    let lines: Vec<str> = []
+    let count = d.next(6) + 1
+    for i in 0..count {
+        lines.push(match d.next(5) {
+            0 => "**bold $i** and `code` ${d.next(1000)}"
+            1 => ""
+            2 => "- item $i ${"word ".repeat(d.next(30))}"
+            _ => "plain ${d.next(100_000)} ${"x".repeat(d.next(90))}"
+        })
+    }
+    std.text.join(lines, "\n")
+}
+
+/// Changes a transcript as a session does. Both screens get the same change.
+priv fn change(mut app: App, choice: u64, index: u64, step: u64, value: str, saved: Option<Cell>) {
+    let count = app.cells.len()
+    match choice {
+        0 | 1 | 2 => app.cells.push(Cell.of(.User, value))
+        3 | 4 | 5 => app.cells.push(Cell.of(.Answer, value))
+        6 => app.cells.push(Cell { kind: .Tool { failed: index % 7 == 0, done: index % 3 != 0 }, id: "tool-$step", title: "read ${"path/".repeat(index % 20)}", text: value.clone() })
+        7 => app.cells.push(Cell { kind: .Shell { excluded: index % 2 == 0 }, title: "cat log", text: value.clone() })
+        8 => app.cells.push(Cell.of(.Notice, value))
+        9 => app.cells.push(Cell.of(.Thinking, value))
+        10 => app.cells.push(Cell.of(.Streaming, value))
+        // Grow the last streaming answer, or start one.
+        11 => if streaming_cell(app) is .Some(i) { app.cells.edit(i) { mut c => c.text.push(value) } } else { app.cells.push(Cell.of(.Streaming, value)) }
+        // Edit any cell, often a frozen one.
+        12 | 13 if count > 0 => if !(app.cells.cell(index % count).kind is .Effort { .. } | .Saved(_)) {
+            app.cells.edit(index % count) { mut c =>
+                match c.kind {
+                    .Tool { failed, .. } => {
+                        c.text.push(value)
+                        c.kind = .Tool { done: true, failed }
+                    }
+                    .Shell { .. } => c.text.push(value)
+                    _ => if index % 2 == 0 { c.text.push(value) }
+                }
+            }
+        }
+        14 if count > 0 => app.cells.insert(index % count, Cell.of(.Thinking, value))
+        17 => match index % 4 {
+            0 => app.look.hide_thinking = !app.look.hide_thinking
+            1 => app.look.expand_tools = !app.look.expand_tools
+            2 => app.apply_theme(if index % 8 == 2 { tui.Theme.light() } else { tui.Theme.dark() })
+            _ => {}
+        }
+        18 => if saved is .Some(cell) { app.cells.push(cell.clone()) } else { app.cells.replace([Cell.of(.User, value), Cell.of(.Answer, value)]) }
+        _ => {}
+    }
+}
+
+/// A saved cell for `value`, which the session gets.
+priv fn save_cell(s: coding.AgentSession, value: str, as_user: bool) -> Cell needs { TestIo } {
+    let message: agent.AgentMessage = if as_user { agent.AgentMessage.user(value) } else {
+        .Assistant(ai.AssistantMessage { api: "test", provider: "test", model: "test", stop_reason: .Stop, timestamp: 0, content: [ai.ContentBlock.text(value)] })
+    }
+    let id = s.manager.with { mut m => m.append_message(message) }
+    Cell.saved(if as_user { .User } else { .Answer }, id)
+}
+
+/// Plays one seed and answers the first difference and how many frames had frozen cells.
+priv fn play(b: Bench, seed: u64) -> (str, u64) needs { TestIo } {
+    let d = Dice { seed: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 }
+    let flat_app = test_app()
+    let frozen_app = test_app()
+    let flat = tui.DiffRenderer.new()
+    let frozen = tui.DiffRenderer.new()
+    let width: u64 = 60
+    let height: u64 = 10
+    let frozen_frames: u64 = 0
+    for step in 0u64..250 {
+        let choice = d.next(20)
+        let value = random_text(mut d)
+        let index = d.next(std.u64.MAX)
+        // A restored cell reads its text from the session.
+        let saved: Option<Cell> = if choice == 18 && index % 4 != 0 { .Some(save_cell(b.session, value, index % 4 == 1)) } else { .None }
+        change(mut flat_app, choice, index, step, value, saved)
+        change(mut frozen_app, choice, index, step, value, saved)
+        if choice == 15 { width = 30 + index % 70 }
+        if choice == 16 { height = 4 + index % 20 }
+        // A workflow or job view takes the place of the transcript. A long view also scrolls rows
+        // above the viewport.
+        if choice == 19 && index % 2 == 0 {
+            frozen_app.cells.hidden_frame()
+            let rows = ["view $row $value" for row in 0..1 + index % 40]
+            let expected = flat.render_frame(rows, width, height).to_vec()
+            let actual = frozen.render_frozen_frame(frozen_app.cells, frozen_app.cells.epoch(), rows, width, height).to_vec()
+            frozen_app.cells.freeze(mut frozen, width)
+            if actual != expected { return ("view frame at step $step of seed $seed", frozen_frames) }
+            continue
+        }
+        let expected = flat.render_frame(flat_app.whole_frame(b.x(), width), width, height).to_vec()
+        let actual = frame_bytes(mut frozen_app, mut frozen, b.x(), width, height)
+        if actual.view_of() != expected.view_of() { return ("step $step of seed $seed, choice $choice, ${frozen_app.cells.frozen_cells()} frozen of ${frozen_app.cells.len()} cells", frozen_frames) }
+        if frozen_app.cells.frozen_cells() > 0 { frozen_frames += 1 }
+    }
+    ("", frozen_frames)
+}
+
+/// Frames with frozen cells must write the same bytes as frames that render every cell, through
+/// appends, edits of old cells, streaming, inserts, resizes, settings and themes.
+test "frozen transcript frames write the same bytes as full frames" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let frames: u64 = 0
+        for seed in 1u64..13 {
+            let (fault, frozen) = play(b, seed)
+            assert fault == ""
+            frames += frozen
+        }
+        assert frames > 500
+    }
+}

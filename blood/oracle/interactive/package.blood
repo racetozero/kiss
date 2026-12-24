@@ -1,0 +1,21 @@
+/// The program `kiss` with only its interactive mode, for `run.py` in this directory, which runs it
+/// and the Rust program in a terminal of its own and compares the screens.
+Package {
+    name: "oracle.interactive"
+    entry: "oracle.interactive.main"
+    caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio, .Tty]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "net", caps: [.Clock, .Random, .Net, .Scheduler, .Env], allow_ffi: true }
+        Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "agent", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "mcp", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "webmcp", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "coding", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "tui", caps: [.Fs, .Stdio, .Env], allow_ffi: true }
+        Dep { name: "cli", caps: [.Env, .Stdio, .Fs, .Clock, .Net, .Scheduler, .Random, .Process], allow_ffi: true }
+        Dep { name: "parts", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio], allow_ffi: true }
+        Dep { name: "interactive", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio, .Tty], allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}
