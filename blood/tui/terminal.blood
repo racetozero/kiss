@@ -26,8 +26,11 @@ priv shareable extern service TermiosSys {
     fn cfmakeraw(mut mode: Termios) = "cfmakeraw"
 }
 
-/// What the terminal needs from its caller.
-pub bundle TerminalIo = { TermiosSys, std.os.Libc, std.os.ExitCleanup, std.sys.SystemStdio }
+/// What writing to the terminal needs from its caller. Any task may have it.
+pub bundle TerminalOut = { std.os.Libc, std.sys.SystemStdio }
+
+/// What raw mode needs from its caller. Only the task that cleans up at the end may have it.
+pub bundle TerminalIo = { TermiosSys, std.os.ExitCleanup, TerminalOut }
 
 @derive(Show, Eq)
 pub struct TerminalError { pub message: str }
@@ -108,14 +111,14 @@ pub fn RawMode.leave(move r: RawMode) -> bool needs { TerminalIo } {
 }
 
 /// Writes bytes for the terminal, such as a frame.
-pub fn write_terminal(bytes: [u8]) needs { TerminalIo } fails { TerminalError } {
+pub fn write_terminal(bytes: [u8]) needs { TerminalOut } fails { TerminalError } {
     try { std.sys.Stdio.write_out(bytes)? } catch {
         std.sys.IoError { kind, .. } => fail TerminalError { message: "cannot write to the terminal: $kind. The terminal may be closed" }
     }
 }
 
 /// Columns and rows of the terminal, or 80 by 24 when there is none.
-pub fn terminal_size() -> (u64, u64) needs { TerminalIo } {
+pub fn terminal_size() -> (u64, u64) needs { TerminalOut } {
     for fd in 0i32..3 {
         let size = try std.os.term_winsize(fd)
         if size is .Ok(ws) { return (ws.cols.to_u64(), ws.rows.to_u64()) }
@@ -169,7 +172,7 @@ priv fn push_title(mut out: std.bytes.Bytes, frame: u64, session_title: str) {
 }
 
 /// Updates the terminal tab.
-pub fn Terminal.set_activity(mut t: Terminal, working: bool, spinner_tick: u64) needs { TerminalIo } fails { TerminalError } {
+pub fn Terminal.set_activity(mut t: Terminal, working: bool, spinner_tick: u64) needs { TerminalOut } fails { TerminalError } {
     let out = std.bytes.Bytes.new()
     t.push_activity(mut out, working, spinner_tick)
     if !out.is_empty() { write_terminal(out)? }
@@ -187,7 +190,7 @@ pub fn Terminal.push_activity(mut t: Terminal, mut out: std.bytes.Bytes, working
 }
 
 /// Reports a changed status with OSC 7501. Terminals that do not know it ignore it.
-pub fn Terminal.set_program_status(mut t: Terminal, move status: ProgramStatus) needs { TerminalIo } fails { TerminalError } {
+pub fn Terminal.set_program_status(mut t: Terminal, move status: ProgramStatus) needs { TerminalOut } fails { TerminalError } {
     let out = std.bytes.Bytes.new()
     t.push_program_status(mut out, move status)
     if !out.is_empty() { write_terminal(out)? }

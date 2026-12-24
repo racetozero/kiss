@@ -103,7 +103,7 @@ priv fn check_mcp(d: McpDesk, c: ai.Client, move server: McpServer, reconnect: b
     let listed: Result<mcp.ToolListing, ai.Error> = .Err(ai.Error.new("connection timed out"))
     let late = run_within(cancel, MCP_CHECK_NS, { =>
         m.with { manager =>
-            if reconnect { let _ = try manager.disconnect(server.name) }
+            if reconnect { let _ = manager.disconnect(server.name) ?? false }
             listed = try manager.list_tools(.Some(server.name.clone()))
         }
     })

@@ -1,0 +1,236 @@
+namespace interactive
+
+/// The end of an answer.
+priv fn answer_end(text: str, reason: ai.StopReason) -> Event { .AnswerEnd { text: text.clone(), reason, error: .None } }
+
+/// Claims the session for a run, as a prompt does before its first request.
+priv fn hold(s: coding.AgentSession) -> coding.SessionRun needs { TestIo } {
+    let claimed = s.start([agent.AgentMessage.user("busy")], .Ordinary)
+    if move claimed is .Some(run) { return run }
+    s.wait_idle()
+    hold(s)
+}
+
+priv fn let_go(move run: coding.SessionRun, s: coding.AgentSession, desk: Desk) needs { TestIo } { provide { Screen(desk) } { run.drop(s) } }
+
+test "terminal hosts follow compaction queue and required decisions" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        assert app.status(b.session) == .Idle
+        let run = hold(b.session)
+        assert app.status(b.session) == .Working
+        let_go(move run, b.session, b.desk)
+        assert app.status(b.session) == .Idle
+        hear(mut app, b.x(), answer_end("", .Error))
+        assert app.status(b.session) == .Error
+        hear(mut app, b.x(), answer_end("", .Stop))
+        assert app.status(b.session) == .Done
+        // A message that waits for the next run is not active work.
+        hear(mut app, b.x(), .Queues { steering: [], follow_up: ["next task"] })
+        assert app.status(b.session) == .Done
+        app.open_approval(b.x(), test_plan(), 1)
+        assert app.status(b.session) == .Blocked { kind: .Permission, message: "Workflow approval required" }
+    }
+}
+
+priv fn test_plan() -> coding.WorkflowPlan { coding.WorkflowPlan { name: "test", description: "test", phases: [], estimated_agents: .Some(1), source: "" } }
+
+test "mcp tool title names server and tool" {
+    let titles = [tool_title(pair.0, core.parse_json(pair.1) ?? .Null) for pair in [
+        ("mcp", "{\"action\":\"call\",\"server\":\"linkup\",\"name\":\"linkup-search\"}"), ("mcp", "{\"action\":\"list\"}")
+        ("mcp", "{\"action\":\"call\"}"), ("read", "{\"path\":\"file.rs\"}")
+    ]]
+    assert titles == ["mcp linkup.linkup-search", "mcp", "mcp", "read file.rs"]
+}
+
+test "tool output hides prefixed control sequences" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        app.cells.push(Cell { kind: .Tool { done: true, failed: false }, id: "call", title: "bash", text: "a\u{1b}[<35;59;1Mb\u{1b}[>0;276;0cc\u{1b}[=5ud\u{1b}=keypad\u{1b}>numeric" })
+        let shown = visible_frame(mut app, b.x(), 80)
+        for wanted in ["abcd", "keypad", "numeric"] { assert shown.contains(wanted) }
+        for hidden in ["35;59;1M", "0;276;0c", "5u"] { assert !shown.contains(hidden) }
+    }
+}
+
+test "ctrl r expands collapsed tool output" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        app.cells.push(Cell { kind: .Tool { done: true, failed: false }, id: "call", title: "mcp", text: std.text.join(["line $i" for i in 1u64..10], "\n") })
+        assert visible_frame(mut app, b.x(), 80).contains("3 more lines")
+        let _ = press(mut app, b.x(), tui.KeyEvent.with_ctrl('r'))
+        let expanded = visible_frame(mut app, b.x(), 80)
+        assert expanded.contains("line 9")
+        assert !expanded.contains("more lines")
+    }
+}
+
+test "recap is one line without a duplicate prefix and is bounded" {
+    assert normalize_recap("Recap: merged the change\nthen ran tests") == "merged the change then ran tests"
+    let recap = normalize_recap("x".repeat(140))
+    assert recap.char_count() == 120
+    assert recap.ends_with("…")
+}
+
+test "automatic recap requires five idle minutes and an idle ui" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        let now = RECAP_AFTER_NS * 2
+        app.last_activity = now - RECAP_AFTER_NS
+        assert app.recap_deadline(b.session) == .Some(now)
+
+        let run = hold(b.session)
+        assert app.recap_deadline(b.session) == .None
+        let_go(move run, b.session, b.desk)
+        app.recap_armed = false
+        assert app.recap_deadline(b.session) == .None
+
+        app.recap_armed = true
+        app.settings.auto_recap = .Some(false)
+        assert app.recap_deadline(b.session) == .None
+    }
+}
+
+test "delta only updates build the streaming cells" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        hear(mut app, b.x(), .AnswerStart)
+        for piece in ["hel", "lo"] { hear(mut app, b.x(), .TextDelta(piece.clone())) }
+        assert visible_frame(mut app, b.x(), 80).contains("hello")
+        hear(mut app, b.x(), .ThinkingDelta("think"))
+        // The inserted cell shows itself and does not take the rows of the answer.
+        let shown = visible_frame(mut app, b.x(), 80)
+        assert shown.contains("think")
+        assert shown.contains("hello")
+        hear(mut app, b.x(), answer_end("hello!", .Stop))
+        assert app.cells.cell(0).kind is .Thinking
+        assert app.cells.cell(0).text == "think"
+        assert app.cells.cell(1).kind is .Answer
+        assert app.cells.cell(1).text == "hello!"
+    }
+}
+
+test "verified workflow cancellation is shown after assistant text" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        app.cells.push(Cell.of(.Answer, "the workflow completed"))
+        hear(mut app, b.x(), .WorkflowOutcome { run: .None, name: "audit", status: .Cancelled })
+        assert app.cells.len() == 1
+        hear(mut app, b.x(), .AgentEnd)
+        assert last_notice(app) == "verified workflow `audit` was cancelled. No agents ran"
+    }
+}
+
+test "dynamic reasoning change uses the matching input border color" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        hear(mut app, b.x(), .EffortChanged { decision_model: "d1-ultra · Liquid", level: .High, generations: 5 })
+        assert app.cells.cell(0).kind is .Effort { level: .High, generations: 5 }
+        assert app.cells.cell(0).title == "d1-ultra · Liquid"
+        let expected = app.theme.fg(thinking_color(.High), "◆ d1-ultra · Liquid changed reasoning to high for 5 generations")
+        assert app.whole_frame(b.x(), 80).contains(expected)
+    }
+}
+
+test "dynamic reasoning fallback is visible in the conversation" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        hear(mut app, b.x(), .EffortFallback { level: .Medium, reason: "request timed out" })
+        assert last_error(app) == "Decision model could not select reasoning: request timed out. Using saved effort medium"
+        assert visible_frame(mut app, b.x(), 120).contains("Using saved effort medium")
+    }
+}
+
+test "parallel tool output stays with its own call" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        for pair in [("first", "ls"), ("second", "pwd")] {
+            let args = core.parse_json("{\"command\":\"${pair.1}\"}") ?? .Null
+            if screen_event(.Agent(.ToolExecutionStart { id: pair.0, name: "bash", args })) is .Some(event) { hear(mut app, b.x(), event.clone()) }
+        }
+        hear(mut app, b.x(), .ToolEnd { id: "first", text: "output of ls", failed: false, changes_files: false })
+        assert app.cells.cell(0).title.contains("ls")
+        assert app.cells.cell(0).text == "output of ls"
+        assert app.cells.cell(1).text.is_empty()
+        assert app.cells.cell(1).kind is .Tool { done: false, .. }
+    }
+}
+
+test "a notice during a stream does not freeze the answer" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        hear(mut app, b.x(), .AnswerStart)
+        hear(mut app, b.x(), .TextDelta("hel"))
+        command(mut app, b.x(), "help")
+        hear(mut app, b.x(), .TextDelta("lo"))
+        assert app.cells.cell(0).kind is .Streaming
+        assert app.cells.cell(0).text == "hello"
+        hear(mut app, b.x(), answer_end("hello", .Stop))
+        assert app.cells.cell(0).kind is .Answer
+        assert app.cells.cell(0).text == "hello"
+    }
+}
+
+test "a workflow report on an idle session joins the history without a queue" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        hear(mut app, b.x(), .WorkflowFinished { name: "audit", result: .Ok("all clear") })
+        assert reclaimed(b.session, b.desk) == 0
+        let texts = b.session.manager.with { mut m => [if message is .User(user) { user.content.as_text() } else { "" } for message in m.context_messages()] }
+        assert std.text.join(texts, "\n").contains("all clear")
+    }
+}
+
+priv fn reclaimed(s: coding.AgentSession, desk: Desk) -> u64 needs { TestIo } { provide { Screen(desk) } { s.reclaim_queued().len() } }
+
+test "a new session does not inherit the previous result" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        hear(mut app, b.x(), answer_end("", .Error))
+        assert app.status(b.session) == .Error
+        command(mut app, b.x(), "new")
+        assert app.status(b.session) == .Idle
+    }
+}
+
+test "a workflow approval is answered over the job view" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        app.job_view = .Some(parts.JobView.new(0))
+        app.open_approval(b.x(), test_plan(), 1)
+        assert visible_frame(mut app, b.x(), 200).contains("Run it")
+        b.desk.expect_answer(1)
+        assert b.desk.is_asked(1)
+        let _ = press(mut app, b.x(), tui.KeyEvent { key: .Enter })
+        assert !b.desk.is_asked(1)
+    }
+}
+
+/// Makes the desk wait for an answer without a task that asks.
+pub fn Desk.expect_answer(d: Desk, id: u64) { d.asks.with { mut list => list.push(Ask { id, decision: .None }) } }

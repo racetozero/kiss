@@ -7,6 +7,7 @@ pub struct Size { pub width: u64, pub height: u64 }
 
 priv const SETTLE_NS: u64 = 75_000_000
 
+@derive(Copy)
 pub struct Resize {
     /// The size that frames have.
     pub accepted: Size

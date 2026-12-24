@@ -5,7 +5,7 @@
 namespace interactive
 
 /// What the mode needs from the program root.
-pub bundle RunIo = { parts.Io, parts.Pasteboard, mcp.Io, tui.TerminalIo, Winch, std.sys.Stdio }
+pub bundle RunIo = { parts.Io, parts.Pasteboard, mcp.Io, tui.TerminalIo, Winch }
 
 pub extern service Winch {
     priv fn open() -> i32 = "kw_open"
@@ -36,7 +36,7 @@ pub struct Console {
 
 priv fn terminal_error(e: tui.TerminalError) -> ai.Error { ai.Error.new(e.message) }
 
-priv fn window_size() -> Size needs { tui.TerminalIo } {
+priv fn window_size() -> Size needs { tui.TerminalOut } {
     let size = tui.terminal_size()
     Size { width: size.0, height: size.1 }
 }
@@ -99,7 +99,7 @@ pub fn Console.late_escape(mut c: Console, now: u64) -> Vec<tui.InputEvent> {
 }
 
 /// Looks after a changed window. Answers whether the frame must be drawn again.
-pub fn Console.check_window(mut c: Console, changed: bool, now: u64) -> bool needs { tui.TerminalIo, Winch } {
+pub fn Console.check_window(mut c: Console, changed: bool, now: u64) -> bool needs { tui.TerminalOut, Winch } {
     if changed {
         Winch.clear()
         c.resize.observe(window_size(), now)

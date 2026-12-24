@@ -18,7 +18,7 @@ pub fn startup_rows(app: App, env: ai.Environment, keys_warning: Option<str>, up
 }
 
 /// The state for a session that was made. The draft of the user stays in the editor.
-priv fn first_app(x: Ctx, first: FirstState, move editor: tui.Editor, move notifications: parts.Notifications) -> App needs { RunIo, coding.Frontend } {
+priv fn first_app(x: Ctx, first: FirstState, move editor: tui.Editor, move notifications: parts.Notifications) -> App needs { RunIo } {
     let env: view ai.Environment = x.engine.client.env
     let theme = tui.Theme.named(first.settings.theme)
     let (keys, keys_warning) = load_keys(env)
@@ -67,6 +67,7 @@ priv fn App.begin_session(mut app: App, x: Ctx, first: FirstState) needs { Ui } 
 }
 
 /// The moments that the loop keeps in mind.
+@derive(Copy)
 priv struct Pace {
     /// The frame does not show the state any more.
     dirty: bool = true
@@ -109,16 +110,12 @@ priv fn drive(mut c: Console, x: Ctx, first: FirstState, move editor: tui.Editor
             pace.dirty = true
         }
         let events = if woken == .Some(3) { c.read_events() } else { c.late_escape(now) }
-        let quits = false
-        for event in events {
-            if app.input(x, event) is .Quit {
-                quits = true
-                break
-            }
+        let quits = for event in events {
+            if app.input(x, event) is .Quit { break true }
             app.update_border(x.session)
             pace.dirty = true
             pace.render_at = now
-        }
+        } else { false }
         if quits { break }
         if !pace.warmed && is_prompt_draft(app.editor) {
             pace.warmed = true
@@ -186,7 +183,7 @@ pub fn Console.refresh(mut c: Console, mut app: App, mut pace: Pace, x: Ctx, hos
 }
 
 /// Sends a desktop notification that is due, by an escape sequence or with a program.
-priv fn App.send_notice(mut app: App, x: Ctx, now: u64) needs { tui.TerminalIo } fails { tui.TerminalError } {
+priv fn App.send_notice(mut app: App, x: Ctx, now: u64) needs { tui.TerminalOut } fails { tui.TerminalError } {
     let out = std.bytes.Bytes.new()
     let command = app.notifications.poll(now, mut out)
     if !out.is_empty() { tui.write_terminal(out)? }

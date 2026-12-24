@@ -1,0 +1,15 @@
+namespace oracle.interactive
+
+/// Starts the mode as `kiss.main` does.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.FsSys } {
+    let args = cmdline.Args.parse(cmdline.argv(), cmdline.terminal_width()) catch { stop => return stop.print() }
+    let cwd = std.sys.cwd() ?? "/"
+    let env = ai.Environment.read()
+    let token = env.vars.remove("OSC7577_TOKEN")
+    provide { interactive.RunIo } {
+        try { interactive.run(args, env, cwd, token)? } catch { e => {
+            std.sys.Stdio.eprintln("error: ${e.full()}")
+            1
+        } }
+    }
+}

@@ -32,7 +32,8 @@ pub fn App.refresh_status_line(mut app: App, x: Ctx, now: u64) -> Option<u64> ne
     if app.status_line is .Some(line) {
         if line.is_running { return .None }
         // The time comes before the payload, so typing builds it seldom.
-        if line.started_at is .Some(last) && now < last + line.config.debounce() * 1_000_000 { return .Some(last + line.config.debounce() * 1_000_000) }
+        let next = if line.started_at is .Some(last) { last + line.config.debounce() * 1_000_000 } else { 0 }
+        if now < next { return .Some(next) }
         payload = status_payload(app, x.session)
         if line.payload == .Some(payload.clone()) { return .None }
         command = (line.config.command() ?? "").to_owned()

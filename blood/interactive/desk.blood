@@ -52,6 +52,7 @@ priv struct Running {
 }
 
 /// A workflow that waits for the user.
+@derive(Copy)
 priv struct Ask { id: u64, decision: Option<coding.ApprovalDecision> }
 
 pub struct Desk {
@@ -246,7 +247,7 @@ priv fn run_task(d: Desk, s: coding.AgentSession, e: coding.Engine, id: u64, mov
         }
         .Voice { capture, backend, language } => record_voice(d, c, capture, backend, language, cancel, finish)
         .OpenConnection(url) => c.pool.warm(url)
-        .RefreshVersion => { let _ = try parts.refresh_version_cache(c) }
+        .RefreshVersion => parts.refresh_version_cache(c) ?? ()
     }
 }
 

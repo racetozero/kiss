@@ -1,0 +1,100 @@
+/// A screen without a terminal, for the tests of this package.
+namespace interactive
+
+/// What the tests need.
+priv bundle TestIo = { parts.Io, tui.TerminalOut }
+
+/// The client reads no file of the person who runs the tests: its home does not exist.
+priv fn no_home() -> ai.Environment { ai.Environment.empty("/nonexistent/kiss-tests") }
+
+priv fn plain() -> coding.Settings { coding.Settings.from_layers(core.Json.object(), .None, "") }
+
+priv fn test_app() -> App {
+    let theme = tui.Theme.dark()
+    App {
+        md: tui.MarkdownRenderer.new(theme), cells: Transcript.new([], []), editor: tui.Editor.new(theme.clone()), theme, keys: tui.Keybindings.new()
+        notifications: parts.Notifications.from_env(no_home()), settings: plain()
+    }
+}
+
+/// A session with everything that the screen borrows. Its tasks do not run: what the screen starts
+/// stays in the desk, until a test runs [[Bench.work]].
+pub linear struct Bench {
+    session: coding.AgentSession
+    engine: coding.Engine
+    desk: Desk
+    files: filesearch.FileSearch
+    args: cmdline.Args
+}
+
+priv fn memory() -> coding.SessionManager needs { TestIo } { coding.SessionManager.in_memory("/synthetic", "/nonexistent/kiss-tests") }
+priv fn memory_in(cwd: str) -> coding.SessionManager needs { TestIo } { coding.SessionManager.in_memory(cwd, "/nonexistent/kiss-tests") }
+
+priv fn bench(move m: coding.SessionManager) -> Bench needs { TestIo } {
+    let client = ai.Client.new(no_home())
+    let registry = ai.Registry.from_builtin(client)
+    bench_with(move client, move registry, move m, plain())
+}
+
+priv fn bench_with(move client: ai.Client, move registry: ai.Registry, move m: coding.SessionManager, move settings: coding.Settings) -> Bench needs { TestIo } {
+    let model = registry.model(0)
+    let kit = coding.Toolkit.new(no_home(), m.cwd().to_owned(), m.cwd().to_owned(), plain())
+    let engine = coding.Engine.new(move client, move registry)
+    let session = coding.AgentSession.new(engine, coding.SessionSetup { manager: move m, settings, system_prompt: "test prompt", model, kit, api_key: .None })
+    Bench { session, engine, desk: Desk.new(), files: filesearch.FileSearch.new(search.GitEnv {}), args: no_args() }
+}
+
+/// The command line `kiss`.
+priv fn no_args() -> cmdline.Args {
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str("kiss"))]
+    let parsed = try cmdline.Args.parse(move argv, 100)
+    match move parsed {
+        .Ok(args) => args
+        .Err(_) => no_args()
+    }
+}
+
+pub fn Bench.x(b: view Bench) -> Ctx { Ctx { session: b.session, engine: b.engine, desk: b.desk, files: b.files, args: b.args, cwd: "/synthetic" } }
+
+pub fn Bench.release(move b: Bench) needs { TestIo } {
+    let Bench { session, engine, desk, files, .. } = move b
+    files.release()
+    session.release()
+    desk.release()
+    engine.release()
+}
+
+/// Gives the screen a key, as the loop does.
+priv fn press(mut app: App, x: Ctx, key: tui.KeyEvent) -> Flow needs { TestIo } { give(mut app, x, x.desk, .Key(key)) }
+priv fn give(mut app: App, x: Ctx, desk: Desk, event: tui.InputEvent) -> Flow needs { TestIo } { provide { Screen(desk) } { app.input(x, event) } }
+/// Runs a slash command without its slash.
+priv fn command(mut app: App, x: Ctx, line: str) needs { TestIo } { let _ = command_on(mut app, x, x.desk, line) }
+priv fn command_on(mut app: App, x: Ctx, desk: Desk, line: str) -> Flow needs { TestIo } { provide { Screen(desk) } { app.run_command(x, line) } }
+/// Gives the screen a message of another task.
+priv fn hear(mut app: App, x: Ctx, move event: Event) needs { TestIo } { hear_msg(mut app, x, x.desk, Msg { event }) }
+priv fn hear_msg(mut app: App, x: Ctx, desk: Desk, move msg: Msg) needs { TestIo } { provide { Screen(desk) } { app.receive(x, move msg) } }
+
+/// The text of a whole frame without its colors.
+priv fn visible_frame(mut app: App, x: Ctx, width: u64) -> str needs { TestIo } { tui.strip_ansi(std.text.join(app.whole_frame(x, width), "\n")) }
+
+priv fn last_notice(app: App) -> str { if app.cells.len() > 0 && app.cells.cell(app.cells.len() - 1).kind is .Notice { app.cells.cell(app.cells.len() - 1).text.clone() } else { "" } }
+priv fn last_error(app: App) -> str { if app.cells.len() > 0 && app.cells.cell(app.cells.len() - 1).kind is .Error { app.cells.cell(app.cells.len() - 1).text.clone() } else { "" } }
+
+test "help names the bound keys" {
+    let keys = tui.Keybindings.new()
+    assert key_label(keys, .ExpandTools) == "Ctrl+R"
+    assert key_label(keys, .CycleModelBackward) == "Ctrl+Shift+P"
+    assert key_label(keys, .OpenTree) == "unbound"
+}
+
+test "ctrl w reaches the editor and deletes the previous word" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        app.editor.set_text("one two")
+        assert press(mut app, b.x(), tui.KeyEvent.with_ctrl('w')) is .Continue
+        assert app.editor.text() == "one "
+        assert app.workflow_view is .None
+    }
+}

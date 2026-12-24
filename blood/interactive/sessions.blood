@@ -61,7 +61,6 @@ pub fn App.open_tree(mut app: App, x: Ctx) needs { coding.Io } {
 
 priv fn tree_rows(mut m: coding.SessionManager) -> Result<Vec<tui.SelectItem>, str> needs { coding.Io } {
     let leaf: Option<str> = if m.leaf_id() is .Some(id) { .Some(id.to_owned()) } else { .None }
-    let labels = ai.Dict.new<str>()
     let items: Vec<tui.SelectItem> = []
     for i in 0..m.entry_count() {
         let kind = m.info(i).kind

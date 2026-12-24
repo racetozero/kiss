@@ -169,10 +169,10 @@ priv const PROVIDER_USAGE: str = "Usage:\n/provider add <id> <chat-completions|r
 /// `/provider [list|add|remove]`
 pub fn App.provider_command(mut app: App, x: Ctx, arguments: str) needs { std.sys.Fs } {
     let words = words_of(arguments)
-    if words.is_empty() { words.push("list") }
+    if words.is_empty() { return app.notice(PROVIDER_USAGE) }
     let c: view ai.Client = x.engine.client
     match words[0] {
-        "list" if words.len() == 1 || arguments.is_empty() => match try c.list_providers() {
+        "list" if words.len() == 1 => match try c.list_providers() {
             .Err(error) => app.error("could not list custom providers: ${error.full()}")
             .Ok(providers) => {
                 if providers.is_empty() { return app.notice("No custom providers configured.\n\n$PROVIDER_USAGE") }

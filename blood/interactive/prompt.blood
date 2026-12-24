@@ -211,7 +211,7 @@ pub fn App.copy_last_answer(mut app: App, x: Ctx) needs { Ui } {
 }
 
 /// Asks the terminal to put `text` on the clipboard (OSC 52). It works over SSH too.
-priv fn copy_text(text: str) needs { tui.TerminalIo } { tui.write_terminal("\u{1b}]52;c;${core.base64(text, .Standard)}\u{7}") ?? () }
+priv fn copy_text(text: str) needs { tui.TerminalOut } { tui.write_terminal("\u{1b}]52;c;${core.base64(text, .Standard)}\u{7}") ?? () }
 
 // ----- voice -----------------------------------------------------------------
 

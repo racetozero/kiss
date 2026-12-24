@@ -249,9 +249,10 @@ priv fn App.menu_rows(mut app: App, width: u64) -> Vec<str> {
         }
         app.file_menu = .Some(move menu)
     }
-    while shown.len() < FILE_MENU_ROWS { shown.push("") }
     shown.truncate(FILE_MENU_ROWS)
+    let missing = FILE_MENU_ROWS - shown.len()
     rows.append_move(move shown)
+    for _ in 0..missing { rows.push("") }
     rows.push(app.theme.fg("dim", tui.truncate_to_width("  $status", width)))
     rows
 }

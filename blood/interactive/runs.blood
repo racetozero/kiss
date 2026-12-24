@@ -27,7 +27,6 @@ pub fn App.open_approval(mut app: App, x: Ctx, move plan: coding.WorkflowPlan, a
 
 /// Opens the progress view on run `id`, or on the newest one, where a run that works comes first.
 pub fn App.open_workflow(mut app: App, s: coding.AgentSession, id: Option<u64>) {
-    if !s.subagents_enabled() { return app.notice(WORKFLOWS_NEED_SUBAGENTS) }
     app.show_workflow(s, id)
     if app.workflow_view is .None { app.notice("no workflow has run in this session yet") }
 }
@@ -45,7 +44,6 @@ pub fn App.show_workflow(mut app: App, s: coding.AgentSession, id: Option<u64>) 
 
 /// `/workflows`: the one run, or a list of them.
 pub fn App.open_workflow_runs(mut app: App, s: coding.AgentSession) {
-    if !s.subagents_enabled() { return app.notice(WORKFLOWS_NEED_SUBAGENTS) }
     let runs = s.workflows.summaries()
     if runs.is_empty() { return app.notice("no workflow has run in this session yet") }
     if runs.len() == 1 { return app.open_workflow(s, .Some(runs[0].id)) }

@@ -84,7 +84,7 @@ pub fn visible_user_text(stored: str) -> str {
 priv fn read_saved_cell(mut m: coding.SessionManager, entry: str, part: SavedPart) -> Option<Cell> needs { coding.Io } {
     let found: Option<Cell> = .None
     // A session file that cannot be read shows as a missing entry.
-    let _ = try m.with_message(entry) { message => found = cell_of_message(message, part) }
+    let _ = m.with_message(entry) { message => found = cell_of_message(message, part) } ?? .None
     found
 }
 

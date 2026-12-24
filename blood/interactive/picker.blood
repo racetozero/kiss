@@ -50,8 +50,8 @@ pub fn App.picker_key(mut app: App, x: Ctx, key: tui.KeyEvent) -> Flow needs { U
         return .Continue
     }
     if p.kind is .Tree && key == tui.KeyEvent.with_ctrl('l') {
-        if p.value() is .Some(at) && app.label_entry(x, at) { return .Continue }
-        app.picker = .Some(move p)
+        let is_asked = if p.value() is .Some(at) { app.label_entry(x, at) } else { false }
+        if !is_asked { app.picker = .Some(move p) }
         return .Continue
     }
     let toggles_setting = p.kind is .Settings && p.list.filter().is_empty() && key.key == .Char(' ') && !key.ctrl && !key.alt
