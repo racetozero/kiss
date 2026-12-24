@@ -1,0 +1,466 @@
+/// One run of a session: the agent loop with retries, compactions, and what each request contains.
+namespace coding
+
+/// What the hooks of one run know beside the session.
+priv struct RunState {
+    info: Mutex<RunInfo>
+    /// The handle that ends the run.
+    cancel: core.Cancel
+    /// How the queues deliver. A change of the settings counts from the next run on.
+    steering_mode: QueueMode
+    follow_up_mode: QueueMode
+}
+
+priv struct RunInfo {
+    mode: PromptMode
+    /// Which messages of the conversation the requests leave out.
+    left_out: LeftOut = LeftOut {}
+    reasoning: ReasoningRun
+    /// What [[agent.Host.update_applied]] tells the frontend.
+    notice: Option<EffortNotice> = .None
+}
+
+/// The failed answers at the end of the conversation when the context was built last, as a range of
+/// positions. A retry, or a context for another model, asks again from the turn before them. What
+/// the run adds comes behind them.
+@derive(Copy)
+priv struct LeftOut {
+    from: u64 = 0
+    to: u64 = 0
+    /// Messages from this position on stay out too.
+    end: u64 = std.u64.MAX
+    /// The requests continue from what OpenAI itself compacted.
+    is_remote: bool = false
+}
+
+priv enum EffortNotice {
+    Changed { model: DecisionModel, level: ai.ThinkingLevel, generations: u8 }
+    Fallback(str)
+}
+
+/// The effort that a decision model chose, and what it was chosen for.
+priv struct ReasoningRun {
+    decision_model: Option<DecisionModel>
+    lease: ReasoningLease = ReasoningLease {}
+    provider: str
+    model_id: str
+    saved_effort: ai.ThinkingLevel
+}
+
+/// Drops the lease when something changed that it was chosen for. Answers whether the model is
+/// another one, and the level that still holds.
+priv fn ReasoningRun.checkpoint(mut r: ReasoningRun, model: ai.Model, saved_effort: ai.ThinkingLevel, current_effort: ai.ThinkingLevel, decision_model: Option<DecisionModel>) -> (bool, Option<ai.ThinkingLevel>) {
+    let model_changed = r.provider != model.provider || r.model_id != model.id
+    if model_changed || r.saved_effort != saved_effort || r.decision_model != decision_model || decision_model is .None { r.lease.clear() }
+    r.decision_model = decision_model
+    r.provider = model.provider.clone()
+    r.model_id = model.id.clone()
+    r.saved_effort = saved_effort
+    if r.lease.current() is .Some(level) && level != current_effort { r.lease.clear() }
+    (model_changed, r.lease.current())
+}
+
+/// Runs the agent loop until it stops, with retries and automatic compactions. `first` are messages
+/// that the loop itself must announce and save.
+priv fn run_turns(s: AgentSession, e: Engine, move first: Option<Vec<agent.AgentMessage>>, mode: PromptMode, cancel: core.Cancel) needs { Io, Provider, Frontend, agent.Tools } {
+    let (config, steering_mode, follow_up_mode, reasoning) = s.state.with { mut st =>
+        // The advisor's limit counts for each prompt of the user, and retries share it.
+        st.advisor_calls = 0
+        let config = agent.Config { model: st.model.clone(), thinking_level: st.thinking, fast_mode: st.fast_mode, transport: st.settings.transport }
+        let reasoning = ReasoningRun { decision_model: st.settings.reasoning_effort, provider: st.model.provider.clone(), model_id: st.model.id.clone(), saved_effort: st.thinking }
+        (move config, st.settings.steering_mode, st.settings.follow_up_mode, move reasoning)
+    }
+    config.session_id = .Some(id_of(s))
+    let run = RunState { info: Mutex.new(RunInfo { mode, reasoning }), cancel: cancel.share(), steering_mode, follow_up_mode }
+    let kit = s.kit.with { mut k => k.share() }
+    kit.with { k => attempts(s, e, k, run, std.mem.replace(mut first, .None), config, cancel) }
+    Shared.release(move kit)
+    let RunState { info, cancel: own, .. } = move run
+    let _ = Mutex.into_inner(move info)
+    core.Cancel.release(move own)
+}
+
+priv const CONTINUE_TEXT: str = "Your previous reply was cut off because the context was nearly full. The conversation is now compacted. Continue from where the reply stopped."
+
+priv fn attempts(s: AgentSession, e: Engine, kit: Toolkit, run: RunState, move prompts: Option<Vec<agent.AgentMessage>>, start: agent.Config, cancel: core.Cancel) needs { Io, Provider, Frontend, agent.Tools } {
+    let config = start.clone()
+    let attempt: u32 = 0
+    let has_recovered = false
+    loop {
+        let context = build_context(s, run)
+        let added = run_agent(s, e, kit, run, std.mem.replace(mut prompts, .None), move context, config.clone(), cancel)
+        let (retry, compacts, model) = s.state.with { mut st => (st.settings.retry, st.settings.compaction.enabled, st.model.clone()) }
+
+        // The context was too large for the request, or it left too little room for the answer.
+        // One compaction and one more attempt can cure that.
+        let pressure: Option<ContextPressure> = if last_answer(added, false) is .Some(at) && added[at] is .Assistant(a) { context_pressure(a, model) } else { .None }
+        if pressure is .Some(kind) && compacts && !has_recovered && !is_over(cancel) {
+            has_recovered = true
+            if !auto_compact(s, e, cancel) || is_over(cancel) { return }
+            if kind is .TruncatedReply {
+                // A request cannot end with the cut answer, so the model is asked for the rest.
+                prompts = .Some([.Custom(agent.CustomMessage { custom_type: "truncated_reply_continue", content: .Text(CONTINUE_TEXT), display: true, timestamp: ai.now_ms() })])
+            }
+            use_latest(s, mut config)
+            continue
+        }
+
+        // An overflow that the compaction did not cure fails the same way again, also when its text
+        // names a fault of a gateway.
+        if last_answer(added, true) is .Some(at) && added[at] is .Assistant(a) && retry.enabled && attempt < retry.max_retries && !is_over(cancel) {
+            let error = a.error_message ?? ""
+            if is_transient(error) && !is_context_overflow(error) {
+                attempt += 1
+                let delay = retry_delay(retry, attempt)
+                set_phase(s, .RetryWait)
+                Frontend.event(.Retry { attempt, max: retry.max_retries, delay_ms: delay, error })
+                cancel.run() { std.tasks.sleep(std.time.millis(std.num.min(delay, 1 << 40).to_i64())) ?? () }
+                if is_over(cancel) { return }
+                set_phase(s, .Streaming)
+                use_latest(s, mut config)
+                continue
+            }
+        }
+
+        // Compact after the work, so that the next prompt starts small.
+        let _ = compact_past_threshold(s, e, cancel)
+        return
+    }
+}
+
+/// The wait before retry number `attempt`, which doubles each time.
+priv fn retry_delay(retry: RetrySettings, attempt: u32) -> u64 {
+    let delay = retry.base_delay_ms
+    for _ in 1..attempt { delay = delay.saturating_mul(2) }
+    std.num.min(delay, retry.max_agent_delay_ms)
+}
+
+/// The position of the last answer, or of the last failed one.
+priv fn last_answer(added: Vec<agent.AgentMessage>, failed: bool) -> Option<u64> {
+    let i = added.len()
+    while i > 0 {
+        i -= 1
+        if added[i] is .Assistant(a) && (!failed || a.stop_reason is .Error) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn use_latest(s: AgentSession, mut config: agent.Config) {
+    let (model, thinking, fast_mode) = s.state.with { mut st => (st.model.clone(), st.thinking, st.fast_mode) }
+    config.model = move model
+    config.thinking_level = thinking
+    config.fast_mode = fast_mode
+}
+
+priv fn set_phase(s: AgentSession, phase: RunPhase) { s.state.with { mut st => st.phase = phase } }
+
+/// Runs the agent loop once with the layers of this session.
+priv fn run_agent(s: AgentSession, e: Engine, kit: Toolkit, run: RunState, move prompts: Option<Vec<agent.AgentMessage>>, move context: agent.Context, move config: agent.Config, cancel: core.Cancel) -> Vec<agent.AgentMessage> needs { Io, Provider, Frontend, agent.Tools } {
+    // The tools come first: a tool that starts a child gives it the provider without this
+    // session's account failover, because the child has its own.
+    provide { SessionTools(s, e, kit) } {
+        provide { AccountEvents.ToFrontend, Provider.Failover(e.client, e.registry), SessionHost(s, e, run) } {
+            if move prompts is .Some(list) { agent.run(move list, move context, move config, cancel) } else { agent.resume(move context, move config, cancel) }
+        }
+    }
+}
+
+/// The model and the hooks of a run.
+priv layer SessionHost(s: AgentSession, e: Engine, run: RunState): agent.Host needs { Io, Provider, Frontend } {
+    fn stream(model: ai.Model, context: ai.Context, options: ai.StreamOptions, emit: ai.Event -> ()) -> Option<ai.AssistantMessage> {
+        .Some(Provider.stream(model, context, options, emit))
+    }
+
+    /// Saves a message before anybody else hears of it, and so before the next request.
+    fn event(ev: agent.Event) {
+        if ev is .MessageEnd(m) {
+            if m is .Assistant(a) { schedule_warming(s, a) }
+            if m is .Assistant(_) | .ToolResult(_) | .User(_) | .Custom(_) {
+                let _ = s.manager.with { mut file => file.append_message(m.to_owned()) }
+                report_save(s)
+            }
+        }
+        Frontend.event(.Agent(ev))
+    }
+
+    fn credential(provider: str) -> Option<ai.Credential> fails { ai.Error } { session_credential(s, e, provider)? }
+
+    /// The conversation comes from the session, which has every message of the run already. The
+    /// context of the loop has none.
+    fn convert(before: [agent.AgentMessage], added: [agent.AgentMessage]) -> Vec<ai.Message> {
+        let left_out = run.info.with { mut i => i.left_out }
+        conversation(s, left_out)
+    }
+
+    fn steering_messages() -> Vec<agent.AgentMessage> {
+        let out = s.state.with { mut st => drain_queue(mut st.steering, run.steering_mode) }
+        emit_queues(s)
+        out
+    }
+
+    fn follow_up_messages() -> Vec<agent.AgentMessage> {
+        let out = s.state.with { mut st => drain_queue(mut st.follow_up, run.follow_up_mode) }
+        emit_queues(s)
+        out
+    }
+
+    fn prepare_generation(level: ai.ThinkingLevel) -> Option<agent.TurnUpdate> { .Some(prepare_request(s, e, run, level)) }
+    fn prepare_next_turn(turn: agent.Turn) -> Option<agent.TurnUpdate> { .Some(prepare_turn(s, run, turn)) }
+
+    fn update_applied(model: ai.Model, level: ai.ThinkingLevel) {
+        let notice = run.info.with { mut i => std.mem.replace(mut i.notice, .None) }
+        let .Some(n) = notice else { return }
+        match n {
+            .Changed { model: chosen_by, level: chosen, generations } => if chosen == level {
+                Frontend.event(.ReasoningEffortChanged { decision_model: chosen_by.label(), level, generations })
+            }
+            .Fallback(reason) => Frontend.event(.ReasoningEffortFallback { level, reason })
+        }
+    }
+}
+
+/// The credential for `provider`: the key of the command line, or else what the user has saved.
+priv fn session_credential(s: AgentSession, e: Engine, provider: str) -> Option<ai.Credential> needs { Io } fails { ai.Error } {
+    if s.api_key is .Some(given) && given.0 == provider { return .Some(.ApiKey(given.1.clone())) }
+    let owner = e.registry.credential_provider(provider)
+    e.client.resolve_credential(owner, e.registry.declared_keys) catch { error => fail error.context("could not get the $owner credential") }
+}
+
+// ----- the hooks between two requests ---------------------------------------
+
+/// Runs before each request, the first one too, so that no prompt starts past the threshold.
+priv fn prepare_request(s: AgentSession, e: Engine, run: RunState, current_effort: ai.ThinkingLevel) -> agent.TurnUpdate needs { Io, Provider, Frontend } {
+    let (wanted, uses_context_file) = s.state.with { mut st => (st.settings.reasoning_effort, st.settings.experimental_context_file) }
+    let file_changed = sync_context_file(s)
+    let compacted = compact_past_threshold(s, e, run.cancel)
+    let (model, saved_effort, fast_mode) = s.state.with { mut st => (st.model.clone(), st.thinking, st.fast_mode) }
+    let decision_model: Option<DecisionModel> = if model.reasoning { wanted } else { .None }
+    let (model_changed, leased) = run.info.with { mut i => i.reasoning.checkpoint(model, saved_effort, current_effort, decision_model) }
+    let update = agent.TurnUpdate { thinking_level: .Some(saved_effort), fast_mode: .Some(fast_mode) }
+    if model_changed { update.model = .Some(model.clone()) }
+    if model_changed || file_changed || compacted || uses_context_file { update.context = .Some(build_context(s, run)) }
+    let .Some(chooser) = decision_model else { return update }
+    if leased is .Some(level) {
+        update.thinking_level = .Some(level)
+        return update
+    }
+
+    let selected: Result<ReasoningSelection, str> = .Err("")
+    run.cancel.run() { selected = select_effort(s, e, chooser, model) }
+    let (latest, latest_effort, latest_wanted) = s.state.with { mut st => (st.model.clone(), st.thinking, st.settings.reasoning_effort) }
+    if latest.provider != model.provider || latest.id != model.id || latest_effort != saved_effort || latest_wanted != wanted {
+        // The user changed something in the meantime, so the choice is for another request.
+        run.info.with { mut i => i.reasoning.lease.clear() }
+        update.context = .Some(build_context(s, run))
+        update.model = .Some(move latest)
+        update.thinking_level = .Some(latest_effort)
+        return update
+    }
+    match selected {
+        .Ok(choice) => {
+            update.thinking_level = .Some(choice.level)
+            update.notify = choice.level != current_effort
+            run.info.with { mut i =>
+                if choice.level != current_effort { i.notice = .Some(.Changed { model: chooser, level: choice.level, generations: choice.generations }) }
+                i.reasoning.lease.install(choice)
+            }
+        }
+        .Err(reason) => {
+            update.notify = true
+            run.info.with { mut i => i.notice = .Some(.Fallback(first_chars(reason, 300).to_owned())) }
+        }
+    }
+    update
+}
+
+priv fn select_effort(s: AgentSession, e: Engine, chooser: DecisionModel, model: ai.Model) -> Result<ReasoningSelection, str> needs { Io } {
+    try {
+        let client = DecisionClient.connect(e.client, chooser, e.registry.declared_keys)?
+        let messages = s.manager.with { mut m => m.context_messages() }
+        .Ok(client.select_reasoning(e.client, messages, model)?)
+    } catch { error => .Err(error.text.clone()) }
+}
+
+/// Runs after each turn.
+priv fn prepare_turn(s: AgentSession, run: RunState, turn: agent.Turn) -> agent.TurnUpdate needs { Io, Frontend } {
+    let tool_failed = false
+    for m in turn.tool_results { if m is .ToolResult(r) && r.is_error { tool_failed = true } }
+    let (has_input, next_mode, fast_mode) = s.state.with { mut st =>
+        let queued = queued_mode(st.steering, run.steering_mode)
+        if queued is .None { queued = queued_mode(st.follow_up, run.follow_up_mode) }
+        (!st.steering.is_empty() || (!turn.will_continue && !st.follow_up.is_empty()), queued, st.fast_mode)
+    }
+    let mode_changed = run.info.with { mut i =>
+        let before = i.mode
+        if next_mode is .Some(mode) {
+            i.mode = mode
+        } else if turn.tool_results.is_empty() {
+            // Workflow mode lasts over the tool calls of its turn. The final answer has none, so
+            // what comes next is ordinary again.
+            i.mode = .Ordinary
+        }
+        i.reasoning.lease.consume_generation()
+        if tool_failed || has_input { i.reasoning.lease.clear() }
+        before != i.mode
+    }
+    let file_changed = sync_context_file(s)
+    let update = agent.TurnUpdate { fast_mode: .Some(fast_mode) }
+    if mode_changed || file_changed { update.context = .Some(build_context(s, run)) }
+    update
+}
+
+/// Takes the edits of the model in the experimental context file into the session. Answers whether
+/// the context changed.
+priv fn sync_context_file(s: AgentSession) -> bool needs { Io, Frontend } {
+    let is_on = s.state.with { mut st => st.settings.experimental_context_file }
+    let problem: Option<str> = .None
+    let changed = s.context_file.with { mut file =>
+        if !is_on {
+            if move std.mem.replace(mut file, .None) is .Some(old) {
+                old.remove()
+                return true
+            }
+            return false
+        }
+        s.manager.with { mut m =>
+            try {
+                let f = match move std.mem.replace(mut file, .None) {
+                    .Some(have) => move have
+                    .None => LiveContext.new(temp_dir(s)) catch {
+                        error => fail error.context("Cannot create a context file. A writable temporary directory is required. Set TMPDIR to a writable directory and restart KISS")
+                    }
+                }
+                let synced = try f.sync(mut m)
+                file = .Some(move f)
+                match synced {
+                    .Ok(did) => did
+                    .Err(error) => fail error
+                }
+            } catch {
+                error => {
+                    problem = .Some(error.full())
+                    true
+                }
+            }
+        }
+    }
+    if problem is .Some(why) {
+        let message: agent.AgentMessage = .Custom(agent.CustomMessage { custom_type: "context_file_error", content: .Text(why.clone()), display: true, timestamp: ai.now_ms() })
+        let _ = s.manager.with { mut m => m.append_message(message.clone()) }
+        Frontend.event(.Agent(.MessageEnd(message)))
+        s.state.with { mut st => st.usage_cache = .None }
+        return true
+    }
+    if changed && is_on { prefix_changed(s) }
+    changed
+}
+
+priv fn temp_dir(s: AgentSession) -> str {
+    let kit = s.kit.with { mut k => k.share() }
+    let dir = kit.with { k => k.basic.place.temp.clone() }
+    Shared.release(move kit)
+    dir
+}
+
+// ----- the context of a request ---------------------------------------------
+
+/// Builds the context for the next requests of a run, and notes what they leave out.
+priv fn build_context(s: AgentSession, run: RunState) -> agent.Context needs { Io } {
+    let mode = run.info.with { mut i => i.mode }
+    let (context, left_out) = context_for(s, mode, 0)
+    run.info.with { mut i => i.left_out = left_out }
+    context
+}
+
+/// The instructions, the tools and the native history for a request. The messages come later, from
+/// [[conversation]]. The `newer` last messages of the session stay out.
+priv fn context_for(s: AgentSession, mode: PromptMode, newer: u64) -> (agent.Context, LeftOut) needs { Io } {
+    let model = s.model()
+    let remote = remote_context(s, model)
+    let left_out = LeftOut { is_remote: remote is .Some(_) }
+    let history: Option<Vec<core.Json>> = .None
+    if move remote is .Some(r) {
+        let OpenAiCompactionContext { replacement_history, messages } = move r
+        if newer > 0 { messages.truncate(messages.len().saturating_sub(newer)) }
+        for m in messages { count_failed(m, mut left_out) }
+        history = .Some(move replacement_history)
+    } else {
+        s.manager.with { mut file =>
+            let end = file.context_message_count().saturating_sub(newer)
+            file.each_context_message { m => if left_out.to < end { count_failed(m, mut left_out) } }
+        }
+    }
+    if newer > 0 { left_out.end = left_out.to }
+    (agent.Context { system_prompt: request_prompt(s, model, mode), openai_responses_input: move history, tools: [t.spec.clone() for t in tools_for(s, mode)] }, left_out)
+}
+
+/// Extends the range by one message. Only failed answers at the end stay in it.
+priv fn count_failed(m: agent.AgentMessage, mut l: LeftOut) {
+    l.to += 1
+    if !(m is .Assistant(a) && a.stop_reason is .Error) { l.from = l.to }
+}
+
+priv fn LeftOut.has(l: LeftOut, i: u64) -> bool { (i >= l.from && i < l.to) || i >= l.end }
+
+priv fn remote_context(s: AgentSession, model: ai.Model) -> Option<OpenAiCompactionContext> needs { std.sys.Clock } {
+    if !ai.supports_remote_compaction(model) || s.state.with({ mut st => st.settings.experimental_context_file }) { return .None }
+    s.manager.with { mut m => m.build_openai_compaction_context(model) }
+}
+
+/// The messages of a request. This is the only copy of the conversation that a request makes.
+priv fn conversation(s: AgentSession, left_out: LeftOut) -> Vec<ai.Message> needs { std.sys.Clock } {
+    let out = agent.Conversion.new()
+    let i: u64 = 0
+    if left_out.is_remote && remote_context(s, s.model()) is .Some(remote) {
+        for m in remote.messages {
+            if !left_out.has(i) { out.add(m) }
+            i += 1
+        }
+    } else {
+        s.manager.with { mut file => file.each_context_message { m =>
+            if !left_out.has(i) { out.add(m) }
+            i += 1
+        } }
+    }
+    out.finish()
+}
+
+/// The system prompt of a request.
+priv fn request_prompt(s: AgentSession, model: ai.Model, mode: PromptMode) -> str needs { std.tasks.Tasks } {
+    let out = std.bytes.Bytes.new()
+    out.push_str(base_system_prompt(s))
+    // Some models think far less on turns of an agent when the prompt does not name them. Made for
+    // each request, so it follows a change of the model.
+    out.push_str("\nYou are powered by the model ${model.name} (")
+    if model.name != model.id { out.push_str("id: ${model.id}, ") }
+    out.push_str("provider: ${model.provider}).")
+    let tools = tools_for(s, mode)
+    // Cursor announces its own shell tool, which must use the syntax of the registered shell.
+    if model.provider == "cursor" {
+        for t in tools {
+            if t.spec.def.name != "bash" { continue }
+            out.push_str("\n\nKISS shell tool (bash): ")
+            out.push_str(t.spec.def.description)
+            break
+        }
+    }
+    if s.state.with({ mut st => st.settings.experimental_context_file }) {
+        s.context_file.with { mut f => if f is .Some(file) { out.push_str(file.instructions(model.context_window)) } }
+    }
+    if s.subagents_enabled() {
+        out.push_str("\n\n")
+        out.push_str(SUBAGENT_SYSTEM_PROMPT)
+    }
+    for t in tools {
+        if t.spec.def.name != ADVISOR_TOOL_NAME { continue }
+        out.push_str("\n\n")
+        out.push_str(advisor_system_prompt(s.advisor_max_uses()))
+        break
+    }
+    if mode is .Workflow && s.workflows_enabled() {
+        let limits = workflow.Limits.default()
+        out.push_str("\n\n")
+        out.push_str(authoring_prompt(s.state.with { mut st => st.settings.workflows.size }, limits.max_agents, limits.max_fanout))
+    }
+    out.into_str() ?? ""
+}

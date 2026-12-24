@@ -257,13 +257,25 @@ pub fn SessionManager.append(mut m: SessionManager, move body: EntryBody) -> str
 
 pub fn SessionManager.append_message(mut m: SessionManager, move message: agent.AgentMessage) -> str needs { Io } { m.append(.Message(move message)) }
 
+/// Appends the messages as one branch, with one write.
+pub fn SessionManager.append_messages(mut m: SessionManager, move messages: Vec<agent.AgentMessage>) needs { Io } {
+    let bodies: Vec<EntryBody> = Vec.with_capacity(messages.len())
+    for message in move messages { bodies.push(.Message(move message)) }
+    m.append_bodies(move bodies)
+}
+
 /// Appends the messages as one branch, and the name of the session after them.
 pub fn SessionManager.append_messages_with_session_info(mut m: SessionManager, move messages: Vec<agent.AgentMessage>, name: str) needs { Io } {
-    let entries: Vec<SessionEntry> = Vec.with_capacity(messages.len() + 1)
-    let above = m.leaf.clone()
     let bodies: Vec<EntryBody> = Vec.with_capacity(messages.len() + 1)
     for message in move messages { bodies.push(.Message(move message)) }
     bodies.push(.SessionInfo { name: .Some(name.clone()) })
+    m.append_bodies(move bodies)
+}
+
+priv fn SessionManager.append_bodies(mut m: SessionManager, move bodies: Vec<EntryBody>) needs { Io } {
+    if bodies.is_empty() { return }
+    let entries: Vec<SessionEntry> = Vec.with_capacity(bodies.len())
+    let above = m.leaf.clone()
     for body in move bodies {
         let id = m.unused_id(entries)
         entries.push(SessionEntry { id: id.clone(), parent_id: std.mem.replace(mut above, .Some(id.clone())), timestamp: iso_now(), body: move body })

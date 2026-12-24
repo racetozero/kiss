@@ -8,6 +8,9 @@ Package {
         Dep { name: "net", caps: [.Clock, .Random, .Net, .Scheduler, .Env], allow_ffi: true }
         Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
         Dep { name: "agent", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "rx" }
+        Dep { name: "schema" }
+        Dep { name: "workflow", caps: [.Scheduler] }
         Dep { name: "search", caps: [.Fs, .Env, .Scheduler], allow_ffi: true }
     ]
     caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]

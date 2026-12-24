@@ -1,0 +1,187 @@
+/// Compaction of a session: when it runs, and the four ways to make the entry that replaces the
+/// older part of the conversation.
+namespace coding
+
+/// Whether the next request would leave too little room for its answer.
+priv fn is_past_threshold(s: AgentSession) -> bool needs { std.sys.Clock } {
+    s.manager.with { mut m =>
+        let (enabled, reserve, window, context_file) = s.state.with { mut st =>
+            (st.settings.compaction.enabled, st.settings.compaction.reserve_tokens_for(st.model), st.model.context_window, st.settings.experimental_context_file)
+        }
+        enabled && window > 0 && should_compact(m.estimate_request_tokens(context_file), window, reserve)
+    }
+}
+
+/// Compacts inside a run when the context is past the threshold. Answers whether it changed.
+priv fn compact_past_threshold(s: AgentSession, e: Engine, cancel: core.Cancel) -> bool needs { Io, Provider, Frontend } {
+    !is_over(cancel) && is_past_threshold(s) && auto_compact(s, e, cancel)
+}
+
+/// Compacts inside a run. Answers whether the context changed.
+priv fn auto_compact(s: AgentSession, e: Engine, cancel: core.Cancel) -> bool needs { Io, Provider, Frontend } {
+    let before = s.manager.with { mut m => m.context_revision() }
+    set_phase(s, .Compacting)
+    compact_now(s, e, .None, true, cancel)
+    set_phase(s, .Streaming)
+    s.manager.with { mut m => m.context_revision() } != before
+}
+
+priv fn finish_compaction(s: AgentSession, summary: str, tokens_before: u64) needs { Frontend } {
+    // The provider's cache has the history that the summary replaced.
+    prefix_changed(s)
+    report_save(s)
+    Frontend.event(.CompactionEnd { summary, tokens_before, error: .None })
+}
+
+/// Replaces the older part of the conversation.
+priv fn compact_now(s: AgentSession, e: Engine, custom_instructions: Option<str>, auto: bool, cancel: core.Cancel) needs { Io, Provider, Frontend } {
+    Frontend.event(.CompactionStart { auto })
+    let messages = s.manager.with { mut m => m.context_messages() }
+    let (model, experiments_in, mode, keep, reserve) = s.state.with { mut st =>
+        let c = st.settings.compaction
+        (st.model.clone(), st.experiments_in.clone(), c.mode, c.keep_recent_tokens_for(st.model), c.reserve_tokens_for(st.model))
+    }
+    let plan = plan_compaction(messages, keep)
+    if plan.cut == 0 {
+        Frontend.event(.CompactionEnd { summary: "", tokens_before: plan.tokens_before, error: .Some("Nothing to compact") })
+        return
+    }
+
+    // An autoresearch job has its state in files, which need no model to sum up.
+    if experiments_in is .Some(cwd) {
+        let summary = experiment_summary(cwd)
+        let details = core.Json.object()
+        details.set_str("mode", "saved-state")
+        messages.drop_front(plan.cut)
+        let _ = s.manager.with { mut m => m.append_compaction(summary, plan.tokens_before, std.mem.take(mut messages), .None, .Some(details)) }
+        finish_compaction(s, summary, plan.tokens_before)
+        return
+    }
+
+    if mode is .Some(chooser) && compact_by_decision(s, e, chooser, messages, plan, auto, reserve, model, cancel) { return }
+
+    let credential = session_credential(s, e, model.provider) ?? Option<ai.Credential>.None
+    let text = serialize_agent_messages(messages[..plan.summarized])
+    if plan.is_split_turn {
+        text.push("\n\n[The following is the earlier part of the still-active task turn:]\n\n")
+        text.push(serialize_agent_messages(messages[plan.summarized..plan.cut]))
+    }
+    let previous: Option<str> = .None
+    for m in messages { if m is .CompactionSummary(c) { previous = .Some(c.summary.clone()) } }
+
+    let local: Result<SummaryOutcome, ai.Error> = .Err(ai.Error.new("Request was aborted"))
+    let remote: Option<Result<ai.RemoteCompaction, ai.Error>> = .None
+    provide { AccountEvents.ToFrontend, Provider.Failover(e.client, e.registry) } {
+        cancel.run() {
+            // Remote compaction asks OpenAI itself. The summary is made too, because every other
+            // provider needs it.
+            if Provider.compacts_remotely(model) {
+                scope {
+                    let task = fork { ask_remote(s, model, credential) }
+                    local = ask_summary(model, credential, text, previous, custom_instructions, plan.is_split_turn)
+                    remote = .Some(task.join_ok())
+                }
+            } else {
+                local = ask_summary(model, credential, text, previous, custom_instructions, plan.is_split_turn)
+            }
+        }
+    }
+
+    let chosen = choose_compaction(model, move local, move remote) catch { error => {
+        Frontend.event(.CompactionEnd { summary: "", tokens_before: plan.tokens_before, error: .Some(error.full()) })
+        return
+    } }
+    let (read, modified) = extract_file_ops(messages[..plan.cut])
+    let details = merge_details(file_ops_details(read, modified), chosen.remote_details)
+    messages.drop_front(plan.cut)
+    let _ = s.manager.with { mut m => m.append_compaction(chosen.summary, plan.tokens_before, std.mem.take(mut messages), chosen.local_usage, .Some(details)) }
+    report_save(s)
+    if chosen.remote_usage is .Some(usage) { record_usage(s, id_of(s), "remote_compaction", model.provider, model.id, usage) }
+    finish_compaction(s, chosen.summary, plan.tokens_before)
+}
+
+priv fn ask_summary(model: ai.Model, credential: Option<ai.Credential>, text: str, previous: Option<str>, custom_instructions: Option<str>, is_split_turn: bool) -> Result<SummaryOutcome, ai.Error> needs { Provider, std.sys.Clock } {
+    try generate_summary(model, credential, text, previous, custom_instructions, is_split_turn)
+}
+
+priv fn ask_remote(s: AgentSession, model: ai.Model, credential: Option<ai.Credential>) -> Result<ai.RemoteCompaction, ai.Error> needs { Io, Provider } {
+    let (thinking, fast_mode) = s.state.with { mut st => (st.thinking, st.fast_mode) }
+    let options = ai.StreamOptions { credential: credential.clone(), reasoning: thinking, fast_mode, session_id: .Some(id_of(s)) }
+    try Provider.compact_remotely(model, request_context(s, .Ordinary, 0), options)
+}
+
+/// A whole request with the conversation as it was before its `newer` last messages.
+priv fn request_context(s: AgentSession, mode: PromptMode, newer: u64) -> ai.Context needs { Io } {
+    let (context, left_out) = context_for(s, mode, newer)
+    let agent.Context { system_prompt, openai_responses_input, tools, .. } = move context
+    ai.Context {
+        system_prompt: .Some(move system_prompt), openai_responses_input: move openai_responses_input
+        messages: conversation(s, left_out), tools: [t.def.clone() for t in tools]
+    }
+}
+
+/// Lets a decision model drop old tool results. Answers false when that did not help enough, and
+/// the summary comes in its place.
+priv fn compact_by_decision(s: AgentSession, e: Engine, chooser: DecisionModel, messages: Vec<agent.AgentMessage>, plan: CompactionPlan, auto: bool, reserve: u64, model: ai.Model, cancel: core.Cancel) -> bool needs { Io, Frontend } {
+    let client = DecisionClient.connect(e.client, chooser, e.registry.declared_keys) ?? return false
+    let done: Option<DecisionCompaction> = .None
+    cancel.run() { done = (try client.compact(e.client, messages, plan.cut)).ok() }
+    let .Some(result) = move done else { return false }
+    let before: u64 = 0
+    for m in messages { before += estimate_message_tokens(m) }
+    let after: u64 = 0
+    for m in result.messages { after += estimate_message_tokens(m) }
+    let tokens_after = plan.tokens_before.saturating_sub(before.saturating_sub(after))
+    if after.saturating_mul(4) > before.saturating_mul(3) { return false }
+    if auto && should_compact(tokens_after, model.context_window, reserve) { return false }
+
+    let DecisionCompaction { messages: kept, stats } = move result
+    let summary = "${chooser.label()} kept ${stats.kept}, truncated ${stats.truncated}, and removed ${stats.dropped} of ${stats.eligible} older tool interactions"
+    let details = core.Json.object()
+    details.set_str("mode", chooser.name())
+    details.set_str("provider", chooser.provider())
+    details.set_str("model", chooser.id())
+    details.set("stats", stats.to_json())
+    details.set("estimatedTokensBefore", core.Json.from_u64(plan.tokens_before))
+    details.set("estimatedTokensAfter", core.Json.from_u64(tokens_after))
+    let _ = s.manager.with { mut m => m.append_compaction("", plan.tokens_before, std.mem.take(mut kept), .None, .Some(details)) }
+    finish_compaction(s, summary, plan.tokens_before)
+    true
+}
+
+/// What the entry of a compaction gets.
+priv struct ChosenCompaction {
+    summary: str
+    local_usage: Option<ai.Usage> = .None
+    remote_usage: Option<ai.Usage> = .None
+    remote_details: Option<core.Json> = .None
+}
+
+/// One of the two is enough. The summary serves every provider, and the remote history only OpenAI.
+priv fn choose_compaction(model: ai.Model, move local: Result<SummaryOutcome, ai.Error>, move remote: Option<Result<ai.RemoteCompaction, ai.Error>>) -> ChosenCompaction fails { ai.Error } {
+    let chosen = ChosenCompaction { summary: "" }
+    let is_remote = false
+    if remote is .Some(.Ok(r)) {
+        is_remote = true
+        chosen.remote_usage = r.usage.clone()
+        chosen.remote_details = .Some(r.details(model))
+    }
+    match local {
+        .Ok(l) => {
+            chosen.summary = l.summary.clone()
+            chosen.local_usage = .Some(l.usage.clone())
+        }
+        .Err(error) => {
+            if remote is .Some(.Err(other)) { fail ai.Error.new("local compaction failed: ${error.full()}. OpenAI remote compaction failed: ${other.full()}") }
+            if !is_remote { fail error.clone() }
+            chosen.summary = "OpenAI server-side compaction was applied for ${model.provider}/${model.id}. The provider-native context is stored in this session, and this notice keeps the compaction boundary readable for other providers."
+        }
+    }
+    chosen
+}
+
+priv fn merge_details(move local: core.Json, remote: Option<core.Json>) -> core.Json {
+    let .Some(.Object(more)) = remote else { return local }
+    for i in 0..more.len() { local.set(more.key_at(i).to_owned(), more.value_at(i).to_owned()) }
+    local
+}

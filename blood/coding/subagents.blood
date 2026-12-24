@@ -1,0 +1,385 @@
+/// Subagents: child sessions that the model starts, steers and waits for with six control tools.
+/// They run in the background of the session, at most four at a time.
+namespace coding
+
+priv const MAX_ACTIVE_TURNS: u64 = 4
+priv const MAX_AGENT_RECORDS: u64 = 16
+priv const DEFAULT_WAIT_MS: u64 = 30_000
+priv const MIN_WAIT_MS: u64 = 250
+priv const MAX_WAIT_MS: u64 = 600_000
+
+pub const SUBAGENT_SYSTEM_PROMPT: str = "Subagent coordination:\n- Subagents share this working directory. Give each child one bounded task.\n- Fresh child context is the default. Copy parent turns only when the task needs them.\n- Use wait_agent when a child result is required. Do not use repeated list calls as polling.\n- Check child findings and edits before you give the final answer.\n- Start subagents only when the user or the current task justifies delegation."
+
+/// The subagents of one session.
+pub struct Subagents {
+    priv records: Mutex<Vec<Shared<AgentRecord>>>
+    priv permits: Permits
+    /// Signals every change of a status.
+    priv activity: Watch
+    /// One spawn at a time, so that two calls cannot both take the last place or one name.
+    priv spawning: Mutex<()>
+}
+
+priv struct AgentRecord {
+    id: str
+    task_name: str
+    path: str
+    session: Shared<AgentSession>
+    state: Mutex<AgentState>
+    /// A turn has this for its whole life. An interrupted turn can still be stopping when the next
+    /// one is asked for, and both use one session.
+    gate: Permits
+}
+
+priv struct AgentState {
+    /// The number of the current turn. A turn writes its outcome only while it is the current one.
+    turn: u64 = 0
+    status: AgentStatus = .Queued
+    result: Option<str> = .None
+    error: Option<str> = .None
+}
+
+/// One turn on its way to the background.
+priv struct ChildTurn {
+    record: Shared<AgentRecord>
+    turn: u64
+    prompt: str
+    gate: Permit
+    /// Asked for at once when the gate is free, so that turns start in the order in which they were
+    /// asked for. A turn behind a gate asks later, because it must not keep others from a permit.
+    permit: Option<Permit>
+}
+
+priv fn post_turn(s: AgentSession, move record: Shared<AgentRecord>, turn: u64, prompt: str) needs { Io } {
+    let gate = record.with { r => r.gate.request() }
+    let permit: Option<Permit> = if gate.is_granted() { .Some(s.subagents.permits.request()) } else { .None }
+    post_work(s, .Turn(ChildTurn { record, turn, prompt: prompt.clone(), gate, permit }))
+}
+
+/// What the control tools show about a subagent.
+@derive(Eq)
+pub struct AgentInfo {
+    pub id: str
+    pub task_name: str
+    pub canonical_path: str
+    pub status: AgentStatus
+    pub result: Option<str> = .None
+    pub error: Option<str> = .None
+}
+
+pub fn Subagents.new() -> Subagents { subagents_with(MAX_ACTIVE_TURNS) }
+
+priv fn subagents_with(count: u64) -> Subagents {
+    Subagents { records: Mutex.new(Vec.new_linear()), permits: Permits.new(count), activity: Watch.new(), spawning: Mutex.new(()) }
+}
+
+pub fn Subagents.release(move a: Subagents) needs { Io } {
+    let Subagents { records, permits, activity, spawning } = move a
+    Mutex.into_inner(move records).drain_with { move r => release_record(move r) }
+    permits.release()
+    activity.release()
+    Mutex.into_inner(move spawning)
+}
+
+priv fn release_record(move r: Shared<AgentRecord>) needs { Io } {
+    Shared.release_with(move r) { move record =>
+        let AgentRecord { session, state, gate, .. } = move record
+        close_child(move session)
+        let _ = Mutex.into_inner(move state)
+        gate.release()
+    }
+}
+
+priv fn release_turn(move t: ChildTurn) needs { Io } {
+    let ChildTurn { record, gate, permit, .. } = move t
+    gate.release()
+    if move permit is .Some(p) { p.release() }
+    release_record(move record)
+}
+
+priv fn AgentRecord.info(r: AgentRecord) -> AgentInfo {
+    r.state.with { mut st =>
+        AgentInfo { id: r.id.clone(), task_name: r.task_name.clone(), canonical_path: r.path.clone(), status: st.status, result: st.result.clone(), error: st.error.clone() }
+    }
+}
+
+/// The subagents in the order in which they were made.
+pub fn Subagents.list(a: Subagents) -> Vec<AgentInfo> {
+    a.records.with { mut all =>
+        let out: Vec<AgentInfo> = []
+        for r in all.view_linear() { out.push(r.with { record => record.info() }) }
+        out
+    }
+}
+
+/// The record that `target` names by its id, its task name or its path.
+priv fn Subagents.find(a: Subagents, target: str) -> Shared<AgentRecord> fails { ai.Error } {
+    let found: Option<Shared<AgentRecord>> = a.records.with { mut all =>
+        for r in all.view_linear() {
+            if r.with({ record => record.id == target || record.task_name == target || record.path == target }) { return .Some(r.share()) }
+        }
+        .None
+    }
+    let .Some(record) = move found else { fail ai.Error.new("unknown subagent target '$target'") }
+    record
+}
+
+/// Makes a subagent and starts its first turn in the background.
+priv fn spawn_agent(s: AgentSession, e: Engine, task_name: str, prompt: str, fork_turns: ForkTurns, model: Option<str>, effort: Option<str>) -> AgentInfo needs { Io } fails { ai.Error } {
+    let a = s.subagents
+    let done = a.spawning.with { mut _lock => try spawn_locked(s, e, task_name, prompt, fork_turns, model, effort) }
+    match done {
+        .Ok(info) => info.clone()
+        .Err(error) => fail error.clone()
+    }
+}
+
+priv fn spawn_locked(s: AgentSession, e: Engine, task_name: str, prompt: str, fork_turns: ForkTurns, model: Option<str>, effort: Option<str>) -> AgentInfo needs { Io } fails { ai.Error } {
+    check_task_name(task_name)?
+    if ai.trim(prompt).is_empty() { fail ai.Error.new("prompt must not be empty") }
+    let a = s.subagents
+    let known = a.list()
+    if known.len() >= MAX_AGENT_RECORDS { fail ai.Error.new("the subagent limit of ${MAX_AGENT_RECORDS} has been reached") }
+    for info in known {
+        if info.task_name == task_name { fail ai.Error.new("task name '${task_name}' already exists. Use followup_task for that child") }
+    }
+    let path = "/root/${task_name}"
+    let session = create_child(s, e, task_name, path, fork_turns, model, effort)?
+    let id = session.with { c => id_of(c) }
+    let record = Shared.new(AgentRecord { id, task_name: task_name.clone(), path, session, state: Mutex.new(AgentState {}), gate: Permits.new(1) })
+    let info = record.with { r => r.info() }
+    a.records.with { mut all => all.push_linear(record.share()) }
+    let _ = a.activity.signal()
+    post_turn(s, move record, 0, prompt)
+    info
+}
+
+/// Runs one turn in a task of the crew.
+priv fn run_agent_turn(s: AgentSession, e: Engine, move t: ChildTurn) needs { Io, Provider, Frontend, agent.Tools } {
+    let ChildTurn { record, turn, prompt, gate, permit } = move t
+    let a = s.subagents
+    if gate.wait() {
+        let mine = match move permit {
+            .Some(p) => move p
+            .None => a.permits.request()
+        }
+        if mine.wait() { record.with { r => run_current_turn(s, e, r, turn, prompt) } }
+        a.permits.give_back(move mine)
+    } else if move permit is .Some(p) {
+        a.permits.give_back(move p)
+    }
+    record.with { r => r.gate.give_back(move gate) }
+    let _ = a.activity.signal()
+    release_record(move record)
+}
+
+priv fn run_current_turn(s: AgentSession, e: Engine, r: AgentRecord, turn: u64, prompt: str) needs { Io, Provider, Frontend, agent.Tools } {
+    let is_current = r.state.with { mut st =>
+        let current = st.turn == turn && st.status is .Queued
+        if current { st.status = .Running }
+        current
+    }
+    if !is_current { return }
+    let _ = s.subagents.activity.signal()
+    let outcome = r.session.with { child => run_child(s, e, child, prompt) }
+    r.state.with { mut st =>
+        if st.turn == turn && st.status is .Running {
+            st.status = outcome.status
+            st.result = outcome.result.clone()
+            st.error = outcome.error.clone()
+        }
+    }
+}
+
+priv fn Subagents.send_message(a: Subagents, target: str, message: str) -> AgentInfo needs { Io } fails { ai.Error } {
+    if ai.trim(message).is_empty() { fail ai.Error.new("message must not be empty") }
+    let record = a.find(target)?
+    let info = record.with { r =>
+        let info = r.info()
+        if !info.status.is_terminal() { provide { Frontend.Silent } { r.session.with { c => c.queue_steering(agent.AgentMessage.user(message)) } } }
+        info
+    }
+    release_record(move record)
+    if info.status.is_terminal() { fail ai.Error.new("subagent '${info.task_name}' is ${info.status.name()}. Use followup_task to start another turn") }
+    let _ = a.activity.signal()
+    info
+}
+
+/// Starts another turn of a child that has finished one. Messages that came after the end of the
+/// last turn are still in its queue, and the new turn delivers them.
+priv fn follow_up_agent(s: AgentSession, target: str, prompt: str) -> AgentInfo needs { Io } fails { ai.Error } {
+    if ai.trim(prompt).is_empty() { fail ai.Error.new("prompt must not be empty") }
+    let record = s.subagents.find(target)?
+    let (turn, info) = record.with { r =>
+        let turn: Option<u64> = r.state.with { mut st =>
+            if !st.status.is_terminal() { return .None }
+            st = AgentState { turn: st.turn + 1 }
+            .Some(st.turn)
+        }
+        (turn, r.info())
+    }
+    let .Some(number) = turn else {
+        release_record(move record)
+        fail ai.Error.new("subagent '${info.task_name}' is still busy")
+    }
+    let _ = s.subagents.activity.signal()
+    post_turn(s, move record, number, prompt)
+    info
+}
+
+/// The state of the targets when one of them has ended its turn, or when the time is over.
+pub struct WaitOutcome {
+    pub timed_out: bool
+    pub agents: Vec<AgentInfo>
+}
+
+/// Waits until one of the targets has ended its turn.
+priv fn Subagents.wait(a: Subagents, targets: Vec<str>, timeout_ms: u64, cancel: core.Cancel) -> WaitOutcome needs { Io } fails { ai.Error } {
+    if targets.is_empty() { fail ai.Error.new("targets must contain at least one subagent") }
+    let records = Vec.new_linear<Shared<AgentRecord>>()
+    let problem: Option<ai.Error> = .None
+    for target in targets {
+        match move (try a.find(target)) {
+            .Ok(r) => records.push_linear(move r)
+            .Err(error) => if problem is .None { problem = .Some(move error) }
+        }
+    }
+    let outcome = WaitOutcome { timed_out: false, agents: [] }
+    if problem is .None {
+        let limit = std.num.clamp(timeout_ms, MIN_WAIT_MS, MAX_WAIT_MS) * 1_000_000
+        cancel.run() {
+            let started = std.sync.wait_clock_ns()
+            loop {
+                let seen = a.activity.version()
+                outcome.agents.clear()
+                let is_done = false
+                for r in records.view_linear() {
+                    let info = r.with { record => record.info() }
+                    if info.status.is_terminal() { is_done = true }
+                    outcome.agents.push(move info)
+                }
+                if is_done { return }
+                let passed = std.sync.wait_clock_ns() - started
+                if passed >= limit {
+                    outcome.timed_out = true
+                    return
+                }
+                if a.activity.next(seen, .Some(limit - passed)) is .None && std.tasks.scope_cancelled() {
+                    problem = .Some(ai.Error.new("wait cancelled"))
+                    return
+                }
+            }
+        }
+    }
+    records.drain_with { move r => release_record(move r) }
+    if problem is .Some(error) { fail error.clone() }
+    outcome
+}
+
+priv fn interrupt(r: AgentRecord) {
+    let stopped = r.state.with { mut st =>
+        if st.status.is_terminal() { return false }
+        st.status = .Interrupted
+        st.result = .None
+        st.error = .Some("interrupted")
+        true
+    }
+    if stopped { r.session.with { c => c.abort() } }
+}
+
+priv fn Subagents.interrupt(a: Subagents, target: str) -> AgentInfo needs { Io } fails { ai.Error } {
+    let record = a.find(target)?
+    let info = record.with { r =>
+        interrupt(r)
+        r.info()
+    }
+    release_record(move record)
+    let _ = a.activity.signal()
+    info
+}
+
+priv fn interrupt_agents(a: Subagents) {
+    a.records.with { mut all => for r in all.view_linear() { r.with { record => interrupt(record) } } }
+    let _ = a.activity.signal()
+}
+
+/// Interrupts and forgets every subagent, for a new session.
+priv fn forget_agents(a: Subagents) needs { Io } {
+    interrupt_agents(a)
+    let old = a.records.with { mut all => std.mem.replace(mut all, Vec.new_linear()) }
+    old.drain_with { move r => release_record(move r) }
+    let _ = a.activity.signal()
+}
+
+priv fn check_task_name(name: str) fails { ai.Error } {
+    let good = !name.is_empty() && name.len() <= 64
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        good = good && (std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '_')
+    }
+    if !good { fail ai.Error.new("task_name must use 1 to 64 lower-case ASCII letters, digits, or underscores") }
+}
+
+// ----- the control tools ----------------------------------------------------
+
+/// What the model reads about the six tools, in their order.
+priv fn control_specs() -> Vec<agent.ToolSpec> {
+    [
+        agent.ToolSpec.new("spawn_agent", "Start a named child coding agent in the background. Fresh context is the default.", r#"{"type":"object","properties":{"task_name":{"type":"string","pattern":"^[a-z0-9_]{1,64}$"},"prompt":{"type":"string","minLength":1},"fork_turns":{"oneOf":[{"type":"string","enum":["none","all"]},{"type":"integer","minimum":1}]},"model":{"type":"string"},"reasoning_effort":{"type":"string"}},"required":["task_name","prompt"],"additionalProperties":false}"#)
+        agent.ToolSpec.new("send_message", "Send steering guidance to a queued or running child agent.", r#"{"type":"object","properties":{"target":{"type":"string"},"message":{"type":"string","minLength":1}},"required":["target","message"],"additionalProperties":false}"#)
+        agent.ToolSpec.new("followup_task", "Start a new turn in an idle child agent and keep its existing context.", r#"{"type":"object","properties":{"target":{"type":"string"},"prompt":{"type":"string","minLength":1}},"required":["target","prompt"],"additionalProperties":false}"#)
+        agent.ToolSpec.new("wait_agent", "Wait for one requested child agent to finish or for a bounded timeout.", r#"{"type":"object","properties":{"targets":{"type":"array","items":{"type":"string"},"minItems":1,"uniqueItems":true},"timeout_ms":{"type":"integer","minimum":250,"maximum":600000}},"required":["targets"],"additionalProperties":false}"#)
+        agent.ToolSpec.new("list_agents", "List child agents in creation order with their current status.", r#"{"type":"object","properties":{},"additionalProperties":false}"#)
+        agent.ToolSpec.new("interrupt_agent", "Interrupt a queued or running child agent.", r#"{"type":"object","properties":{"target":{"type":"string"}},"required":["target"],"additionalProperties":false}"#)
+    ]
+}
+
+/// The value of `fork_turns` in a call.
+priv fn parse_fork_turns(v: Option<view core.Json>) -> ForkTurns fails { ai.Error } {
+    let .Some(value) = v else { return .None }
+    if value.as_str() == .Some("none") { return .None }
+    if value.as_str() == .Some("all") { return .All }
+    if value is .Int(_) | .UInt(_) && value.as_u64() is .Some(count) && count > 0 { return .Recent(count) }
+    fail ai.Error.new("fork_turns must be 'none', 'all', or a positive integer")
+}
+
+priv fn AgentInfo.to_json(i: AgentInfo) -> core.Json {
+    let o = core.Json.object()
+    o.set_str("id", i.id)
+    o.set_str("taskName", i.task_name)
+    o.set_str("canonicalPath", i.canonical_path)
+    o.set_str("status", i.status.name())
+    if i.result is .Some(text) { o.set_str("result", text) }
+    if i.error is .Some(text) { o.set_str("error", text) }
+    o
+}
+
+priv fn info_result(i: AgentInfo) -> agent.ToolResult { agent.ToolResult.text(i.to_json().dump_pretty()) }
+
+/// Runs one call of a control tool.
+priv fn control_tool(s: AgentSession, e: Engine, call: agent.Call) -> agent.ToolResult needs { Io } fails { ai.Error } {
+    let args = call.args
+    match call.name {
+        "spawn_agent" => {
+            let task_name = ai.need_text(args, "task_name")?
+            let prompt = ai.need_text(args, "prompt")?
+            let model = ai.opt_text(args, "model")?
+            let effort = ai.opt_text(args, "reasoning_effort")?
+            info_result(spawn_agent(s, e, task_name, prompt, parse_fork_turns(ai.given(args, "fork_turns"))?, model, effort)?)
+        }
+        "send_message" => info_result(s.subagents.send_message(ai.need_text(args, "target")?, ai.need_text(args, "message")?)?)
+        "followup_task" => info_result(follow_up_agent(s, ai.need_text(args, "target")?, ai.need_text(args, "prompt")?)?)
+        "wait_agent" => {
+            let targets: Vec<str> = []
+            for t in ai.need(args, "targets")?.as_array() ?? [] { targets.push(t.text().to_owned()) }
+            let timeout = if ai.given(args, "timeout_ms") is .Some(_) { ai.need_count(args, "timeout_ms")? } else { DEFAULT_WAIT_MS }
+            let outcome = s.subagents.wait(targets, timeout, call.cancel)?
+            let o = core.Json.object()
+            o.set("timedOut", .Bool(outcome.timed_out))
+            o.set("agents", .Array([i.to_json() for i in outcome.agents]))
+            agent.ToolResult.text(o.dump_pretty())
+        }
+        "list_agents" => agent.ToolResult.text(core.Json.Array([i.to_json() for i in s.subagents.list()]).dump_pretty())
+        _ => info_result(s.subagents.interrupt(ai.need_text(args, "target")?)?)
+    }
+}

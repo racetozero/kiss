@@ -1,0 +1,686 @@
+/// [[AgentSession]]: the object that every mode drives. It owns the session file, the model, the
+/// tools, the queues, and everything that works in the background.
+///
+/// # How a mode uses it
+///
+/// The mode makes one [[Engine]] for the process and one session, and lends both to its tasks:
+///
+/// ```blood
+/// provide { coding.Io, coding.Provider.Live(engine.client), agent.Tools.None, MyFrontend(ui) } {
+///     session.live(engine) {
+///         session.prompt(engine, [agent.AgentMessage.user(text)])
+///     }
+/// }
+/// session.release()
+/// ```
+///
+/// `live` runs the background work of the session while its body runs, and ends all of it before it
+/// returns. A mode that must not wait for a run hands the prompt to the background with `submit`,
+/// and learns from its [[Frontend]] what happens. `queue_steering`, `queue_follow_up`, `abort`,
+/// `set_model` and the other methods here work from every task at any time.
+///
+/// # Locks
+///
+/// `manager` guards the session file, and `state` everything else. No lock is held during a request
+/// to a model or a call of a tool. A function that needs both takes `manager` first; `context_file`
+/// comes before `manager`. Events go out when no lock is held.
+namespace coding
+
+/// What all sessions of a process share.
+pub struct Engine {
+    pub client: ai.Client
+    pub registry: ai.Registry
+}
+
+pub fn Engine.new(move client: ai.Client, move registry: ai.Registry) -> Engine { Engine { client, registry } }
+
+pub fn Engine.release(move e: Engine) needs { ai.Io } {
+    let Engine { client, .. } = move e
+    client.release()
+}
+
+/// The tools and the instructions of one prompt. Workflow mode holds for one prompt only, so one
+/// prompt cannot turn the workflow tool on for another.
+@derive(Eq, Copy)
+pub enum PromptMode { Ordinary, Workflow }
+
+/// What a session does now.
+@derive(Eq, Copy)
+pub enum RunPhase {
+    Idle
+    /// It asks the model or runs tools.
+    Streaming
+    /// It waits before it tries again after a transient fault.
+    RetryWait
+    Compacting
+}
+
+/// Which queue gets a message while the session is busy.
+@derive(Eq, Copy)
+pub enum QueueKind {
+    /// Between two turns of the run.
+    Steering
+    /// When the run would stop.
+    FollowUp
+}
+
+priv struct QueuedPrompt { message: agent.AgentMessage, mode: PromptMode }
+
+/// The model that the tool `advisor` asks.
+pub struct Advisor { pub model: ai.Model, pub thinking: ai.ThinkingLevel }
+
+/// What a session starts with.
+pub struct SessionSetup {
+    pub manager: SessionManager
+    pub settings: Settings = Settings {}
+    pub system_prompt: str
+    pub model: ai.Model
+    pub thinking: ai.ThinkingLevel = .Off
+    /// The tools that the model sees, in their order. See [[Toolkit.tool]].
+    pub tools: Vec<SessionTool> = []
+    pub kit: Toolkit
+    /// A key of the command line for one provider.
+    pub api_key: Option<(str, str)> = .None
+    /// The session may start child agents, workflows and jobs, and ask an advisor. False when the
+    /// user turned all tools off, and for every child.
+    pub can_delegate: bool = true
+}
+
+pub struct AgentSession {
+    /// The session file. Do not hold it while you wait for anything.
+    pub manager: Mutex<SessionManager>
+    priv state: Mutex<State>
+    /// The experimental context file, once it is in use.
+    priv context_file: Mutex<Option<LiveContext>>
+    /// Signals that the session became idle.
+    priv idle: Watch
+    priv can_delegate: bool
+    priv api_key: Option<(str, str)>
+    priv kit: Mutex<Shared<Toolkit>>
+    /// The work for the background of this session and of its children.
+    priv work: std.sync.Channel<Work>
+    /// Where background work goes: `work` of this session, or of the session above it.
+    priv crew: std.sync.Sink<Work>
+    /// Ends the background work.
+    priv closing: core.Cancel
+    /// A child's own handle, for background work about it. [[close_child]] breaks the circle.
+    priv own_handle: Mutex<Option<Shared<AgentSession>>>
+    pub subagents: Subagents
+    pub jobs: Jobs
+    pub workflows: WorkflowRuns
+}
+
+/// What several tasks read and change. Every use is short.
+priv struct State {
+    phase: RunPhase = .Idle
+    /// The session shuts down and starts nothing any more.
+    is_closed: bool = false
+    /// Ends the run. Each run has its own.
+    cancel: core.Cancel
+    /// Ends the refreshes of the provider's cache.
+    warming: Option<core.Cancel> = .None
+    steering: Vec<QueuedPrompt> = []
+    follow_up: Vec<QueuedPrompt> = []
+    /// Results of shell commands of the user that ended during a run, with the id of their session.
+    /// They are saved when the run ends.
+    pending_shell: Vec<(str, agent.AgentMessage)> = []
+    settings: Settings
+    system_prompt: str
+    model: ai.Model
+    thinking: ai.ThinkingLevel
+    fast_mode: bool = false
+    base_tools: Vec<SessionTool>
+    /// Tools that the process added after the start.
+    added_tools: Vec<SessionTool> = []
+    /// What the model sees.
+    tools: Vec<SessionTool> = []
+    advisor: Option<Advisor>
+    /// Calls of the advisor since the last prompt of the user.
+    advisor_calls: u32 = 0
+    /// The revision of the context and its tokens.
+    usage_cache: Option<(u64, u64)> = .None
+    /// The directory whose `.auto/` files give the summary of a compaction, for autoresearch jobs.
+    experiments_in: Option<str> = .None
+    /// When the current iteration of such a job began.
+    experiment_started: u64 = 0
+}
+
+pub fn AgentSession.new(e: Engine, move setup: SessionSetup) -> AgentSession needs { Io } {
+    let work = std.sync.Channel.unbounded<Work>()
+    let crew = work.sink()
+    let advisor: Option<Advisor> = .None
+    if setup.can_delegate && setup.settings.advisor_model is .Some(pattern) { advisor = resolve_advisor(e, pattern) }
+    make_session(move setup, move advisor, move work, move crew)
+}
+
+priv fn make_session(move setup: SessionSetup, move advisor: Option<Advisor>, move work: std.sync.Channel<Work>, move crew: std.sync.Sink<Work>) -> AgentSession {
+    let SessionSetup { manager, settings, system_prompt, model, thinking, tools, kit, api_key, can_delegate } = move setup
+    let s = AgentSession {
+        manager: Mutex.new(move manager)
+        state: Mutex.new(State { cancel: core.Cancel.new(), settings: move settings, system_prompt: move system_prompt, model: move model, thinking, base_tools: move tools, advisor: move advisor })
+        context_file: Mutex.new(.None)
+        idle: Watch.new()
+        can_delegate
+        api_key: move api_key
+        kit: Mutex.new(Shared.new(move kit))
+        work: move work
+        crew: move crew
+        closing: core.Cancel.new()
+        own_handle: Mutex.new(.None)
+        subagents: Subagents.new()
+        jobs: Jobs.new()
+        workflows: WorkflowRuns.new()
+    }
+    rebuild_tools(s)
+    s
+}
+
+/// Gives everything back. Background work must have ended, which [[AgentSession.live]] sees to.
+pub fn AgentSession.release(move s: AgentSession) needs { Io } {
+    let AgentSession { manager, state, context_file, idle, kit, work, crew, closing, own_handle, subagents, jobs, workflows, .. } = move s
+    let _ = Mutex.into_inner(move manager)
+    let State { cancel, warming, .. } = Mutex.into_inner(move state)
+    core.Cancel.release(move cancel)
+    if move warming is .Some(w) { core.Cancel.release(move w) }
+    if Mutex.into_inner(move context_file) is .Some(file) { file.remove() }
+    idle.release()
+    Shared.release(Mutex.into_inner(move kit))
+    std.sync.Channel.close_drain(move work) { move w => release_work(move w) }
+    std.sync.Sink.release(move crew)
+    core.Cancel.release(move closing)
+    if move Mutex.into_inner(move own_handle) is .Some(me) { release_child(move me) }
+    subagents.release()
+    jobs.release()
+    workflows.release()
+}
+
+/// Gives one handle of a child back, and the child with the last one.
+priv fn release_child(move child: Shared<AgentSession>) needs { Io } {
+    Shared.release_with(move child) { move s => s.release() }
+}
+
+/// Ends the use of a child: nothing in the background keeps it any more.
+priv fn close_child(move child: Shared<AgentSession>) needs { Io } {
+    let own = child.with { s =>
+        stop_warming(s)
+        s.own_handle.with { mut h => std.mem.replace(mut h, .None) }
+    }
+    if move own is .Some(me) { release_child(move me) }
+    release_child(move child)
+}
+
+// ----- model and settings ---------------------------------------------------
+
+pub fn AgentSession.model(s: AgentSession) -> ai.Model { s.state.with { mut st => st.model.clone() } }
+pub fn AgentSession.thinking_level(s: AgentSession) -> ai.ThinkingLevel { s.state.with { mut st => st.thinking } }
+pub fn AgentSession.fast_mode(s: AgentSession) -> bool { s.state.with { mut st => st.fast_mode } }
+pub fn AgentSession.settings(s: AgentSession) -> Settings { s.state.with { mut st => st.settings.clone() } }
+
+/// Calls `f` with the settings, without a copy.
+pub fn AgentSession.with_settings<R>(s: AgentSession, f: Settings -> R from { f }) -> R { s.state.with { mut st => f(st.settings) } }
+
+/// The usage of every request of this session, side requests and child agents included.
+pub fn AgentSession.totals(s: AgentSession) -> ai.Usage { s.manager.with { mut m => m.usage_totals() } }
+
+pub fn AgentSession.run_phase(s: AgentSession) -> RunPhase { s.state.with { mut st => st.phase } }
+pub fn AgentSession.is_running(s: AgentSession) -> bool { s.run_phase() != .Idle }
+
+/// Waits until no run and no compaction is active, or until the scope of the caller ends.
+pub fn AgentSession.wait_idle(s: AgentSession) {
+    loop {
+        let seen = s.idle.version()
+        if !s.is_running() { return }
+        if s.idle.next(seen, .None) is .None { return }
+    }
+}
+
+/// The next request will not start with the text that the provider has in its cache and that the
+/// estimate of the context measured: the model, its effort, the tools, the history or the session
+/// changed.
+priv fn prefix_changed(s: AgentSession) {
+    s.state.with { mut st =>
+        st.usage_cache = .None
+        if st.warming is .Some(w) { w.cancel() }
+    }
+}
+
+priv fn stop_warming(s: AgentSession) { s.state.with { mut st => if st.warming is .Some(w) { w.cancel() } } }
+
+pub fn AgentSession.set_fast_mode(s: AgentSession, enabled: bool) {
+    s.state.with { mut st => st.fast_mode = enabled }
+    prefix_changed(s)
+}
+
+/// Changes the model. A thinking level that the new model does not know moves to the nearest one
+/// that it knows, and the session records that too.
+pub fn AgentSession.set_model(s: AgentSession, move model: ai.Model) needs { Io, Frontend } {
+    let thinking = model.clamp_thinking_level(s.thinking_level())
+    prefix_changed(s)
+    let _ = s.manager.with { mut m => m.append_model_change(model.provider, model.id) }
+    report_save(s)
+    Frontend.event(.ModelChanged { provider: model.provider, model_id: model.id })
+    s.state.with { mut st => st.model = model.clone() }
+    if thinking != s.thinking_level() { s.set_thinking_level(thinking) }
+}
+
+/// Sets the thinking level, or the nearest one that the model knows.
+pub fn AgentSession.set_thinking_level(s: AgentSession, level: ai.ThinkingLevel) needs { Io, Frontend } {
+    let known = s.state.with { mut st => st.model.clamp_thinking_level(level) }
+    let _ = s.manager.with { mut m => m.append(.ThinkingLevelChange(known)) }
+    report_save(s)
+    s.state.with { mut st => st.thinking = known }
+    prefix_changed(s)
+}
+
+/// Tells the frontend when the session file could not be written. The entries stay in the session,
+/// so the run goes on with them.
+priv fn report_save(s: AgentSession) needs { Frontend } {
+    let error = s.manager.with { mut m => m.take_save_error() }
+    if error is .Some(why) { Frontend.event(.SaveFailed(why)) }
+}
+
+pub fn AgentSession.update_settings(s: AgentSession, move settings: Settings) {
+    let delegated = s.subagents_enabled()
+    let had_workflows = s.workflows_enabled()
+    s.state.with { mut st =>
+        st.settings = settings.clone()
+        let keep = st.settings.cache_warming is .Idle || (st.settings.cache_warming is .Streaming && st.phase != .Idle)
+        if !keep && st.warming is .Some(w) { w.cancel() }
+    }
+    if delegated && !s.subagents_enabled() {
+        stop_child_work(s)
+    } else if had_workflows && !s.workflows_enabled() {
+        stop_runs(s.workflows)
+    }
+    rebuild_tools(s)
+}
+
+/// Takes new settings, instructions and tools for the next request, as `/reload` does.
+pub fn AgentSession.reload(s: AgentSession, move settings: Settings, move system_prompt: str, move tools: Vec<SessionTool>, move kit: Toolkit) {
+    s.state.with { mut st =>
+        st.system_prompt = system_prompt.clone()
+        st.base_tools = std.mem.take(mut tools)
+    }
+    Shared.release(s.kit.with { mut k => std.mem.replace(mut k, Shared.new(move kit)) })
+    s.update_settings(move settings)
+    prefix_changed(s)
+}
+
+/// The instructions of the session without what each request adds.
+priv fn base_system_prompt(s: AgentSession) -> str { s.state.with { mut st => st.system_prompt.clone() } }
+
+/// Records usage that no message of the session has: side requests, child agents, refreshes of the
+/// cache, remote compactions. A session that `session_id` does not name any more gets nothing, so
+/// that no usage counts for another session.
+priv fn record_usage(s: AgentSession, session_id: str, kind: str, provider: str, model: str, usage: ai.Usage) needs { Io, Frontend } {
+    if usage == (ai.Usage {}) { return }
+    let is_same = s.manager.with { mut m =>
+        let same = m.session_id() == session_id
+        if same { let _ = m.append(.Usage(UsageEntry { kind: kind.clone(), provider: provider.clone(), model: model.clone(), usage: usage.clone() })) }
+        same
+    }
+    if is_same { report_save(s) }
+}
+
+priv fn id_of(s: AgentSession) -> str { s.manager.with { mut m => m.session_id().to_owned() } }
+
+// ----- the advisor ----------------------------------------------------------
+
+pub fn AgentSession.advisor(s: AgentSession) -> Option<Advisor> { s.state.with { mut st => st.advisor.clone() } }
+
+/// Sets or removes the advisor for the next request. A session that may not delegate has none. The
+/// caller saves the choice in the settings.
+pub fn AgentSession.set_advisor(s: AgentSession, move advisor: Option<Advisor>) {
+    if !s.can_delegate { return }
+    s.state.with { mut st =>
+        st.advisor = advisor.clone()
+        if advisor is .Some(a) { st.advisor = .Some(Advisor { model: a.model.clone(), thinking: a.model.clamp_thinking_level(a.thinking) }) }
+    }
+    rebuild_tools(s)
+}
+
+/// The advisor for a pattern such as `anthropic/claude-opus-5-5` or `openai/gpt-5.2:xhigh`. Without
+/// a level it thinks at `high`, or the nearest level that the model knows.
+pub fn resolve_advisor(e: Engine, pattern: str) -> Option<Advisor> needs { std.sys.Fs } {
+    let .Some(found) = e.registry.resolve(e.client, pattern, .None) else { return .None }
+    let thinking = found.model.clamp_thinking_level(found.thinking ?? .High)
+    .Some(Advisor { model: found.model.clone(), thinking })
+}
+
+/// How often a prompt of the user may ask the advisor.
+pub fn AgentSession.advisor_max_uses(s: AgentSession) -> u32 { s.state.with { mut st => st.settings.advisor_max_uses ?? DEFAULT_ADVISOR_MAX_USES } }
+
+// ----- child agents and workflows -------------------------------------------
+
+pub fn AgentSession.subagents_enabled(s: AgentSession) -> bool { s.can_delegate && s.state.with { mut st => st.settings.subagents_enabled } }
+
+/// Workflows are made of child agents, so they need the setting of those too.
+pub fn AgentSession.workflows_enabled(s: AgentSession) -> bool { s.subagents_enabled() && s.state.with { mut st => st.settings.workflows.enabled } }
+
+/// The mode that the text of a prompt asks for.
+pub fn AgentSession.prompt_mode_for(s: AgentSession, text: str) -> PromptMode {
+    let listens = s.workflows_enabled() && s.state.with { mut st => st.settings.workflows.keyword_trigger }
+    if listens && workflow_trigger(text) is .Some(_) { .Workflow } else { .Ordinary }
+}
+
+/// Stops every child agent, workflow and job of this session.
+priv fn stop_child_work(s: AgentSession) {
+    interrupt_agents(s.subagents)
+    stop_runs(s.workflows)
+    stop_jobs(s.jobs)
+}
+
+// ----- replacing the session ------------------------------------------------
+
+priv fn busy_error(what: str) -> ai.Error { ai.Error.new("The session has an active prompt. Abort it or wait for it to finish before you $what.") }
+
+/// Starts a new session that is stored like this one.
+pub fn AgentSession.new_session(s: AgentSession, e: Engine) needs { Io } fails { ai.Error } {
+    s.replace_manager(e, { mut current => .Ok(current.create_sibling()) })?
+}
+
+/// Goes on with the session that `create` makes from the current one. `create` runs only when the
+/// session is idle, so a refused replacement writes no file.
+pub fn AgentSession.replace_manager(s: AgentSession, e: Engine, create: (mut SessionManager) -> Result<SessionManager, ai.Error>) needs { Io } fails { ai.Error } {
+    // Both locks stay for the whole change, so no run can start on the old session.
+    let why = s.manager.with { mut current =>
+        s.state.with { mut st =>
+            if st.phase != .Idle { return .Some(busy_error("replace the session")) }
+            match move create(mut current) {
+                .Err(error) => .Some(error)
+                .Ok(next) => {
+                    forget_agents(s.subagents)
+                    stop_runs(s.workflows)
+                    stop_jobs(s.jobs)
+                    let (saved, level) = next.session_settings()
+                    if saved is .Some(pair) && e.registry.resolve(e.client, pair.1, .Some(pair.0.clone())) is .Some(found) { st.model = found.model.clone() }
+                    st.thinking = level ?? st.thinking
+                    current = move next
+                    .None
+                }
+            }
+        }
+    }
+    if why is .Some(error) { fail error.clone() }
+    if s.context_file.with({ mut f => std.mem.replace(mut f, .None) }) is .Some(old) { old.remove() }
+    prefix_changed(s)
+}
+
+/// Saves the result of a shell command that the user ran in the session `session_id`. During a run
+/// it waits for the end of the run, so that it never stands between a tool call and its result. It
+/// is dropped when another session took the place.
+pub fn AgentSession.record_user_shell(s: AgentSession, session_id: str, move message: agent.AgentMessage) needs { Io, Frontend } {
+    s.manager.with { mut m =>
+        if m.session_id() != session_id { return }
+        let is_idle = s.state.with { mut st =>
+            if st.phase != .Idle { st.pending_shell.push((session_id.clone(), message.clone())) }
+            st.phase is .Idle
+        }
+        if is_idle { let _ = m.append_message(message.clone()) }
+    }
+    report_save(s)
+}
+
+/// Saves the results that waited for the end of a run, unless another run started already.
+priv fn flush_user_shell(s: AgentSession) needs { Io, Frontend } {
+    if s.state.with({ mut st => st.pending_shell.is_empty() }) { return }
+    s.manager.with { mut m =>
+        let waiting: Vec<(str, agent.AgentMessage)> = s.state.with { mut st => if st.phase is .Idle { std.mem.take(mut st.pending_shell) } else { [] } }
+        for pair in waiting {
+            if m.session_id() == pair.0 { let _ = m.append_message(pair.1.clone()) }
+        }
+    }
+    report_save(s)
+}
+
+// ----- queues ---------------------------------------------------------------
+
+/// Gives the model a message between two turns of the active run.
+pub fn AgentSession.queue_steering(s: AgentSession, move message: agent.AgentMessage) needs { Frontend } {
+    let one = [QueuedPrompt { message, mode: .Ordinary }]
+    s.state.with { mut st => st.steering.append_move(std.mem.take(mut one)) }
+    emit_queues(s)
+}
+
+/// Gives the model a message when the active run would stop.
+pub fn AgentSession.queue_follow_up(s: AgentSession, move message: agent.AgentMessage) needs { Frontend } {
+    let one = [QueuedPrompt { message, mode: .Ordinary }]
+    s.state.with { mut st => st.follow_up.append_move(std.mem.take(mut one)) }
+    emit_queues(s)
+}
+
+/// Gives the next request a message without a request of its own: a busy session delivers it as a
+/// follow-up, and an idle one adds it to the history.
+pub fn AgentSession.add_for_next_turn(s: AgentSession, move message: agent.AgentMessage) needs { Io, Frontend } {
+    let was_queued = s.manager.with { mut m =>
+        let busy = s.state.with { mut st =>
+            if st.phase != .Idle { st.follow_up.push(QueuedPrompt { message: message.clone(), mode: .Ordinary }) }
+            st.phase != .Idle
+        }
+        if !busy { let _ = m.append_message(message.clone()) }
+        busy
+    }
+    if was_queued { emit_queues(s) } else { report_save(s) }
+}
+
+/// Takes the waiting messages back, for the editor.
+pub fn AgentSession.reclaim_queued(s: AgentSession) -> Vec<agent.AgentMessage> needs { Frontend } {
+    let out = s.state.with { mut st =>
+        let all = std.mem.take(mut st.steering)
+        all.append_move(std.mem.take(mut st.follow_up))
+        messages_of(move all)
+    }
+    emit_queues(s)
+    out
+}
+
+priv fn messages_of(move prompts: Vec<QueuedPrompt>) -> Vec<agent.AgentMessage> {
+    let out: Vec<agent.AgentMessage> = Vec.with_capacity(prompts.len())
+    for p in move prompts {
+        let QueuedPrompt { message, .. } = move p
+        out.push(move message)
+    }
+    out
+}
+
+priv fn previews(queue: Vec<QueuedPrompt>) -> Vec<str> {
+    [if q.message is .User(u) { first_chars(u.content.as_text(), 80).to_owned() } else { q.message.role() } for q in queue]
+}
+
+priv fn emit_queues(s: AgentSession) needs { Frontend } {
+    let (steering, follow_up) = s.state.with { mut st => (previews(st.steering), previews(st.follow_up)) }
+    Frontend.event(.QueueUpdate { steering, follow_up })
+}
+
+/// Takes what a queue delivers at once.
+priv fn drain_queue(mut queue: Vec<QueuedPrompt>, mode: QueueMode) -> Vec<agent.AgentMessage> {
+    if mode is .All { return messages_of(std.mem.take(mut queue)) }
+    let out: Vec<QueuedPrompt> = []
+    if queue.try_remove(0) is .Some(first) { out.push(first.clone()) }
+    messages_of(move out)
+}
+
+/// The mode of what a queue delivers next, or `.None` for an empty queue.
+priv fn queued_mode(queue: Vec<QueuedPrompt>, mode: QueueMode) -> Option<PromptMode> {
+    if queue.is_empty() { return .None }
+    if mode is .OneAtATime { return .Some(queue[0].mode) }
+    for q in queue { if q.mode is .Workflow { return .Some(.Workflow) } }
+    .Some(.Ordinary)
+}
+
+// ----- runs -----------------------------------------------------------------
+
+/// Work that has the session: a prompt or a compaction that was accepted. The session is busy until
+/// the ticket is run with [[SessionRun.run]] or given back with [[SessionRun.drop]].
+pub struct SessionRun {
+    priv cancel: core.Cancel
+    priv prompts: Vec<agent.AgentMessage> = []
+    priv mode: PromptMode = .Ordinary
+    /// The instructions of a compaction, when this is one.
+    priv compaction: Option<Option<str>> = .None
+}
+
+/// Takes the idle session, and gives it a fresh handle to end the work.
+priv fn claim(mut st: State, phase: RunPhase) -> Option<core.Cancel> {
+    if st.phase != .Idle || st.is_closed { return .None }
+    st.phase = phase
+    let cancel = core.Cancel.new()
+    core.Cancel.release(std.mem.replace(mut st.cancel, cancel.share()))
+    .Some(cancel)
+}
+
+/// Starts a run with `prompts`, or answers `.None` when the session is busy.
+pub fn AgentSession.start(s: AgentSession, move prompts: Vec<agent.AgentMessage>, mode: PromptMode) -> Option<SessionRun> {
+    stop_warming(s)
+    let claimed = s.state.with { mut st => claim(mut st, .Streaming) }
+    let .Some(cancel) = move claimed else { return .None }
+    .Some(SessionRun { cancel, prompts, mode })
+}
+
+/// Starts a run with `prompts`, or queues them when the session is busy and answers `.None`.
+pub fn AgentSession.start_or_queue(s: AgentSession, move prompts: Vec<agent.AgentMessage>, mode: PromptMode, kind: QueueKind) -> Option<SessionRun> needs { Frontend } {
+    stop_warming(s)
+    let claimed = s.state.with { mut st =>
+        let free = claim(mut st, .Streaming)
+        if free is .None {
+            for message in move std.mem.take(mut prompts) {
+                let queued = QueuedPrompt { message, mode }
+                if kind is .Steering { st.steering.push(move queued) } else { st.follow_up.push(move queued) }
+            }
+        }
+        free
+    }
+    let .Some(cancel) = move claimed else {
+        emit_queues(s)
+        return .None
+    }
+    .Some(SessionRun { cancel, prompts, mode })
+}
+
+/// Hands a prompt to the background. False when it went into a queue.
+pub fn AgentSession.submit(s: AgentSession, move prompts: Vec<agent.AgentMessage>, mode: PromptMode, kind: QueueKind) -> bool needs { Io, Frontend } {
+    let started = s.start_or_queue(move prompts, mode, kind)
+    let .Some(run) = move started else { return false }
+    post_work(s, .Run(run))
+    true
+}
+
+/// Claims the session for a compaction. A busy session refuses it, and the frontend hears why.
+pub fn AgentSession.start_compaction(s: AgentSession, custom_instructions: Option<str>) -> Option<SessionRun> needs { Frontend } {
+    let claimed = s.state.with { mut st => claim(mut st, .Compacting) }
+    let .Some(cancel) = move claimed else {
+        Frontend.event(.CompactionEnd { summary: "", tokens_before: 0, error: .Some(COMPACTION_REFUSED) })
+        return .None
+    }
+    .Some(SessionRun { cancel, compaction: .Some(custom_instructions.clone()) })
+}
+
+priv const COMPACTION_REFUSED: str = "cannot compact while a prompt or another compaction is running. Wait for it to finish or abort it, then compact again"
+
+/// Compacts now, in the task of the caller. Prompts that arrive in the meantime run after it.
+pub fn AgentSession.compact(s: AgentSession, e: Engine, custom_instructions: Option<str>) needs { Io, Provider, Frontend, agent.Tools } fails { ai.Error } {
+    let claimed = s.start_compaction(custom_instructions)
+    let .Some(run) = move claimed else { fail ai.Error.new(COMPACTION_REFUSED) }
+    run.run(s, e)
+}
+
+/// Hands a compaction to the background. False when the session is busy.
+pub fn AgentSession.submit_compaction(s: AgentSession, custom_instructions: Option<str>) -> bool needs { Io, Frontend } {
+    let claimed = s.start_compaction(custom_instructions)
+    let .Some(run) = move claimed else { return false }
+    post_work(s, .Run(run))
+    true
+}
+
+/// Runs a prompt to its end in the task of the caller, with retries, compactions and queued
+/// messages. A busy session queues it as steering, and the call returns at once.
+pub fn AgentSession.prompt(s: AgentSession, e: Engine, move prompts: Vec<agent.AgentMessage>) needs { Io, Provider, Frontend, agent.Tools } { s.prompt_with_mode(e, move prompts, .Ordinary) }
+
+/// [[AgentSession.prompt]] with the tools and the instructions of `mode`.
+pub fn AgentSession.prompt_with_mode(s: AgentSession, e: Engine, move prompts: Vec<agent.AgentMessage>, mode: PromptMode) needs { Io, Provider, Frontend, agent.Tools } {
+    let started = s.start_or_queue(move prompts, mode, .Steering)
+    if move started is .Some(run) { run.run(s, e) }
+}
+
+/// Ends the active run. The part of the answer that arrived stays in the session, and the queued
+/// messages stay for [[AgentSession.reclaim_queued]].
+pub fn AgentSession.abort(s: AgentSession) { s.state.with { mut st => st.cancel.cancel() } }
+
+/// Runs the accepted work in the task of the caller, and then whatever arrived in the queues.
+pub fn SessionRun.run(move r: SessionRun, s: AgentSession, e: Engine) needs { Io, Provider, Frontend, agent.Tools } {
+    let SessionRun { cancel, prompts, mode, compaction } = move r
+    let is_prompt = compaction is .None
+    if compaction is .Some(custom_instructions) {
+        compact_now(s, e, custom_instructions, false, cancel)
+    } else {
+        s.manager.with { mut m => m.append_messages(std.mem.take(mut prompts)) }
+        report_save(s)
+        // The prompts are in the session now, so the run goes on from there.
+        run_turns(s, e, .None, mode, cancel)
+    }
+    run_queued(s, e, is_prompt, cancel)
+    core.Cancel.release(move cancel)
+}
+
+/// Gives the session free without doing the work.
+pub fn SessionRun.drop(move r: SessionRun, s: AgentSession) needs { Io, Frontend } {
+    let SessionRun { cancel, .. } = move r
+    cancel.cancel()
+    s.state.with { mut st => st.phase = .Idle }
+    flush_user_shell(s)
+    let _ = s.idle.signal()
+    core.Cancel.release(move cancel)
+}
+
+/// What a finishing run does next.
+priv struct NextPrompts { prompts: Vec<agent.AgentMessage>, mode: PromptMode }
+
+/// Runs what arrived after the agent loop read the queues last, and then leaves the session idle.
+/// Tells the frontend about the end when a prompt ran.
+priv fn run_queued(s: AgentSession, e: Engine, is_prompt: bool, cancel: core.Cancel) needs { Io, Provider, Frontend, agent.Tools } {
+    let ran = is_prompt
+    loop {
+        // The look at the queues and the change to idle are one step, so no message can arrive
+        // between them. An aborted run leaves its queue for the caller.
+        let next: Option<NextPrompts> = s.state.with { mut st =>
+            if !is_over(cancel) && !st.is_closed {
+                let mode = st.settings.steering_mode
+                if queued_mode(st.steering, mode) is .Some(m) {
+                    st.phase = .Streaming
+                    return .Some(NextPrompts { prompts: drain_queue(mut st.steering, mode), mode: m })
+                }
+                mode = st.settings.follow_up_mode
+                if queued_mode(st.follow_up, mode) is .Some(m) {
+                    st.phase = .Streaming
+                    return .Some(NextPrompts { prompts: drain_queue(mut st.follow_up, mode), mode: m })
+                }
+            }
+            st.phase = .Idle
+            .None
+        }
+        let .Some(n) = move next else { break }
+        emit_queues(s)
+        ran = true
+        let NextPrompts { prompts, mode } = move n
+        run_turns(s, e, .Some(move prompts), mode, cancel)
+    }
+    flush_user_shell(s)
+    let _ = s.idle.signal()
+    s.state.with { mut st => if st.settings.cache_warming is .Streaming && st.warming is .Some(w) { w.cancel() } }
+    if ran { Frontend.event(.PromptEnd { cancelled: cancel.is_cancelled() }) }
+}
+
+/// Whether the work must end: it was aborted, or the scope around it was.
+priv fn is_over(cancel: core.Cancel) -> bool { cancel.is_cancelled() || std.tasks.scope_cancelled() }
+
+/// Current tokens of the context, estimated, and the window of the model.
+pub fn AgentSession.context_usage(s: AgentSession) -> (u64, u64) needs { std.sys.Clock } {
+    s.manager.with { mut m =>
+        let revision = m.context_revision()
+        let (known, context_file, window) = s.state.with { mut st => (st.usage_cache, st.settings.experimental_context_file, st.model.context_window) }
+        if known is .Some(k) && k.0 == revision { return (k.1, window) }
+        let tokens = m.estimate_request_tokens(context_file)
+        s.state.with { mut st => st.usage_cache = .Some((revision, tokens)) }
+        (tokens, window)
+    }
+}

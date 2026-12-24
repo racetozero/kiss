@@ -23,7 +23,10 @@ pub fn Cancel.is_cancelled(c: Cancel) -> bool { c.flag.with { f => f.is_set() } 
 
 /// Waits until the handle is cancelled, or until the scope of the caller ends, which answers false.
 /// It needs no service, so a pure trait method can call it.
-pub fn Cancel.wait(c: Cancel) -> bool { c.flag.with { f => f.wait_cancel(.None) } }
+pub fn Cancel.wait(c: Cancel) -> bool { c.wait_for(.None) }
+
+/// [[Cancel.wait]] for at most `limit_ns`, after which it answers false too.
+pub fn Cancel.wait_for(c: Cancel, limit_ns: Option<u64>) -> bool { c.flag.with { f => f.wait_cancel(limit_ns) } }
 
 /// Waits until `flag` is set or the scope ends, and in the first case cancels the scope.
 priv fn watch(flag: Shared<std.sync.WaitFlag>, tok: std.tasks.CancelToken) needs { std.tasks.Tasks } {
