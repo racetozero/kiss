@@ -1,0 +1,88 @@
+/// URL handling as Rust's `url` crate does it, where `std.url` is stricter or says less.
+namespace mcp
+
+/// Parses `text`, and answers the reason in the words of Rust's `url` crate when it is not a URL.
+priv fn parse_url(text: str) -> std.url.Url from {} fails { ai.Error } {
+    std.url.parse(text) ?? { fail ai.Error { text: core.url_fault(text) } }
+}
+
+/// Decodes `+` and `%XX` and keeps an escape that is not valid, as `form_urlencoded` does.
+priv fn form_decode(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] == '+' {
+            out.push_byte(' ')
+        } else if b[i] == '%' && i + 2 < b.len() && hex(b[i + 1]) < 16 && hex(b[i + 2]) < 16 {
+            out.push_byte(hex(b[i + 1]) * 16 + hex(b[i + 2]))
+            i += 2
+        } else {
+            out.push_byte(b[i])
+        }
+        i += 1
+    }
+    out.into_str_lossy()
+}
+
+/// The value of a hex digit, or 16.
+priv fn hex(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' }
+    else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+    else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+    else { 16 }
+}
+
+/// The decoded names and values of a query, in order.
+priv fn query_pairs(query: Option<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(q) = query else { return out }
+    for part in q.split("&") {
+        if part.is_empty() { continue }
+        let at = (try part.find("=")).ok() ?? part.len()
+        out.push((form_decode(part[..at]), if at < part.len() { form_decode(part[at + 1..]) } else { "" }))
+    }
+    out
+}
+
+/// Appends `name=value` to the text of a form or a query.
+priv fn push_pair(mut out: str, name: str, value: str) {
+    if !out.is_empty() { out.push("&") }
+    std.url.encode_form(mut out, name)
+    out.push("=")
+    std.url.encode_form(mut out, value)
+}
+
+/// `u` with `query` in place of its own; `.None` removes it.
+priv fn with_query(u: std.url.Url, query: Option<str>) -> str {
+    let end = u.text.len()
+    if u.query is .Some(q) { end -= q.len() + 1 }
+    if u.fragment is .Some(f) { end -= f.len() + 1 }
+    let out = u.text[..end].clone()
+    if query is .Some(q) { out.push("?$q") }
+    if u.fragment is .Some(f) { out.push("#$f") }
+    out
+}
+
+/// `scheme://host[:port]` of `u` followed by `path`, without a query and a fragment.
+priv fn with_path(u: std.url.Url, path: str) -> str {
+    let login = if u.userinfo.is_empty() { "" } else { "${u.userinfo}@" }
+    let port = if u.port is .Some(p) { ":$p" } else { "" }
+    let lead = if path.starts_with("/") { "" } else { "/" }
+    "${u.scheme}://$login${u.host}$port$lead$path"
+}
+
+/// The port of `u`, or the one that its scheme implies.
+priv fn port_of(u: std.url.Url) -> u16 {
+    u.port ?? match u.scheme {
+        "https" | "wss" => 443
+        "http" | "ws" => 80
+        _ => 0
+    }
+}
+
+/// An `https` URL, or `http` on a loopback host.
+priv fn secure_url(text: str) -> bool {
+    let u = std.url.parse(text) ?? { return false }
+    u.scheme == "https" || u.scheme == "http" && u.host is "localhost" | "127.0.0.1" | "[::1]"
+}

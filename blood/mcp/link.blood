@@ -1,0 +1,700 @@
+/// The connection to a server over streamable HTTP.
+///
+/// One task is the event loop: it decides which message goes out when, and it is the only one that
+/// changes the session. Each POST runs in a task of its own, which also reads the stream that
+/// answers it, and the stream that a session offers runs in one more. The rules are those of
+/// `rmcp`'s worker: at most 16 requests wait for their first answer, notices and answers go out one
+/// at a time beside them, and an expired session is replaced once, after which the refused
+/// messages go out again.
+namespace mcp
+
+priv const MAX_POSTS: u64 = 16
+/// The limit for a notice or an answer, and for a new session.
+priv const CONTROL_MS: u64 = 5_000
+priv const RECOVERY_NS: u64 = 5_000_000_000
+/// How long a closing connection still sends what callers left behind.
+priv const DRAIN_NS: u64 = 2_000_000_000
+
+/// What the event loop and its tasks share.
+priv struct Link {
+    at: Endpoint
+    /// The connection began without `initialize`.
+    is_modern: bool
+    live: Mutex<Live>
+    /// Ends the task of a POST or a stream, by its number.
+    stops: core.Stops
+}
+
+priv struct Live {
+    session: Option<str> = .None
+    version: str = ""
+    /// The inputs of the listed tools, for the headers of a call.
+    schemas: ai.Dict<core.Json> = ai.Dict { entries: [] }
+    /// Work that a new task takes by its number.
+    jobs: Vec<LinkJob> = []
+    done: Vec<LinkDone> = []
+}
+
+@derive(Eq, Copy)
+priv enum LinkWork {
+    /// A request of a caller.
+    Ask
+    /// A notice or an answer.
+    Control
+    /// The stream that the session offers.
+    Listen
+}
+
+priv struct LinkJob {
+    worker: u64
+    work: LinkWork
+    id: Option<u64> = .None
+    message: core.Json = .Null
+}
+
+priv enum LinkStep {
+    /// The answer comes on a stream, which the task goes on reading.
+    Streaming
+    /// The message arrived. A request may still wait for its reply on another stream.
+    Sent
+    Failed(HttpFault)
+    /// A stream is over, because the session is gone or for another reason.
+    StreamEnded { is_expired: bool }
+}
+
+priv struct LinkDone { worker: u64, step: LinkStep }
+
+priv linear struct LinkWorker {
+    number: u64
+    work: LinkWork
+    id: Option<u64>
+    message: core.Json
+    is_streaming: bool
+    task: std.tasks.Task<(), std.tasks.NoError>
+}
+
+/// The transport types of `rmcp`, which its errors name.
+priv fn transport_name(client_type: str) -> str {
+    "rmcp::transport::worker::WorkerTransport<rmcp::transport::streamable_http_client::StreamableHttpClientWorker<$client_type>>"
+}
+
+priv const PLAIN_CLIENT: str = "reqwest::async_impl::client::Client"
+
+/// Where and how to reach a server by its settings, without its sign-in.
+priv fn plain_endpoint(env: ai.Environment, s: ServerEntry) -> Endpoint fails { ai.Error } {
+    let .Some(url) = s.url else { fail ai.Error { text: "MCP URL is missing" } }
+    let auth: LinkAuth = .None
+    let custom = custom_headers(env, s)?
+    if s.auth_mode() is .Some(.Bearer) {
+        let token = if s.bearer_token is .Some(t) { expand_env(env, t) } else {
+            let name = s.bearer_token_env ?? ""
+            let found: Option<str> = if env.vars.get_view(name) is .Some(v) { .Some(v.to_owned()) } else { .None }
+            found ?? fail ai.Error { text: "MCP bearer token is not configured" }
+        }
+        auth = .Token(token)
+    }
+    Endpoint { url: expand_env(env, url), auth: move auth, custom: move custom, name: transport_name(PLAIN_CLIENT) }
+}
+
+priv fn endpoint_of(m: Manager, client: ai.Client, s: Slot) -> Endpoint needs { Io } fails { ai.Error } {
+    let e = plain_endpoint(client.env, s.entry)?
+    if s.entry.auth_mode() is .Some(.OAuth) {
+        let store = Store { path: m.credential_path.clone(), server: s.name.clone(), url: e.url.clone() }
+        let none = OAuthConfig {}
+        e.auth = .Login(restore_login(client, store, if s.entry.oauth is .Some(o) { o } else { none })?)
+        e.name = transport_name("rmcp::transport::auth::AuthClient<$PLAIN_CLIENT>")
+    }
+    if s.entry.auth_provider() is .Some(provider) {
+        e.auth = .Provider(provider)
+        e.name = transport_name("kiss_mcp::provider_auth::ProviderTokenClient")
+    }
+    e
+}
+
+priv fn link_new(move at: Endpoint, mode: Mode) -> Link {
+    let live = Live { version: if mode is .Discover { STATELESS_VERSION } else { "" } }
+    Link { at: move at, is_modern: mode is .Discover, live: Mutex.new(move live), stops: core.Stops.new() }
+}
+
+priv fn link_release(move l: Link) {
+    let Link { live, stops, .. } = move l
+    stops.release()
+    let _ = Mutex.into_inner(move live)
+}
+
+/// The headers of `message` in the current session.
+priv fn message_headers(at: Endpoint, v: Live, message: core.Json) -> Vec<(str, str)> {
+    let out = at.custom.clone()
+    let tool = if message.get("params") is .Some(p) { (p.get_str("name") ?? "").to_owned() } else { "" }
+    let known: Option<core.Json> = if v.schemas.get(tool) is .Some(x) { .Some(x.to_owned()) } else { .None }
+    if !v.version.is_empty() { add_message_headers(mut out, message, v.version, known) }
+    out
+}
+
+/// The POST of `message` in the session `v`.
+priv fn post_call(at: Endpoint, v: Live, message: core.Json, limit_ms: u64) -> HttpCall {
+    HttpCall { verb: .Post, message: message.clone(), session: v.session.clone(), headers: message_headers(at, v, message), limit_ms }
+}
+
+priv fn link_call(l: Link, message: core.Json, limit_ms: u64) -> HttpCall {
+    l.live.with { mut v => post_call(l.at, v, message, limit_ms) }
+}
+
+/// Reads a reply to its first response or error, as the handshake needs it.
+priv fn first_answer(client: ai.Client, move r: Reached) -> Option<(Incoming, Option<str>)> needs { Io } {
+    match move r {
+        .Accepted => .None
+        .Answer { message, session } => .Some((move message, move session))
+        .Stream { exchange, session } => {
+            let x = move exchange
+            let reader = sse_reader()
+            let found: Option<Incoming> = .None
+            while found is .None {
+                match sse_next(mut reader) {
+                    .Event(e) => {
+                        let data = e.data ?? ""
+                        if data.trim().is_empty() { continue }
+                        let v = core.parse_json(data) ?? { break }
+                        match read_message(v) {
+                            .Some(m) => if m is .Response { .. } | .Error { .. } { found = .Some(m.clone()) }
+                            .None => break
+                        }
+                    }
+                    .More => if !(x.read(mut reader.rx) ?? false) { break }
+                    _ => break
+                }
+            }
+            x.close()
+            let .Some(m) = found else { return .None }
+            .Some((m, move session))
+        }
+    }
+}
+
+/// Does the handshake. On success the session and the version of the link are set, and the number
+/// is the first free request id.
+priv fn link_handshake(client: ai.Client, l: Link, mode: Mode, end: Option<u64>) -> Result<(str, u64), Attempt> needs { Io } {
+    let h = Handshake { mode }
+    let message = handshake_hello(h)
+    loop {
+        let limit = ms_left(end)
+        if limit is .Some(0) { return .Err(.Stopped) }
+        let reached = try perform(client, l.at, link_call(l, message, limit ?? 0))
+        if ms_left(end) is .Some(0) || std.tasks.scope_cancelled() {
+            if move reached is .Ok(r) { let _ = first_answer(client, move r) }
+            return .Err(.Stopped)
+        }
+        let answer = match move reached {
+            .Ok(r) => first_answer(client, move r)
+            .Err(why) => {
+                let refusal = handshake_unsent(h, "Transport [${l.at.name}] error: ${why.text}")
+                refusal.challenge = why.challenge.clone()
+                return .Err(.Refused(refusal))
+            }
+        }
+        let .Some(got) = answer else { return .Err(.Refused(handshake_lost(h))) }
+        match handshake_next(mut h, got.0) {
+            .Wait => return .Err(.Refused(handshake_lost(h)))
+            .Send(next) => { message = next.clone() }
+            .Failed(why) => return .Err(.Refused(why.clone()))
+            .Done { version, last } => {
+                let session: Option<str> = if mode is .Initialize { got.1.clone() } else { .None }
+                l.live.with { mut v =>
+                    v.version = version.clone()
+                    v.session = session.clone()
+                }
+                if last is .Some(notice) && !send_notice(client, l.at, link_call(l, notice, ms_left(end) ?? 0)) {
+                    return .Err(.Refused(Refusal { text: "Send message error Transport [${l.at.name}] error: Transport channel closed, when send initialized notification" }))
+                }
+                return .Ok((version.clone(), h.id + 1))
+            }
+        }
+    }
+}
+
+/// Milliseconds until `end`, rounded up.
+priv fn ms_left(end: Option<u64>) -> Option<u64> {
+    let .Some(at) = end else { return .None }
+    let now = std.perf.now_ns()
+    .Some(if at > now { (at - now) / 1_000_000 + 1 } else { 0 })
+}
+
+/// Sends a message that gets no reply, and answers whether the server took it.
+priv fn send_notice(client: ai.Client, at: Endpoint, call: HttpCall) -> bool needs { Io } {
+    let r = try perform(client, at, call)
+    match move r {
+        .Ok(got) => !close_stream(move got)
+        .Err(_) => false
+    }
+}
+
+/// Drops a reply that nobody reads, and answers whether it was a stream.
+priv fn close_stream(move r: Reached) -> bool needs { Io } {
+    match move r {
+        .Stream { exchange, .. } => {
+            net.Exchange.close(move exchange)
+            true
+        }
+        .Accepted => false
+        .Answer { .. } => false
+    }
+}
+
+/// Ends the session at the server.
+priv fn delete_session(client: ai.Client, l: Link) needs { Io } {
+    let call = l.live.with { mut v => HttpCall { verb: .Delete, session: v.session.clone(), headers: message_headers(l.at, v, .Null), limit_ms: CONTROL_MS } }
+    if call.session is .None { return }
+    let r = try perform(client, l.at, call)
+    if move r is .Ok(got) { let _ = close_stream(move got) }
+}
+
+/// Connects, serves the connection to its end, and closes it.
+priv fn run_http(m: Manager, client: ai.Client, s: Slot, mode: Mode, end: Option<u64>) -> Attempt needs { Io } {
+    let at = endpoint_of(m, client, s) catch { e => return .Failed(e) }
+    let l = link_new(move at, mode)
+    let outcome = run_link(client, s, l, mode, end)
+    link_release(move l)
+    outcome
+}
+
+priv fn run_link(client: ai.Client, s: Slot, l: Link, mode: Mode, end: Option<u64>) -> Attempt needs { Io } {
+    let poller = std.sys.Poll.open() ?? { return .Failed(ai.Error { text: "no poll descriptor" }) }
+    let outcome: Attempt = .Ran
+    let waker = poller.waker(WAKE) ?? {
+        std.sys.Poll.close(mut poller) ?? ()
+        return .Failed(ai.Error { text: "no wake channel" })
+    }
+    attach(s, move waker)
+    match link_handshake(client, l, mode, end) {
+        .Ok(got) => {
+            opened(s, got.0, got.1)
+            serve_link(client, s, l, mut poller)
+            closing(s)
+            if !std.tasks.scope_cancelled() { delete_session(client, l) }
+        }
+        .Err(why) => { outcome = why.clone() }
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    outcome
+}
+
+/// What the event loop remembers.
+priv struct LinkState {
+    next_worker: u64 = 1
+    /// Requests that wait for a free place, oldest first.
+    waiting: Vec<LinkJob> = []
+    controls: Vec<LinkJob> = []
+    /// Requests that an expired session refused.
+    refused: Vec<LinkJob> = []
+    refused_until: u64 = 0
+    is_retrying: bool = false
+    wants_session: bool = false
+    /// When a lost stream last asked for a new session.
+    last_loss: u64 = 0
+    /// Set when the connection closes: how long queued notices may still go out.
+    closes_at: Option<u64> = .None
+}
+
+priv fn serve_link(client: ai.Client, s: Slot, l: Link, mut poller: std.sys.Poller) needs { Io } {
+    scope {
+        let st = LinkState {}
+        let workers = Vec.new_linear<LinkWorker>()
+        let events: Vec<std.sys.PollEvent> = []
+        // The stream of the session is work like the others.
+        let queue: Vec<LinkJob> = []
+        if l.live.with({ mut v => v.session is .Some(_) }) { queue.push(LinkJob { worker: 0, work: .Listen }) }
+        while !std.tasks.scope_cancelled() {
+            for e in take_events(s) { take_event(s, l, mut st, mut workers, e) }
+            for d in l.live.with({ mut v => std.mem.replace(mut v.done, []) }) { finish_step(s, l, mut st, mut workers, d) }
+            if needs_session(st, workers) {
+                if renew_session(client, s, l, mut st, mut workers) { queue.push(LinkJob { worker: 0, work: .Listen }) }
+                continue
+            }
+            next_jobs(s, mut st, workers, mut queue)
+            for job in queue {
+                let number = st.next_worker
+                st.next_worker += 1
+                let own = LinkJob { worker: number, ..job.clone() }
+                l.live.with { mut v => v.jobs.push(own.clone()) }
+                l.stops.add(number)
+                workers.push_linear(LinkWorker {
+                    number, work: job.work, id: job.id, message: job.message.clone(), is_streaming: false
+                    task: fork { link_task(client, s, l, number) }
+                })
+            }
+            queue.clear()
+            let limit = idle_left(s)
+            if st.closes_at is .Some(at) {
+                let now = std.perf.now_ns()
+                let is_sending = st.controls.len() > 0 || workers.find_index({ w => w.work == .Control }) is .Some(_)
+                if now >= at || !is_sending { break }
+                limit = .Some(at - now)
+            } else if limit is .Some(0) {
+                if close_idle(s) { break }
+                continue
+            }
+            if st.refused_until > 0 {
+                let now = std.perf.now_ns()
+                if now >= st.refused_until {
+                    stop_posts(s, l, mut st, mut workers)
+                    continue
+                }
+                limit = .Some(std.num.min(limit ?? RECOVERY_NS, st.refused_until - now))
+            }
+            // A step that finished since the last look has set the waker, so nothing is missed.
+            events.clear()
+            if (try std.sys.Poll.wait(mut poller, mut events, limit)).is_err() { break }
+        }
+        Vec.drain_with(move workers) { move w => cancel_worker(l, move w) }
+    }
+}
+
+priv fn cancel_worker(l: Link, move w: LinkWorker) needs { std.tasks.Tasks } {
+    let LinkWorker { number, task, .. } = move w
+    l.stops.stop(number)
+    task.join_ok()
+}
+
+priv fn take_link_worker(mut workers: Vec<LinkWorker>, at: Option<u64>) -> Option<LinkWorker> {
+    let .Some(i) = at else { return .None }
+    (try workers.remove(i)).ok()
+}
+
+/// How many requests wait for the first answer of the server.
+priv fn posting(workers: Vec<LinkWorker>) -> u64 {
+    let n: u64 = 0
+    for i in 0..workers.len() { if workers[i].work == .Ask && !workers[i].is_streaming { n += 1 } }
+    n
+}
+
+priv fn is_controlling(workers: Vec<LinkWorker>) -> bool { workers.find_index({ w => w.work == .Control }) is .Some(_) }
+
+priv fn take_event(s: Slot, l: Link, mut st: LinkState, mut workers: Vec<LinkWorker>, e: Event) needs { std.tasks.Tasks } {
+    let era = s.state.with { mut own => own.era }
+    match e {
+        .Ask { id, message } => st.waiting.push(LinkJob { worker: 0, work: .Ask, id: .Some(id), message: message.clone() })
+        // An answer to a request of an old session means nothing to the new one.
+        .Answer { message, era: asked } => if asked == era { st.controls.push(LinkJob { worker: 0, work: .Control, message: message.clone() }) }
+        .Forget { id, era: asked } => {
+            st.waiting.retain { j => j.id != .Some(id) }
+            st.refused.retain { j => j.id != .Some(id) }
+            // An open stream is kept until the server has the notice.
+            let at = workers.find_index { w => w.id == .Some(id) && w.work == .Ask && (l.is_modern || !w.is_streaming) }
+            if move take_link_worker(mut workers, at) is .Some(w) { cancel_worker(l, move w) }
+            // To the stateless version, a closed stream says it all.
+            if !l.is_modern && asked == era { st.controls.push(LinkJob { worker: 0, work: .Control, id: .Some(id), message: cancelled_notification(id) }) }
+        }
+        .Close => if st.closes_at is .None {
+            closing(s)
+            st.closes_at = .Some(std.perf.now_ns() + DRAIN_NS)
+        }
+    }
+}
+
+priv fn finish_step(s: Slot, l: Link, mut st: LinkState, mut workers: Vec<LinkWorker>, d: LinkDone) needs { std.tasks.Tasks } {
+    let .Some(at) = workers.find_index { w => w.number == d.worker } else { return }
+    if d.step is .Streaming {
+        workers[at].is_streaming = true
+        return
+    }
+    let .Some(w) = move take_link_worker(mut workers, .Some(at)) else { return }
+    let LinkWorker { work, id, message, task, .. } = move w
+    task.join_ok()
+    match d.step {
+        .Streaming | .Sent => {}
+        .Failed(why) => if work == .Ask {
+            if why.kind == .Expired && !l.is_modern && !st.is_retrying {
+                if st.refused.len() == 0 { st.refused_until = std.perf.now_ns() + RECOVERY_NS }
+                st.refused.push(LinkJob { worker: 0, work, id, message })
+            } else { not_sent(s, l, id, why) }
+        }
+        .StreamEnded { is_expired } => {
+            if id is .Some(n) && work == .Ask {
+                if is_expired { settle(s, n, .Refused(RpcError { code: INTERNAL_ERROR, message: "Session expired (HTTP 404)" })) } else { drop_reply_of(s, n) }
+            }
+            let now = std.perf.now_ns()
+            if is_expired && !l.is_modern && (st.last_loss == 0 || now - st.last_loss >= RECOVERY_NS) {
+                st.last_loss = now
+                st.wants_session = true
+                if st.refused_until == 0 { st.refused_until = now + RECOVERY_NS }
+            }
+        }
+    }
+    // The server knows now that nobody reads the stream of this request.
+    if work == .Control && id is .Some(n) {
+        let old = workers.find_index { x => x.id == .Some(n) && x.work == .Ask }
+        if move take_link_worker(mut workers, old) is .Some(x) { cancel_worker(l, move x) }
+    }
+}
+
+/// Lets the caller of request `id` see a closed transport.
+priv fn drop_reply_of(s: Slot, id: u64) {
+    let sink = s.state.with { mut st => take_pending(mut st, id) }
+    if move sink is .Some(found) { std.sync.Sink.release(move found) }
+}
+
+priv fn not_sent(s: Slot, l: Link, id: Option<u64>, why: HttpFault) {
+    let .Some(n) = id else { return }
+    let text = "Transport [${l.at.name}] error: ${why.text}"
+    settle(s, n, .NotSent(SendFault { text: "$text: $text: ${why.text}${why.chain}", auth: why.challenge is .Some(_) }))
+}
+
+/// Chooses what goes out next.
+priv fn next_jobs(s: Slot, mut st: LinkState, workers: Vec<LinkWorker>, mut out: Vec<LinkJob>) {
+    if st.controls.len() > 0 && !is_controlling(workers) && !(st.is_retrying && st.refused.len() > 0) {
+        if (try st.controls.remove(0)).ok() is .Some(job) { out.push(job) }
+    }
+    let used = posting(workers)
+    if st.is_retrying && st.refused.len() == 0 && used == 0 { st.is_retrying = false }
+    if st.is_retrying { take_jobs(s, mut st.refused, MAX_POSTS - used, mut out) }
+    else if st.refused.len() == 0 && !st.wants_session { take_jobs(s, mut st.waiting, MAX_POSTS - used, mut out) }
+}
+
+/// Moves the first jobs of `list` to `out`, at most `room`.
+priv fn take_jobs(s: Slot, mut list: Vec<LinkJob>, room: u64, mut out: Vec<LinkJob>) {
+    if room == 0 || list.len() == 0 { return }
+    let rest: Vec<LinkJob> = []
+    let left = room
+    for job in std.mem.replace(mut list, []) {
+        if left == 0 {
+            rest.push(job.clone())
+            continue
+        }
+        // Its reply may have come on another stream meanwhile.
+        if job.id is .Some(id) && !is_waiting(s, id) { continue }
+        out.push(job.clone())
+        left -= 1
+    }
+    list = move rest
+}
+
+/// Whether the session must be replaced and nothing of the old one is under way.
+priv fn needs_session(st: LinkState, workers: Vec<LinkWorker>) -> bool {
+    !st.is_retrying && (st.refused.len() > 0 || st.wants_session) && posting(workers) == 0 && !is_controlling(workers) && st.closes_at is .None
+}
+
+/// The old session did not finish its messages in time.
+priv fn stop_posts(s: Slot, l: Link, mut st: LinkState, mut workers: Vec<LinkWorker>) needs { std.tasks.Tasks } {
+    st.refused_until = 0
+    let why = other_fault("Session recovery timed out; the server may have processed the POST")
+    loop {
+        let at = workers.find_index { w => w.work == .Control || w.work == .Ask && !w.is_streaming }
+        let .Some(w) = move take_link_worker(mut workers, at) else { return }
+        not_sent(s, l, if w.work == .Ask { w.id } else { .None }, why)
+        cancel_worker(l, move w)
+    }
+}
+
+/// Starts a new session and answers whether it offers a stream.
+priv fn renew_session(client: ai.Client, s: Slot, l: Link, mut st: LinkState, mut workers: Vec<LinkWorker>) -> bool needs { Io } {
+    st.refused_until = 0
+    st.wants_session = false
+    let end = std.perf.now_ns() + RECOVERY_NS
+    let next = Live {}
+    let fault: Option<HttpFault> = .None
+    match move (try perform(client, l.at, post_call(l.at, next, initialize_request(0), CONTROL_MS))) {
+        .Err(why) => { fault = .Some(why.clone()) }
+        .Ok(r) => match first_answer(client, move r) {
+            .Some((.Response { result, .. }, session)) => {
+                let got = classify(result)
+                next.version = if got.kind is .Initialize { (got.value.get_str("protocolVersion") ?? "").to_owned() } else { STATELESS_VERSION }
+                next.session = session.clone()
+                if !send_notice(client, l.at, post_call(l.at, next, initialized_notification(), ms_left(.Some(end)) ?? 1)) { fault = .Some(other_fault("unexpected server response: expect accepted or json")) }
+            }
+            .Some((.Error { error, .. }, _)) => { fault = .Some(other_fault("Session re-initialization failed: $error")) }
+            _ => { fault = .Some(other_fault("unexpected server response: empty sse stream")) }
+        }
+    }
+    if std.perf.now_ns() >= end { fault = .Some(other_fault("Session recovery timed out; the server may have processed the POST")) }
+    if fault is .Some(why) {
+        // Only the first request learns why; for the others the session is just gone.
+        if st.refused.len() > 0 { not_sent(s, l, st.refused[0].id, why) }
+        for i in 1..st.refused.len() { not_sent(s, l, st.refused[i].id, expired_fault()) }
+        st.refused.clear()
+        return false
+    }
+    // Nothing of the old session can arrive any more.
+    while move take_link_worker(mut workers, .Some(0)) is .Some(w) { cancel_worker(l, move w) }
+    let lost = s.state.with { mut own =>
+        own.era += 1
+        let ids: Vec<u64> = []
+        for i in 0..own.pending.len() { ids.push(own.pending[i].id) }
+        ids
+    }
+    for id in lost {
+        let is_kept = st.refused.any({ j => j.id == .Some(id) }) || st.waiting.any({ j => j.id == .Some(id) }) || is_asked_later(s, id)
+        if !is_kept { settle(s, id, .Refused(RpcError { code: INTERNAL_ERROR, message: "streamable HTTP session was re-initialized before the response arrived" })) }
+    }
+    l.live.with { mut v =>
+        v.session = next.session.clone()
+        v.version = next.version.clone()
+        v.done.clear()
+        v.jobs.clear()
+    }
+    st.controls.clear()
+    st.is_retrying = st.refused.len() > 0
+    next.session is .Some(_)
+}
+
+/// Whether the request is still in the event list, so that no session has seen it.
+priv fn is_asked_later(s: Slot, id: u64) -> bool {
+    s.state.with { mut st => st.events.any { e => if e is .Ask { id: other, .. } { other == id } else { false } } }
+}
+
+// The tasks.
+
+priv fn report(s: Slot, l: Link, worker: u64, move step: LinkStep) {
+    l.live.with { mut v => v.done.push(LinkDone { worker, step: move step }) }
+    s.state.with { mut st => ring(st) }
+}
+
+priv fn link_task(client: ai.Client, s: Slot, l: Link, worker: u64) needs { Io } {
+    l.stops.run(worker) { link_work(client, s, l, worker) }
+}
+
+/// One POST with the stream that answers it, or the stream of the session.
+priv fn link_work(client: ai.Client, s: Slot, l: Link, worker: u64) needs { Io } {
+    let job: Option<LinkJob> = l.live.with { mut v =>
+        let at = v.jobs.find_index { j => j.worker == worker }
+        if at is .Some(i) { (try v.jobs.remove(i)).ok() } else { Option<LinkJob>.None }
+    }
+    let .Some(own) = job else { return }
+    let call = if own.work == .Listen { listen_call(l, .None) } else { link_call(l, own.message, if own.work == .Control { CONTROL_MS } else { 0 }) }
+    let session = call.session.clone()
+    match move (try perform(client, l.at, call)) {
+        .Err(why) => report(s, l, worker, if own.work == .Listen { .StreamEnded { is_expired: why.kind == .Expired } } else { .Failed(why.clone()) })
+        .Ok(.Accepted) => report(s, l, worker, .Sent)
+        .Ok(.Answer { message, .. }) => {
+            deliver(s, checked_tools(l, message), own.id, false)
+            report(s, l, worker, .Sent)
+        }
+        .Ok(.Stream { exchange, .. }) => {
+            report(s, l, worker, .Streaming)
+            let is_expired = follow(client, s, l, move exchange, own.id, own.work != .Listen, session)
+            report(s, l, worker, .StreamEnded { is_expired })
+        }
+    }
+}
+
+priv fn listen_call(l: Link, last_event: Option<str>) -> HttpCall {
+    l.live.with { mut v => HttpCall { verb: .Get, session: v.session.clone(), last_event: last_event.clone(), headers: message_headers(l.at, v, .Null) } }
+}
+
+/// A list of tools of the stateless version without the tools whose header annotations are wrong.
+/// The inputs of the others are kept for the headers of a call.
+priv fn checked_tools(l: Link, m: Incoming) -> Incoming {
+    let .Response { id, result } = m else { return m.clone() }
+    if l.live.with({ mut v => v.version < STATELESS_VERSION }) { return m.clone() }
+    let got = classify(result)
+    if got.kind != .ListTools { return m.clone() }
+    let good: Vec<core.Json> = []
+    if got.value.get("tools") is .Some(.Array(tools)) {
+        for t in tools {
+            let schema = (t.get("inputSchema") ?? core.Json.Null).to_owned()
+            if !has_good_headers(schema) { continue }
+            l.live.with { mut v => v.schemas.set(t.get_str("name") ?? "", schema.clone()) }
+            good.push(t.clone())
+        }
+    }
+    let kept = got.value.clone()
+    kept.set("tools", .Array(move good))
+    .Response { id: id.clone(), result: move kept }
+}
+
+/// Reads a stream to its end, and opens it again after the last event id when it breaks. The stream
+/// of a request ends with the reply, and starts again only when the server gave an event id.
+/// Answers whether the session is gone.
+priv fn follow(client: ai.Client, s: Slot, l: Link, move first: net.Exchange, asked_by: Option<u64>, is_reply: bool, session: Option<str>) -> bool needs { Io } {
+    let x = move first
+    let last_id: Option<str> = .None
+    let server_retry: Option<u64> = .None
+    loop {
+        let reader = sse_reader()
+        let is_broken = false
+        let is_answered = false
+        loop {
+            match sse_next(mut reader) {
+                .Event(e) => {
+                    if e.retry is .Some(ms) { server_retry = .Some(ms) }
+                    if e.id is .Some(id) { last_id = .Some(id.clone()) }
+                    if !((e.event ?? "") is "" | "message") { continue }
+                    let .Some(data) = e.data else { continue }
+                    let v = core.parse_json(data) ?? { continue }
+                    let .Some(m) = read_message(v) else { continue }
+                    deliver(s, checked_tools(l, m), asked_by, false)
+                    if is_reply && m is .Response { .. } | .Error { .. } {
+                        is_answered = true
+                        break
+                    }
+                }
+                .More => {
+                    let more = try x.read(mut reader.rx)
+                    if more is .Ok(true) { continue }
+                    is_broken = more is .Err(_)
+                    break
+                }
+                .Broken => {
+                    is_broken = true
+                    break
+                }
+                .TooLarge => {
+                    x.close()
+                    return false
+                }
+            }
+        }
+        if is_answered {
+            // Read the end of the reply, so that the connection can serve the next request.
+            let rest = std.bytes.Bytes.new()
+            let until = std.perf.now_ns() + 50_000_000
+            let is_over = false
+            while !is_over && std.perf.now_ns() < until {
+                match try x.read_or_wake(mut rest, until - std.num.min(std.perf.now_ns(), until)) {
+                    .Ok(.Data) => {}
+                    .Ok(.End) => { is_over = true }
+                    _ => break
+                }
+            }
+            if is_over { client.pool.finish(move x) } else { x.close() }
+            return false
+        }
+        if is_broken { x.close() } else { client.pool.finish(move x) }
+        if std.tasks.scope_cancelled() || is_reply && last_id is .None { return false }
+        // After a clean end the server's own time counts, or a second. A broken stream is opened
+        // again at once. Each failure doubles the time.
+        let call = listen_call(l, last_id)
+        call.session = session.clone()
+        match move reopen(client, l, call, if is_broken { 0 } else { server_retry ?? 1000 }, server_retry ?? 0) {
+            .Stream(again) => { x = move again }
+            .Gone { is_expired } => return is_expired
+        }
+    }
+}
+
+priv enum Reopened {
+    Stream(net.Exchange)
+    Gone { is_expired: bool }
+}
+
+/// Opens a stream again, first after `wait_ms`, until it works or the server says that it never
+/// will. `least_ms` is what the server asked for between two attempts.
+priv fn reopen(client: ai.Client, l: Link, call: HttpCall, wait_ms: u64, least_ms: u64) -> Reopened needs { Io } {
+    let wait = wait_ms
+    let failures: u32 = 0
+    loop {
+        if wait > 0 && (try std.tasks.sleep(std.time.millis(std.num.min(wait, 86_400_000).to_i64()))).is_err() { return .Gone { is_expired: false } }
+        let r = try perform(client, l.at, call)
+        match move r {
+            .Ok(got) => match move got {
+                .Stream { exchange, .. } => return .Stream(move exchange)
+                .Accepted => return .Gone { is_expired: false }
+                .Answer { .. } => return .Gone { is_expired: false }
+            }
+            .Err(why) => {
+                if why.kind != .Other { return .Gone { is_expired: why.kind == .Expired } }
+                failures = std.num.min(failures + 1, 20)
+                wait = std.num.max(least_ms, 1000u64 << failures)
+            }
+        }
+    }
+}

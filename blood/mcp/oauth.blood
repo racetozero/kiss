@@ -1,0 +1,428 @@
+/// Sign-in to a tool server with OAuth 2.1: the browser login with PKCE, the login of a program with
+/// its own secret, and the refresh of a saved login.
+namespace mcp
+
+priv const DEFAULT_REDIRECT: str = "http://127.0.0.1:3118/callback"
+/// A token is refreshed this long before it ends.
+priv const REFRESH_SECONDS: u64 = 30
+
+/// A browser login that waits for its answer.
+pub struct PendingLogin {
+    pub authorization_url: str
+    pub redirect_uri: str
+    priv sign_in: SignIn
+    /// The random text that the browser must bring back.
+    priv state: str
+    /// The secret whose hash went out with the URL.
+    priv verifier: str
+    priv scopes: Vec<str>
+}
+
+priv fn sign_in_for(store: Store, oauth: OAuthConfig) -> SignIn fails { ai.Error } {
+    let base = parse_url(store.url) catch { e => fail ai.Error { text: "create MCP OAuth manager", cause: "HTTP error: builder error: ${e.text}" } }
+    SignIn { base: move base, store: store.clone(), is_lenient: oauth.skip_issuer_metadata_validation }
+}
+
+/// Begins a browser login. `challenge` is what [[probe_oauth_challenge]] answered. The user opens the
+/// URL of the result, and [[finish_login]] gets the address that the browser is sent to.
+pub fn begin_login(client: ai.Client, server: str, url: str, oauth: OAuthConfig, challenge: Option<str>) -> PendingLogin needs { Io } fails { ai.Error } {
+    begin_login_at(client, store_of(client, server, url)?, oauth, challenge)?
+}
+
+priv fn begin_login_at(client: ai.Client, store: Store, oauth: OAuthConfig, challenge: Option<str>) -> PendingLogin needs { Io } fails { ai.Error } {
+    let server = store.server.clone()
+    if !(oauth.grant_type is .AuthorizationCode) { fail ai.Error { text: "MCP server `$server` does not use authorization_code login" } }
+    let s = sign_in_for(store, oauth)?
+    let m = if oauth.auth_server_metadata_url is .Some(at) { configured_metadata(client, server, at)? } else {
+        discover(client, mut s, challenge) catch { e => fail e.context("discover the MCP OAuth authorization server") }
+    }
+    // KISS opens the authorization URL with the platform's URL handler, which would also run `file:`
+    // URLs and custom protocol handlers.
+    let named: Vec<(str, str)> = [("authorization_endpoint", m.authorization_endpoint.clone()), ("token_endpoint", m.token_endpoint.clone())]
+    if m.registration_endpoint is .Some(at) { named.push(("registration_endpoint", at.clone())) }
+    for pair in named {
+        let is_web = if (try std.url.parse(pair.1)).ok() is .Some(u) { u.scheme is "http" | "https" } else { false }
+        if !is_web {
+            fail ai.Error { text: "the authorization server of MCP server `$server` sent ${pair.0} ${core.Json.str(pair.1).dump()}, which is not an http or https URL. KISS does not open it. Ask the server owner to fix the OAuth metadata, or set oauth.authServerMetadataUrl to a correct document" }
+        }
+    }
+    let takes_document = m.takes_client_documents
+    if oauth.client_registration is .Cimd && !takes_document {
+        fail ai.Error { text: "the authorization server of MCP server `$server` does not support Client ID Metadata Documents. Set oauth.clientRegistration to \"auto\" or \"dcr\" to use dynamic client registration" }
+    }
+    let uses_document = match oauth.client_registration {
+        .Cimd => true
+        .Auto => takes_document && oauth.client_name is .None && oauth.redirect_uri is .None
+        .Dcr => false
+    }
+    let redirect = if oauth.redirect_uri is .Some(own) { own.clone() } else { DEFAULT_REDIRECT }
+    let scopes = std.text.split_whitespace(oauth.scope ?? "")
+    if scopes.len() == 0 { scopes = known_scopes(s, m) }
+    if scopes.len() > 0 && !scopes.contains("offline_access") && (m.scopes ?? []).contains("offline_access") { scopes.push("offline_access") }
+    try {
+        choose_client(client, mut s, m, oauth, uses_document, redirect, scopes)?
+        check_endpoints(m, redirect)?
+        check_code_flow(m)?
+    } catch { e => fail e.context("start MCP OAuth authorization") }
+    let state = random_text(16)?
+    let verifier = random_text(32)?
+    let u = parse_url(m.authorization_endpoint)?
+    let query = if u.query is .Some(q) { q.clone() } else { "" }
+    push_pair(mut query, "response_type", "code")
+    push_pair(mut query, "client_id", s.client_id)
+    push_pair(mut query, "state", state)
+    push_pair(mut query, "code_challenge", core.base64(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad))
+    push_pair(mut query, "code_challenge_method", "S256")
+    push_pair(mut query, "redirect_uri", redirect)
+    if scopes.len() > 0 { push_pair(mut query, "scope", std.text.join(scopes, " ")) }
+    push_pair(mut query, "resource", s.resource ?? s.base.text)
+    let address = add_authorization_params(with_query(u, .Some(query)), oauth.authorization_params)?
+    s.metadata = .Some(m)
+    PendingLogin { authorization_url: move address, redirect_uri: redirect, sign_in: move s, state: move state, verifier: move verifier, scopes: move scopes }
+}
+
+/// The scopes that the server asked for, or else all that its authorization server knows.
+priv fn known_scopes(s: SignIn, m: Metadata) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in s.challenge_scopes { if !out.contains(x) { out.push(x.clone()) } }
+    for x in s.resource_scopes { if !out.contains(x) { out.push(x.clone()) } }
+    if out.len() > 0 { return out }
+    if m.scopes is .Some(all) { all.clone() } else { out }
+}
+
+priv fn random_text(bytes: u64) -> str needs { std.sys.Random } fails { ai.Error } {
+    let b = std.sys.Random.bytes(bytes) ?? { fail ai.Error { text: "no random bytes. Close other programs and try again" } }
+    core.base64(b, .UrlNoPad)
+}
+
+/// Uses the client that the settings name, or the metadata document, or registers a new client.
+priv fn choose_client(client: ai.Client, mut s: SignIn, m: Metadata, oauth: OAuthConfig, uses_document: bool, redirect: str, scopes: Vec<str>) needs { Io } fails { ai.Error } {
+    if oauth.client_id is .Some(id) {
+        s.client_id = id.clone()
+        s.client_secret = oauth.client_secret.clone()
+    } else {
+        if oauth.client_secret is .Some(_) {
+            fail ai.Error { text: "Registration failed: client_secret was provided without a pre-registered client_id; pair with_client_secret with with_preregistered_client" }
+        }
+        if uses_document && oauth.client_metadata_url is .Some(at) {
+            if !is_document_url(at) { fail ai.Error { text: "Registration failed: client_metadata_url must be a valid HTTPS URL with a non-root pathname, got: $at" } }
+            s.client_id = at.clone()
+        } else {
+            register(client, mut s, m, oauth.client_name ?? "KISS MCP Client", redirect, scopes) catch { e => fail ai.Error { text: "Registration failed: Dynamic registration failed: ${e.text}" } }
+        }
+    }
+    let methods = m.auth_methods ?? []
+    s.is_secret_in_body = methods.contains("client_secret_post") && !methods.contains("client_secret_basic")
+}
+
+priv fn check_endpoints(m: Metadata, redirect: str) fails { ai.Error } {
+    let _ = parse_url(m.authorization_endpoint) catch { e => fail ai.Error { text: "OAuth error: Invalid authorization URL: ${e.text}" } }
+    let _ = parse_url(m.token_endpoint) catch { e => fail ai.Error { text: "OAuth error: Invalid token URL: ${e.text}" } }
+    let _ = parse_url(redirect) catch { e => fail ai.Error { text: "OAuth error: Invalid re URL: ${e.text}" } }
+}
+
+priv fn check_code_flow(m: Metadata) fails { ai.Error } {
+    if m.response_types is .Some(types) && !types.contains("code") { fail ai.Error { text: "Invalid scope: code" } }
+    if m.challenge_methods is .Some(methods) && !methods.contains("S256") {
+        fail ai.Error { text: "Authorization server does not support the required PKCE code challenge method (S256)" }
+    }
+}
+
+/// Registers this program at the authorization server (RFC 7591).
+priv fn register(client: ai.Client, mut s: SignIn, m: Metadata, name: str, redirect: str, scopes: Vec<str>) needs { Io } fails { ai.Error } {
+    let .Some(at) = m.registration_endpoint else { fail ai.Error { text: "Registration failed: Dynamic client registration not supported" } }
+    check_code_flow(m)?
+    let ask = core.Json.object()
+    ask.set_str("client_name", name)
+    ask.set("redirect_uris", text_list([redirect.clone()]))
+    ask.set("grant_types", text_list(["authorization_code", "refresh_token"]))
+    ask.set_str("token_endpoint_auth_method", "none")
+    ask.set("response_types", text_list(["code"]))
+    if scopes.len() > 0 { ask.set_str("scope", std.text.join(scopes, " ")) }
+    ask.set_str("application_type", "native")
+    let reply = oauth_send(client, s.base, "POST", at, [("content-type", "application/json")], .Some(ask.dump()), true) catch { e => fail ai.Error { text: "Registration failed: HTTP request error: ${e.text}" } }
+    if reply.status < 200 || reply.status > 299 {
+        fail ai.Error { text: "Registration failed: HTTP ${status_text(reply.status)}: ${std.text.from_utf8_lossy(reply.body)}" }
+    }
+    try {
+        let v = core.parse_json_bytes(reply.body) catch { e => fail ai.Error { text: "$e" } }
+        let id = ai.need_text(v, "client_id") catch { e => fail placed(e, reply.body) }
+        let secret = ai.opt_text(v, "client_secret")?
+        let _ = ai.opt_text(v, "client_name")?
+        let _ = as_text_list(ai.need(v, "redirect_uris") catch { e => fail placed(e, reply.body) })?
+        s.client_id = move id
+        if secret is .Some(text) && !text.is_empty() { s.client_secret = .Some(text.clone()) }
+    } catch { e => fail ai.Error { text: "Registration failed: analyze response error: ${e.text}" } }
+}
+
+/// serde names the end of the object when a member is missing.
+priv fn placed(e: ai.Error, body: [u8]) -> ai.Error {
+    let end = body.len()
+    while end > 0 && (body[end - 1] == ' ' || body[end - 1] == '\n' || body[end - 1] == '\r' || body[end - 1] == '\t') { end -= 1 }
+    let line: u64 = 1
+    let column: u64 = 0
+    for i in 0..end {
+        if body[i] == '\n' {
+            line += 1
+            column = 0
+        } else { column += 1 }
+    }
+    ai.Error { text: "${e.text} at line $line column $column" }
+}
+
+/// Appends the user's own parameters to the URL. Those that belong to the login may not be replaced.
+priv fn add_authorization_params(url: str, params: ai.Dict<str>) -> str fails { ai.Error } {
+    if params.len() == 0 { return url.clone() }
+    let u = parse_url(url)?
+    let query = if u.query is .Some(q) { q.clone() } else { "" }
+    for pair in params.entries {
+        if pair.0 is "client_id" | "redirect_uri" | "response_type" | "scope" | "state" | "code_challenge" | "code_challenge_method" | "resource" {
+            fail ai.Error { text: "OAuth authorizationParams cannot replace flow-owned `${pair.0}`" }
+        }
+        push_pair(mut query, pair.0, pair.1)
+    }
+    with_query(u, .Some(query))
+}
+
+/// Fetches a configured metadata document. It is trusted as configured, so its issuer is not compared
+/// with the URL of the server.
+priv fn configured_metadata(client: ai.Client, server: str, url: str) -> Metadata needs { Io } fails { ai.Error } {
+    let about = "oauth.authServerMetadataUrl $url for MCP server `$server`"
+    let req = net.Request.get(url)
+    req.headers.push("accept", "application/json")
+    req.total_ms = 15_000
+    let reply = oauth_read(client, move req) catch { e => fail e.context("fetch $about") }
+    if reply.status < 200 || reply.status > 299 {
+        fail ai.Error { text: "$about returned HTTP ${status_text(reply.status)}. Check the URL of the authorization server metadata document" }
+    }
+    try {
+        let v = core.parse_json_bytes(reply.body) catch { e => fail ai.Error { text: "$e" } }
+        metadata_from_json(v) catch { e => fail placed(e, reply.body) }
+    } catch { e => fail ai.Error {
+        text: "$about is not an authorization server metadata document with authorization_endpoint and token_endpoint"
+        cause: "error decoding response body: ${e.text}"
+    } }
+}
+
+// Tokens.
+
+@derive(Eq, Copy)
+priv enum TokenFaultKind {
+    /// The server refused the login itself (`invalid_grant`).
+    Rejected
+    /// The reply was not a token. Its body may still hold one.
+    Unreadable
+    Other
+}
+
+priv struct TokenFault {
+    kind: TokenFaultKind = .Other
+    text: str
+    body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Asks the token endpoint. `pairs` come before the ones that name the client, `more` after them.
+priv fn ask_token(client: ai.Client, s: SignIn, m: Metadata, pairs: Vec<(str, str)>, redirect: Option<str>) -> core.Json needs { Io } fails { TokenFault } {
+    let form = ""
+    for p in pairs { push_pair(mut form, p.0, p.1) }
+    let headers: Vec<(str, str)> = [("accept", "application/json"), ("content-type", "application/x-www-form-urlencoded")]
+    if s.client_secret is .Some(secret) && !s.is_secret_in_body {
+        let login = ""
+        std.url.encode_form(mut login, s.client_id)
+        login.push(":")
+        std.url.encode_form(mut login, secret)
+        headers.push(("authorization", "Basic ${core.base64(std.bytes.of_str(login), .Standard)}"))
+    } else {
+        push_pair(mut form, "client_id", s.client_id)
+        if s.client_secret is .Some(secret) { push_pair(mut form, "client_secret", secret) }
+    }
+    if redirect is .Some(r) { push_pair(mut form, "redirect_uri", r) }
+    push_pair(mut form, "resource", s.resource ?? s.base.text)
+    let reply = oauth_send(client, s.base, "POST", m.token_endpoint, headers, .Some(form), false) catch { _ => fail TokenFault { text: "Request failed" } }
+    if reply.status != 200 {
+        if reply.body.len() == 0 { fail TokenFault { text: "Other error: server returned empty error response" } }
+        if (try core.parse_json_bytes(reply.body)).ok() is .Some(v) && v.get_str("error") is .Some(code) && is_text_or_none(v, "error_description") && is_text_or_none(v, "error_uri") {
+            let text = "Server returned error response: $code"
+            if v.get_str("error_description") is .Some(more) { text.push(": $more") }
+            if v.get_str("error_uri") is .Some(at) { text.push(" (see $at)") }
+            fail TokenFault { kind: if code == "invalid_grant" { .Rejected } else { .Other }, text }
+        }
+        fail TokenFault { kind: .Unreadable, text: "Failed to parse server response", body: move reply.body }
+    }
+    if reply.headers.get("content-type") is .Some(kind) && !kind.to_owned().lower().starts_with("application/json") {
+        fail TokenFault { text: "Other error: unexpected response Content-Type: \"$kind\", should be `application/json`" }
+    }
+    if reply.body.len() == 0 { fail TokenFault { text: "Other error: server returned empty response body" } }
+    let v = core.parse_json_bytes(reply.body) ?? .Null
+    read_token(v) ?? { fail TokenFault { kind: .Unreadable, text: "Failed to parse server response", body: move reply.body } }
+}
+
+/// The token that a reply holds although something about it was wrong, or the reason of the parser.
+priv fn second_look(why: TokenFault) -> core.Json fails { ai.Error } {
+    if why.kind != .Unreadable { fail ai.Error { text: why.text.clone() } }
+    let v = core.parse_json_bytes(why.body) catch { e => fail ai.Error { text: "$e" } }
+    read_token(v) catch { e => fail placed(e, why.body) }
+}
+
+priv fn scopes_of(token: core.Json) -> Option<Vec<str>> { if token.get_str("scope") is .Some(text) { .Some(text.to_owned().split(" ")) } else { .None } }
+
+priv fn now_seconds() -> u64 needs { std.sys.Clock } { (ai.now_ms() / 1000).to_u64() }
+
+/// Ends a browser login with the address that the browser was sent to, and saves the tokens.
+pub fn finish_login(client: ai.Client, move pending: PendingLogin, callback_url: str) needs { Io } fails { ai.Error } {
+    complete(client, pending, callback_url.trim()) catch { e => fail e.context("complete MCP OAuth authorization") }
+}
+
+priv fn complete(client: ai.Client, p: PendingLogin, callback: str) needs { Io } fails { ai.Error } {
+    let u = parse_url(callback) catch { e => fail ai.Error { text: "URL parse error: ${e.text}", cause: e.text } }
+    let code: Option<str> = .None
+    let state: Option<str> = .None
+    let issuer: Option<str> = .None
+    for pair in query_pairs(u.query) {
+        match pair.0 {
+            "code" => { code = .Some(pair.1.clone()) }
+            "state" => { state = .Some(pair.1.clone()) }
+            "iss" => { issuer = .Some(pair.1.clone()) }
+            _ => {}
+        }
+    }
+    let .Some(own_code) = code else { fail ai.Error { text: "OAuth authorization failed: Authorization callback missing code" } }
+    let .Some(own_state) = state else { fail ai.Error { text: "OAuth authorization failed: Authorization callback missing state" } }
+    if own_state != p.state { fail ai.Error { text: "Internal error: Authorization state not found" } }
+    let .Some(m) = p.sign_in.metadata else { fail ai.Error { text: "No authorization support detected" } }
+    if m.issuer is .Some(expected) {
+        if issuer is .Some(received) {
+            if received != expected { fail ai.Error { text: "Authorization server issuer mismatch: expected $expected, received $received" } }
+        } else if m.sends_issuer { fail ai.Error { text: "Authorization server response missing required issuer: expected $expected" } }
+    } else if issuer is .Some(_) || m.sends_issuer {
+        fail ai.Error { text: "OAuth authorization failed: Authorization callback issuer cannot be validated because expected issuer was not recorded" }
+    }
+    let pairs: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", own_code), ("code_verifier", p.verifier.clone())]
+    let token = ask_token(client, p.sign_in, m, pairs, .Some(p.redirect_uri.clone())) catch { why => second_look(why) catch { e => fail ai.Error { text: "OAuth token exchange failed: ${e.text}" } } }
+    let login = Saved {
+        client_id: p.sign_in.client_id.clone(), token, granted_scopes: scopes_of(token) ?? p.scopes.clone()
+        received_at: .Some(now_seconds()), issuer: m.issuer.clone()
+    }
+    save_login(p.sign_in.store, login) catch { e => fail store_fault(e) }
+}
+
+/// Signs in as a program, with the client id and secret of the settings.
+pub fn login_client_credentials(client: ai.Client, server: str, url: str, oauth: OAuthConfig) needs { Io } fails { ai.Error } {
+    if !(oauth.grant_type is .ClientCredentials) { fail ai.Error { text: "MCP server `$server` does not use client_credentials" } }
+    let .Some(id) = oauth.client_id else { fail ai.Error { text: "client_credentials needs clientId" } }
+    let .Some(secret) = oauth.client_secret else { fail ai.Error { text: "client_credentials needs clientSecret" } }
+    let s = sign_in_for(store_of(client, server, url)?, oauth)?
+    // The Rust build fetches a configured document and then discovers the metadata all the same.
+    if oauth.auth_server_metadata_url is .Some(at) { let _ = configured_metadata(client, server, at)? }
+    s.client_id = id.clone()
+    s.client_secret = .Some(secret.clone())
+    try {
+        let m = discover(client, mut s, .None)?
+        if m.auth_methods is .Some(methods) {
+            let has_basic = methods.contains("client_secret_basic")
+            let has_post = methods.contains("client_secret_post")
+            if !has_basic && !has_post {
+                let shown: Vec<str> = []
+                for x in methods { shown.push(core.Json.str(x).dump()) }
+                fail ai.Error { text: "Client credentials error: Authorization server does not support auth method 'client_secret_post'. Supported: [${std.text.join(shown, ", ")}]" }
+            }
+            s.is_secret_in_body = has_post
+        } else { s.is_secret_in_body = true }
+        check_endpoints(m, "http://localhost/")?
+        let pairs: Vec<(str, str)> = [("grant_type", "client_credentials")]
+        let scopes = std.text.split_whitespace(oauth.scope ?? "")
+        if scopes.len() > 0 { pairs.push(("scope", std.text.join(scopes, " "))) }
+        // The URL of the settings is the resource here, not the one of the metadata.
+        s.resource = .Some(url.clone())
+        let token = ask_token(client, s, m, pairs, .None) catch { why =>
+            second_look(why) catch { e => fail ai.Error { text: "Client credentials error: Token exchange ${if why.kind == .Unreadable { "parse error" } else { "failed" }}: ${e.text}" } }
+        }
+        let login = Saved { client_id: id.clone(), token, granted_scopes: scopes_of(token) ?? [], received_at: .Some(now_seconds()), issuer: m.issuer.clone() }
+        save_login(s.store, login) catch { e => fail store_fault(e) }
+    } catch { e => fail e.context("authenticate MCP client credentials") }
+}
+
+// The use of a saved login.
+
+priv enum LoginFault {
+    /// Only a new login helps.
+    Required
+    Other(ai.Error)
+}
+
+/// Prepares the saved login of a server for a connection.
+priv fn restore_login(client: ai.Client, store: Store, oauth: OAuthConfig) -> SignIn needs { Io } fails { ai.Error } {
+    let s = sign_in_for(store, oauth)?
+    if oauth.auth_server_metadata_url is .Some(at) { s.metadata = .Some(configured_metadata(client, store.server, at)?) }
+    let missing = ai.Error { text: "MCP server `${store.server}` needs OAuth login. Run `kiss mcp login ${store.server}`" }
+    let found = load_saved(store) catch { e => fail store_fault(e) }
+    let .Some(saved) = found else { fail missing }
+    if saved.token.is_null() { fail missing }
+    if s.metadata is .None { s.metadata = .Some(discover(client, mut s, .None)?) }
+    let old = saved.issuer.clone() ?? ""
+    let now = if s.metadata is .Some(m) { m.issuer.clone() ?? "" } else { "" }
+    if !old.is_empty() && !now.is_empty() && old != now {
+        // Tokens of another authorization server must not be sent. A client id that is a document
+        // is valid everywhere.
+        if is_document_url(saved.client_id) {
+            save_login(store, Saved { client_id: saved.client_id.clone(), issuer: .Some(now) }) catch { e => fail store_fault(e) }
+        } else { clear_saved(store) catch { e => fail store_fault(e) } }
+        fail missing
+    }
+    s.client_id = saved.client_id.clone()
+    if s.metadata is .Some(m) { check_endpoints(m, s.base.text)? }
+    s
+}
+
+/// The token for the next request, refreshed when it is about to end.
+priv fn current_token(client: ai.Client, s: SignIn) -> str needs { Io } fails { LoginFault } {
+    let found = load_saved(s.store) catch { e => fail .Other(store_fault(e)) }
+    let .Some(saved) = found else { fail .Required }
+    if saved.token.is_null() { fail .Required }
+    if saved.token.get_u64("expires_in") is .Some(life) && saved.received_at is .Some(since) {
+        let age = now_seconds().saturating_sub(since)
+        let left = life.saturating_sub(age)
+        if left < std.num.max(std.num.min(REFRESH_SECONDS, life / 2), 1) { return refresh_login(client, s)? }
+    }
+    (saved.token.get_str("access_token") ?? "").to_owned()
+}
+
+/// Trades the refresh token for a new token, and saves it.
+priv fn refresh_login(client: ai.Client, s: SignIn) -> str needs { Io } fails { LoginFault } {
+    let found = load_saved(s.store) catch { e => fail .Other(store_fault(e)) }
+    let .Some(saved) = found else { fail .Required }
+    if saved.client_id != s.client_id { fail .Required }
+    let .Some(m) = s.metadata else { fail .Required }
+    let .Some(old) = saved.token.get_str("refresh_token") else { fail .Required }
+    let pairs: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", old.to_owned())]
+    let token = ask_token(client, s, m, pairs, .None) catch { why => {
+        if why.kind == .Rejected { fail .Required }
+        fail .Other(ai.Error { text: "OAuth token refresh failed: ${why.text}" })
+    } }
+    if token.get("refresh_token") is .None { token.set_str("refresh_token", old.to_owned()) }
+    let scopes = if saved.granted_scopes.len() > 0 { saved.granted_scopes.clone() } else { scopes_of(token) ?? [] }
+    let access = (token.get_str("access_token") ?? "").to_owned()
+    let login = Saved { client_id: s.client_id.clone(), token, granted_scopes: scopes, received_at: .Some(now_seconds()), issuer: m.issuer.clone() }
+    save_login(s.store, login) catch { e => fail .Other(store_fault(e)) }
+    access
+}
+
+/// Asks the server whether it wants a sign-in, and answers the header in which it says so.
+pub fn probe_oauth_challenge(client: ai.Client, server: ServerEntry) -> Option<str> needs { Io } fails { ai.Error } {
+    let mode: Mode = if server.protocol == .Some(STATELESS_VERSION) { .Discover } else { .Initialize }
+    let l = link_new(plain_endpoint(client.env, server)?, mode)
+    let got = link_handshake(client, l, mode, .None)
+    if got is .Ok(_) { delete_session(client, l) }
+    link_release(move l)
+    match got {
+        .Ok(_) => .None
+        .Err(.Refused(why)) => {
+            // The server answered without asking for a sign-in.
+            if why.is_rejected { return .None }
+            if why.challenge is .Some(header) { return .Some(header.clone()) }
+            fail ai.Error { text: why.text.clone() }
+        }
+        .Err(.Failed(e)) => fail e.clone()
+        .Err(_) => fail ai.Error { text: "Cancelled" }
+    }
+}

@@ -1,0 +1,283 @@
+namespace mcp
+
+/// The variables of this process with another home directory.
+priv fn env_at(dir: str) -> ai.Environment needs { std.sys.Env } {
+    let env = ai.Environment.read()
+    env.home = .Some("$dir/home")
+    env.vars.insert("HOME", "$dir/home")
+    env
+}
+
+priv fn loaded_with(dir: str, entry: ServerEntry) -> LoadedConfig {
+    let config = Config {}
+    config.servers.set("demo", entry.clone())
+    LoadedConfig { config: move config, sources: ai.Dict { entries: [] }, paths: paths_in(dir) }
+}
+
+/// Runs `body` with a manager for the server `demo` in a fresh directory, and ends the manager.
+priv fn with_server(make: str -> ServerEntry, body: (Manager, str) -> str) -> str needs { Io, std.sys.Env } {
+    in_temp { dir =>
+        let client = ai.Client.new(env_at(dir))
+        let m = Manager.with_paths(client.env, loaded_with(dir, make(dir)), "$dir/cache.json", "$dir/oauth.json")
+        let got = ""
+        scope {
+            let t = fork { m.run(client) }
+            got = body(m, dir)
+            m.close()
+            t.join_ok()
+        }
+        m.release()
+        client.release()
+        got
+    }
+}
+
+/// A stdio server that runs an `sh` script with `args` as `$1`, `$2`, and so on.
+priv fn script(text: str, args: Vec<str>) -> ServerEntry {
+    let all: Vec<str> = ["-c", text.clone(), "fixture"]
+    for a in args { all.push(a.clone()) }
+    ServerEntry { command: .Some("sh"), args: move all }
+}
+
+/// The start of a server in `sh`: it reads lines and has the id of each in `$id`.
+priv const READ_LOOP: str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+"#
+
+priv const ON_INITIALIZE: str = r#"
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"stdio-test","version":"1.0.0"}}}\n' "$id"
+      ;;
+"#
+
+priv fn show_tools(r: Result<ToolListing, ai.Error>) -> str {
+    match r {
+        .Ok(l) => {
+            let names: Vec<str> = []
+            for t in l.tools { names.push(t.name.clone()) }
+            for pair in l.unavailable.entries { names.push("!${pair.0}") }
+            std.text.join(names, ",")
+        }
+        .Err(e) => "error: ${e.full()}"
+    }
+}
+
+priv fn show_call(r: Result<CallResult, ai.Error>) -> str {
+    match r {
+        .Ok(c) => {
+            let texts: Vec<str> = []
+            for b in c.content { texts.push((b.get_str("text") ?? b.dump()).to_owned()) }
+            std.text.join(texts, "|")
+        }
+        .Err(e) => "error: ${e.full()}"
+    }
+}
+
+test "an excluded tool cannot be called and a broken server does not fail the list" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_server({ dir => ServerEntry { command: .Some("$dir/missing-server"), exclude_tools: ["echo"] } }) { m, _dir =>
+            let call = show_call(try m.call_tool("demo", "echo", .Null))
+            let all = show_tools(try m.list_tools(.None))
+            let one = show_tools(try m.list_tools(.Some("demo")))
+            "${call.contains("excludeTools")} $all $one"
+        }
+        assert got == "true !demo error: start MCP server `demo`: No such file or directory (os error 2)"
+    }
+}
+
+test "errors show the reference instead of the expanded secret" {
+    let env = ai.Environment.empty("/home/u")
+    env.vars.insert("KISS_MCP_REDACT_TEST_TOKEN", "s3cr3t-value-123")
+    let server = ServerEntry { url: .Some("https://example.test/mcp?key=$${KISS_MCP_REDACT_TEST_TOKEN}") }
+    let shown = hide_secrets(secrets_of(env, server), "error sending request for url (https://example.test/mcp?key=s3cr3t-value-123)")
+    assert shown == "error sending request for url (https://example.test/mcp?key=$${KISS_MCP_REDACT_TEST_TOKEN})"
+}
+
+test "only a persistent server has no idle limit" {
+    let entry = ServerEntry { command: .Some("true"), idle_timeout: .Some(2) }
+    assert idle_limit(entry) == .Some(120_000_000_000)
+    entry.lifecycle = .Some("persistent")
+    assert idle_limit(entry) is .None
+}
+
+test "construction is lazy" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_server({ dir => script("touch $dir/started; exit 1", []) }) { m, dir => "${m.status().len()} ${std.sys.Fs.exists("$dir/started") ?? true}" }
+        assert got == "1 false"
+    }
+}
+
+test "search ranks full name matches and folds unicode case" {
+    let tools: Vec<ToolInfo> = []
+    for (server, name, about) in [
+        ("browser", "open", "Open an app window in peekaboo mode"),
+        ("notes", "peekaboo_list", "List the apps that peekaboo can see"),
+        ("peekaboo", "app", "Control an application"),
+        ("search", "suche", "Durchsucht CAFÉ-Notizen und 搜索记录"),
+    ] {
+        tools.push(ToolInfo { server: server.clone(), name: name.clone(), title: .None, description: .Some(about.clone()), input_schema: core.Json.object() })
+    }
+    let none: ai.Dict<ServerEntry> = ai.Dict { entries: [] }
+    let names = rank_tools(tools, "peekaboo app", none)
+    assert names[0].server == "peekaboo" && names[0].name == "app"
+    assert rank_tools(tools, "café", none).len() == 1 && rank_tools(tools, "café", none)[0].name == "suche"
+    assert rank_tools(tools, "搜索", none).len() == 1 && rank_tools(tools, "搜索", none)[0].name == "suche"
+    assert rank_tools(tools, "Suche", none)[0].name == "suche"
+}
+
+/// Waits up to five seconds for `is_done`.
+priv fn eventually(is_done: () -> bool) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..500 {
+        if is_done() { return true }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "a server whose process exited is started again" {
+    provide { Io, std.sys.Env.Snapshot } {
+        // The fixture answers one tool list and then exits.
+        let text = "${READ_LOOP}  case \"$$line\" in$ON_INITIALIZE    *'\"method\":\"tools/list\"'*)
+      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]}}\\n' \"$$id\"
+      exit 0
+      ;;
+  esac
+done
+"
+        let got = with_server({ _dir => script(text, []) }) { m, _dir =>
+            let first = show_tools(try m.list_tools(.Some("demo")))
+            let is_gone = eventually { => !(m.status()[0].state is .Connected) }
+            "$first $is_gone ${show_tools(try m.list_tools(.Some("demo")))}"
+        }
+        assert got == "echo true echo"
+    }
+}
+
+priv fn is_alive(pid: u64) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid, 0)).is_ok() }
+
+test "a helper does not outlive a stdio server that exited on its own" {
+    provide { Io, std.sys.Env.Snapshot } {
+        // The fixture starts a helper with its own stdio, answers one tool list, and then exits.
+        let text = "sleep 300 </dev/null >/dev/null 2>&1 &
+echo $$! > \"$$1\"
+${READ_LOOP}  case \"$$line\" in$ON_INITIALIZE    *'\"method\":\"tools/list\"'*)
+      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[]}}\\n' \"$$id\"
+      exit 0
+      ;;
+  esac
+done
+"
+        let got = with_server({ dir => script(text, ["$dir/helper.pid"]) }) { m, dir =>
+            let _ = show_tools(try m.list_tools(.Some("demo")))
+            let pid = std.num.parse_u64((std.sys.Fs.read_text("$dir/helper.pid") ?? "").trim()) ?? 0
+            let is_gone = eventually { => !is_alive(pid) }
+            if !is_gone && pid > 0 { std.sys.Process.kill(pid, 9) ?? () }
+            "${pid > 0} $is_gone"
+        }
+        assert got == "true true"
+    }
+}
+
+test "a stdio server that rejects initialize is started again with 2026 07 28" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let text = "$READ_LOOP  printf '%s\\n' \"$$(printf '%s' \"$$line\" | sed -n 's/.*\"method\":\"\\([^\"]*\\)\".*/\\1/p')\" >> \"$$1\"
+  case \"$$line\" in
+    *'\"method\":\"initialize\"'*)
+      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":[\"2026-07-28\"]}}}\\n' \"$$id\"
+      ;;
+    *'\"method\":\"server/discover\"'*)
+      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"resultType\":\"complete\",\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}},\"ttlMs\":0,\"cacheScope\":\"private\"}}\\n' \"$$id\"
+      ;;
+    *'\"method\":\"tools/call\"'*)
+      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"stateless\"}],\"isError\":false}}\\n' \"$$id\"
+      ;;
+  esac
+done
+"
+        let got = with_server({ dir => script(text, ["$dir/methods.log"]) }) { m, dir =>
+            let call = show_call(try m.call_tool("demo", "echo", .Null))
+            let log = std.sys.Fs.read_text("$dir/methods.log") ?? ""
+            "$call ${std.text.join(log.trim().split("\n"), ",")}"
+        }
+        assert got == "stateless initialize,server/discover,tools/call"
+    }
+}
+
+/// Answers `echo`, and never answers `hang`. It writes every line it gets to `$2`.
+priv fn echo_script() -> str {
+    "$READ_LOOP  printf '%s\\n' \"$$line\" >> \"$$2\"
+  case \"$$line\" in$ON_INITIALIZE    *'\"method\":\"tools/list\"'*)
+      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo text\",\"inputSchema\":{\"type\":\"object\"}}]}}\\n' \"$$id\"
+      ;;
+    *'\"name\":\"hang\"'*) ;;
+    *'\"method\":\"tools/call\"'*)
+      printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"%s\"}],\"isError\":false}}\\n' \"$$id\" \"$$1\"
+      ;;
+  esac
+done
+"
+}
+
+test "stdio fixture lists and calls a tool" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let address = "https://cursor.com/loginDeepControl?challenge=test&uuid=test&mode=login"
+        let got = with_server({ dir => script(echo_script(), [address.clone(), "$dir/log"]) }) { m, _dir =>
+            "${show_tools(try m.list_tools(.Some("demo")))} ${show_call(try m.call_tool("demo", "echo", .Null))} ${m.disconnect("demo") ?? false} ${m.disconnect("demo") ?? true}"
+        }
+        assert got == "echo $address true false"
+    }
+}
+
+/// A call that the caller stops after 50 ms.
+priv fn stopped_call(m: Manager, tool: str) -> str needs { std.tasks.Tasks } {
+    let c = core.Cancel.new()
+    defer c.release()
+    let got = ""
+    scope {
+        let t = fork {
+            let _ = try std.tasks.sleep(std.time.millis(50))
+            c.cancel()
+        }
+        c.run() { got = show_call(try m.call_tool("demo", tool, .Null)) }
+        t.join_ok()
+    }
+    got
+}
+
+test "a stopped call and a late answer end with a notice to the server" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_server({ dir =>
+            let entry = script(echo_script(), ["hi", "$dir/log"])
+            entry.request_timeout_ms = .Some(400)
+            entry
+        }) { m, dir =>
+            let first = show_call(try m.call_tool("demo", "echo", .Null))
+            let stopped = stopped_call(m, "hang")
+            let notice = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":2,\"reason\":\"request abandoned by the caller\"}}"
+            let is_told = eventually { => (std.sys.Fs.read_text("$dir/log") ?? "").contains(notice) }
+            let late = show_call(try m.call_tool("demo", "hang", .Null))
+            "$first; $stopped $is_told; $late; ${show_call(try m.call_tool("demo", "echo", .Null))}"
+        }
+        assert got == "hi; error: MCP tool call cancelled true; error: MCP tool call timed out after 400 ms: deadline has elapsed; hi"
+    }
+}
+
+test "a server that never answers does not hold up a stopped caller or the end" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let from = std.perf.now_ns()
+        let got = with_server({ _dir => script("cat >/dev/null", []) }) { m, _dir =>
+            "${stopped_call(m, "echo")} ${m.status()[0].state.as_str()}"
+        }
+        assert got.starts_with("error: MCP tool call cancelled")
+        assert std.perf.now_ns() - from < 5_000_000_000
+    }
+}
+
+test "environment and home expansion are explicit" {
+    let env = ai.Environment.empty("/home/u")
+    env.vars.insert("KISS_MCP_TEST_VALUE", "value")
+    assert expand_env(env, "a-$${KISS_MCP_TEST_VALUE}-b") == "a-value-b"
+    assert expand_env(env, "$${MISSING}x$${open") == "x$${open"
+    assert env.expand_home("~/work") == "/home/u/work"
+}
