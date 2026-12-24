@@ -75,7 +75,9 @@ pub shareable service Host {
     /// body is `.Some(ai.stream(client, model, context, options, emit))`.
     fn stream(model: ai.Model, context: ai.Context, options: ai.StreamOptions, emit: ai.Event -> ()) -> Option<ai.AssistantMessage> from {};
 
-    /// Receives every event of the run. Tools of one batch can call it at the same time.
+    /// Receives every event of the run. Tools of one batch can call it at the same time. After an
+    /// abort it can run in a cancelled scope, where a waiting `Channel.send` gives up, so an event
+    /// goes into a channel with `try_send`.
     fn event(e: Event);
 
     /// The credential for a provider. A failure, such as a refused token refresh, ends the turn

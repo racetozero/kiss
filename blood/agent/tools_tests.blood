@@ -125,6 +125,15 @@ test "resolves relative and absolute" {
     assert p.resolve("~/x") == "/home/me/x"
 }
 
+test "the temporary directory comes from the environment first" {
+    provide { Proc } {
+        let env = ai.Environment.empty("/home/me")
+        assert Place.new(env, "/w").temp.starts_with("/")
+        env.vars.insert("TMPDIR", "/x/")
+        assert Place.new(env, "/w").temp == "/x/"
+    }
+}
+
 test "two tools never change one file at the same time" {
     provide { Io } {
         let inside: std.sync.Atomic<u64> = Atomic.new(0)
@@ -143,7 +152,7 @@ priv fn hold_file(path: str, inside: std.sync.Atomic<u64>, peak: std.sync.Atomic
     with_file(path) {
         let n = inside.fetch_add(1, .SeqCst) + 1
         if n > peak.load(.SeqCst) { peak.store(n, .SeqCst) }
-        let _ = try std.tasks.sleep(std.time.millis(20))
+        pause(20)
         let _ = inside.fetch_sub(1, .SeqCst)
     }
 }

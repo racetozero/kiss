@@ -1,0 +1,189 @@
+namespace oracle.agent
+
+/// Everything that a mode can fail with, as text.
+struct Broken { why: str }
+
+fn read_file(path: str) -> str needs { std.sys.Fs } fails { Broken } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Broken { why: "$path: ${kind.message()}" }
+        std.Malformed { .. } => fail Broken { why: "$path is not UTF-8" }
+    }
+}
+
+/// Reads a message, prints it again, and prints the error of a broken one.
+fn message_line(text: str) -> str {
+    try { agent.AgentMessage.from_json(core.parse_json(text) ?? .Null)?.dump() } catch { e => "error ${e.text}" }
+}
+
+fn convert_line(text: str) -> str {
+    let messages = messages_of(core.parse_json(text) ?? .Null)
+    // Both forms of the function must agree, wherever the conversation is split.
+    let whole = agent.convert_to_llm(messages)
+    for at in 0..=messages.len() {
+        if !(agent.convert_parts(messages.view_of()[..at], messages.view_of()[at..]) == whole) { return "a split at $at differs" }
+    }
+    "[${std.text.join([m.dump() for m in whole], ",")}]"
+}
+
+fn text_case(row: str) needs { std.sys.Stdio } {
+    let case = core.parse_json(row) ?? .Null
+    let text = case.get_str("text") ?? ""
+    let lines = case.get_u64("lines") ?? 0
+    let bytes = case.get_u64("bytes") ?? 0
+    line(agent.truncate_head(text, lines, bytes).to_json().dump())
+    line(agent.truncate_tail(text, lines, bytes).to_json().dump())
+    let (cut, is_cut) = agent.truncate_line(text, lines)
+    line("${core.Json.str(cut).dump()} $is_cut")
+    line(agent.format_size(bytes * 37))
+}
+
+/// The name of an output file is random, and its directory belongs to the machine.
+fn without_random_names(text: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    while (try text.find_from("kiss-bash-", from)) is .Ok(at) {
+        out.push(text[from..at])
+        out.push("kiss-bash-NAME")
+        from = at + 16
+    }
+    out.push(text[from..])
+    out
+}
+
+@overflow(wrap)
+fn sum(bytes: [u8]) -> u64 {
+    let h: u64 = 14_695_981_039_346_656_037
+    for b in bytes { h = (h ^ b.to_u64()) * 1_099_511_628_211 }
+    h
+}
+
+fn bytes_of(content: core.Json) -> Vec<u8> {
+    match content {
+        .Str(text) => std.bytes.of_str(text)
+        .Array(items) => [(b.as_u64() ?? 0).to_u8() for b in items]
+        _ => std.bytes.of_str(pick(content, "text").text().to_owned().repeat(content.get_u64("times") ?? 0))
+    }
+}
+
+/// Puts a file where a case wants it.
+fn put_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/") ?? ()
+    std.sys.Fs.write(path, bytes) ?? ()
+}
+
+fn run_call(tools: agent.BasicTools, call: core.Json, cancel: core.Cancel) -> agent.ToolResult needs { agent.Io, std.sys.Stdio } {
+    let shows_progress = call.get_bool("progress") ?? false
+    let name = (call.get_str("tool") ?? "").to_owned()
+    provide { agent.Tools.None, agent.Tools.Basic(tools) } {
+        let args = agent.Tools.prepare_arguments(name, pick(call, "args"))
+        agent.Tools.execute(agent.Call { id: "1", name, args, cancel }, { partial =>
+            if shows_progress { line("progress ${core.Json.str(partial.output_text()).dump()}") }
+        }) catch {
+            e => agent.ToolResult { is_error: true, ..agent.ToolResult.text(e.full()) }
+        }
+    }
+}
+
+fn cancel_later(cancel: core.Cancel, ms: u64) needs { std.tasks.Tasks } {
+    if ms > 0 { std.tasks.sleep(std.time.millis(ms.to_i64())) ?? () }
+    cancel.cancel()
+}
+
+/// Runs the calls of one case in a fresh directory, and prints each result and the files after it.
+fn tool_case(case: core.Json, root: str, env: ai.Environment) needs { agent.Io, std.sys.Stdio } {
+    let directory = "$root/${case.get_str("name") ?? ""}"
+    std.sys.Fs.make_dir_all(directory) ?? ()
+    if case.get("files") is .Some(files) && files.as_object() is .Some(o) {
+        for i in 0..o.len() { put_file("$directory/${o.key_at(i)}", bytes_of(o.value_at(i))) }
+    }
+    let shell: Option<str> = if case.get_str("shell") is .Some(s) { .Some(s.to_owned()) } else { .None }
+    let prefix: Option<str> = if case.get_str("prefix") is .Some(p) { .Some(p.to_owned()) } else { .None }
+    let tools = agent.BasicTools { place: agent.Place.new(env, directory), shell: agent.Shell.new(env, move shell, move prefix) }
+    let calls = pick(case, "calls")
+    for call in calls.as_array() ?? [] {
+        let cancel = core.Cancel.new()
+        let result = agent.ToolResult {}
+        if call.get_u64("cancelMs") is .Some(ms) {
+            if ms == 0 { cancel.cancel() }
+            scope {
+                let later = fork { cancel_later(cancel, ms) }
+                result = run_call(tools, call, cancel)
+                later.join_ok()
+            }
+        } else {
+            result = run_call(tools, call, cancel)
+        }
+        core.Cancel.release(move cancel)
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"content\":")
+        ai.write_blocks(result.content, mut out)
+        out.push_str(",\"details\":")
+        result.details.dump_into(mut out)
+        out.push_str(",\"isError\":${result.is_error}}")
+        line(without_random_names(out.into_str_lossy()))
+        if result.details.get_str("fullOutputPath") is .Some(path) {
+            let bytes = std.sys.Fs.read(path) ?? []
+            line("saved ${bytes.len()} ${sum(bytes)}")
+            std.sys.Fs.remove(path) ?? ()
+        }
+    }
+    let show = pick(case, "show")
+    for name in show.as_array() ?? [] {
+        let shown = try std.sys.Fs.read("$directory/${name.text()}")
+        match shown {
+            .Ok(bytes) => line("file ${name.text()} ${bytes.len()} ${sum(bytes)}")
+            .Err(e) => line("file ${name.text()} ${ai.io_text(e)}")
+        }
+    }
+}
+
+fn specs(env: ai.Environment) needs { agent.Io, std.sys.Stdio } {
+    let print = agent.BasicTools { place: agent.Place.new(env, "/"), shell: agent.Shell.new(env, .None, .None) }
+    for shell in ["bash", "/bin/zsh", "/opt/pwsh", "powershell.exe", "CMD.exe"] {
+        print.shell = agent.Shell.new(env, .Some(shell.clone()), .None)
+        spec_line(print, "bash")
+    }
+    for name in ["read", "write", "edit"] { spec_line(print, name) }
+}
+
+fn spec_line(tools: agent.BasicTools, name: str) needs { std.sys.Stdio } {
+    let .Some(spec) = tools.spec(name) else { return }
+    let v = core.Json.object()
+    v.set_str("name", spec.def.name)
+    v.set_str("description", spec.def.description)
+    v.set("parameters", spec.def.parameters.clone())
+    line(v.dump())
+}
+
+fn run_mode(args: Vec<str>, env: ai.Environment) needs { agent.Io, std.sys.Stdio } fails { Broken } {
+    if args.is_empty() { fail Broken { why: "no mode was given. Pass one of loop, messages, convert, texts, tools, specs, bench, with the path of its case file" } }
+    match args[0] {
+        "loop" => loop_cases(read_file(args[1])?)
+        "messages" => { for row in read_file(args[1])?.lines() { line(message_line(row)) } }
+        "convert" => { for row in read_file(args[1])?.lines() { line(convert_line(row)) } }
+        "texts" => { for row in read_file(args[1])?.lines() { text_case(row) } }
+        "tools" => {
+            for row in read_file(args[1])?.lines() {
+                let case = core.parse_json(row) ?? .Null
+                line("# ${case.get_str("name") ?? ""}")
+                tool_case(case, args[2], env)
+            }
+        }
+        "specs" => specs(env)
+        "bench" => bench(args[1], env)
+        _ => fail Broken { why: "unknown mode ${args[0]}. Pass one of loop, messages, convert, texts, tools, specs, bench" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { agent.Io, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let env = ai.Environment.read()
+        try {
+            run_mode(std.os.args(), env)?
+            0
+        } catch { Broken { why } => {
+            std.sys.Stdio.eprintln("agent-cases: $why.")
+            1
+        } }
+    }
+}

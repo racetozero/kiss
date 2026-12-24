@@ -9,10 +9,11 @@ pub struct ToolSpec {
     pub sequential: bool = false
 }
 
-pub fn ToolSpec.new(name: str, description: str, parameters: str) -> ToolSpec {
+/// `parameters` is the text of the JSON schema.
+pub fn ToolSpec.new(name: view str, description: view str, parameters: str) -> ToolSpec {
     ToolSpec { def: ai.ToolDef {
-        name: name.clone()
-        description: description.clone()
+        name: name.to_owned()
+        description: description.to_owned()
         parameters: core.parse_json(parameters) ?? .Null
     } }
 }

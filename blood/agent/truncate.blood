@@ -124,16 +124,16 @@ pub fn truncate_tail(content: str, max_lines: u64, max_bytes: u64) -> Truncation
 }
 
 /// Keeps at most `max_chars` characters of one line. The second value says whether it was cut.
-pub fn truncate_line(line: str, max_chars: u64) -> (str, bool) {
+pub fn truncate_line(line: view str, max_chars: u64) -> (str, bool) {
     // A character has at least one byte, so most lines need no count.
-    if line.len() <= max_chars { return (line.clone(), false) }
+    if line.len() <= max_chars { return (line.to_owned(), false) }
     let seen: u64 = 0
     for i in 0..line.len() {
         if !line.is_char_boundary(i) { continue }
         if seen == max_chars { return ("${line[..i]}…", true) }
         seen += 1
     }
-    (line.clone(), false)
+    (line.to_owned(), false)
 }
 
 pub fn format_size(bytes: u64) -> str {

@@ -111,9 +111,9 @@ test "timeout after the shell exited reports its exit code" {
             assert r.is_error
             assert r.output_text().contains("Command timed out after 1 seconds. The shell exited with code 3 after 0.")
             // The end of the group reached the background loop too.
-            let _ = try std.tasks.sleep(std.time.millis(300))
+            pause(300)
             std.sys.Fs.remove("$dir/alive") ?? ()
-            let _ = try std.tasks.sleep(std.time.millis(300))
+            pause(300)
             assert !(std.sys.Fs.exists("$dir/alive") ?? true)
         })?
     }
@@ -135,7 +135,7 @@ priv fn aborted(dir: str, args: str) -> ToolResult needs { Io } {
     let r = ToolResult {}
     scope {
         let soon = fork {
-            let _ = try std.tasks.sleep(std.time.millis(200))
+            pause(200)
             cancel.cancel()
         }
         r = call_tool(tools_in(dir), "bash", args, cancel)
@@ -148,7 +148,7 @@ test "cancel does not run the next command of a list" {
     provide { Io, std.sys.SystemEnv } {
         in_temp_dir({ dir =>
             assert aborted(dir, r#"{"command":"sleep 1; touch next-ran"}"#).is_error
-            let _ = try std.tasks.sleep(std.time.millis(1500))
+            pause(1500)
             assert !(std.sys.Fs.exists("$dir/next-ran") ?? true)
         })?
     }
@@ -175,4 +175,27 @@ test "numbers print without an exponent" {
     assert number_text(0.25) == "0.25"
     assert number_text(1.5e-7) == "0.00000015"
     assert number_text(1.25e18) == "1250000000000000000"
+}
+
+priv fn run_bash(s: Script, t: BasicTools, specs: Vec<ToolSpec>) -> Vec<AgentMessage> needs { Io } {
+    provide { ScriptHost(s), Tools.None, Tools.Basic(t) } { run([AgentMessage.user("go")], Context { tools: specs.clone() }, fake_config(), s.cancel) }
+}
+
+test "a full batch of commands runs at the same time" {
+    provide { Io } {
+        let m = ai.AssistantMessage.empty("fake", "fake", "fake-model")
+        m.stop_reason = .ToolUse
+        for i in 0u64..32 {
+            m.content.push(.ToolCall(ai.ToolCall { id: "call_$i", name: "bash", arguments: json("{\"command\":\"sleep 0.5; echo $i\"}") }))
+        }
+        let s = script([move m, answer("done", .Stop)], Settings {})
+        let t = tools_in("/")
+        let started = std.perf.now_ns()
+        let results = results_of(run_bash(s, t, [bash_spec(t.shell)]))
+        let elapsed = std.perf.now_ns() - started
+        let _ = close_script(move s)
+        assert [ai.join_text(r.content, "") for r in results] == ["$i\n" for i in 0u64..32]
+        // One after the other they need 16 seconds.
+        assert elapsed < 8_000_000_000
+    }
 }

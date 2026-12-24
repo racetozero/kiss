@@ -1,0 +1,308 @@
+/// Scripted conversations: a host that plays answers from a file, and the tools that they call.
+namespace oracle.agent
+
+fn line(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+/// One conversation of the case file and how far it has come.
+struct Script {
+    case: core.Json
+    model: ai.Model
+    cancel: core.Cancel
+    requests: std.sync.Atomic<u64>
+    generations: std.sync.Atomic<u64>
+    turns: std.sync.Atomic<u64>
+    steering: std.sync.Atomic<u64>
+    follow_ups: std.sync.Atomic<u64>
+}
+
+fn Script.new(move case: core.Json) -> Script {
+    Script {
+        case: move case, model: fake_model("m1", "M", "fake"), cancel: core.Cancel.new(), requests: Atomic.new(0), generations: Atomic.new(0)
+        turns: Atomic.new(0), steering: Atomic.new(0), follow_ups: Atomic.new(0)
+    }
+}
+
+fn fake_model(id: str, name: str, provider: str) -> ai.Model {
+    ai.Model { id: id.clone(), name: name.clone(), api: "fake", provider: provider.clone(), base_url: "http://localhost:0" }
+}
+
+/// The member at `path`, such as `hooks.block`, or `null`.
+fn pick(v: core.Json, path: str) -> core.Json {
+    let at = v.clone()
+    for key in path.split(".") {
+        let next: core.Json = if at.get(key) is .Some(x) { x.to_owned() } else { .Null }
+        at = move next
+    }
+    at
+}
+
+fn item(v: core.Json, i: u64) -> core.Json { if v.at(i) is .Some(x) { x.to_owned() } else { .Null } }
+
+fn messages_of(v: core.Json) -> Vec<agent.AgentMessage> {
+    [agent.AgentMessage.from_json(m) ?? .User(ai.UserMessage { content: .Text("the case is broken"), timestamp: 0 }) for m in v.as_array() ?? []]
+}
+
+fn level_of(v: core.Json) -> ai.ThinkingLevel { ai.ThinkingLevel.parse(v.text()) ?? .Off }
+
+/// The level as Rust's `{:?}` prints it.
+fn level_name(l: ai.ThinkingLevel) -> str {
+    let text = l.as_str()
+    let first = text[..1].clone()
+    "${std.text.ascii_upper_str(first)}${text[1..]}"
+}
+
+/// The schema of the tool `typed`, whose calls need coercion and validation.
+const TYPED: str = r#"{"type":"object","properties":{"value":{"type":"string"},"count":{"type":"integer"},"paths":{"type":"array","items":{"type":"string"}},"force":{"type":"boolean"},"mode":{"enum":["a","b",1]}},"required":["value"]}"#
+
+/// The tools of the scripted conversations.
+fn script_specs(names: core.Json) -> Vec<agent.ToolSpec> {
+    let specs: Vec<agent.ToolSpec> = []
+    for name in names.as_array() ?? [] {
+        let spec = agent.ToolSpec.new(name.text(), "the tool ${name.text()}", if name.text() == "typed" { TYPED } else { "{\"type\":\"object\"}" })
+        spec.sequential = name.text() == "alone"
+        specs.push(move spec)
+    }
+    specs
+}
+
+/// This package's own tools. A call of any other name goes to the layer outside this one.
+pub layer ScriptTools: agent.Tools needs { agent.Tools, std.tasks.Tasks } {
+    fn prepare_arguments(name: str, move args: core.Json) -> core.Json {
+        if name != "echo" || args.get("old") is .None { return agent.Tools.prepare_arguments(name, move args) }
+        let new = core.Json.object()
+        new.set("value", pick(args, "old"))
+        new
+    }
+
+    fn execute(call: agent.Call, update: agent.ToolResult -> ()) -> agent.ToolResult fails { ai.Error } {
+        let value = (call.args.get_str("value") ?? "").to_owned()
+        match call.name {
+            "echo" | "alone" => agent.ToolResult.text("${call.id}: $value")
+            "wait" => {
+                std.tasks.sleep(std.time.millis((call.args.get_u64("ms") ?? 0).to_i64())) ?? ()
+                agent.ToolResult.text(value)
+            }
+            "chatty" => {
+                update(agent.ToolResult.text("$value 1"))
+                let details = core.Json.object()
+                details.set("part", .Int(2))
+                update(agent.ToolResult { details: move details, ..agent.ToolResult.text("$value 2") })
+                agent.ToolResult.text(value)
+            }
+            "fail" => fail ai.Error { text: "outer", cause: "inner $value" }
+            "finish" => agent.ToolResult { terminate: true, ..agent.ToolResult.text(value) }
+            "empty" => agent.ToolResult {}
+            "typed" => agent.ToolResult.text(call.args.dump())
+            "rich" => agent.ToolResult {
+                content: ai.blocks_from_json(pick(call.args, "content"))?
+                details: pick(call.args, "details")
+                is_error: call.args.get_bool("isError") ?? false
+                usage: usage_of(pick(call.args, "usage"))
+                terminate: call.args.get_bool("terminate") ?? false
+            }
+            _ => agent.Tools.execute(call, update)?
+        }
+    }
+}
+
+fn usage_of(v: core.Json) -> Option<ai.Usage> { (try ai.Usage.from_json(v)).ok() }
+
+/// Sends a finished message as a stream of small pieces.
+fn play(played: core.Json, m: ai.AssistantMessage, emit: ai.Event -> ()) {
+    if played.get_bool("start") ?? false {
+        let partial = m.clone()
+        partial.content.clear()
+        partial.stop_reason = .Pending
+        emit(.Start(partial))
+    }
+    if !(played.get_bool("pieces") ?? false) { return }
+    for index in 0..m.content.len() {
+        match m.content[index] {
+            .Text(t) => {
+                emit(.TextStart(index))
+                let from: u64 = 0
+                for c in t.text.chars() {
+                    let piece = std.text.from_scalar(c)
+                    emit(.TextDelta { index, delta: piece })
+                    from += piece.len()
+                }
+                emit(.TextEnd { index, content: t.text })
+            }
+            .Thinking(t) => {
+                emit(.ThinkingStart(index))
+                emit(.ThinkingDelta { index, delta: t.thinking })
+                emit(.ThinkingEnd { index, content: t.thinking })
+            }
+            .ToolCall(call) => {
+                let text = call.arguments.dump()
+                emit(.ToolCallStart { index, call })
+                emit(.ToolCallDelta { index, delta: text })
+                emit(.ToolCallEnd { index, call })
+            }
+            .Image(_) => ()
+        }
+    }
+}
+
+fn request_line(model: ai.Model, context: ai.Context, options: ai.StreamOptions) -> str {
+    let out = std.bytes.Bytes.new()
+    ai.push_text(mut out, "{", "request", model.id)
+    ai.push_text(mut out, ",", "system", context.system_prompt ?? "")
+    out.push_str(",\"input\":")
+    (if context.openai_responses_input is .Some(items) { core.Json.Array(items.clone()) } else { core.Json.Null }).dump_into(mut out)
+    out.push_str(",\"messages\":[")
+    for i in 0..context.messages.len() {
+        if i > 0 { out.push_byte(',') }
+        context.messages[i].write_json(mut out)
+    }
+    out.push_str("],\"tools\":")
+    core.Json.Array([core.Json.str(t.name) for t in context.tools]).dump_into(mut out)
+    ai.push_text(mut out, ",", "level", options.reasoning.as_str())
+    out.push_str(",\"maxTokens\":")
+    (if options.max_tokens is .Some(n) { core.Json.from_u64(n) } else { core.Json.Null }).dump_into(mut out)
+    out.push_str(",\"temperature\":")
+    (if options.temperature is .Some(x) { core.Json.from_f64(x) } else { core.Json.Null }).dump_into(mut out)
+    out.push_str(",\"fast\":${options.fast_mode}")
+    out.push_str(",\"session\":")
+    (if options.session_id is .Some(id) { core.Json.str(id) } else { core.Json.Null }).dump_into(mut out)
+    out.push_str(",\"credential\":")
+    (if options.credential is .Some(c) { core.Json.str(c.value().to_owned()) } else { core.Json.Null }).dump_into(mut out)
+    out.push_byte('}')
+    out.into_str_lossy()
+}
+
+/// The update for the request or the turn with the number `now`.
+fn update_of(s: Script, list: str, cancel_at: str, now: u64) -> Option<agent.TurnUpdate> {
+    if pick(s.case, cancel_at).as_u64() == .Some(now) { s.cancel.cancel() }
+    let u = item(pick(s.case, list), now)
+    if u.is_null() { return .None }
+    let context: Option<agent.Context> = if u.get("context") is .Some(c) { .Some(context_of(c.to_owned(), "messages")) } else { .None }
+    let model: Option<ai.Model> = if u.get_str("model") is .Some(id) { .Some(fake_model(id.to_owned(), id.to_owned(), "other")) } else { .None }
+    .Some(agent.TurnUpdate {
+        context: move context, model: move model, thinking_level: if u.get("level") is .Some(l) { .Some(level_of(l)) } else { .None }
+        fast_mode: u.get_bool("fast"), notify: u.get_bool("notify") ?? false
+    })
+}
+
+fn context_of(c: core.Json, messages: str) -> agent.Context {
+    agent.Context {
+        system_prompt: (c.get_str("system") ?? "").to_owned()
+        openai_responses_input: if pick(c, "input") is .Array(items) { .Some(items.clone()) } else { .None }
+        messages: messages_of(pick(c, messages))
+        tools: script_specs(pick(c, "tools"))
+    }
+}
+
+layer ScriptHost(s: Script): agent.Host needs { std.sys.Stdio } {
+    fn stream(model: ai.Model, context: ai.Context, options: ai.StreamOptions, emit: ai.Event -> ()) -> Option<ai.AssistantMessage> {
+        line(request_line(model, context, options))
+        let played = item(pick(s.case, "answers"), s.requests.fetch_add(1, .SeqCst))
+        let m = ai.AssistantMessage.from_json(pick(played, "message")) ?? { return .None }
+        play(played, m, emit)
+        if played.get_bool("lost") ?? false { return .None }
+        .Some(m)
+    }
+
+    fn event(e: agent.Event) {
+        let out = std.bytes.Bytes.new()
+        e.write_json(mut out)
+        out.push_byte('\n')
+        std.sys.Stdio.write_out(out) ?? ()
+    }
+
+    fn credential(provider: str) -> Option<ai.Credential> fails { ai.Error } {
+        if pick(s.case, "hooks.credentialError") is .Str(why) { fail ai.Error.new(why) }
+        .Some(.ApiKey("key-$provider"))
+    }
+
+    fn before_tool_call(call: agent.Call) -> Option<agent.BeforeToolCall> {
+        line("before ${call.name} ${call.args.dump()}")
+        let value = (call.args.get_str("value") ?? "").to_owned()
+        if pick(s.case, "hooks.cancelBefore").as_str() == .Some(value) { s.cancel.cancel() }
+        let blocks = pick(s.case, "hooks.block")
+        let .Some(b) = blocks.get(value) else { return .None }
+        .Some(agent.BeforeToolCall {
+            block: b.get_bool("block") ?? false
+            reason: if b.get_str("reason") is .Some(why) { .Some(why.to_owned()) } else { .None }
+            terminate: b.get_bool("terminate") ?? false
+        })
+    }
+
+    fn after_tool_call(call: agent.Call, result: agent.ToolResult) -> Option<agent.AfterToolCall> {
+        line("after ${call.name} ${result.output_text()} ${result.is_error}")
+        let value = (call.args.get_str("value") ?? "").to_owned()
+        if pick(s.case, "hooks.cancelAfter").as_str() == .Some(value) { s.cancel.cancel() }
+        let changes = pick(s.case, "hooks.after")
+        let .Some(o) = changes.get(value) else { return .None }
+        .Some(agent.AfterToolCall {
+            content: if o.get("content") is .Some(c) { (try ai.blocks_from_json(c.to_owned())).ok() } else { .None }
+            details: if o.get("details") is .Some(d) { .Some(d.to_owned()) } else { .None }
+            is_error: o.get_bool("isError")
+            usage: if o.get("usage") is .Some(u) { usage_of(u.to_owned()) } else { .None }
+            terminate: o.get_bool("terminate")
+        })
+    }
+
+    fn steering_messages() -> Vec<agent.AgentMessage> {
+        line("ask steering")
+        messages_of(item(pick(s.case, "steering"), s.steering.fetch_add(1, .SeqCst)))
+    }
+
+    fn follow_up_messages() -> Vec<agent.AgentMessage> {
+        line("ask followUps")
+        messages_of(item(pick(s.case, "followUps"), s.follow_ups.fetch_add(1, .SeqCst)))
+    }
+
+    fn prepare_generation(level: ai.ThinkingLevel) -> Option<agent.TurnUpdate> {
+        line("generation ${level_name(level)}")
+        update_of(s, "hooks.generations", "hooks.cancelGeneration", s.generations.fetch_add(1, .SeqCst))
+    }
+
+    fn prepare_next_turn(turn: agent.Turn) -> Option<agent.TurnUpdate> {
+        line("turn ${turn.message.role()} ${turn.tool_results.len()} ${turn.messages.len()} ${turn.will_continue}")
+        update_of(s, "hooks.turns", "hooks.cancelTurn", s.turns.fetch_add(1, .SeqCst))
+    }
+
+    fn should_stop_after_turn(turn: agent.Turn) -> bool {
+        if pick(s.case, "hooks.stopAfter").as_u64() is .Some(n) { turn.messages.len() >= n } else { false }
+    }
+
+    fn update_applied(model: ai.Model, level: ai.ThinkingLevel) {
+        // Only a request comes after `generation`, so the counters tell which hook asked.
+        let what = if s.generations.load(.SeqCst) > s.requests.load(.SeqCst) { "generation" } else { "turn" }
+        line("applied $what ${model.id} ${level_name(level)}")
+    }
+}
+
+fn conversation(s: Script) needs { agent.Io, std.sys.Stdio } {
+    let config = agent.Config {
+        model: s.model.clone()
+        thinking_level: level_of(pick(s.case, "level"))
+        max_tokens: s.case.get_u64("maxTokens")
+        temperature: pick(s.case, "temperature").as_f64()
+        fast_mode: s.case.get_bool("fast") ?? false
+        session_id: if s.case.get_str("session") is .Some(id) { .Some(id.to_owned()) } else { .None }
+        sequential_tools: s.case.get_bool("sequential") ?? false
+        max_concurrent_tools: s.case.get_u64("limit") ?? agent.DEFAULT_MAX_CONCURRENT_TOOLS
+    }
+    let context = context_of(s.case, "history")
+    let prompts = pick(s.case, "prompts")
+    provide { ScriptHost(s), agent.Tools.None, ScriptTools } {
+        let added = if prompts.is_null() { agent.resume(move context, move config, s.cancel) } else {
+            agent.run(messages_of(prompts), move context, move config, s.cancel)
+        }
+        for m in added { line("added ${m.dump()}") }
+    }
+}
+
+fn loop_cases(text: str) needs { agent.Io, std.sys.Stdio } {
+    let i: u64 = 0
+    for row in text.lines() {
+        line("# $i")
+        i += 1
+        let s = Script.new(core.parse_json(row) ?? .Null)
+        conversation(s)
+        let Script { cancel, .. } = move s
+        core.Cancel.release(move cancel)
+    }
+}

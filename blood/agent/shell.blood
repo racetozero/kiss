@@ -7,6 +7,7 @@ pub shareable extern service Proc {
     priv fn spawn(args: [u8], cwd: std.ffi.CStr, extra: std.ffi.CStr, mut out: [i32]) -> i32 = "kp_spawn"
     priv fn reap(pid: i32) -> i32 = "kp_reap"
     priv fn kill(pid: i32, is_reaped: i32) = "kp_kill"
+    priv fn temp(mut out: [u8]) -> u64 = "kp_temp"
 }
 
 /// The shell of a session.
@@ -21,9 +22,9 @@ pub struct Shell {
 }
 
 /// `path` comes from the settings. A blank one counts as not set.
-pub fn Shell.new(env: ai.Environment, path: Option<str>, prefix: Option<str>) -> Shell needs { std.sys.Fs } {
-    let chosen = if path is .Some(p) && !ai.trim(p).is_empty() { p.clone() } else if std.os.target() is .Windows { windows_shell(env.vars) } else { "bash" }
-    Shell { path: move chosen, prefix: prefix.clone(), stops_telemetry: !env.vars.contains("POWERSHELL_TELEMETRY_OPTOUT") }
+pub fn Shell.new(env: ai.Environment, move path: Option<str>, move prefix: Option<str>) -> Shell needs { std.sys.Fs } {
+    let chosen = if path is .Some(p) && !ai.trim(p).is_empty() { p } else if std.os.target() is .Windows { windows_shell(env.vars) } else { "bash" }
+    Shell { path: move chosen, prefix: move prefix, stops_telemetry: !env.vars.contains("POWERSHELL_TELEMETRY_OPTOUT") }
 }
 
 /// The program name without directory and extension, in lower case.
@@ -108,11 +109,7 @@ priv fn on_path(path: str, file: str) -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
-priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
-    let real = std.sys.Fs.resolve(path) ?? { return false }
-    let st = std.sys.Fs.stat(real) ?? { return false }
-    st.kind is .File
-}
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_at(path) is .Some(.File) }
 
 /// The `bash -c` script that runs the command in `KISS_BASH_COMMAND` on Windows. It removes the
 /// variable first, so child processes do not get it. The `unset` is on the first line of the
@@ -161,6 +158,10 @@ priv struct Child {
     ended: Option<std.os.Fd>
 }
 
+/// The most bytes that [[run_shell]] hands over at a time. The Rust build reads this much at once,
+/// so partial results show the same text.
+pub const PIECE_BYTES: u64 = 8192
+
 /// Runs `command` in `cwd` without input, and gives each piece of its output to `on_progress`. The
 /// call also comes without bytes when a stream or the shell ends. Output and errors come in the
 /// order in which they arrive.
@@ -174,23 +175,32 @@ pub fn run_shell(command: ShellCommand, cwd: str, cancel: core.Cancel, timeout_n
     let slot = std.sync.IoSlot.new()
     let result = ShellResult { end: .Cancelled, exit_code: .None, shell_ns: .None }
     let is_reaped = false
+    let fault = ""
     cancel.run() {
         result.end = read_output(child, mut slot, deadline, on_progress, { =>
             is_reaped = true
             result.exit_code = reap(child)
             result.shell_ns = .Some(std.sync.wait_clock_ns() - started)
-        }) catch { _ => .Cancelled }
+        }) catch {
+            std.tasks.Cancelled { .. } => .Cancelled
+            std.sys.IoError { path, kind } => {
+                fault = ai.io_text(std.sys.IoError { path, kind })
+                .Cancelled
+            }
+        }
     }
     std.sync.IoSlot.close(move slot) ?? ()
     if !(result.end is .Closed) { Proc.kill(child.pid, if is_reaped { 1 } else { 0 }) }
     if !is_reaped {
-        wait_for_end(child)
+        // When the wait itself is not possible, the end comes from us.
+        wait_for_end(child) ?? Proc.kill(child.pid, 0)
         result.exit_code = reap(child)
     }
     let Child { out, err, ended, .. } = move child
     std.sys.Fs.close_quiet(move out)
     std.sys.Fs.close_quiet(move err)
     if move ended is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    if !fault.is_empty() { fail ai.Error.new("Could not wait for the output of the command: $fault. Close other programs and run the command again.") }
     result
 }
 
@@ -242,7 +252,7 @@ priv fn read_output(child: Child, mut slot: std.sync.IoSlot, deadline: Option<u6
         let .Some(ready) = std.sync.wait_any(mut slot, sources, deadline)? else { return .TimedOut }
         let source = sources[ready]
         // The next wait asks the others first, so one busy stream does not hide them.
-        let _ = try sources.remove(ready.to_u64())
+        let _ = sources.remove(ready.to_u64()) ?? source
         piece.clear()
         if source == out || source == err {
             let is_open = if source == out { read_piece(child.out, mut piece) } else { read_piece(child.err, mut piece) }
@@ -254,7 +264,14 @@ priv fn read_output(child: Child, mut slot: std.sync.IoSlot, deadline: Option<u6
             let _ = slot.remove(source)?
             on_exit()
         }
-        if open > 0 { on_progress(piece) }
+        if open == 0 { break }
+        let from: u64 = 0
+        loop {
+            let to = std.num.min(from + PIECE_BYTES, piece.len())
+            on_progress(piece.view_range(from, to))
+            if to == piece.len() { break }
+            from = to
+        }
     }
     .Closed
 }
@@ -263,18 +280,16 @@ priv fn read_output(child: Child, mut slot: std.sync.IoSlot, deadline: Option<u6
 priv fn read_piece(fd: std.os.Fd, mut piece: std.bytes.Bytes) -> bool needs { std.sys.Fs } {
     let n = std.sys.Fs.read_some(fd, mut piece) catch {
         std.sys.IoError { kind: .WouldBlock, .. } => return true
-        _ => return false
+        std.sys.IoError { .. } => return false
     }
     n > 0
 }
 
 /// Waits until the shell itself has ended.
-priv fn wait_for_end(child: Child) needs { std.sys.Poll } {
+priv fn wait_for_end(child: Child) needs { std.sys.Poll } fails { std.sys.IoError, std.tasks.Cancelled } {
     let .Some(fd) = child.ended else { return }
     let slot = std.sync.IoSlot.new()
-    try {
-        let source = slot.io(fd.borrow(), std.sys.Interest.of(.Readable))?
-        let _ = std.sync.wait_any(mut slot, [source], .None)?
-    } catch { _ => () }
-    std.sync.IoSlot.close(move slot) ?? ()
+    defer std.sync.IoSlot.close(move slot)?
+    let source = slot.io(fd.borrow(), std.sys.Interest.of(.Readable))?
+    let _ = std.sync.wait_any(mut slot, [source], .None)?
 }

@@ -432,4 +432,5 @@ def main() -> None:
         (folder / f"empty-{name}").mkdir(exist_ok=True)
 
 
-main()
+if __name__ == "__main__":
+    main()

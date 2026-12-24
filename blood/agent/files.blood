@@ -9,8 +9,15 @@ pub struct Place {
     pub temp: str
 }
 
-pub fn Place.new(env: ai.Environment, cwd: str) -> Place {
-    Place { cwd: cwd.clone(), home: env.home.clone(), temp: if env.vars.get_view("TMPDIR") is .Some(t) { t.to_owned() } else { "/tmp" } }
+pub fn Place.new(env: ai.Environment, cwd: view str) -> Place needs { Proc } {
+    Place { cwd: cwd.to_owned(), home: env.home.clone(), temp: if env.vars.get_view("TMPDIR") is .Some(t) { t.to_owned() } else { system_temp() } }
+}
+
+/// The directory for temporary files when the environment names none.
+priv fn system_temp() -> str needs { Proc } {
+    let out = std.bytes.Bytes.zeroed(1024)
+    let n = Proc.temp(mut out.slice_mut(0, 1024))
+    if n > 0 { std.text.from_utf8_lossy(out.view_range(0, n)) } else { "/tmp" }
 }
 
 /// The file that a tool argument names: relative to the working directory, with a leading `~` as
@@ -64,4 +71,27 @@ priv fn write_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, content)?
+}
+
+/// Makes a directory and the missing ones above it. The error is the one of the first step that
+/// cannot work, as with `std::fs::create_dir_all`.
+priv fn make_dirs(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.create_dir_mode(path, 0o777) catch {
+        std.sys.IoError { path: at, kind } => {
+            let parent = std.path.parent(path) ?? ""
+            if kind is .NotFound && !parent.is_empty() && parent != path {
+                make_dirs(parent)?
+                return std.sys.Fs.create_dir_mode(path, 0o777)?
+            }
+            if kind_at(path) is .Some(.Dir) { return }
+            fail std.sys.IoError { path: at, kind }
+        }
+    }
+}
+
+/// What a path names after its symbolic links, or `.None` when there is nothing.
+priv fn kind_at(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let real = std.sys.Fs.resolve(path) ?? { return .None }
+    let st = std.sys.Fs.stat(real) ?? { return .None }
+    .Some(st.kind)
 }

@@ -233,7 +233,7 @@ test "cancellation does not start queued parallel tools" {
         scope {
             let soon = fork {
                 // The first three calls run now, and none of them ends before 20 ms.
-                while s.calls.load(.SeqCst) < 3 { let _ = try std.tasks.sleep(std.time.millis(1)) }
+                while s.calls.load(.SeqCst) < 3 { pause(1) }
                 s.cancel.cancel()
             }
             messages = run_script(s, "go", Config { max_concurrent_tools: 3, ..fake_config() })

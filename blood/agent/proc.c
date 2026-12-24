@@ -138,3 +138,15 @@ void kp_kill(int32_t pid, int32_t is_reaped) {
   killpg(pid, SIGKILL);
   if (!is_reaped) kill(pid, SIGKILL);
 }
+
+/* The directory that macOS gives each user for temporary files, or 0 bytes when there is none. */
+uint64_t kp_temp(uint8_t *out, size_t size) {
+#ifdef __APPLE__
+  size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, (char *)out, size);
+  if (n > 1 && n <= size) return n - 1;
+#else
+  (void)out;
+  (void)size;
+#endif
+  return 0;
+}

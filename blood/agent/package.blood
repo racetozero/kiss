@@ -35,10 +35,17 @@
 /// }
 /// ```
 ///
-/// A layer keeps its state in a parameter that it borrows. When that state holds a `Mutex`, the
-/// function that writes `provide` must have received it as a parameter, not made it as a local.
-/// Tools of one batch run in parallel tasks, so `Host.event` and `Tools.execute` must be ready for
-/// calls from several tasks at once.
+/// Rules for the packages that do this:
+///
+/// - A layer keeps its state in a parameter that it borrows. When that state holds a `Mutex` or an
+///   `Atomic`, the function that writes `provide` must have received it as a parameter, not made it
+///   as a local.
+/// - The basic tools and the providers use C services. A package that provides such a layer
+///   anywhere but in `main` or a test needs `ffi: Ffi {}` in its `package.blood`.
+/// - The calls of one batch run in parallel tasks, so `Host.event`, `Host.after_tool_call` and
+///   `Tools.execute` must be ready for calls from several tasks at once.
+/// - A tool that runs an agent of its own writes the same `provide` again inside `execute`.
+/// - `blood/oracle/agent-cases` is a complete small example, with its tests.
 Package {
     name: "agent"
     deps: [
