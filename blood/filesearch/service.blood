@@ -28,6 +28,8 @@ priv struct Request { id: u64, query: FileSearchQuery }
 
 priv struct Root {
     path: str
+    /// Tells it from an earlier root of the same path that left the cache.
+    born: u64
     /// The scan that runs, or 0.
     scan: u64 = 0
     /// One index, or none: before the first scan ends, and while a search has it.
@@ -36,6 +38,7 @@ priv struct Root {
     /// Names the index, so that matches of an older one are not used again.
     version: u64 = 0
     indexed_at: u64 = 0
+    size: IndexSize = IndexSize {}
     /// The newest search that could not start, at most one.
     waiting: Vec<Request> = []
 }
@@ -148,7 +151,8 @@ priv fn find_root(st: State, path: str) -> Option<u64> {
 /// Makes `path` the most recently used root. Answers the number of the scan it needs, or 0, and
 /// whether it has no index yet. A root that has to go takes its scan with it.
 priv fn use_root(mut st: State, path: str) -> (u64, bool) {
-    let root = Root { path: path.clone() }
+    st.count += 1
+    let root = Root { path: path.clone(), born: st.count }
     if find_root(st, path) is .Some(i) {
         let last = st.roots.len() - 1
         for at in i..last { st.roots.swap(at, at + 1) }
@@ -186,7 +190,8 @@ priv fn is_dropped(s: FileSearch, scan: u64) -> bool {
 }
 
 priv fn run_scan(s: FileSearch, id: u64, root: str) needs { std.os.Libc, std.sys.Fs } {
-    let built = build_index(root, s.git) { => is_dropped(s, id) }
+    let expected = s.state.with_mutex { mut st => if find_root(st, root) is .Some(i) { st.roots[i].size } else { IndexSize {} } }
+    let built = build_index(root, s.git, expected) { => is_dropped(s, id) }
     let ready: Vec<Request> = s.state.with_mutex { mut st =>
         let out: Vec<Request> = []
         for r in mut st.roots {
@@ -195,6 +200,7 @@ priv fn run_scan(s: FileSearch, id: u64, root: str) needs { std.os.Libc, std.sys
             out = std.mem.take(mut r.waiting)
             match move built {
                 .Some(x) => {
+                    r.size = x.size()
                     r.index = [move x]
                     r.version = id
                     r.indexed_at = std.perf.now_ns()
@@ -215,6 +221,7 @@ priv fn run_search(s: FileSearch, move request: Request) needs { std.tasks.Tasks
     let text = request.query.query.clone()
     let used: Vec<Previous> = []
     let version: u64 = 0
+    let born: u64 = 0
     // Take the index out of the root, or leave the request there until there is one.
     let index: Vec<FileIndex> = s.state.with_mutex { mut st =>
         let taken: Vec<FileIndex> = []
@@ -223,6 +230,7 @@ priv fn run_search(s: FileSearch, move request: Request) needs { std.tasks.Tasks
                 taken = std.mem.take(mut st.roots[i].index)
                 st.roots[i].lent = true
                 version = st.roots[i].version
+                born = st.roots[i].born
                 used = std.mem.take(mut st.previous)
             }
         }
@@ -243,7 +251,7 @@ priv fn run_search(s: FileSearch, move request: Request) needs { std.tasks.Tasks
     if done { used = if text.len() > 0 { [Previous { version, query: move text, matched: move matched }] } else { [] } }
     let next: Vec<Request> = s.state.with_mutex { mut st =>
         let out: Vec<Request> = []
-        if find_root(st, path) is .Some(i) && st.roots[i].lent {
+        if find_root(st, path) is .Some(i) && st.roots[i].born == born {
             st.roots[i].lent = false
             // A scan that ended meanwhile has left a newer one.
             if st.roots[i].index.len() == 0 { st.roots[i].index = std.mem.take(mut index) }

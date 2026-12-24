@@ -77,6 +77,11 @@ pub struct FileIndex {
     pub limited: bool
 }
 
+/// How much an index holds. The next index of the same root starts with that much room, because
+/// buffers that grow step by step leave many freed ones behind.
+@derive(Copy)
+pub struct IndexSize { pub entries: u64 = 0, pub bytes: u64 = 0 }
+
 /// An entry with its score. The larger is the better one: `high` holds the score above the directory
 /// bit, `low` the inverted length and position.
 @derive(Copy)
@@ -90,8 +95,8 @@ priv fn Ranked.new(score: i64, is_directory: bool, path_len: u64, index: u64) ->
 priv fn Ranked.beats(a: Ranked, b: Ranked) -> bool { a.high > b.high || (a.high == b.high && a.low > b.low) }
 priv fn Ranked.index(r: Ranked) -> u64 { ~r.low & 0xffff_ffff }
 
-priv fn FileIndex.empty() -> FileIndex {
-    FileIndex { paths: std.bytes.Bytes.new(), ends: [], masks: [], default_order: [], limited: false }
+priv fn FileIndex.with_room(size: IndexSize) -> FileIndex {
+    FileIndex { paths: std.bytes.Bytes.with_capacity(size.bytes), ends: Vec.with_capacity(size.entries), masks: Vec.with_capacity(size.entries), default_order: [], limited: false }
 }
 
 /// Adds one path. An invalid UTF-8 part shows as `U+FFFD`, and `\` as `/`.
@@ -116,6 +121,7 @@ priv fn FileIndex.finish(mut x: FileIndex) {
     x.default_order = x.sorted(top)
 }
 
+pub fn FileIndex.size(x: FileIndex) -> IndexSize { IndexSize { entries: x.ends.len(), bytes: x.paths.len() } }
 pub fn FileIndex.len(x: FileIndex) -> u64 { x.ends.len() }
 
 pub fn FileIndex.path(x: FileIndex, i: u64) -> [u8] {
@@ -126,17 +132,18 @@ pub fn FileIndex.is_directory(x: FileIndex, i: u64) -> bool { x.masks[i] & IS_DI
 
 /// An index over a list of paths, for tests and benchmarks.
 pub fn FileIndex.from_paths(paths: [(str, bool)], limited: bool) -> FileIndex {
-    let x = FileIndex.empty()
+    let x = FileIndex.with_room(IndexSize { entries: paths.len() })
     for p in paths { x.push(p.0, p.1) }
     x.limited = limited
     x.finish()
     x
 }
 
-/// Walks `root`. `cancelled` is asked now and then; its yes gives `.None`.
-pub fn build_index(root: str, git: GitConfig, cancelled: () -> bool) -> Option<FileIndex> needs { std.os.Libc, std.sys.Fs } {
+/// Walks `root`. `expected` is the size of its last index, if it had one. `cancelled` is asked now
+/// and then; its yes gives `.None`.
+pub fn build_index(root: str, git: GitConfig, expected: IndexSize, cancelled: () -> bool) -> Option<FileIndex> needs { std.os.Libc, std.sys.Fs } {
     if cancelled() { return .None }
-    let x = FileIndex.empty()
+    let x = FileIndex.with_room(expected)
     let stopped = false
     walk(root, git) { path, is_directory =>
         if (x.ends.len() + 1) % 256 == 0 && cancelled() {

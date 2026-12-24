@@ -134,6 +134,10 @@ def main() -> None:
         link = os.path.join(base, "link")
         os.symlink(rng.choice(directories), link)
         roots = [work, link, "/nonexistent", os.path.join(home, ".config"), *rng.sample(directories, min(4, len(directories)))]
+        # A directory that can be entered but not listed.
+        locked = rng.choice(directories)
+        if rng.random() < 0.2:
+            os.chmod(locked, 0o311)
         for root in roots:
             for cwd in {rng.choice(directories), "/", root if os.path.isdir(root) else base}:
                 answers = [run(program, ["walk", root], cwd, env) for program in programs]
@@ -150,6 +154,7 @@ def main() -> None:
             if failed <= 6:
                 pairs = zip(answers[0].splitlines(), answers[1].splitlines(), strict=False)
                 print(f"DIFFERENT search (tree {tree}): {next((pair for pair in pairs if pair[0] != pair[1]), None)}")
+        os.chmod(locked, 0o755)
         if failed and os.environ.get("KEEP"):
             print(f"kept {base}")
             break

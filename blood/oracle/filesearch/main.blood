@@ -9,7 +9,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.s
     provide { std.tasks.PoolTasks } {
         match command {
             "walk" => {
-                let x = index_of(root, git)
+                let x = index_of(root, git, filesearch.IndexSize {})
                 for i in 0..x.len() {
                     out.push_bytes(x.path(i))
                     if x.is_directory(i) { out.push_byte('/') }
@@ -17,7 +17,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.s
                 }
             }
             "search" => {
-                let x = index_of(root, git)
+                let x = index_of(root, git, filesearch.IndexSize {})
                 for line in input_lines()? {
                     let (values, matched) = x.search_now(query(line), .None)
                     out.push_str("== $line ${matched.len()}\n")
@@ -34,8 +34,9 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.s
             }
             "bench" => bench(std.num.parse_u64(root) ?? 0, mut out)
             "walk-bench" => {
-                out.push_str("entries ${index_of(root, git).len()}\n")
-                let time = median_us { => index_of(root, git).len() }
+                let size = index_of(root, git, filesearch.IndexSize {}).size()
+                out.push_str("entries ${size.entries}\n")
+                let time = median_us { => index_of(root, git, size).len() }
                 out.push_str("walk_us $time\n")
             }
             _ => std.sys.Stdio.eprintln("use: walk ROOT | search ROOT | query | bench COUNT | walk-bench ROOT")
@@ -44,8 +45,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.s
     std.sys.Stdio.write_out(out)?
 }
 
-priv fn index_of(root: str, git: filesearch.GitConfig) -> filesearch.FileIndex needs { std.os.Libc, std.sys.Fs } {
-    filesearch.build_index(root, git, { => false }) ?? filesearch.FileIndex.from_paths([], false)
+priv fn index_of(root: str, git: filesearch.GitConfig, size: filesearch.IndexSize) -> filesearch.FileIndex needs { std.os.Libc, std.sys.Fs } {
+    filesearch.build_index(root, git, size, { => false }) ?? filesearch.FileIndex.from_paths([], false)
 }
 
 priv fn input_lines() -> Vec<str> needs { std.sys.Stdio } fails { std.sys.IoError } {

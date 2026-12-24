@@ -255,8 +255,17 @@ priv enum Shape {
     NameGlob { tokens: Vec<Token> }
     /// The whole path is this text.
     Path { text: Vec<u8> }
+    /// Each component of the path matches the glob in its place.
+    Components { parts: Vec<Part> }
     /// The whole path runs through a program.
     Program { code: Vec<Inst> }
+}
+
+/// A component of a glob, or a run of `**` for any number of them.
+priv enum Part {
+    Many
+    Text { text: Vec<u8> }
+    Glob { tokens: Vec<Token> }
 }
 
 priv struct Rule { shape: Shape, allow: bool, only_directories: bool }
@@ -329,11 +338,73 @@ priv fn Rules.add_line(mut rules: Rules, raw: str) fails { BadGlob } {
     // A glob without a separator matches at any depth.
     if !anchored && !line.contains("/") && !(line == "**") { line = "**/$line" }
     if line.ends_with("/**") { line.push("/*") }
-    rules.list.push(Rule { shape: shape_of(parse_glob(line)?), allow, only_directories })
+    let whole = parse_glob(line)?
+    // `**` alone matches everything; `**/` with nothing after it would match nothing.
+    if whole.len() == 1 && whole[0] is .AnyParents {
+        rules.list.push(Rule { shape: .NameEnd([]), allow, only_directories })
+        return
+    }
+    let plain: Vec<Vec<Token>> = [[]]
+    // Alternatives are cheaper as rules of their own, as long as they are few.
+    if !expand(whole, mut plain) { plain = [move whole] }
+    for tokens in move plain { rules.list.push(Rule { shape: shape_of(move tokens), allow, only_directories }) }
+}
+
+/// Appends `tokens` to every glob in `out`, once for each choice of alternatives. An empty
+/// alternative is dropped, as globset does. Answers false when there are too many.
+priv fn expand(tokens: Vec<Token>, mut out: Vec<Vec<Token>>) -> bool {
+    for t in tokens {
+        if !(t is .Either(_)) {
+            for glob in mut out { glob.push(t.clone()) }
+            continue
+        }
+        let .Either(options) = t else { return false }
+        let grown: Vec<Vec<Token>> = []
+        for option in options {
+            if option.len() == 0 { continue }
+            let some = out.clone()
+            if !expand(option, mut some) { return false }
+            // Nothing but empty alternatives inside.
+            if some.len() == out.len() && some[0].len() == out[0].len() { continue }
+            for glob in move some { grown.push(move glob) }
+            if grown.len() > 32 { return false }
+        }
+        if grown.len() > 0 { out = move grown }
+    }
+    true
+}
+
+/// Splits a glob at its separators. `.None` when a piece of it is not whole components.
+priv fn components(tokens: Vec<Token>) -> Option<Vec<Part>> {
+    let parts: Vec<Part> = []
+    let current: Vec<Token> = []
+    for i in 0..tokens.len() {
+        match tokens[i] {
+            .Byte(b) if b == '/' => {
+                parts.push(part_of(move current))
+                current = []
+            }
+            .AnyParents if i == 0 => parts.push(.Many)
+            .Between => {
+                parts.push(part_of(move current))
+                parts.push(.Many)
+                current = []
+            }
+            .Below | .Either(_) | .AnyParents => return .None
+            _ => current.push(tokens[i].clone())
+        }
+    }
+    parts.push(part_of(move current))
+    .Some(parts)
+}
+
+priv fn part_of(move tokens: Vec<Token>) -> Part {
+    let text: Vec<u8> = []
+    for t in tokens { if t is .Byte(b) { text.push(b) } }
+    if text.len() == tokens.len() { .Text(move text) } else { .Glob(move tokens) }
 }
 
 priv fn shape_of(move tokens: Vec<Token>) -> Shape {
-    if tokens.len() == 1 && tokens[0] is .AnyParents { return .NameEnd([]) }
     let in_name = tokens.len() > 0 && tokens[0] is .AnyParents
     let from: u64 = if in_name { 1 } else { 0 }
     let literal = true
@@ -361,6 +432,7 @@ priv fn shape_of(move tokens: Vec<Token>) -> Shape {
         tokens.reverse()
         return .NameGlob(move tokens)
     }
+    if components(tokens) is .Some(parts) { return .Components(move parts) }
     let code: Vec<Inst> = []
     compile(tokens, mut code)
     code.push(.Match)
@@ -493,6 +565,45 @@ priv fn glob_matches(tokens: Vec<Token>, name: [u8]) -> bool {
     false
 }
 
+priv fn Part.matches(p: Part, component: [u8]) -> bool {
+    match p {
+        .Text(text) => text.len() == component.len() && component == text
+        .Glob(tokens) => glob_matches(tokens, component)
+        .Many => true
+    }
+}
+
+/// [[glob_matches]] one level up: `**` is the star, and components are what it steps over.
+priv fn components_match(parts: Vec<Part>, path: [u8], name: [u8]) -> bool {
+    // The last part always stands for the name, which settles most paths.
+    if !parts[parts.len() - 1].matches(name) { return false }
+    let part: u64 = 0
+    let at: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    while true {
+        if part < parts.len() && parts[part] is .Many {
+            part += 1
+            star = .Some((part, at))
+            continue
+        }
+        // One past the end is the place after the last component.
+        if at > path.len() { return part == parts.len() }
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        if part < parts.len() && parts[part].matches(path[at..end]) {
+            part += 1
+            at = end + 1
+            continue
+        }
+        let Some(back) = star else { return false }
+        let skipped = std.bytes.find_byte(path, back.1, path.len(), '/')
+        part = back.0
+        at = skipped + 1
+        star = .Some((part, at))
+        if at > path.len() { return part == parts.len() }
+    }
+    false
+}
+
 /// The verdict of the last rule that matches `path`, whose last component is `name`.
 pub fn Rules.verdict(rules: Rules, path: [u8], name: [u8], is_directory: bool) -> Verdict {
     let i = rules.list.len()
@@ -505,6 +616,7 @@ pub fn Rules.verdict(rules: Rules, path: [u8], name: [u8], is_directory: bool) -
             .NameEnd(text) => name.ends_with(text)
             .Path(text) => text.len() == path.len() && path == text
             .NameGlob(tokens) => glob_matches(tokens, name)
+            .Components(parts) => components_match(parts, path, name)
             .Program(code) => run_program(code, path)
         }
         if hit { return if r.allow { .Allow } else { .Ignore } }
@@ -648,8 +760,8 @@ priv struct Walk {
     here: str
 }
 
-priv fn read_at(dir: std.os.DirFd, name: [u8]) -> Option<std.bytes.Bytes> needs { std.os.Libc, std.sys.Fs } {
-    let fd = dir.open_at_bytes(name, std.os.O_RDONLY | std.os.O_CLOEXEC, 0) ?? return .None
+priv fn read_at(dir: std.os.DirFd, name: str) -> Option<std.bytes.Bytes> needs { std.os.Libc, std.sys.Fs } {
+    let fd = dir.open_at_bytes(std.bytes.of_str(name), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) ?? return .None
     let out = std.bytes.Bytes.new()
     let good = (try { while out.read_from_fd(fd, 4096)? > 0 {} }).is_ok()
     std.sys.Fs.close_quiet(move fd)
@@ -657,24 +769,25 @@ priv fn read_at(dir: std.os.DirFd, name: [u8]) -> Option<std.bytes.Bytes> needs 
 }
 
 /// Whether something of this name is there, after links.
-priv fn kind_at(dir: std.os.DirFd, name: [u8]) -> Option<std.sys.FileKind> needs { std.os.Libc } {
-    let st = dir.fstatat_bytes(name, 0) ?? return .None
+priv fn kind_at(dir: std.os.DirFd, name: str) -> Option<std.sys.FileKind> needs { std.os.Libc } {
+    let st = dir.fstatat_bytes(std.bytes.of_str(name), 0) ?? return .None
     .Some(std.sys.stat_meta(st).kind)
 }
 
-/// Adds the rules that hold in `dir`, whose own part of the path ends at `skip`. The flags say which
-/// files a listing has shown; without a listing all are tried.
-priv fn Walk.enter(mut w: Walk, dir: std.os.DirFd, skip: u64, ignore: bool, gitignore: bool, git: bool, jj: bool) needs { std.os.Libc, std.sys.Fs } {
+/// Adds the rules that hold in the directory `below`, a path in `dir` that is empty or ends in `/`.
+/// Its own part of the walked path ends at `skip`. The flags say which files a listing has shown;
+/// without a listing all are tried.
+priv fn Walk.enter(mut w: Walk, dir: std.os.DirFd, below: str, skip: u64, ignore: bool, gitignore: bool, git: bool, jj: bool) needs { std.os.Libc, std.sys.Fs } {
     let level = w.level
     w.level += 1
-    if ignore && read_at(dir, b".ignore") is .Some(text) { w.add_layer(text, .Ignore, skip, level) }
-    if gitignore && read_at(dir, b".gitignore") is .Some(text) { w.add_layer(text, .Gitignore, skip, level) }
-    let kind: Option<std.sys.FileKind> = if git { kind_at(dir, b".git") } else { .None }
+    if ignore && read_at(dir, "$below.ignore") is .Some(text) { w.add_layer(text, .Ignore, skip, level) }
+    if gitignore && read_at(dir, "$below.gitignore") is .Some(text) { w.add_layer(text, .Gitignore, skip, level) }
+    let kind: Option<std.sys.FileKind> = if git { kind_at(dir, "$below.git") } else { .None }
     if kind is .Some(k) {
         w.repository = .Some(level)
-        let text = if k == .File { read_linked_exclude(dir) } else { read_at(dir, b".git/info/exclude") }
+        let text = if k == .File { read_linked_exclude(dir, below) } else { read_at(dir, "$below.git/info/exclude") }
         if text is .Some(t) { w.add_layer(t, .Exclude, skip, level) }
-    } else if jj && kind_at(dir, b".jj") is .Some(_) { w.repository = .Some(level) }
+    } else if jj && kind_at(dir, "$below.jj") is .Some(_) { w.repository = .Some(level) }
 }
 
 priv fn Walk.add_layer(mut w: Walk, text: [u8], source: Source, skip: u64, level: u64) {
@@ -684,8 +797,8 @@ priv fn Walk.add_layer(mut w: Walk, text: [u8], source: Source, skip: u64, level
 
 /// The exclude file of a linked worktree or submodule, whose `.git` is a file that names the real
 /// place. Like the `ignore` crate, this takes a relative place from the working directory.
-priv fn read_linked_exclude(dir: std.os.DirFd) -> Option<std.bytes.Bytes> needs { std.os.Libc, std.sys.Fs } {
-    let pointer = first_line(read_at(dir, b".git")?)?
+priv fn read_linked_exclude(dir: std.os.DirFd, below: str) -> Option<std.bytes.Bytes> needs { std.os.Libc, std.sys.Fs } {
+    let pointer = first_line(read_at(dir, "$below.git")?)?
     if !pointer.starts_with("gitdir: ") { return .None }
     let place = pointer[8..].clone()
     let common = first_line(std.bytes.Bytes.from_vec(read_file(std.path.join(place, "commondir"))?))?
@@ -745,7 +858,7 @@ priv fn Walk.open(mut w: Walk) needs { std.os.Libc, std.sys.Fs } {
                 w.names.push_bytes(name)
             } else { more = false }
         }
-        w.enter(dir, w.path.len() + 1, ignore, gitignore, git, jj)
+        w.enter(dir, "", w.path.len() + 1, ignore, gitignore, git, jj)
         std.os.DirFd.close_quiet(move dir)
     } catch { std.os.Errno { .. } => w.level += 1 }
     frame.end = w.items.len()
@@ -766,14 +879,12 @@ pub fn walk(root: str, git: GitConfig, visit: ([u8], bool) -> bool) needs { std.
         above = p
     }
     parents.reverse()
+    // They are read from the top, because one of them may forbid to list it.
+    let top_dir = std.os.DirFd.open_dir("/") ?? return
     for p in parents {
-        let dir = std.os.DirFd.open_dir(p) ?? {
-            w.level += 1
-            continue
-        }
-        w.enter(dir, if p == "/" { 1 } else { p.len() + 1 }, true, true, true, true)
-        std.os.DirFd.close_quiet(move dir)
+        w.enter(top_dir, if p == "/" { "" } else { "${p[1..]}/" }, if p == "/" { 1 } else { p.len() + 1 }, true, true, true, true)
     }
+    std.os.DirFd.close_quiet(move top_dir)
     // Without the separator of `/`, so that every entry adds one.
     w.path.push_str(if canonical == "/" { "" } else { canonical })
     w.given.push_str(if root == "/" { "" } else { root })

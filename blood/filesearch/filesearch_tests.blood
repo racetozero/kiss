@@ -16,7 +16,7 @@ test "a cancelled index scan releases waiters" {
             let _ = use_root(mut st, dir.path())
             st.roots[0].waiting = [Request { id: 9, query: query(dir.path(), "@", "") }]
         }
-        assert build_index(dir.path(), GitConfig {}, { => true }).is_none()
+        assert build_index(dir.path(), GitConfig {}, IndexSize {}, { => true }).is_none()
         service.close()
         scope { service.run() }
         assert service.results.len() == 0
@@ -41,7 +41,7 @@ test "index is recursive and respects gitignore" {
         std.sys.write_text("${dir.path()}/.gitignore", "ignored.rs\n")?
         std.sys.write_text("${dir.path()}/ignored.rs", "ignored")?
         std.sys.write_text("${dir.path()}/src/nested/main.rs", "fn main() {}\n")?
-        let x = build_index(dir.path(), GitConfig {}, { => false }) ?? FileIndex.from_paths([], false)
+        let x = build_index(dir.path(), GitConfig {}, IndexSize {}, { => false }) ?? FileIndex.from_paths([], false)
         let found = paths(x.search_now(query(dir.path(), "@main", "main"), .None).0)
         assert found.contains("src/nested/main.rs")
         assert !found.contains("ignored.rs")
