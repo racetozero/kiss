@@ -237,14 +237,24 @@ test "http fixture supports proxy tools resources and prompts" {
     }
 }
 
+/// The methods that the server saw, once `method` is among them. That one comes last in the answer:
+/// a cancel notice goes out beside the calls, as in `rmcp`, so its place among them is open.
+priv fn methods_with(f: Fixture, method: str) -> str needs { std.tasks.Tasks } {
+    let end = std.perf.now_ns() + 5_000_000_000
+    while !methods_of(f).contains(method) && std.perf.now_ns() < end { let _ = try std.tasks.sleep(std.time.millis(2)) }
+    let all = methods_of(f).split(",")
+    let others = [m.clone() for m in all if m != method]
+    "${std.text.join(others, ",")} + ${all.len() - others.len()} $method"
+}
+
 test "a stopped call over http leaves the connection in place" {
     provide { Io, std.sys.Env.Snapshot, std.sys.Net.Live } {
         let got = with_http(.Plain, .None) { m, f =>
             let first = show_call(try m.call_tool("demo", "echo", .Null))
             let stopped = stopped_call(m, "endless")
-            "$first; $stopped; ${show_call(try m.call_tool("demo", "echo", .Null))}; ${methods_of(f)}"
+            "$first; $stopped; ${show_call(try m.call_tool("demo", "echo", .Null))}; ${methods_with(f, "notifications/cancelled")}"
         }
-        assert got == "hello from MCP; error: MCP tool call cancelled; hello from MCP; initialize,notifications/initialized,tools/call,tools/call,notifications/cancelled,tools/call"
+        assert got == "hello from MCP; error: MCP tool call cancelled; hello from MCP; initialize,notifications/initialized,tools/call,tools/call,tools/call + 1 notifications/cancelled"
     }
 }
 
