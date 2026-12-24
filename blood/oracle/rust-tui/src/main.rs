@@ -398,7 +398,8 @@ fn events(out: &mut String, case: &[Vec<u8>]) {
             Event::InlineMath(t) => line("math", &t),
             Event::DisplayMath(t) => line("display", &t),
             Event::Html(t) => line("html", &t),
-            Event::InlineHtml(t) => line("inline_html", &t),
+            // The port keeps only the range: the renderer drops inline HTML.
+            Event::InlineHtml(_) => line("inline_html", ""),
             Event::SoftBreak => line("soft", ""),
             Event::HardBreak => line("hard", ""),
             Event::Rule => line("rule", ""),

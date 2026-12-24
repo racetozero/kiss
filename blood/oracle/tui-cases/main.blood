@@ -208,6 +208,94 @@ priv fn select(mut out: std.bytes.Bytes, case: Vec<Vec<u8>>) {
     }
 }
 
+priv fn tag_name(kind: tui.Kind) -> str {
+    match kind {
+        .Paragraph => "paragraph"
+        .Heading => "heading"
+        .Quote => "quote"
+        .FencedCode | .IndentedCode => "code_block"
+        .HtmlBlock => "html_block"
+        .List => "list"
+        .Item => "item"
+        .Table => "table"
+        .TableHead => "table_head"
+        .TableRow => "table_row"
+        .TableCell => "table_cell"
+        .Emphasis => "emphasis"
+        .Strong => "strong"
+        .Strikethrough => "strikethrough"
+        .Link => "link"
+        .Image => "image"
+        _ => "other"
+    }
+}
+
+priv fn events(mut out: std.bytes.Bytes, case: Vec<Vec<u8>>) {
+    let s = text(case[0])
+    let p = tui.Cmark.new(s)
+    while p.next(s) is .Some(event) {
+        let node = event.node
+        out.push_str("${node.start} ${node.end} ")
+        if event.step is .End {
+            out.push_str("end ${tag_name(node.kind)}\n")
+            continue
+        }
+        if event.step is .Start {
+            out.push_str("start ${tag_name(node.kind)}")
+            match node.kind {
+                .Heading => out.push_str(" ${node.n}")
+                .FencedCode => {
+                    out.push_str(" fenced ")
+                    show(mut out, p.texts[node.n])
+                }
+                .List => if node.c == '.' || node.c == ')' { out.push_str(" ${node.n}") }
+                .Table => for column in p.columns[node.n] {
+                    let n: u64 = match column { .None => 0, .Left => 1, .Center => 2, .Right => 3 }
+                    out.push_str(" $n")
+                }
+                .Link | .Image => {
+                    out.push_byte(' ')
+                    show(mut out, p.links[node.n].url)
+                    out.push_str(" | ")
+                    show(mut out, p.links[node.n].title)
+                }
+                _ => {}
+            }
+        } else {
+            match node.kind {
+                .Text => {
+                    out.push_str("text ")
+                    show(mut out, s[node.start..node.end])
+                }
+                .Entity => {
+                    out.push_str("text ")
+                    show(mut out, p.texts[node.n])
+                }
+                .Spaces => out.push_str("text ${" ".repeat(node.n)}")
+                .Backslash => out.push_str("text \\5c")
+                .Code => {
+                    out.push_str("code ")
+                    show(mut out, p.texts[node.n])
+                }
+                .Math => {
+                    out.push_str(if node.a { "display " } else { "math " })
+                    show(mut out, p.texts[node.n])
+                }
+                .Html => {
+                    out.push_str("html ")
+                    show(mut out, s[node.start..node.end])
+                }
+                .InlineHtml => out.push_str("inline_html ")
+                .SoftBreak => out.push_str("soft ")
+                .HardBreak => out.push_str("hard ")
+                .Rule => out.push_str("rule ")
+                _ => out.push_str("other ")
+            }
+        }
+        out.push_byte('\n')
+    }
+}
+
 pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     let group = std.os.args()[0].clone()
     let out = std.bytes.Bytes.new()
@@ -241,6 +329,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
                 select(mut out, case)
             } else if group == "frames" {
                 frames(mut out, case)
+            } else if group == "events" {
+                events(mut out, case)
             } else {
                 std.sys.Stdio.eprintln("unknown group $group")
                 return
