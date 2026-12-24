@@ -269,6 +269,18 @@ test "qwen toggles thinking and caps toggle only models" {
     }
 }
 
+test "a bare azure host gets the openai path" {
+    let env = Environment.empty("/nonexistent/kiss-test")
+    let why = ""
+    try { let _ = azure_base_url(env, "")? } catch { e => { why = e.text } }
+    assert why.starts_with("Azure OpenAI has no endpoint.")
+    assert azure_base_url(env, "https://a.openai.azure.com/")? == "https://a.openai.azure.com/openai/v1"
+    assert azure_base_url(env, "https://a.openai.azure.com/openai?x=1")? == "https://a.openai.azure.com/openai/v1"
+    assert azure_base_url(env, "https://proxy.example/v2/")? == "https://proxy.example/v2"
+    env.vars.insert("AZURE_OPENAI_RESOURCE_NAME", "mine")
+    assert azure_base_url(env, "https://proxy.example")? == "https://mine.openai.azure.com/openai/v1"
+}
+
 /// The events of a stream over a local server.
 priv fn chat_events(c: Client, url: str) -> str needs { Io } {
     let m = chat_model(Compat {})

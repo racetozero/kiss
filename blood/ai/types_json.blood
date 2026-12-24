@@ -61,20 +61,27 @@ priv fn given(v: core.Json, key: str) -> Option<view core.Json> {
     if x.is_null() { .None } else { .Some(x) }
 }
 
-/// The variant name of an enum that serde tags with the member `key`.
+/// The variant name of an enum that serde tags with the member `key`. Inside a list serde also
+/// knows a variant by its number, so `variants` is how many there are, or 0 at the top.
 priv fn need_tag(v: core.Json, key: str, owner: str, variants: u64) -> str fails { Error } {
     // serde reads a list as the members in order, so an empty one lacks the tag.
     if !v.is_object() && !(v.is_array() && v.count() == 0) { fail wrong_type(v, "internally tagged enum $owner") }
     let x = need(v, key)?
     if x is .Str(s) { return s.clone() }
-    if x.as_u64() is .Some(n) { fail Error { text: "invalid value: integer `$n`, expected variant index 0 <= i < $variants" } }
+    if variants > 0 && x.as_u64() is .Some(n) { fail Error { text: "invalid value: integer `$n`, expected variant index 0 <= i < $variants" } }
     fail wrong_type(x, "variant identifier")
 }
 
 priv fn need_struct(v: core.Json, key: str, owner: str) -> view core.Json fails { Error } {
     let x = need(v, key)?
-    if !x.is_object() { fail wrong_type(x, "struct $owner") }
+    check_struct(x, owner)?
     x
+}
+
+/// `owner` is the name of the Rust type and how many members it has.
+priv fn check_struct(v: core.Json, owner: str) fails { Error } {
+    if v.is_array() && v.count() == 0 { fail Error { text: "invalid length 0, expected struct $owner elements" } }
+    if !v.is_object() { fail wrong_type(v, "struct ${owner.split(" ")[0]}") }
 }
 
 priv fn as_text(x: core.Json) -> str from {} fails { Error } {
@@ -256,7 +263,7 @@ pub fn Usage.write_json(u: Usage, mut out: std.bytes.Bytes) {
 }
 
 pub fn Usage.from_json(v: core.Json) -> Usage fails { Error } {
-    if !v.is_object() { fail wrong_type(v, "struct Usage") }
+    check_struct(v, "Usage with 9")?
     Usage {
         input: need_count(v, "input")?
         output: need_count(v, "output")?
@@ -266,7 +273,7 @@ pub fn Usage.from_json(v: core.Json) -> Usage fails { Error } {
         cache_read_available: flag(v, "cacheReadAvailable")?
         reasoning: if given(v, "reasoning") is .Some(n) { .Some(as_count(n)?) } else { .None }
         total_tokens: need_count(v, "totalTokens")?
-        cost: Cost.from_json(need_struct(v, "cost", "Cost")?)?
+        cost: Cost.from_json(need_struct(v, "cost", "Cost with 6")?)?
     }
 }
 
@@ -390,7 +397,7 @@ pub fn AssistantMessage.from_json(v: core.Json) -> AssistantMessage fails { Erro
 }
 
 pub fn Message.from_json(v: core.Json) -> Message fails { Error } {
-    let role = need_tag(v, "role", "Message", 3)?
+    let role = need_tag(v, "role", "Message", 0)?
     match role {
         "user" => .User(UserMessage {
             content: UserContent.from_json(need(v, "content")?)?
