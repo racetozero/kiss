@@ -157,6 +157,10 @@ priv struct Child {
     ended: Option<std.os.Fd>
 }
 
+/// The most bytes that [[run_shell]] hands over at a time. The Rust build reads this much at once,
+/// so partial results show the same text.
+pub const PIECE_BYTES: u64 = 8192
+
 /// Runs `command` in `cwd` without input, and gives each piece of its output to `on_progress`. The
 /// call also comes without bytes when a stream or the shell ends. Output and errors come in the
 /// order in which they arrive.
@@ -259,7 +263,14 @@ priv fn read_output(child: Child, mut slot: std.sync.IoSlot, deadline: Option<u6
             let _ = slot.remove(source)?
             on_exit()
         }
-        if open > 0 { on_progress(piece) }
+        if open == 0 { break }
+        let from: u64 = 0
+        loop {
+            let to = std.num.min(from + PIECE_BYTES, piece.len())
+            on_progress(piece.view_range(from, to))
+            if to == piece.len() { break }
+            from = to
+        }
     }
     .Closed
 }

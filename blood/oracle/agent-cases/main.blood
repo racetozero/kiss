@@ -71,11 +71,14 @@ fn put_file(path: str, bytes: Vec<u8>) needs { std.sys.Fs } {
     std.sys.Fs.write(path, bytes) ?? ()
 }
 
-fn run_call(tools: agent.BasicTools, call: core.Json, cancel: core.Cancel) -> agent.ToolResult needs { agent.Io } {
+fn run_call(tools: agent.BasicTools, call: core.Json, cancel: core.Cancel) -> agent.ToolResult needs { agent.Io, std.sys.Stdio } {
+    let shows_progress = call.get_bool("progress") ?? false
     let name = (call.get_str("tool") ?? "").to_owned()
     provide { agent.Tools.None, agent.Tools.Basic(tools) } {
         let args = agent.Tools.prepare_arguments(name, pick(call, "args"))
-        agent.Tools.execute(agent.Call { id: "1", name, args, cancel }, { _ => () }) catch {
+        agent.Tools.execute(agent.Call { id: "1", name, args, cancel }, { partial =>
+            if shows_progress { line("progress ${core.Json.str(partial.output_text()).dump()}") }
+        }) catch {
             e => agent.ToolResult { is_error: true, ..agent.ToolResult.text(e.full()) }
         }
     }

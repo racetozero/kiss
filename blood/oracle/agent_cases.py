@@ -217,10 +217,8 @@ def text_rows(r: random.Random, count: int) -> list[dict]:
 
 
 def bash(command: str, **more) -> dict:
-    out = {"tool": "bash", "args": {"command": command} | {k: v for k, v in more.items() if k != "cancelMs"}}
-    if "cancelMs" in more:
-        out["cancelMs"] = more["cancelMs"]
-    return out
+    outside = {k: more.pop(k) for k in ["cancelMs", "progress"] if k in more}
+    return {"tool": "bash", "args": {"command": command} | more} | outside
 
 
 def awkward_bytes(r: random.Random) -> list[int]:
@@ -251,6 +249,11 @@ def tool_rows(r: random.Random, engines: bool) -> list[dict]:
             bash("seq 1 1999"), bash("seq 1 2000"), bash("seq 1 2001"), bash("printf '%051200d' 0"), bash("printf '%051201d' 0"), bash("printf '%051199d\\n' 0"),
             bash("printf '%051200d\\n' 0"), bash("printf '%051201d\\n' 0"), bash("printf '%051202d\\n\\n' 0"), bash("printf '%051100d\\n' 0; seq 1 50"),
             bash("printf '%0100000d\\n' 0; seq 1 1990"), bash("printf '%0100000d\\n' 0; seq 1 2100"), bash("for i in 1 2 3 4 5; do printf '%020000d\\n' $i; done")]},
+        # Partial results come at most every 100 ms, so these sleep longer between two outputs.
+        {"name": "progress", "files": {}, "calls": [
+            bash("echo a; sleep 0.3; echo b; sleep 0.3", progress=True), bash("sleep 0.3; echo late; sleep 0.3", progress=True),
+            bash("seq 1 2500; sleep 0.3; printf partial; sleep 0.3; exit 1", progress=True), bash("exec 2>&-; sleep 0.3; echo x; sleep 0.3", progress=True),
+            bash("(sleep 0.6; echo child) & sleep 0.3", progress=True), bash("echo x; sleep 5", timeout=0.4, progress=True)]},
         {"name": "zsh", "files": {}, "shell": "/bin/zsh", "calls": [bash("echo $ZSH_NAME; exit 5")]},
         {"name": "sh", "files": {}, "shell": "sh", "prefix": "export GREETING=hello", "calls": [bash("echo $GREETING"), bash("exit 9")]},
         {"name": "blank-shell", "files": {}, "shell": "  ", "calls": [bash("echo $BASH_VERSION | grep -c .")]},

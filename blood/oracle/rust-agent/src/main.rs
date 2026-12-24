@@ -507,7 +507,12 @@ async fn tool_case(case: Value, root: &Path) {
             }
         }
         let args = tool.prepare_arguments(call["args"].clone());
-        let result = tool.execute("1", args, cancel, None).await;
+        let progress: Option<ToolUpdateSink> = (call["progress"] == true).then(|| {
+            Arc::new(|partial: ToolResult| {
+                emit(format!("progress {}", json!(partial.output_text())));
+            }) as ToolUpdateSink
+        });
+        let result = tool.execute("1", args, cancel, progress).await;
         let (result, is_error) = match result {
             Ok(r) => {
                 let is_error = r.is_error;
