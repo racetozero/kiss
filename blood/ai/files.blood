@@ -12,6 +12,8 @@ pub fn io_text(e: std.sys.IoError) -> str {
         .IsDir => 21
         .Invalid => 22
         .BrokenPipe => 32
+        // std has no text for this one, which a missing terminal gives.
+        .Other { code } if code == 6 => return if std.os.target() is .Linux { "No such device or address (os error 6)" } else { "Device not configured (os error 6)" }
         .Other { code } => code
         _ => return e.kind.message()
     }

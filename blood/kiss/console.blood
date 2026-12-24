@@ -76,20 +76,35 @@ priv fn prompt_secret(prompt: str) -> str needs { std.sys.Fs, TtyCalls } fails {
 
 priv enum SecretEnd { Text(str), Closed, Interrupted }
 
+/// Reads the keys up to Enter. `rpassword` moves the cursor back over characters that it never
+/// showed when the user goes on after Ctrl+W; `shown` repeats that.
 priv fn read_secret(tty: std.os.Fd) -> SecretEnd needs { std.sys.Fs } fails { std.sys.IoError } {
     let text = ""
+    let shown: u64 = 0
     loop {
         let .Some(c) = read_key(tty)? else { return .Text(move text) }
+        let erased: u64 = 0
         match c {
             '\n' | '\r' => return .Text(move text)
             0x03 => return .Interrupted
             0x04 => { if text.is_empty() { return .Closed } }
-            0x7F | 0x08 => { text = text[..char_before(text, text.len())].clone() }
-            0x15 => { text = "" }
+            0x7F | 0x08 => {
+                if !text.is_empty() { erased = std.num.min(shown, 1u64) }
+                shown -= erased
+                text = text[..char_before(text, text.len())].clone()
+            }
+            0x15 => {
+                erased = shown
+                shown = 0
+                text = ""
+            }
             // Back to the last space, which stays.
             0x17 => {
                 let kept = ai.trim_end(text)
+                let before = char_count(text)
                 text = kept[..if (try kept.rfind(" ")).ok() is .Some(at) { at + 1 } else { 0 }].clone()
+                erased = std.num.min(before - char_count(text), shown)
+                shown = char_count(text)
             }
             0x1B => {
                 let .Some(kind) = read_key(tty)? else { return .Text(move text) }
@@ -98,6 +113,7 @@ priv fn read_secret(tty: std.os.Fd) -> SecretEnd needs { std.sys.Fs } fails { st
             }
             _ => { if c >= 0x20 && !(c >= 0x7F && c < 0xA0) { text.push_scalar(c) } }
         }
+        if erased > 0 { std.sys.Fs.write_all(tty, "\x08 \x08".repeat(erased))? }
     }
 }
 

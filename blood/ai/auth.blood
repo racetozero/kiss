@@ -589,6 +589,7 @@ pub fn Client.store_gateway_credential(c: Client, provider: str, key: str, base_
 priv fn normalize_gateway_base_url(provider: str, base_url: str) -> (str, str) fails { Error } {
     let url = std.url.parse(trim(base_url)) ?? fail Error {
         text: "the $provider base URL '$base_url' is not an absolute URL. Use an HTTP or HTTPS URL with a host"
+        cause: url_problem(trim(base_url).to_owned())
     }
     if url.scheme != "http" && url.scheme != "https" || url.host.is_empty() {
         fail Error { text: "the $provider base URL '$base_url' is not valid. Use an HTTP or HTTPS URL with a host" }

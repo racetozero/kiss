@@ -174,9 +174,21 @@ priv fn fetch_latest_version(c: ai.Client) -> Version needs { ai.Io } fails { ai
     let reading = "read the latest KISS release from GitHub"
     let body = fetch_page(c, LATEST_RELEASE_URL, [("Accept", "application/vnd.github+json"), ("X-GitHub-Api-Version", "2022-11-28")]
         "check the latest KISS release on GitHub", "GitHub did not return the latest KISS release", reading)?
-    let v = core.parse_json_bytes(body) catch { e => fail ai.Error { text: reading, cause: "error decoding response body: $e" } }
-    let tag = v.get_str("tag_name") ?? fail ai.Error { text: reading, cause: "error decoding response body: missing field `tag_name`" }
-    parse_release_tag(tag.to_owned())?
+    let tag = release_tag(body) catch { e => fail ai.Error { text: reading, cause: "error decoding response body for url ($LATEST_RELEASE_URL): ${e.text}" } }
+    parse_release_tag(tag)?
+}
+
+/// The member `tag_name` of a release, or why there is none in the words of serde.
+priv fn release_tag(body: [u8]) -> str fails { ai.Error } {
+    let v = core.parse_json_bytes(body) catch { e => fail ai.Error.new("$e") }
+    let end: u64 = 0
+    let _ = core.parse_json_prefix(body, mut end) ?? core.Json.Null
+    if v.is_array() && v.count() == 0 { fail ai.Error.new("invalid length 0, expected struct GitHubRelease with 1 element${coding.position_text(body, end)}") }
+    if !v.is_object() { fail ai.Error.new("${ai.wrong_type(v, "struct GitHubRelease").text}${coding.position_text(body, end)}") }
+    let place = coding.member_place(body, 0, "tag_name") ?? fail ai.Error.new("missing field `tag_name`${coding.position_text(body, end)}")
+    let tag = v.get("tag_name") ?? fail ai.Error.new("missing field `tag_name`")
+    if tag.as_str() is .Some(text) { return text.to_owned() }
+    fail ai.Error.new("${ai.wrong_type(tag, "a string").text}${coding.position_text(body, coding.wrong_value_at(body, place.0, place.1))}")
 }
 
 priv fn download(c: ai.Client, url: str) -> Vec<u8> needs { ai.Io } fails { ai.Error } {
