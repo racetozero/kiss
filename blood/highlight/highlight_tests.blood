@@ -112,6 +112,20 @@ test "one pass per line finds what one search per pattern finds" {
     }
 }
 
+test "an engine that starts over ends the lines it has given out" {
+    let e = Engine.new()
+    let .Some(lines) = e.start("rust", .CatppuccinMocha) else { fail NotFound {} }
+    assert lines.push_line(mut e, "fn a() {") is .Some(_)
+    e.trim()
+    assert lines.push_line(mut e, "}") is .Some(_)
+    let empty: Vec<u32> = []
+    while e.plans.len() <= 6_000 { e.plans.push(Plan { entries: [], cells: empty.clone(), lists: [], anchored: false }) }
+    let .Some(after) = e.highlight_block("fn", "rust", .CatppuccinLatte) else { fail NotFound {} }
+    assert after[0] == "\x1b[38;2;136;57;239mfn\x1b[0m"
+    assert e.plans.len() < 10
+    assert lines.push_line(mut e, "}") is .None
+}
+
 test "every syntax decodes and its patterns compile" {
     let e = Engine.new()
     for i in 0..RECORD_PLACES.len() { e.syntaxes.load(i) }

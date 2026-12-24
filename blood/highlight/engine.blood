@@ -24,6 +24,8 @@ pub struct Engine {
     priv idle: Vec<u32> = []
     /// Always search as syntect does.
     priv exactly: bool = false
+    /// Counts how often the engine has started over.
+    priv age: u32 = 0
 }
 
 /// A pattern in a scanning plan.
@@ -80,6 +82,7 @@ struct Level {
 /// The state between two lines of one block of code.
 pub struct Lines {
     priv styles: u64
+    priv age: u32
     priv levels: Vec<Level>
     priv prototypes: Vec<u32> = []
     /// Heights of the stack where a match came from a prototype. Prototypes below the last one do
@@ -109,8 +112,11 @@ struct Searched {
 priv const HIGHEST: u64 = 100
 /// Stands for a pattern that cannot be compiled, and so never matches.
 priv const BROKEN: u32 = std.u32.MAX - 1
-/// Forget the resolved colors when code has brought about more stacks of scopes than this.
-priv const MOST_PATHS: u64 = 100_000
+/// Bounds on what an engine keeps. Plans grow with the texts that patterns must repeat, such as
+/// the names of here-documents, and paths with the different stacks of scopes. A run over 1,657
+/// real files in 110 syntaxes and both themes reaches one of the bounds once.
+priv const MOST_PLANS: u64 = 6_000
+priv const MOST_PATHS: u64 = 60_000
 
 pub fn Engine.new() -> Engine {
     Engine {
@@ -137,10 +143,7 @@ pub fn Engine.start(mut e: Engine, language: str, theme: ThemeName) -> Option<Li
     if e.syntaxes.first_context[syntax.to_u64()] == NONE { e.syntaxes.load(syntax.to_u64()) }
     let styles: Option<u64> = .None
     for i in 0..e.styles.len() {
-        if e.styles[i].theme == theme {
-            if e.styles[i].known.len() > MOST_PATHS { e.styles[i] = Styles.new(theme) }
-            styles = .Some(i)
-        }
+        if e.styles[i].theme == theme { styles = .Some(i) }
     }
     if styles is .None {
         styles = .Some(e.styles.len())
@@ -153,7 +156,18 @@ pub fn Engine.start(mut e: Engine, language: str, theme: ThemeName) -> Option<Li
         plan: NONE,
         plan_from: 0,
     }
-    .Some(Lines { styles: styles ?? 0, levels: [level] })
+    .Some(Lines { styles: styles ?? 0, age: e.age, levels: [level] })
+}
+
+/// Starts over if the engine has grown past its bounds.
+fn Engine.trim(mut e: Engine) {
+    let paths: u64 = 0
+    for s in e.styles { paths += s.known.len() }
+    if e.plans.len() <= MOST_PLANS && paths <= MOST_PATHS { return }
+    let fresh = Engine.new()
+    fresh.exactly = e.exactly
+    fresh.age = e.age + 1
+    e = fresh
 }
 
 /// Parses `text`, one line with its newline, and leaves the changes of scope in `e.changes`.

@@ -14,7 +14,8 @@ pub fn highlight_block(code: str, language: str, theme: ThemeName) -> Option<Vec
     e.highlight_block(code, language, theme)
 }
 
-/// As the free function, with everything that earlier calls have decoded.
+/// As the free function, with everything that earlier calls have decoded. An engine that has grown
+/// large starts over here, which ends every `Lines` it has given out.
 pub fn Engine.highlight_block(mut e: Engine, code: str, language: str, theme: ThemeName) -> Option<Vec<str>> {
     let text: [u8] = code
     if text.len() > MOST_BYTES { return .None }
@@ -29,6 +30,7 @@ pub fn Engine.highlight_block(mut e: Engine, code: str, language: str, theme: Th
     }
     if text.len() - line_start > MOST_LINE_BYTES { return .None }
     if newlines + (if line_start < text.len() { 1 } else { 0 }) > MOST_LINES { return .None }
+    e.trim()
     let lines = e.start(language, theme)?
     let end = text.len()
     while end > 0 && text[end - 1] == '\n' { end -= 1 }
@@ -43,9 +45,10 @@ pub fn Engine.highlight_block(mut e: Engine, code: str, language: str, theme: Th
 }
 
 /// Highlights the next line, given without its newline. Lines that are done need no second look
-/// when more code arrives. Returns `.None` if the syntax refers to one that does not exist; the
-/// whole block is then shown plain.
+/// when more code arrives. Returns `.None` if the syntax refers to one that does not exist, or if
+/// the engine has started over since; the whole block is then shown plain or highlighted again.
 pub fn Lines.push_line(mut st: Lines, mut e: Engine, line: str) -> Option<str> {
+    if st.age != e.age { return .None }
     let text: Vec<u8> = Vec.with_capacity(line.len() + 1)
     let bytes: [u8] = line
     for b in bytes { text.push(b) }
