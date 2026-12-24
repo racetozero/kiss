@@ -35,14 +35,35 @@ priv fn unexpected(v: core.Json) -> str {
         .Int(n) => "integer `$n`"
         .UInt(n) => "integer `$n`"
         .Float(_) => "floating point `${v.dump()}`"
-        .Str(s) => {
-            let out = std.bytes.Bytes.new()
-            core.push_json_str(mut out, s)
-            "string ${out.into_str() ?? ""}"
-        }
+        .Str(s) => "string ${debug_text(s)}"
         .Array(_) => "sequence"
         .Object(_) => "map"
     }
+}
+
+/// `s` as Rust's `{:?}` writes it, with the quotes.
+///
+/// shortcut: outside of the common ranges, Rust also escapes combining marks and unassigned
+/// characters. `diagrams` has the whole table; use it here when an error text needs them.
+priv fn debug_text(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        match c {
+            0 => out.push("\\0")
+            '\t' => out.push("\\t")
+            '\n' => out.push("\\n")
+            '\r' => out.push("\\r")
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            _ => {
+                let is_format = c >= 0x2000 && c <= 0x200f || c >= 0x2028 && c <= 0x202f || c >= 0x205f && c <= 0x206f || c == 0xad || c == 0x3000 || c == 0xfeff
+                let is_escaped = c < 32 || c >= 127 && c <= 160 || c >= 0x300 && c <= 0x36f || c >= 0xe000 && c <= 0xf8ff || is_format
+                if is_escaped { out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}") } else { out.push_scalar(c) }
+            }
+        }
+    }
+    out.push("\"")
+    out
 }
 
 /// The error of serde for a value of the wrong type.

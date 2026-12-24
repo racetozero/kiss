@@ -62,7 +62,7 @@ priv fn serve(s: sdk.Session, listen: Option<str>) -> Option<ai.Error> needs { s
                     let address = std.sys.SocketAddr.parse(text) catch { std.Malformed { .. } => fail ai.Error.new("invalid --rpc-listen address '$text': invalid socket address syntax") }
                     sdk.serve_websocket(s, address)?
                 } else {
-                    sdk.serve_stdio(s)?
+                    sdk.serve_stdio(s)
                 }
             }
             if done is .Err(error) { failed = .Some(error.clone()) }

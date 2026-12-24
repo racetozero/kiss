@@ -310,6 +310,8 @@ priv fn drive_socket(mut lease: Lease, body: core.Json, continues: bool, mut b: 
 /// Reads one response. Answers `false` when the server does not know the response to continue.
 priv fn read_response(mut lease: Lease, may_retry: bool, mut b: Builder, mut state: ResponsesState, emit: Event -> ()) -> bool needs { Io } fails { SocketFailure } {
     loop {
+        // One read may bring many messages, and an abort counts at once.
+        if std.tasks.scope_cancelled() { fail SocketFailure { text: "Request aborted", aborted: true } }
         let event = try { lease.ws.next(.None)? } catch { e => fail socket_failure(e) }
         let text = match event {
             .Message(.Text(t)) => t.clone()

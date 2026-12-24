@@ -36,7 +36,7 @@ priv fn ask_aside(s: AgentSession, e: Engine, move r: SideRequest, cancel: core.
 
     let usage = ai.Usage {}
     for m in messages { if m is .Assistant(a) { usage.add(a.usage) } }
-    record_usage(s, session_id, kind, model.provider, model.id, usage)
+    record_usage(s, session_id, UsageEntry { kind, provider: model.provider.clone(), model: model.id.clone(), usage: usage.clone() })
     if cancel.is_cancelled() { fail ai.Error.new("request cancelled") }
     let .Some(at) = last_answer(messages) else { fail ai.Error.new("the provider returned no answer") }
     let .Assistant(answer) = messages[at] else { fail ai.Error.new("the provider returned no answer") }

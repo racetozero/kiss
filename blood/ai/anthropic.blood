@@ -175,6 +175,8 @@ priv fn read_anthropic(mut x: net.Exchange, mut b: Builder, mut state: Anthropic
         // A stream may end without the empty line after its last event.
         if !open { parser.finish() }
         while parser.next() is .Some(event) {
+            // One read may bring many events, and an abort counts at once.
+            if std.tasks.scope_cancelled() { return .Aborted }
             let flow = anthropic_event(event.has_name, parser.name(event), parser.data(event), mut b, mut state, emit)
             if !(flow is .Continue) { return flow }
         }

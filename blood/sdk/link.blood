@@ -1,0 +1,136 @@
+/// One client that sends lines and gets lines, over a pair of streams or over WebSocket. One task
+/// writes, so that lines never mix; every task may put lines into the queue.
+namespace sdk
+
+/// What a client gets.
+priv enum Outgoing {
+    Line(str)
+    /// A whole frame of a WebSocket.
+    Frame(Vec<u8>)
+}
+
+/// The connection to a client. A server forks [[Link.write]], reads with [[Link.read]], and calls
+/// [[Link.finish]] when every answer is in the queue.
+pub struct Link {
+    priv queue: std.sync.Channel<Outgoing>
+    /// Wakes the reader when the client takes nothing any more.
+    priv reader: Mutex<Option<std.sync.InboxSignal>>
+}
+
+pub fn Link.new() -> Link { Link { queue: std.sync.Channel.unbounded<Outgoing>(), reader: Mutex.new(.None) } }
+
+pub fn Link.release(move l: Link) {
+    let Link { queue, reader } = move l
+    std.sync.Channel.release(move queue)
+    if move Mutex.into_inner(move reader) is .Some(signal) { signal.release() }
+}
+
+/// Sends a line, which has no line break. Lines for a client that is gone are dropped.
+pub fn Link.put(l: Link, move line: str) { let _ = l.queue.try_send(.Line(line)) }
+
+/// No more lines come. [[Link.write]] returns after the last one.
+pub fn Link.finish(l: Link) { std.sync.Channel.close(l.queue) }
+
+/// Where the lines go.
+@derive(Copy, Eq)
+priv enum LinkKind {
+    /// Each line ends with a line feed.
+    Stream
+    /// Each line is a message.
+    WebSocket
+}
+
+/// The most bytes that one write takes from the queue, and one read from the client.
+priv const LINK_BATCH: u64 = 65_536
+
+/// Writes the lines to `output` until [[Link.finish]], or until nobody reads them.
+pub fn Link.write(l: Link, output: std.os.Fd) needs { std.sys.Fs, std.sys.Net } { write_queue(l, output, .Stream) }
+
+priv fn write_queue(l: Link, fd: std.os.Fd, kind: LinkKind) needs { std.sys.Fs, std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    let codec = net.WsCodec.new(true)
+    while (try l.queue.recv()).ok() is .Some(first) {
+        out.clear()
+        push_out(codec, first, kind, mut out)
+        while out.len() < LINK_BATCH && l.queue.try_recv().ok() is .Some(more) { push_out(codec, more, kind, mut out) }
+        let written = if kind is .Stream { try std.sys.Fs.write_all(fd, out) } else { try std.sys.Net.send(fd, out) }
+        if written.is_err() {
+            l.finish()
+            l.reader.with { mut r => if r is .Some(signal) { let _ = signal.signal() } }
+            return
+        }
+    }
+}
+
+priv fn push_out(codec: net.WsCodec, next: Outgoing, kind: LinkKind, mut out: std.bytes.Bytes) {
+    match next {
+        .Frame(bytes) => out.push_bytes(bytes)
+        .Line(line) => if kind is .Stream {
+            out.push_str(line)
+            out.push_byte('\n')
+        } else {
+            codec.encode(.Text(line.clone()), 0, mut out)
+        }
+    }
+}
+
+/// Why a server stopped reading.
+@derive(Eq)
+priv enum ReadEnd {
+    /// The input ended, the caller had enough, or the client or the scope is gone.
+    Ended
+    Failed(str)
+}
+
+/// Reads `fd` and hands over each piece, and an empty one at its end. It stops when `use_piece`
+/// answers false, when the client takes no lines any more, or when the scope is cancelled.
+priv fn read_pieces(l: Link, fd: std.os.Fd, use_piece: [u8] -> bool) -> ReadEnd needs { std.sys.Fs, std.sys.Poll } {
+    // A poller knows nothing of files, and a file never lets a reader wait. The same holds for
+    // devices such as /dev/null, which a poller refuses.
+    let is_file = (try std.sys.Fs.stat_fd(fd)).ok() is .Some(st) && st.kind is .File
+    let slot = std.sync.IoSlot.new()
+    let wake = slot.inbox()
+    set_reader(l, slot.inbox_signal(wake))
+    let sources: Vec<std.sync.WaitSource> = [wake]
+    if !is_file && (try slot.io(fd.borrow(), std.sys.Interest.of(.Readable))).ok() is .Some(source) { sources.push(source) }
+    let chunk = std.bytes.Bytes.with_capacity(LINK_BATCH)
+    let end = ReadEnd.Ended
+    while !std.sync.Channel.is_closed(l.queue) && !std.tasks.scope_cancelled() {
+        // Any other answer comes from the writer or from the end of the scope.
+        if sources.len() > 1 && (try std.sync.wait_any(mut slot, sources, .None)).ok() != .Some(.Some(1)) { break }
+        chunk.clear()
+        let failed = (try std.sys.Fs.read_some(fd, mut chunk)).err()
+        if failed is .Some(e) {
+            end = .Failed(ai.io_text(e))
+            break
+        }
+        if !use_piece(chunk) || chunk.is_empty() { break }
+    }
+    set_reader(l, .None)
+    std.sync.IoSlot.close(move slot) ?? ()
+    end
+}
+
+/// Says whom the writer wakes.
+priv fn set_reader(l: Link, move signal: Option<std.sync.InboxSignal>) {
+    let other = move signal
+    l.reader.with { mut r => std.mem.swap(mut r, mut other) }
+    if move other is .Some(old) { old.release() }
+}
+
+/// Reads lines from `input` until it ends, `use_line` answers false, or nobody reads the answers.
+/// `use_line` gets the bytes without the line feed, and whether there was one. A read that fails
+/// answers its text.
+pub fn Link.read(l: Link, input: std.os.Fd, use_line: ([u8], bool) -> bool) -> Option<str> needs { std.sys.Fs, std.sys.Poll } {
+    let buffer = LineBuffer.new()
+    let goes_on = true
+    let end = read_pieces(l, input) { piece =>
+        if piece.is_empty() {
+            if !buffer.buffer.is_empty() { let _ = use_line(buffer.buffer, false) }
+        } else {
+            each_line(mut buffer, piece, { line => goes_on = goes_on && use_line(line, true) })
+        }
+        goes_on
+    }
+    if end is .Failed(why) { .Some(why.clone()) } else { .None }
+}

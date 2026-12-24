@@ -96,7 +96,9 @@ fn Class.fold(mut c: Class) {
         for _ in 0..read_number(mut at) {
             key += read_number(mut at)
             while i < n && c.ranges[i].1 < key { i += 1 }
-            let is_member = i < n && c.ranges[i].0 <= key
+            // The keys are in order, so a class of one letter needs only the start of the table.
+            if i == n { break }
+            let is_member = c.ranges[i].0 <= key
             for _ in 0..read_number(mut at) {
                 let z = read_number(mut at)
                 if !is_member { continue }

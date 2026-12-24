@@ -50,7 +50,7 @@ priv fn line_with(lines: Vec<str>, text: str) -> core.Json {
 
 /// Serves the session until `stop`, and closes the output as the end of a process does.
 priv fn serve_for_test(s: Session, input: std.os.Fd, output: std.os.Fd, stop: core.Cancel) needs { Io, agent.Tools } {
-    stop.run() { serve_streams(s, input, output) ?? () }
+    stop.run() { serve_streams(s, input, output) }
     std.sys.Net.shutdown_write(output) ?? ()
     // Tells the client that the server has ended.
     stop.cancel()

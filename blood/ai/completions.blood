@@ -147,6 +147,8 @@ priv fn read_completions(mut x: net.Exchange, mut b: Builder, mut state: ChatSta
         }
         if !open { return .Done }
         while parser.next() is .Some(event) {
+            // One read may bring many events, and an abort counts at once.
+            if std.tasks.scope_cancelled() { return .Aborted }
             let data = parser.data(event)
             if data == b"[DONE]" { return .Done }
             if chat_chunk(data, mut b, mut state, emit) is .Some(why) { return .Failed(why) }

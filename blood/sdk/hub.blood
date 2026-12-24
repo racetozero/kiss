@@ -102,6 +102,14 @@ pub fn EventStream.recv(e: EventStream) -> Option<str> {
     }
 }
 
+/// Ends the stream now, also for a task that waits in [[EventStream.recv]].
+pub fn EventStream.end(e: EventStream) {
+    e.hub.with { h =>
+        forget_reader(h, e.id)
+        let _ = h.changed.signal()
+    }
+}
+
 /// The next event when one is there already.
 pub fn EventStream.try_recv(e: EventStream) -> Option<str> { e.hub.with { h => take_event(h, e.id) }.0 }
 
