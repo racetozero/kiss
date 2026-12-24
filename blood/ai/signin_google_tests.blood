@@ -1,0 +1,128 @@
+namespace ai
+
+/// The JSON in one part of a proof or a token.
+priv fn token_part(token: str, i: u64) -> core.Json {
+    let parts = token.split(".")
+    if i >= parts.len() { return .Null }
+    json(std.text.from_utf8_lossy(std.enc.base64_decode_vec(parts[i], .UrlNoPad) ?? []))
+}
+
+/// A login that is bound to a new key.
+priv fn bound_login() -> OAuthCredential needs { net.Kc } fails { Error } {
+    let login = ended_login("refresh-token")
+    login.dpop_key = .Some(new_dpop_key()?)
+    login
+}
+
+test "dpop proof verifies with the public jwk after a reload" {
+    provide { Io } {
+        let login = bound_login()?
+        // The key goes through the form that `auth.json` has. The signature is checked against the
+        // public point in `p256.c`, and by the oracle.
+        let stored = oauth_from_json(json(AuthEntry.OAuth(login.clone()).to_json().dump()))?
+        assert stored.dpop_key == login.dpop_key
+        let .Some(key) = stored.dpop_key else { return }
+        let proof = dpop_proof(key, "https://oauth2.googleapis.com/token", "jti-1", .Some("n-1"), 1_700_000_000)?
+        assert token_part(proof, 0).dump() == "{\"typ\":\"dpop+jwt\",\"alg\":\"ES256\",\"jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"${key.x}\",\"y\":\"${key.y}\"}}"
+        assert token_part(proof, 1).dump() == "{\"jti\":\"jti-1\",\"htm\":\"POST\",\"htu\":\"https://oauth2.googleapis.com/token\",\"iat\":1700000000,\"nonce\":\"n-1\"}"
+        assert (std.enc.base64_decode_vec(proof.split(".")[2], .UrlNoPad) ?? []).len() == 64
+        // A key whose private number belongs to another point cannot sign.
+        let mixed = key.clone()
+        mixed.d = new_dpop_key()?.d
+        assert (try dpop_proof(mixed, "u", "j", .None, 1)) is .Err(e) && e.text.contains("sign in again")
+    }
+}
+
+test "authorization url has pkce state nonce and the quota scope" {
+    provide { Io } {
+        let pending = GoogleUltraLogin {}.start("http://127.0.0.1:4321/oauth2callback")?
+        let url = pending.authorization_url
+        assert param(url, "redirect_uri") == "http://127.0.0.1:4321/oauth2callback" && param(url, "response_type") == "code"
+        assert param(url, "code_challenge_method") == "S256" && param(url, "state") == pending.state && param(url, "nonce") == pending.nonce
+        assert param(url, "scope").split(" ").any({ scope => scope == GOOGLE_QUOTA_SCOPE })
+    }
+}
+
+test "pasted url must carry this sign ins state" {
+    provide { Io } {
+        let pending = GoogleUltraLogin {}.start("http://127.0.0.1:1/x")?
+        let state = pending.state
+        assert google_code(pending, "http://127.0.0.1:1/x?state=$state&code=abc")? == "abc"
+        assert google_code(pending, "?state=$state&code=abc")? == "abc"
+        assert (try google_code(pending, "http://127.0.0.1:1/x?state=other&code=abc")) is .Err(e) && e.text.contains("state mismatch")
+        assert (try google_code(pending, "http://127.0.0.1:1/x?state=$state&error=access_denied")) is .Err(e) && e.text.contains("canceled")
+    }
+}
+
+test "id token must match issuer audience and nonce" {
+    provide { Io } {
+        let good = fake_jwt("{\"iss\":\"https://accounts.google.com\",\"aud\":\"client\",\"nonce\":\"n\",\"exp\":${now_ms() / 1000 + 3600}}")
+        assert (try check_id_token(good, "n", "client")).is_ok()
+        assert (try check_id_token(good, "other", "client")).is_err()
+        assert (try check_id_token(good, "n", "other")).is_err()
+        assert (try check_id_token("", "n", "client")).is_err()
+        let ended = fake_jwt("{\"iss\":\"https://accounts.google.com\",\"aud\":\"client\",\"nonce\":\"n\",\"exp\":1}")
+        assert (try check_id_token(ended, "n", "client")).is_err()
+    }
+}
+
+test "refresh retries with googles nonce and keeps it" {
+    provide { Io, std.sys.Net.Live } {
+        let login = bound_login()?
+        let replies: Vec<Vec<net.Step>> = [
+            net.reply("400 X", "DPoP-Nonce: nonce-1\r\n", "{\"error\":\"use_dpop_nonce\"}")
+            net.reply("200 X", "", "{\"access_token\":\"new\",\"expires_in\":3599}")
+        ]
+        let (out, seen) = against(replies) { c, url => match (try GoogleUltraLogin { token_url: "$url/token" }.refresh(c, login)) {
+            .Ok(fresh) => "${fresh.access} ${fresh.refresh} ${fresh.dpop_nonce ?? "-"} ${fresh.dpop_key == login.dpop_key}"
+            .Err(e) => e.full()
+        } }?
+        assert out == "new refresh-token nonce-1 true"
+        assert seen.len() == 2 && seen[0].contains("grant_type=refresh_token")
+        assert token_part(net.header_in(seen[0], "dpop"), 1).get("nonce") is .None
+        assert pick_str(token_part(net.header_in(seen[1], "dpop"), 1), "nonce") == "nonce-1"
+    }
+}
+
+test "refresh uses googles clock after invalid dpop proof" {
+    provide { Io, std.sys.Net.Live } {
+        let login = bound_login()?
+        let replies: Vec<Vec<net.Step>> = [
+            net.reply("400 X", "Date: Mon, 01 Jan 2024 00:00:00 GMT\r\n", "{\"error\":\"invalid_dpop_proof\"}")
+            net.reply("200 X", "", "{\"access_token\":\"new\"}")
+        ]
+        let (out, seen) = against(replies) { c, url => outcome(try GoogleUltraLogin { token_url: "$url/token" }.refresh(c, login)) }?
+        assert out == "new refresh-token"
+        assert pick(token_part(net.header_in(seen[1], "dpop"), 1), "iat").dump() == "1704067200"
+    }
+}
+
+test "an expired grant asks to sign in again" {
+    provide { Io, std.sys.Net.Live } {
+        let login = bound_login()?
+        let (out, _) = against([net.reply("400 X", "", "{\"error\":\"invalid_grant\"}")]) { c, url => outcome(try GoogleUltraLogin { token_url: "$url/token" }.refresh(c, login)) }?
+        assert out.contains("kiss login google-ai-ultra")
+    }
+}
+
+test "code exchange signs the codes hash and requires the quota scope" {
+    provide { Io, std.sys.Net.Live } {
+        let pending = GoogleUltraLogin {}.start("http://127.0.0.1:1/oauth2callback")?
+        let id_token = fake_jwt("{\"iss\":\"accounts.google.com\",\"aud\":\"${GoogleUltraLogin {}.client_id}\",\"nonce\":\"${pending.nonce}\",\"exp\":${now_ms() / 1000 + 60}}")
+        let replies: Vec<Vec<net.Step>> = []
+        for granted in ["openid $GOOGLE_QUOTA_SCOPE", "openid"] {
+            replies.push(net.reply("200 X", "", "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"scope\":\"$granted\",\"id_token\":\"$id_token\"}"))
+        }
+        let (out, seen) = against(replies) { c, url =>
+            let l = GoogleUltraLogin { token_url: "$url/token" }
+            let first = match (try l.finish(c, pending, "http://127.0.0.1:1/oauth2callback?state=${pending.state}&code=the-code")) {
+                .Ok(login) => "${login.dpop_key == .Some(pending.key.clone())}"
+                .Err(e) => e.full()
+            }
+            "$first|${outcome(try l.finish(c, pending, "http://127.0.0.1:1/oauth2callback?state=${pending.state}&code=the-code"))}"
+        }?
+        assert out.starts_with("true|") && out.contains("did not grant access")
+        assert pick_str(token_part(net.header_in(seen[0], "dpop"), 1), "jti") == std.enc.base64_str(std.crypto.sha256("the-code"), .UrlNoPad)
+        assert seen[0].contains("grant_type=authorization_code") && seen[0].contains("code_verifier=")
+    }
+}

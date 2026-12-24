@@ -23,12 +23,13 @@ pub struct ScriptServer {
     /// Each request as it arrived, head and body.
     pub seen: Mutex<Vec<str>>
     pub connections: Atomic<u64>
+    priv stopped: Atomic<u64>
 }
 
 pub fn ScriptServer.new() -> ScriptServer needs { std.sys.Net } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     let port = std.sys.Net.local_port(listener) ?? 0
-    ScriptServer { listener: move listener, port, seen: Mutex.new([]), connections: Atomic.new(0) }
+    ScriptServer { listener: move listener, port, seen: Mutex.new([]), connections: Atomic.new(0), stopped: Atomic.new(0) }
 }
 
 pub fn ScriptServer.url(s: ScriptServer, path: str) -> str { "http://127.0.0.1:${s.port}$path" }
@@ -39,6 +40,13 @@ pub fn ScriptServer.close(move s: ScriptServer) -> Vec<str> needs { std.sys.Net 
     Mutex.into_inner(move seen)
 }
 
+/// Ends [[ScriptServer.serve]] while it waits for a client, when fewer requests came than replies.
+pub fn ScriptServer.stop(s: ScriptServer) needs { std.sys.Net } {
+    s.stopped.store(1, .Release)
+    // A cancelled task still waits in `accept`, and only a client ends that.
+    if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
 /// Serves `replies` one after another, then returns. A reply that ends without [[Step.Hangup]]
 /// leaves its connection open for the next request.
 pub fn ScriptServer.serve(s: ScriptServer, replies: Vec<Vec<Step>>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -46,6 +54,7 @@ pub fn ScriptServer.serve(s: ScriptServer, replies: Vec<Vec<Step>>) needs { std.
     while i < replies.len() {
         let fd = std.sys.Net.accept(s.listener)?
         defer std.sys.Net.close_quiet(move fd)
+        if s.stopped.load(.Acquire) != 0 { return }
         let _ = s.connections.fetch_add(1, .Relaxed)
         let rx = std.bytes.Bytes.new()
         while i < replies.len() {

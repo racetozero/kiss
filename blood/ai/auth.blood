@@ -137,11 +137,15 @@ priv fn oauth_from_json(v: core.Json) -> OAuthCredential fails { Error } {
         client_id: opt_text(v, "clientId")?
         available_model_ids: if given(v, "availableModelIds") is .Some(x) { .Some(texts(x)?) } else { .None }
         dpop_key: if given(v, "dpopKey") is .Some(k) {
-            .Some(DpopKey { kty: need_text(k, "kty")?, crv: need_text(k, "crv")?, x: need_text(k, "x")?, y: need_text(k, "y")?, d: need_text(k, "d")? })
+            .Some(dpop_key_from(k)?)
         } else { .None }
         dpop_nonce: opt_text(v, "dpopNonce")?
         gateway: opt_text(v, "gateway")?
     }
+}
+
+priv fn dpop_key_from(k: core.Json) -> DpopKey fails { Error } {
+    DpopKey { kty: need_text(k, "kty")?, crv: need_text(k, "crv")?, x: need_text(k, "x")?, y: need_text(k, "y")?, d: need_text(k, "d")? }
 }
 
 priv fn auth_to_json(auth: Dict<AuthEntry>) -> core.Json {
@@ -392,9 +396,9 @@ pub fn Client.is_signed_in_local(c: Client, provider: str, declared: Dict<str>) 
 }
 
 /// Resolves a local credential, and then tries one automatic import from another tool.
-pub fn Client.resolve_api_key(c: Client, provider: str, declared: Dict<str>) -> Option<str> needs { std.sys.Fs } {
+pub fn Client.resolve_api_key(c: Client, provider: str, declared: Dict<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if c.resolve_credential_local(provider, declared) is .Some(found) { return .Some(found.value().to_owned()) }
-    if !auto_import_unique(c, provider) { return .None }
+    if (c.auto_import(provider, c.external_logins()) ?? .None) is .None { return .None }
     if c.resolve_credential_local(provider, declared) is .Some(found) { .Some(found.value().to_owned()) } else { .None }
 }
 
@@ -412,12 +416,12 @@ pub fn Client.resolve_credential(c: Client, provider: str, declared: Dict<str>) 
     if stored is .Some(entry) {
         if provider == "azure" && is_entra(entry) { return .Some(.Bearer(entra_access_token(c)?)) }
         if entry is .OAuth(login) {
-            if provider == "radius" { check_radius_issuer(c, login)? }
+            if provider == "radius" { RadiusLogin.from_env(c.env).check_issuer(login)? }
             if refreshes(provider) && login.is_expired() { return .Some(.Bearer(c.refreshed_token(provider, login)?)) }
         }
     }
     let local = c.resolve_credential_local(provider, declared)
-    if local is .None && provider != "azure" && auto_import_unique(c, provider) { local = c.resolve_credential_local(provider, declared) }
+    if local is .None && provider != "azure" && c.auto_import(provider, c.external_logins())? is .Some(_) { local = c.resolve_credential_local(provider, declared) }
     let .Some(found) = local else { return .None }
     if provider == "azure" { return .Some(found) }
     // Only the markers that stand for a token of request time are replaced here, so a provider
@@ -428,12 +432,51 @@ pub fn Client.resolve_credential(c: Client, provider: str, declared: Dict<str>) 
     .Some(if c.is_bearer_access_token(provider, value) { .Bearer(move value) } else { .ApiKey(move value) })
 }
 
-/// Refreshes the login and saves it. One refresh runs at a time for each provider, so a stalled
-/// one does not hold up the others.
-priv fn Client.refreshed_token(c: Client, provider: str, login: OAuthCredential) -> str needs { Io } fails { Error } {
+/// Waits until no other request refreshes the token of `provider`. The caller then removes the name
+/// from [[Client.refreshing]] when it is done.
+priv fn Client.take_turn(c: Client, provider: str) needs { std.tasks.Tasks } fails { Error } {
     while !c.refreshing.with({ mut busy => busy.insert(provider.clone()) }) {
         std.tasks.sleep(std.time.millis(20)) ?? fail Error { text: "request cancelled" }
     }
+}
+
+/// A token that the client itself keeps until `margin_ms` before its end. `request` gets a new one.
+priv fn kept_token(c: Client, name: str, margin_ms: i64, request: () -> Result<ShortToken, Error>) -> str needs { Io } fails { Error } {
+    let turn = "$name token"
+    c.take_turn(turn)?
+    defer { let _ = c.refreshing.with({ mut busy => busy.remove(turn) }) }
+    let old: Option<ShortToken> = c.kept.with { kept => kept.get_cloned_str(name) }
+    if old is .Some(t) && t.ends > now_ms() + margin_ms { return t.token.clone() }
+    match request() {
+        .Ok(fresh) => {
+            c.kept.with { mut kept => kept.insert(name.clone(), fresh.clone()) }
+            fresh.token.clone()
+        }
+        .Err(e) => fail e.clone()
+    }
+}
+
+/// Refreshes the OAuth login of `provider`, which is one of the names in [[refreshes]].
+priv fn refresh_oauth(c: Client, provider: str, login: OAuthCredential) -> OAuthCredential needs { Io } fails { Error } {
+    match provider {
+        "anthropic" => AnthropicLogin.from_env(c.env).refresh(c, login)?
+        "openai-codex" => (CodexLogin {}).refresh(c, login)?
+        "openai" => CodexLogin.chatgpt(.None).refresh(c, login)?
+        "github-copilot" => copilot_refresh(c, login)?
+        "kimi-coding" => KimiLogin.from_env(c.env).refresh(c, login)?
+        "meta" => (MetaLogin {}).refresh(c, login)?
+        "xai" => (XaiLogin {}).refresh(c, login)?
+        "radius" => RadiusLogin.from_env(c.env).refresh(c, login)?
+        "cursor" => (CursorLogin {}).refresh(c, login)?
+        "google-ai-ultra" => (GoogleUltraLogin {}).refresh(c, login)?
+        _ => fail Error { text: "kiss cannot refresh the $provider login. Sign in again with `kiss login $provider`" }
+    }
+}
+
+/// Refreshes the login and saves it. One refresh runs at a time for each provider, so a stalled
+/// one does not hold up the others.
+priv fn Client.refreshed_token(c: Client, provider: str, login: OAuthCredential) -> str needs { Io } fails { Error } {
+    c.take_turn(provider)?
     defer { let _ = c.refreshing.with({ mut busy => busy.remove(provider) }) }
     // Another request can finish the refresh while this one waits, so read the file again.
     let current = match c.auth_entry(provider) {
@@ -580,15 +623,4 @@ priv fn normalize_gateway_base_url(provider: str, base_url: str) -> (str, str) f
 /// was one.
 pub fn Client.remove_api_key(c: Client, provider: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     forget_at(need_auth_path(c)?, provider)?
-}
-
-/// Refuses a Radius sign-in that another gateway issued, so that its tokens never go to this one.
-/// A sign-in without a gateway passes.
-priv fn check_radius_issuer(c: Client, login: OAuthCredential) fails { Error } {
-    let .Some(issuer) = login.gateway else { return }
-    let gateway = if c.env.vars.get_view("RADIUS_GATEWAY") is .Some(g) { g.to_owned() } else { "https://radius.pi.dev" }
-    let origin = if (try std.url.parse(gateway)).ok() is .Some(url) { url.origin() } else { gateway }
-    if issuer != origin {
-        fail Error { text: "This Radius sign-in is from $issuer, but RADIUS_GATEWAY is $origin. Run `kiss login radius` to sign in to $origin, or set RADIUS_GATEWAY=$issuer" }
-    }
 }

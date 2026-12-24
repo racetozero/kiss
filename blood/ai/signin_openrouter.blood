@@ -1,0 +1,60 @@
+/// The browser login of OpenRouter, which gives an API key that does not expire.
+namespace ai
+
+pub struct OpenRouterLogin {
+    pub authorize_url: str = "https://openrouter.ai/auth"
+    pub token_url: str = "https://openrouter.ai/api/v1/auth/keys"
+    pub callback_host: str = "127.0.0.1"
+    pub timeout_ms: u64 = 300_000
+}
+
+pub fn OpenRouterLogin.from_env(env: Environment) -> OpenRouterLogin { OpenRouterLogin { callback_host: callback_host(env) } }
+
+pub struct OpenRouterPending { pub authorization_url: str, priv verifier: str }
+
+pub fn OpenRouterLogin.start(l: OpenRouterLogin, callback: str) -> OpenRouterPending needs { std.sys.Random } fails { Error } {
+    let pkce = new_pkce(64)?
+    let url = with_query(l.authorize_url, [("callback_url", callback.clone()), ("code_challenge", pkce.challenge.clone()), ("code_challenge_method", "S256")])?
+    OpenRouterPending { authorization_url: url, verifier: pkce.verifier.clone() }
+}
+
+/// The code in what the user pasted: the callback URL, its query, or the code alone.
+priv fn openrouter_code(input: str) -> str fails { Error } {
+    let value = trim(input).to_owned()
+    if (try std.url.parse(value)).ok() is .Some(url) { return query_value(url, "code") ?? fail Error { text: "OpenRouter callback URL has no code" } }
+    if value.contains("code=") { return openrouter_code("http://localhost/?$value")? }
+    if value.is_empty() { fail Error { text: "OpenRouter authorization code cannot be empty" } }
+    value
+}
+
+pub fn OpenRouterLogin.finish(l: OpenRouterLogin, c: Client, pending: OpenRouterPending, input: str) -> OAuthCredential needs { Io } fails { Error } {
+    let body = member("code", core.Json.str(openrouter_code(input)?))
+    body.set_str("code_verifier", pending.verifier)
+    body.set_str("code_challenge_method", "S256")
+    let reply = auth_send(c, AuthCall { url: l.token_url.clone(), headers: [("accept", "application/json")], json: .Some(move body) })?
+    let v = reply_json(reply, "OpenRouter OAuth returned invalid JSON")?
+    if !reply.ok {
+        let detail = v.get_str("error_description") ?? v.get_str("message") ?? v.get_str("error") ?? "unknown error"
+        fail Error { text: "OpenRouter OAuth key exchange failed (HTTP ${status_text(reply.status)}): $detail" }
+    }
+    OAuthCredential { access: login_text(v, "key", "OpenRouter OAuth response")?, refresh: "", expires: 9_223_372_036_854_775_807 }
+}
+
+/// Starts a browser login and waits for the callback. A callback that fails does not end the
+/// login, so the user can try again on the same page.
+pub fn OpenRouterLogin.browser(l: OpenRouterLogin, c: Client, show: (str) -> ()) -> OAuthCredential needs { Io, std.sys.Net, std.sys.Dns } fails { Error } {
+    let server = listen_or_fail(l.callback_host, 0, "")?
+    defer server.close()
+    let path = "/oauth/callback/${(std.Uuid.v4() ?? std.Uuid.nil()).text()}"
+    let pending = l.start("http://${l.callback_host}:${server.port}$path")?
+    show(pending.authorization_url)
+    let end = await_callback(server, l.timeout_ms, "OpenRouter login timed out") { url =>
+        let bad = CallbackAnswer { page: "The OpenRouter OAuth callback is invalid." }
+        let .Some(u) = url else { return bad }
+        if u.path != path { return bad }
+        try {
+            CallbackAnswer { status: "200 OK", page: "OpenRouter authentication is complete. You can close this window.", end: .Some(.Login(l.finish(c, pending, u.href())?)) }
+        } catch { _ => bad }
+    }?
+    login_of(end)?
+}

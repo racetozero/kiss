@@ -1,0 +1,445 @@
+namespace ai
+
+/// A JSON Web Token with these claims and no real signature.
+priv fn fake_jwt(claims: str) -> str { "e30.${std.enc.base64_str(claims, .UrlNoPad)}.signature" }
+
+priv fn chatgpt_jwt(account: str) -> str { fake_jwt("{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"$account\"}}") }
+
+/// A login whose access token has ended.
+priv fn ended_login(refresh: str) -> OAuthCredential { OAuthCredential { access: "old", refresh: refresh.clone(), expires: 0 } }
+
+/// The text of a login, or of its failure.
+priv fn outcome(r: Result<OAuthCredential, Error>) -> str {
+    match r {
+        .Ok(login) => "${login.access} ${login.refresh}"
+        .Err(e) => "error: ${e.full()}"
+    }
+}
+
+/// The value of a query parameter in the text of a URL.
+priv fn param(url: str, name: str) -> str {
+    let .Some(u) = (try std.url.parse(url)).ok() else { return "" }
+    query_value(u, name) ?? ""
+}
+
+/// Opens a page of the callback server as a browser does, and answers the whole reply.
+priv fn browse(url: str) -> str needs { std.sys.Net } {
+    try {
+        let u = std.url.parse(url)?
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(u.port ?? 80), .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.send(fd, "GET ${u.path}?${u.query ?? ""} HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+        let rx = std.bytes.Bytes.new()
+        while std.sys.Net.recv(fd, mut rx)? > 0 {}
+        std.text.from_utf8_lossy(rx)
+    } catch { _ => "no reply" }
+}
+
+/// Runs `login` while a second task opens the page that `visit` makes of the authorization URL.
+/// Answers the end of the login and the page's reply.
+priv fn sign_in_with(login: ((str) -> ()) -> str, visit: (str) -> str) -> (str, str) needs { std.sys.Net, std.tasks.Tasks } {
+    let urls = std.sync.Channel.new<str>(1)
+    let page = ""
+    let end = ""
+    scope {
+        let t = fork { if (try urls.recv()).ok() is .Some(url) { browse(visit(url)) } else { "no URL" } }
+        end = login({ url => { let _ = urls.try_send(url.clone()) } })
+        page = t.join_ok()
+    }
+    std.sync.Channel.release(move urls)
+    (end, page)
+}
+
+/// A port of this computer that is free now.
+priv fn free_port() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(fd) ?? 0
+    std.sys.Net.close_quiet(move fd)
+    port
+}
+
+test "pending and slow down preserve poll delays until completion" {
+    // The delays add up to requests after 2, 4, 11 and 14 seconds.
+    let delay: u64 = 2_000
+    let at: Vec<u64> = [delay]
+    at.push(at[0] + delay)
+    delay = slower(delay, .None)
+    at.push(at[1] + delay)
+    delay = slower(delay, .Some(3))
+    at.push(at[2] + delay)
+    assert at == [2_000, 4_000, 11_000, 14_000]
+    provide { Io } {
+        let why = ""
+        try { let _ = poll_device<str>(1_000, 30_000, false) { _ => Poll.Failed(Error { text: "authorization denied" }) }? } catch { e => { why = e.text } }
+        assert why == "authorization denied"
+        let token = poll_device<str>(1_000, 30_000, false) { _ => Poll.Complete("token") }?
+        assert token == "token"
+    }
+}
+
+test "cancellation and expiry end a pending token request" {
+    provide { Io } {
+        let why = ""
+        // The request itself hangs until its limit.
+        try {
+            let _ = poll_device<str>(1_000, 40, false) { left => {
+                let _ = try std.tasks.sleep(std.time.millis(left.to_i64()))
+                Poll.Pending
+            } }?
+        } catch { e => { why = e.text } }
+        assert why.contains("expired")
+        let cancelled: Result<str, Error> = .Ok("")
+        scope {
+            let t = fork {
+                try poll_device<str>(1_000, 30_000, true) { _ => Poll.Pending }
+            }
+            std.tasks.scope_token().cancel()
+            cancelled = t.join_ok()
+        }
+        assert cancelled is .Err(e) && e.text.contains("cancelled")
+    }
+}
+
+test "authorization url has pi scopes and pkce" {
+    provide { Io } {
+        let pending = AnthropicLogin {}.start()?
+        let url = pending.authorization_url
+        assert param(url, "code_challenge_method") == "S256" && param(url, "state") == pending.state
+        assert param(url, "scope").contains("user:inference") && param(url, "scope").contains("user:sessions:claude_code")
+        assert param(url, "code_challenge") == std.enc.base64_str(std.crypto.sha256(pending.verifier), .UrlNoPad)
+    }
+}
+
+test "manual input accepts url code hash and plain code" {
+    let one: (str, Option<str>) = ("one", .Some("two"))
+    assert anthropic_code("https://localhost/callback?code=one&state=two")? == one
+    assert anthropic_code("one#two")? == one
+    assert anthropic_code("code=one&state=two")? == one
+    assert anthropic_code(" one ")? == ("one", .None)
+}
+
+test "occupied callback port and provider denial finish promptly" {
+    provide { Io, std.sys.Net.Live, std.sys.Dns.Live } {
+        let taken = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move taken)
+        let port = std.sys.Net.local_port(taken) ?? 0
+        let c = bare_client()
+        defer c.release()
+        let l = AnthropicLogin { redirect_uri: "http://127.0.0.1:$port/callback", timeout_ms: 10_000 }
+        let (end, page) = sign_in_with(
+            { show => outcome(try l.browser(c, show)) }
+            { url => "${param(url, "redirect_uri")}?state=${param(url, "state")}&error=access_denied" }
+        )
+        assert page.starts_with("HTTP/1.1 400 Bad Request")
+        assert end.contains("refused")
+    }
+}
+
+test "manual flow exchanges json and builds refreshable credential" {
+    provide { Io, std.sys.Net.Live } {
+        let reply = net.reply("200 OK", "", "{\"access_token\":\"access-one\",\"refresh_token\":\"refresh-one\",\"expires_in\":3600}")
+        let (out, seen) = against([reply]) { c, url => try {
+            let l = AnthropicLogin { token_url: "$url/token" }
+            let login = l.finish(c, l.start()?, "authorization-one")?
+            "${login.access} ${login.refresh} ${login.is_expired()}"
+        } catch { e => e.full() } }?
+        assert out == "access-one refresh-one false"
+        assert seen[0].contains("authorization-one") && seen[0].contains("code_verifier")
+    }
+}
+
+test "state mismatch stops before token exchange" {
+    provide { Io } {
+        let c = bare_client()
+        defer c.release()
+        let l = AnthropicLogin {}
+        assert outcome(try l.finish(c, l.start()?, "http://localhost:53692/callback?code=one&state=wrong")).contains("state mismatch")
+    }
+}
+
+test "token errors do not echo response secrets" {
+    provide { Io, std.sys.Net.Live } {
+        let reply = net.reply("400 Bad Request", "", "{\"error\":\"bad\",\"access_token\":\"must-not-leak\"}")
+        let (out, _) = against([reply]) { c, url => outcome(try AnthropicLogin { token_url: "$url/token" }.refresh(c, ended_login("refresh-old"))) }?
+        assert out == "error: Anthropic token refresh failed (400 Bad Request)"
+    }
+}
+
+test "reads account id from url safe jwt" {
+    assert jwt_account_id(chatgpt_jwt("acct-test")) == .Some("acct-test")
+    assert jwt_account_id("bad-token") is .None
+}
+
+test "browser url uses state and pkce" {
+    provide { Io } {
+        let url = codex_authorization_url(CodexLogin {}, "state", "challenge")?
+        assert param(url, "state") == "state" && param(url, "code_challenge") == "challenge"
+        assert param(url, "code_challenge_method") == "S256" && param(url, "originator") == "kiss"
+    }
+}
+
+test "token response builds refreshable credential" {
+    provide { Io } {
+        let v = json("{\"access_token\":\"${chatgpt_jwt("acct-one")}\",\"refresh_token\":\"refresh\",\"expires_in\":3600}")
+        let login = codex_credential(v, .None, "context")?
+        assert login.account_id == "acct-one" && login.kind == "oauth" && !login.is_expired()
+    }
+}
+
+/// The path of each request that a server saw.
+priv fn paths_of(seen: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for r in seen { out.push(r.split(" ")[1].clone()) }
+    std.text.join(out, " ")
+}
+
+test "device flow polls and exchanges code" {
+    provide { Io, std.sys.Net.Live } {
+        let replies: Vec<Vec<net.Step>> = [
+            net.reply("200 OK", "", "{\"device_auth_id\":\"device-one\",\"user_code\":\"ABCD-EFGH\",\"interval\":0}")
+            net.reply("403 Forbidden", "", "{}")
+            net.reply("200 OK", "", "{\"authorization_code\":\"code-one\",\"code_verifier\":\"verifier-one\"}")
+            net.reply("200 OK", "", "{\"access_token\":\"${chatgpt_jwt("acct-device")}\",\"refresh_token\":\"refresh-new\",\"expires_in\":3600}")
+        ]
+        let (out, seen) = against(replies) { c, url => try {
+            let l = CodexLogin { auth_base_url: url.clone(), device_timeout_ms: 2_000, minimum_poll_ms: 1 }
+            let device = l.start_device(c)?
+            "${device.user_code} ${l.finish_device(c, device)?.account_id}"
+        } catch { e => e.full() } }?
+        assert out == "ABCD-EFGH acct-device"
+        assert paths_of(seen) == "/api/accounts/deviceauth/usercode /api/accounts/deviceauth/token /api/accounts/deviceauth/token /oauth/token"
+    }
+}
+
+test "browser flow validates callback and exchanges code" {
+    provide { Io, std.sys.Net.Live, std.sys.Dns.Live } {
+        for direct in [false, true] {
+            let more = if direct { ",\"scope\":\"openid chatgpt.tokens.use.direct\",\"id_token\":\"id-token\"" } else { "" }
+            let reply = net.reply("200 OK", "", "{\"access_token\":\"${chatgpt_jwt("acct-browser")}\",\"refresh_token\":\"refresh-new\",\"expires_in\":3600$more}")
+            let port = free_port()?
+            let (out, seen) = against([reply]) { c, url =>
+                let l = if direct { CodexLogin.chatgpt(.Some("6eaad9bc-3130-40e6-8d63-e42ec4f121de")) } else { CodexLogin {} }
+                l.auth_base_url = url.clone()
+                l.device_timeout_ms = 5_000
+                l.browser_redirect_uri = "http://localhost:$port/auth/callback"
+                let (end, page) = sign_in_with(
+                    { show => match (try l.browser(c, show)) {
+                        .Ok(login) => "${login.account_id} ${login.client_id ?? "-"}"
+                        .Err(e) => e.full()
+                    } }
+                    { at =>
+                        let ready = !direct || param(at, "client_id") == "dynamic_agent_client" && param(at, "scope").contains("chatgpt.tokens.use.direct")
+                            && param(at, "ext_agent_host_id") == "urn:uuid:6eaad9bc-3130-40e6-8d63-e42ec4f121de" && at.contains("/api/accounts/authorize?")
+                        let code = if ready { "browser-code" } else { "" }
+                        "http://127.0.0.1:$port/auth/callback?code=$code&state=${param(at, "state")}&client_id=issued-client"
+                    }
+                )
+                "$end ${page.starts_with("HTTP/1.1 200 OK")}"
+            }?
+            assert out == if direct { " issued-client true" } else { "acct-browser - true" }
+            assert paths_of(seen) == if direct { "/api/accounts/oauth/token" } else { "/oauth/token" }
+        }
+    }
+}
+
+test "chatgpt refresh requires direct scope and retains client id" {
+    provide { Io, std.sys.Net.Live } {
+        for scope_text in ["openid", "openid chatgpt.tokens.use.direct"] {
+            let reply = net.reply("200 OK", "", "{\"access_token\":\"new-access\",\"refresh_token\":\"new-refresh\",\"expires_in\":3600,\"scope\":\"$scope_text\"}")
+            let (out, seen) = against([reply]) { c, url =>
+                let l = CodexLogin.chatgpt(.None)
+                l.auth_base_url = url.clone()
+                let old = ended_login("old-refresh")
+                old.client_id = .Some("issued-client")
+                match (try l.refresh(c, old)) {
+                    .Ok(login) => "${login.client_id ?? "-"} ${login.refresh} ${login.is_expired()}"
+                    .Err(e) => e.full()
+                }
+            }?
+            if scope_text == "openid" { assert out.contains("chatgpt.tokens.use.direct") } else { assert out == "issued-client new-refresh false" }
+            assert paths_of(seen) == "/api/accounts/oauth/token"
+        }
+    }
+}
+
+test "browser authorization error stops login" {
+    provide { Io, std.sys.Net.Live, std.sys.Dns.Live } {
+        let port = free_port()?
+        let c = bare_client()
+        defer c.release()
+        let l = CodexLogin { browser_redirect_uri: "http://localhost:$port/auth/callback", device_timeout_ms: 5_000 }
+        let (end, page) = sign_in_with(
+            { show => outcome(try l.browser(c, show)) }
+            { url => "http://127.0.0.1:$port/auth/callback?error=access_denied&state=${param(url, "state")}" }
+        )
+        assert page.starts_with("HTTP/1.1 400") && end.contains("refused")
+    }
+}
+
+test "token endpoint errors do not echo response secrets" {
+    provide { Io, std.sys.Net.Live } {
+        let reply = net.reply("400 Bad Request", "", "{\"error\":\"bad\",\"access_token\":\"must-not-leak\"}")
+        let (out, _) = against([reply]) { c, url => outcome(try CodexLogin { auth_base_url: url.clone() }.refresh(c, ended_login("refresh-old"))) }?
+        assert out == "error: OpenAI Codex token refresh failed (400 Bad Request)"
+    }
+}
+
+test "enterprise domain accepts urls and hosts" {
+    assert github_domain("")? == "github.com"
+    assert github_domain("https://company.ghe.com/path")? == "company.ghe.com"
+    assert github_domain("company.ghe.com")? == "company.ghe.com"
+}
+
+test "model catalog filters tools and finds policies" {
+    let known: Set<str> = Set.new()
+    for id in ["enabled", "needs-policy"] { let _ = known.insert(id.clone()) }
+    let v = json("{\"data\":[{\"id\":\"enabled\",\"model_picker_enabled\":true,\"policy\":{\"state\":\"enabled\"}},{\"id\":\"needs-policy\",\"model_picker_enabled\":true,\"policy\":{\"state\":\"unconfigured\"}},{\"id\":\"no-tools\",\"model_picker_enabled\":true,\"capabilities\":{\"supports\":{\"tool_calls\":false}}}]}")
+    let (available, waiting) = copilot_catalog(v, false, known)?
+    assert available == ["enabled", "needs-policy"] && waiting == ["needs-policy"]
+}
+
+test "token response requires refreshable fields" {
+    provide { Io } {
+        let login = kimi_credential(json("{\"access_token\":\"access\",\"refresh_token\":\"refresh\",\"expires_in\":3600}"))?
+        assert login.access == "access" && login.refresh == "refresh"
+        assert (try kimi_credential(json("{\"access_token\":\"access\"}"))).is_err()
+    }
+}
+
+test "verification url rejects non http schemes" {
+    assert (try trusted_http_url("https://auth.meta.com/device", "Meta")).is_ok()
+    assert (try trusted_http_url("javascript:alert(1)", "Meta")).is_err()
+}
+
+test "errors prefer actionable provider details" {
+    assert meta_error_detail(json("{\"detail\":\"finish account setup\"}")) == ": finish account setup"
+}
+
+test "token refresh can keep the old refresh token" {
+    provide { Io } {
+        let login = xai_credential(json("{\"access_token\":\"new\",\"expires_in\":3600}"), .Some("old-refresh"))?
+        assert login.access == "new" && login.refresh == "old-refresh"
+    }
+}
+
+test "verification url must use https" {
+    assert (try xai_page("https://accounts.x.ai/device")).is_ok()
+    assert (try xai_page("http://accounts.x.ai/device")).is_err()
+}
+
+test "authorization url has pkce and callback" {
+    provide { Io } {
+        let url = OpenRouterLogin {}.start("http://127.0.0.1:9999/oauth/callback")?.authorization_url
+        assert param(url, "callback_url") == "http://127.0.0.1:9999/oauth/callback"
+        assert param(url, "code_challenge_method") == "S256" && !param(url, "code_challenge").is_empty()
+    }
+}
+
+test "manual input accepts code or redirect url" {
+    assert openrouter_code("plain-code")? == "plain-code"
+    assert openrouter_code("http://localhost/callback?code=url-code")? == "url-code"
+}
+
+priv fn keep_text(into: Mutex<str>, text: str) { into.with { mut kept => { kept = text.clone() } } }
+
+test "sign in completes with only a printed url" {
+    provide { Io, std.sys.Net.Live } {
+        let reply = net.reply("200 OK", "", "{\"accessToken\":\"test-access\",\"refreshToken\":\"test-refresh\"}")
+        let (out, seen) = against([net.reply("404 Not Found", "", ""), reply]) { c, url =>
+            let shown: Mutex<str> = Mutex.new("")
+            let l = CursorLogin { poll_url: "$url/auth/poll", poll_interval_ms: 1, timeout_ms: 10_000 }
+            let end = outcome(try l.browser(c, { at => keep_text(shown, at) }))
+            "$end ${Mutex.into_inner(move shown)}"
+        }?
+        assert out.starts_with("test-access test-refresh https://cursor.com/loginDeepControl?")
+        let url = out.split(" ")[2]
+        let asked = "http://localhost${seen[1].split(" ")[1]}"
+        assert param(url, "uuid") == param(asked, "uuid") && param(url, "mode") == "login" && param(url, "redirectTarget") == "cli"
+        assert param(url, "challenge") == std.enc.base64_str(std.crypto.sha256(param(asked, "verifier")), .UrlNoPad)
+    }
+}
+
+test "jwt expiry uses exp claim with safety margin" {
+    provide { Io } { assert cursor_expiry(fake_jwt("{\"exp\":2000000000}")) == 1_999_999_700_000 }
+}
+
+test "a sign in is refused by a gateway that did not issue it" {
+    let issued = ended_login("r")
+    issued.gateway = .Some("https://radius.pi.dev")
+    assert (try RadiusLogin { gateway: "https://radius.pi.dev/" }.check_issuer(issued)).is_ok()
+    assert (try RadiusLogin { gateway: "https://radius.pi.dev:443" }.check_issuer(issued)).is_ok()
+    let other = RadiusLogin { gateway: "https://gateway.example" }
+    let refused = try other.check_issuer(issued)
+    assert refused is .Err(e) && e.text.contains("kiss login radius")
+    // Sign-ins from before KISS stored the gateway still work.
+    assert (try other.check_issuer(ended_login("r"))).is_ok()
+}
+
+test "stored azure entries keep their credential kind" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let out = in_temp_dir { dir =>
+            let c = Client.new(Environment.empty(dir))
+            defer c.release()
+            c.store_api_key("azure", "key") ?? ()
+            let plain = c.resolve_credential_local("azure", Dict.new()) is .Some(.ApiKey("key"))
+            c.store_azure_entra_id() ?? ()
+            "$plain ${c.resolve_credential_local("azure", Dict.new()) is .None}"
+        }?
+        assert out == "true true"
+    }
+}
+
+test "an azure host gives its identity token, which the client keeps" {
+    provide { Io, std.sys.Net.Live } {
+        let reply = net.reply("200 OK", "", "{\"access_token\":\"managed\",\"expires_on\":\"4070908800\",\"token_type\":\"Bearer\",\"resource\":\"r\"}")
+        let (out, seen) = against_with([("IDENTITY_ENDPOINT", "URL/token"), ("IDENTITY_HEADER", "word")], [reply]) { c, _ => try {
+            let first = entra_access_token(c)?
+            "$first ${entra_access_token(c)?}"
+        } catch { e => e.full() } }?
+        assert out == "managed managed" && seen.len() == 1
+        assert seen[0].starts_with("GET /token?api-version=2019-08-01&resource=https%3A%2F%2Fai.azure.com HTTP/1.1")
+        assert net.header_in(seen[0], "x-identity-header") == "word" && net.header_in(seen[0], "metadata") == "true"
+    }
+}
+
+test "an azure setup that cannot work says what each source lacks" {
+    provide { Io } {
+        // The endpoint is no URL, and there is no PATH to find the Azure CLI in.
+        let env = Environment.empty("/nonexistent/kiss-test")
+        for pair in [("AZURE_CLIENT_SECRET", "s"), ("AZURE_TENANT_ID", "a b"), ("IDENTITY_ENDPOINT", "nope"), ("IDENTITY_HEADER", "h")] { env.vars.insert(pair.0.clone(), pair.1.clone()) }
+        let c = Client.new(move env)
+        defer c.release()
+        let why = ""
+        try { let _ = entra_access_token(c)? } catch { e => { why = e.text } }
+        assert why.contains("client secret: invalid tenant ID a b.") && why.contains("managed identity: app service credential IDENTITY_ENDPOINT")
+        assert why.contains("Azure CLI: AzureCliCredential authentication failed. az not found on PATH")
+    }
+}
+
+test "exchange posts the identity token and reads the access token" {
+    provide { Io, std.sys.Net.Live, std.sys.Env.Snapshot } {
+        let out = in_temp_dir { dir => try {
+            std.sys.write_text("$dir/token", "header.payload.signature\n")?
+            let reply = net.reply("200 OK", "", "{\"access_token\":\"sk-ant-oat-test\",\"expires_in\":3600,\"token_type\":\"Bearer\"}")
+            let vars: Vec<(str, str)> = [
+                ("ANTHROPIC_BASE_URL", "URL"), ("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_1"), ("ANTHROPIC_ORGANIZATION_ID", "org_1"),
+                ("ANTHROPIC_IDENTITY_TOKEN_FILE", "$dir/token"), ("ANTHROPIC_WORKSPACE_ID", "wrkspc_1"),
+            ]
+            let (token, seen) = against_with(vars, [reply]) { c, _ => try { "${federation_access_token(c)?} ${federation_access_token(c)?}" } catch { e => e.full() } }?
+            let body = json(seen[0].split("\r\n\r\n")[1])
+            let beta = net.header_in(seen[0], "anthropic-beta")
+            "$token|${seen.len()}|${seen[0].split(" ")[1]}|$beta|${pick_str(body, "assertion")}|${pick_str(body, "federation_rule_id")}|${pick_str(body, "workspace_id")}|${body.get("service_account_id") is .None}"
+        } catch { e => "failed: $e" } }?
+        assert out == "anthropic-wif:sk-ant-oat-test anthropic-wif:sk-ant-oat-test|1|/v1/oauth/token|oauth-2025-04-20,oidc-federation-2026-04-01|header.payload.signature|fdrl_1|wrkspc_1|true"
+    }
+}
+
+test "exchange refuses plain http off loopback" {
+    provide { Io } {
+        let c = bare_client()
+        defer c.release()
+        let config = Federation { base_url: "http://example.com", rule_id: "fdrl_1", organization_id: "org_1", token_file: "/nonexistent" }
+        let got = try federation_exchange(c, config)
+        assert got is .Err(e) && e.text.contains("not https")
+    }
+}

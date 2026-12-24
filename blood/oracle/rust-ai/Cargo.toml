@@ -5,10 +5,12 @@ edition = "2024"
 
 [dependencies]
 kiss-agent-ai = { path = "../../../crates/kiss-ai" }
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
+url = "2"
 tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [profile.release]

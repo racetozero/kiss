@@ -1,0 +1,72 @@
+/// The device login for a Meta Muse subscription. The login gives an identity token, which stays as
+/// the refresh token, and each refresh trades it for an API key of one day.
+namespace ai
+
+priv const META_CLIENT_ID: str = "1031625952748946"
+
+pub struct MetaLogin {
+    pub device_url: str = "https://auth.meta.com/oidc/device/authorization/"
+    pub token_url: str = "https://auth.meta.com/oidc/device/token/"
+    pub mint_url: str = "https://api.meta.ai/muse-code/key"
+}
+
+/// `: ` and what the server says about an error, or nothing.
+priv fn meta_error_detail(v: core.Json) -> str {
+    for key in ["error_description", "detail", "message", "error"] {
+        if v.get_str(key) is .Some(text) && !trim(text).is_empty() { return ": $text" }
+    }
+    ""
+}
+
+priv fn meta_form(c: Client, url: str, form: Vec<(str, str)>, total_ms: u64) -> (AuthReply, core.Json) needs { Io } fails { Error } {
+    let reply = auth_send(c, AuthCall { url: url.clone(), headers: [("accept", "application/json")], form: form.clone(), total_ms })?
+    let v = reply_or_null(reply)
+    (reply, v)
+}
+
+pub fn MetaLogin.start(l: MetaLogin, c: Client) -> DeviceLogin needs { Io } fails { Error } {
+    let (reply, v) = meta_form(c, l.device_url, [("client_id", META_CLIENT_ID)], 30_000)?
+    if !reply.ok { fail Error { text: "Meta device authorization failed (HTTP ${status_text(reply.status)})${meta_error_detail(v)}" } }
+    let page = v.get_str("verification_uri_complete") ?? v.get_str("verification_uri") ?? fail Error { text: "Meta OAuth response has no verification_uri" }
+    let (interval_ms, expires_ms) = device_times(v, 900)
+    DeviceLogin {
+        device_code: login_text(v, "device_code", "Meta OAuth response")?, user_code: login_text(v, "user_code", "Meta OAuth response")?
+        verification_uri: trusted_http_url(page.to_owned(), "Meta")?, interval_ms, expires_ms
+    }
+}
+
+priv fn MetaLogin.mint(l: MetaLogin, c: Client, identity: str) -> OAuthCredential needs { Io } fails { Error } {
+    let reply = auth_send(c, AuthCall {
+        url: l.mint_url.clone(), headers: [("authorization", "Bearer $identity"), ("accept", "application/json"), ("x-api-version", "1.0.0")], json: .Some(core.Json.object()), total_ms: 30_000
+    })?
+    let v = reply_or_null(reply)
+    let status = status_text(reply.status)
+    if reply.status == 401 || reply.status == 403 { fail Error { text: "Meta session expired (HTTP $status). Run `/login meta` to sign in again${meta_error_detail(v)}" } }
+    if !reply.ok { fail Error { text: "Meta API key mint failed (HTTP $status)${meta_error_detail(v)}" } }
+    let access = (v.get_str("api_key") ?? "").to_owned()
+    if access.is_empty() {
+        let setup = try { " Complete setup at ${trusted_http_url((v.get_str("action_url") ?? "").to_owned(), "Meta")?}" } catch { _ => "" }
+        fail Error { text: "Meta did not issue an API key.$setup" }
+    }
+    OAuthCredential { access, refresh: identity.clone(), expires: expires_after(86_400, 0) }
+}
+
+pub fn MetaLogin.finish(l: MetaLogin, c: Client, device: DeviceLogin) -> OAuthCredential needs { Io } fails { Error } {
+    let identity = poll_device(device.interval_ms, device.expires_ms, true) { left =>
+        try {
+            let (reply, v) = meta_form(c, l.token_url, [("grant_type", DEVICE_GRANT), ("device_code", device.device_code.clone()), ("client_id", META_CLIENT_ID)], std.num.min(left, 30_000))?
+            if reply.ok { Poll.Complete(login_text(v, "access_token", "Meta OAuth response")?) } else {
+                match v.get_str("error") ?? "" {
+                    "authorization_pending" => Poll.Pending
+                    "slow_down" => Poll.SlowDown(if v.get("interval") is .Some(n) { n.as_u64() } else { .None })
+                    "access_denied" => Poll.Failed(Error { text: "Meta login was denied" })
+                    "expired_token" => Poll.Failed(Error { text: "Meta device authorization expired; restart login" })
+                    _ => Poll.Failed(Error { text: "Meta device token request failed (HTTP ${status_text(reply.status)})${meta_error_detail(v)}" })
+                }
+            }
+        } catch { e => Poll.Failed(e.clone()) }
+    }?
+    l.mint(c, identity)?
+}
+
+pub fn MetaLogin.refresh(l: MetaLogin, c: Client, login: OAuthCredential) -> OAuthCredential needs { Io } fails { Error } { l.mint(c, login.refresh)? }

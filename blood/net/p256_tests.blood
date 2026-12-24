@@ -1,0 +1,19 @@
+namespace net
+
+// `p256.c` checks each signature against the public point; the oracle checks them with the library
+// of the Rust build.
+test "a key signs, and a changed key does not" {
+    provide { Kc } {
+        let none = SigningKey { x: [], y: [], d: [] }
+        let key = SigningKey.generate() ?? none
+        let other = SigningKey.generate() ?? none
+        assert key.x.len() == 32 && key.y.len() == 32 && key.d.len() == 32 && key.d != other.d
+        // Many rounds, so that numbers with leading zeros and high bits occur.
+        for i in 0..300u64 {
+            assert (key.sign("header.payload$i") ?? []).len() == 64
+        }
+        assert SigningKey { x: key.x.clone(), y: key.y.clone(), d: other.d.clone() }.sign("x") is .None
+        assert SigningKey { x: key.x.clone(), y: key.x.clone(), d: key.d.clone() }.sign("x") is .None
+        assert none.sign("x") is .None
+    }
+}

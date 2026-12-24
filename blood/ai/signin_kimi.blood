@@ -1,0 +1,69 @@
+/// The device login for a Kimi Code subscription.
+namespace ai
+
+priv const KIMI_CLIENT_ID: str = "17e5f671-d194-4dfb-9706-5516cb48c098"
+priv const DEVICE_GRANT: str = "urn:ietf:params:oauth:grant-type:device_code"
+
+pub struct KimiLogin { pub oauth_host: str }
+
+pub fn KimiLogin.from_env(env: Environment) -> KimiLogin {
+    KimiLogin { oauth_host: (env.vars.get_view("KIMI_CODE_OAUTH_HOST") ?? env.vars.get_view("KIMI_OAUTH_HOST") ?? "https://auth.kimi.com").to_owned() }
+}
+
+priv fn KimiLogin.post(l: KimiLogin, c: Client, path: str, form: Vec<(str, str)>, total_ms: u64) -> (AuthReply, core.Json) needs { Io } fails { Error } {
+    let url = "${without_end_slashes(l.oauth_host)}$path"
+    let reply = auth_send(c, AuthCall { url, headers: [("accept", "application/json")], form: form.clone(), total_ms })?
+    let v = reply_json(reply, "Kimi Code OAuth returned invalid JSON")?
+    (reply, v)
+}
+
+priv fn kimi_credential(v: core.Json) -> OAuthCredential needs { std.sys.Clock } fails { Error } {
+    let seconds = seconds_of(v, "expires_in") ?? fail Error { text: "Kimi Code OAuth response has no expires_in" }
+    OAuthCredential {
+        access: login_text(v, "access_token", "Kimi Code OAuth response")?, refresh: login_text(v, "refresh_token", "Kimi Code OAuth response")?
+        expires: expires_after(seconds, 0)
+    }
+}
+
+pub fn KimiLogin.start(l: KimiLogin, c: Client) -> DeviceLogin needs { Io } fails { Error } {
+    let (reply, v) = l.post(c, "/api/oauth/device_authorization", [("client_id", KIMI_CLIENT_ID)], 0)?
+    if !reply.ok { fail Error { text: "Kimi Code device authorization failed (HTTP ${status_text(reply.status)})" } }
+    let page = v.get_str("verification_uri_complete") ?? v.get_str("verification_uri") ?? fail Error { text: "Kimi Code OAuth response has no verification URI" }
+    let (interval_ms, expires_ms) = device_times(v, 900)
+    DeviceLogin {
+        device_code: login_text(v, "device_code", "Kimi Code OAuth response")?, user_code: login_text(v, "user_code", "Kimi Code OAuth response")?
+        verification_uri: trusted_http_url(page.to_owned(), "Kimi Code")?, interval_ms, expires_ms
+    }
+}
+
+pub fn KimiLogin.finish(l: KimiLogin, c: Client, device: DeviceLogin) -> OAuthCredential needs { Io } fails { Error } {
+    poll_device(device.interval_ms, device.expires_ms, true) { left =>
+        try {
+            let (reply, v) = l.post(c, "/api/oauth/token", [("client_id", KIMI_CLIENT_ID), ("device_code", device.device_code.clone()), ("grant_type", DEVICE_GRANT)], left)?
+            if reply.ok { Poll.Complete(kimi_credential(v)?) } else {
+                match v.get_str("error") ?? "" {
+                    "authorization_pending" => Poll.Pending
+                    "slow_down" => Poll.SlowDown(if v.get("interval") is .Some(n) { n.as_u64() } else { .None })
+                    "expired_token" => Poll.Failed(Error { text: "Kimi Code device authorization expired" })
+                    "access_denied" => Poll.Failed(Error { text: "Kimi Code login was denied" })
+                    _ => Poll.Failed(Error { text: "Kimi Code device login failed (HTTP ${status_text(reply.status)}): ${v.get_str("error") ?? "unknown error"}" })
+                }
+            }
+        } catch { e => Poll.Failed(e.clone()) }
+    }?
+}
+
+pub fn KimiLogin.refresh(l: KimiLogin, c: Client, login: OAuthCredential) -> OAuthCredential needs { Io } fails { Error } {
+    let delay: i64 = 1000
+    for attempt in 0..4u64 {
+        if attempt > 0 {
+            std.tasks.sleep(std.time.millis(delay)) ?? fail Error { text: "login cancelled" }
+            delay *= 2
+        }
+        let (reply, v) = l.post(c, "/api/oauth/token", [("client_id", KIMI_CLIENT_ID), ("grant_type", "refresh_token"), ("refresh_token", login.refresh.clone())], 0)?
+        if reply.ok { return kimi_credential(v)? }
+        if reply.status == 401 || reply.status == 403 || (v.get_str("error") ?? "") == "invalid_grant" { fail Error { text: "Kimi Code token refresh is unauthorized" } }
+        if reply.status != 429 && reply.status < 500 { fail Error { text: "Kimi Code token refresh failed (HTTP ${status_text(reply.status)})" } }
+    }
+    fail Error { text: "Kimi Code token refresh failed after retries" }
+}

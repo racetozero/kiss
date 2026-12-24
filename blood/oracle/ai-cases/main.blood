@@ -413,7 +413,7 @@ fn bench_stream(c: ai.Client, api: str) needs { ai.Io, std.sys.Net, std.sys.Stdi
     line("$api $deltas deltas: ${std.text.fmt_f64_fixed(best.to_f64() / 1000000.0, 1)} ms")
 }
 
-fn run(c: ai.Client, mode: str, path: str) needs { ai.Io, std.sys.Net, std.sys.Stdio } fails { Broken, ai.Error } {
+fn run(c: ai.Client, mode: str, path: str) needs { ai.Io, std.sys.Net, std.sys.Dns, std.sys.Stdio } fails { Broken, ai.Error } {
     match mode {
         "models" => models(c)
         "patterns" => patterns(c, path)?
@@ -421,16 +421,22 @@ fn run(c: ai.Client, mode: str, path: str) needs { ai.Io, std.sys.Net, std.sys.S
         "streams" | "rest" | "bedrock" => streams(c, path, false)?
         "sockets" => streams(c, path, true)?
         "accounts" => accounts(c)?
+        "signin" => signins(c, path)?
+        "external" => externals(path)?
+        "credential" => credential(c, path)
         "bench" => bench(c, path)?
         "bench-stream" => bench_stream(c, path)?
         _ => fail Broken { why: "unknown mode $mode" }
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Dns, std.sys.Stdio } {
     provide { ai.Io } {
         let args = std.os.args()
-        let c = ai.Client.new(ai.Environment.read())
+        let env = ai.Environment.read()
+        // The Keychain is the user's own, whatever home the check gives.
+        env.keychain = false
+        let c = ai.Client.new(move env)
         let path = if args.len() > 1 { args[1] } else { "" }
         let why = ""
         try { run(c, args[0], path)? } catch {

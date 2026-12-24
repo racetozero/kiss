@@ -1,6 +1,8 @@
 //! What the Rust crate makes of the oracle cases. The Blood programs in `blood/oracle/ai-*` print
 //! the same lines; `blood/oracle/ai_check.sh` compares them.
 
+mod signin;
+
 use kiss_ai::auth::accounts;
 use kiss_ai::json_salvage::{parse_salvage, parse_tool_arguments};
 use kiss_ai::sse::SseParser;
@@ -195,10 +197,10 @@ fn event_line(event: &AssistantEvent) -> String {
 }
 
 /// The request line, the headers that matter, and the body.
-fn print_request(request: &[u8], split: usize) {
+fn request_text(request: &[u8], split: usize) -> String {
     let head = String::from_utf8_lossy(&request[..split]).into_owned();
     let mut lines = head.lines();
-    println!("> {}", lines.next().unwrap());
+    let first = lines.next().unwrap();
     let signed = head.to_ascii_lowercase().contains("\nx-amz-date:");
     let mut headers: Vec<String> = lines
         .filter_map(|line| line.split_once(':'))
@@ -219,8 +221,7 @@ fn print_request(request: &[u8], split: usize) {
         })
         .collect();
     headers.sort();
-    println!("{}", headers.join("\n"));
-    println!("> {}", String::from_utf8_lossy(&request[split..]));
+    format!("> {first}\n{}\n> {}", headers.join("\n"), String::from_utf8_lossy(&request[split..]))
 }
 
 /// One step of a WebSocket conversation. Answers false when the client left.
@@ -277,6 +278,11 @@ async fn socket_step(socket: &mut tokio::net::TcpStream, head: &[u8], step: &ser
 }
 
 async fn serve(listener: &TcpListener, replies: &[Value]) {
+    serve_into(listener, replies, &|text| println!("{text}")).await
+}
+
+/// Answers one request with each reply, and gives the text of each request to `keep`.
+async fn serve_into(listener: &TcpListener, replies: &[Value], keep: &(dyn Fn(String) + Send + Sync)) {
     for reply in replies {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
@@ -296,7 +302,7 @@ async fn serve(listener: &TcpListener, replies: &[Value]) {
             let read = socket.read(&mut buffer).await.unwrap();
             request.extend_from_slice(&buffer[..read]);
         }
-        print_request(&request, split);
+        keep(request_text(&request, split));
         for step in reply.as_array().unwrap() {
             match step {
                 Value::Object(step) => {
@@ -523,6 +529,10 @@ async fn main() {
         "texts" => texts(path),
         "streams" | "rest" | "bedrock" | "sockets" => streams(path).await,
         "accounts" => accounts_file(),
+        "signin" => signin::signins(path).await,
+        "proofs" => signin::proofs(path),
+        "external" => signin::externals(path),
+        "credential" => signin::credential(path).await,
         "bench" => bench(path),
         "bench-stream" => bench_stream(path).await,
         other => panic!("unknown mode {other}"),

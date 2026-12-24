@@ -34,6 +34,8 @@ pub shareable extern service Kc {
     priv fn ws_send(k: std.ffi.MutPtr<u8>, bytes: [u8]) -> i64 = "kc_ws_send"
     priv fn ws_recv(k: std.ffi.MutPtr<u8>, mut out: [u8]) -> i64 = "kc_ws_recv"
     priv fn system_proxy(kind: std.ffi.CStr, mut out: [u8]) -> u64 = "kc_system_proxy"
+    priv fn p256_generate(mut out: [u8]) -> i32 = "kc_p256_generate"
+    priv fn p256_sign(key: [u8], text: [u8], mut sig: [u8]) -> i32 = "kc_p256_sign"
     priv fn ws_fd(k: std.ffi.MutPtr<u8>) -> i32 = "kc_ws_fd"
 }
 

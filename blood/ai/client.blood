@@ -16,12 +16,15 @@ pub struct Environment {
     /// The proxies and root certificates that the variables name. The program root may add the
     /// system's proxies with `route.add_system()` before it makes the client.
     pub route: net.Route
+    /// Whether KISS may look for the login of Claude Code in the macOS Keychain. The Keychain belongs
+    /// to the user, whatever `home` says, so an environment that was made by hand has no access.
+    pub keychain: bool = false
 }
 
 pub fn Environment.read() -> Environment needs { std.sys.Env } {
     let vars = Map.new<str, str>()
     for pair in std.sys.Env.vars() { vars.insert(pair.0.clone(), pair.1.clone()) }
-    Environment { vars: move vars, home: std.sys.home_dir(), route: net.Route.from_env(std.sys.Env.snapshot()) }
+    Environment { vars: move vars, home: std.sys.home_dir(), route: net.Route.from_env(std.sys.Env.snapshot()), keychain: true }
 }
 
 /// An environment without variables, for tests.
@@ -55,6 +58,8 @@ pub struct Client {
     priv adds: Mutex<Vec<AddLock>>
     /// The providers whose OAuth token a request refreshes now.
     priv refreshing: Mutex<Set<str>>
+    /// The tokens that the client keeps itself, because no file holds them.
+    priv kept: Mutex<Map<str, ShortToken>>
     /// Stands for the installation ID of Codex when this machine has none.
     priv installation_id: Mutex<str>
     /// The WebSockets of OpenAI Responses sessions.
@@ -67,19 +72,20 @@ pub fn Client.new(move env: Environment) -> Client {
     let pool = net.Pool.with_route(env.route.clone())
     Client {
         env: move env, pool: move pool, auth_cache: Mutex.new(AuthCache {}), pool_cache: Mutex.new(PoolCache {}),
-        fitted: Mutex.new(Map.new()), threads: Mutex.new(ThreadSessions {}), adds: Mutex.new(Vec.new_linear<AddLock>()), refreshing: Mutex.new(Set.new()),
+        fitted: Mutex.new(Map.new()), threads: Mutex.new(ThreadSessions {}), adds: Mutex.new(Vec.new_linear<AddLock>()), refreshing: Mutex.new(Set.new()), kept: Mutex.new(Map.new()),
         installation_id: Mutex.new(""), sockets: Mutex.new(new_socket_cache()), upkeep_wake: std.sync.Channel.new<bool>(1),
     }
 }
 
 pub fn Client.release(move c: Client) needs { Io } {
-    let Client { pool, auth_cache, pool_cache, fitted, threads, adds, refreshing, installation_id, sockets, upkeep_wake, .. } = move c
+    let Client { pool, auth_cache, pool_cache, fitted, threads, adds, refreshing, kept, installation_id, sockets, upkeep_wake, .. } = move c
     pool.release()
     let _ = Mutex.into_inner(move auth_cache)
     let _ = Mutex.into_inner(move pool_cache)
     let _ = Mutex.into_inner(move fitted)
     let _ = Mutex.into_inner(move threads)
     let _ = Mutex.into_inner(move refreshing)
+    let _ = Mutex.into_inner(move kept)
     let _ = Mutex.into_inner(move installation_id)
     Vec.drain_with(Mutex.into_inner(move adds)) { move lock => close_add_lock(move lock) }
     close_socket_cache(Mutex.into_inner(move sockets))

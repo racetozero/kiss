@@ -21,12 +21,14 @@ dependencies = [
 name = "ai-oracle"
 version = "0.0.0"
 dependencies = [
+ "aws-lc-rs",
  "base64 0.22.1",
  "kiss-agent-ai",
  "serde_json",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
+ "url",
 ]
 
 [[package]]

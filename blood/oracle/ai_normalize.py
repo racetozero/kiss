@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Take out of the output of an oracle program what may differ between two right programs.
 
-    python3 blood/oracle/ai_normalize.py <RAW >NORMAL
+    python3 blood/oracle/ai_normalize.py MODE <RAW >NORMAL
 
 Random call IDs get one name. The signature of a request to AWS is checked here, against the secret
 key `secret`, and replaced by the result: the AWS SDK also signs headers that only it sends. The SDK
 writes the members of a JSON document in the order of a hash map, so they are sorted.
 """
 
+import base64
 import hashlib
 import hmac
 import json
@@ -46,8 +47,35 @@ def sort_documents(value):
     return [sort_documents(v) for v in value] if isinstance(value, list) else value
 
 
+def proof_shape(found: re.Match) -> str:
+    """A DPoP proof without its random parts. `ai-oracle proofs` checks the signatures."""
+    header, payload = (json.loads(base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))) for part in found[1].split(".")[:2])
+    # A refresh has a random ID, and a code exchange the hash of the code.
+    if len(payload["jti"]) == 32:
+        payload["jti"] = "random"
+    # The clock of a reply is exact; this computer's own is not.
+    payload["iat"] = payload["iat"] if payload["iat"] < 1_750_000_000 else "now"
+    return f"> dpop: {json.dumps(header)} {json.dumps(payload)}"
+
+
+def without_chance(text: str) -> str:
+    """The output of the sign-in mode without its ports and its random secrets."""
+    text = re.sub(r"(127\.0\.0\.1|localhost)(:|%3A)\d+", r"\1\2PORT", text)
+    text = re.sub(r"\b(code_verifier|code_challenge|challenge|verifier|state|nonce)(=|\": ?\")([\w-]{20,})", lambda m: f"{m[1]}{m[2]}{len(m[3])} random", text)
+    text = re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}", "UUID", text)
+    text = re.sub(r"> dpop: (\S+)", proof_shape, text)
+    text = re.sub(r"(127\.0\.0\.1):\d+", r"\1:PORT", text)
+    # The key of a new sign-in is random, and the one of a stored login is not.
+    known = ["2KO3YbUFmhbAyU6SFGKLXg04M9qrFkIUaFpQjTVuYsc", "pP0RfZHPGbCFSAIuMg1KkCFGRe-iVm4dDCcHoTG1Z-c", "WY0nEdwb0G7a84rTBSzr17aXZRwkL_5JZP9KmDfHCGM"]
+    return re.sub(r'"([xyd])"(: ?)"([\w-]{43})"', lambda m: m[0] if m[3] in known else f'"{m[1]}"{m[2]}"random"', text)
+
+
 def main() -> None:
-    lines = re.sub(r"call_[0-9a-f]{32}", "call_random", sys.stdin.buffer.read().decode(errors="replace")).split("\n")
+    raw = sys.stdin.buffer.read().decode(errors="replace")
+    if sys.argv[1:] == ["signin"]:
+        sys.stdout.write(without_chance(raw))
+        return
+    lines = re.sub(r"call_[0-9a-f]{32}", "call_random", raw).split("\n")
     at = 0
     while at < len(lines):
         end = at + 1

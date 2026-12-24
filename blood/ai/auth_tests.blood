@@ -226,7 +226,7 @@ test "a radius sign in of another gateway is refused" {
         defer c.release()
         let login = OAuthCredential { access: "a", refresh: "r", expires: 0, gateway: .Some("https://one.example") }
         let why = ""
-        try { check_radius_issuer(c, login)? } catch { e => { why = e.text } }
+        try { RadiusLogin.from_env(c.env).check_issuer(login)? } catch { e => { why = e.text } }
         assert why.contains("from https://one.example, but RADIUS_GATEWAY is https://two.example")
     }
 }

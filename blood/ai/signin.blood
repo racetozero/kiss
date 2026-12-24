@@ -23,3 +23,332 @@ priv fn jwt_account_id(token: str) -> Option<str> {
     let .Some(id) = auth.get_str("chatgpt_account_id") else { return .None }
     if id.is_empty() { .None } else { .Some(id.to_owned()) }
 }
+
+/// Random bytes as base64 text with the URL alphabet.
+priv fn random_token(count: u64) -> str needs { std.sys.Random } fails { Error } {
+    std.enc.base64_str(std.sys.Random.bytes(count) ?? fail Error { text: "the system gave no random bytes. Try the login again" }, .UrlNoPad)
+}
+
+/// The secret and the challenge of a PKCE login (RFC 7636).
+priv struct Pkce { verifier: str, challenge: str }
+
+priv fn new_pkce(count: u64) -> Pkce needs { std.sys.Random } fails { Error } {
+    let verifier = random_token(count)?
+    let challenge = std.enc.base64_str(std.crypto.sha256(verifier), .UrlNoPad)
+    Pkce { verifier, challenge }
+}
+
+priv fn form_text(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for i in 0..pairs.len() {
+        if i > 0 { out.push("&") }
+        std.url.encode_form(mut out, pairs[i].0)
+        out.push("=")
+        std.url.encode_form(mut out, pairs[i].1)
+    }
+    out
+}
+
+/// `url` with more query parameters.
+priv fn with_query(url: str, pairs: Vec<(str, str)>) -> str fails { Error } {
+    let base = std.url.parse(url) ?? fail Error { text: "$url is not a valid URL: ${url_problem(url)}" }
+    let more = form_text(pairs)
+    let start = base.href()
+    match base.query {
+        .None => "$start?$more"
+        .Some(q) => if q.is_empty() { "$start$more" } else { "$start&$more" }
+    }
+}
+
+/// The first value of `name` in the query of a URL. A percent sign without two digits stays as it
+/// is.
+priv fn query_value(url: std.url.Url, name: str) -> Option<str> {
+    let .Some(query) = url.query else { return .None }
+    for part in query.split("&") {
+        let at = (try part.find("=")).ok()
+        let key = if at is .Some(i) { part[..i].clone() } else { part.clone() }
+        if part.is_empty() || form_decoded(key) != name { continue }
+        return .Some(if at is .Some(i) { form_decoded(part[i + 1..].clone()) } else { "" })
+    }
+    .None
+}
+
+priv fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        _ if b >= '0' && b <= '9' => .Some(b - '0')
+        _ if b >= 'a' && b <= 'f' => .Some(b - 'a' + 10)
+        _ if b >= 'A' && b <= 'F' => .Some(b - 'A' + 10)
+        _ => .None
+    }
+}
+
+priv fn form_decoded(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] == '%' && i + 2 < raw.len() && hex_digit(raw[i + 1]) is .Some(high) && hex_digit(raw[i + 2]) is .Some(low) {
+            out.push_byte(high * 16 + low)
+            i += 3
+        } else {
+            out.push_byte(if raw[i] == '+' { ' ' } else { raw[i] })
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// One request to a sign-in server.
+priv struct AuthCall {
+    method: str = "POST"
+    url: str
+    headers: Vec<(str, str)> = []
+    form: Vec<(str, str)> = []
+    json: Option<core.Json> = .None
+    /// 0 is no limit.
+    total_ms: u64 = 0
+}
+
+priv struct AuthReply {
+    status: u16
+    /// Whether the status is a success.
+    ok: bool
+    headers: net.Headers
+    text: str
+    url: str
+}
+
+/// The JSON body, or `null`.
+priv fn reply_or_null(r: AuthReply) -> core.Json { core.parse_json(r.text) ?? .Null }
+
+/// The error for a body of another form, as reqwest words it.
+priv fn undecoded(r: AuthReply) -> Error { Error { text: "error decoding response body for url (${r.url})" } }
+
+/// The JSON body. `context`, if there is one, goes before the error when there is none.
+priv fn reply_json(r: AuthReply, context: str) -> core.Json fails { Error } {
+    core.parse_json(r.text) ?? fail if context.is_empty() { undecoded(r) } else { Error { text: context.clone(), cause: undecoded(r).text } }
+}
+
+/// Sends a request and reads the whole reply, whatever its status.
+priv fn auth_send(c: Client, call: AuthCall) -> AuthReply needs { Io } fails { Error } {
+    let headers = net.Headers.new()
+    let body = ""
+    if call.json is .Some(v) {
+        headers.push("content-type", "application/json")
+        body = v.dump()
+    } else if call.form.len() > 0 {
+        headers.push("content-type", "application/x-www-form-urlencoded")
+        body = form_text(call.form)
+    }
+    for h in call.headers { headers.set(h.0, h.1) }
+    let req = net.Request { method: call.method.clone(), url: call.url.clone(), headers, total_ms: call.total_ms }
+    if call.method != "GET" { req.body = .Some(std.bytes.of_str(body)) }
+    let x = try { c.pool.open(move req)? } catch { e => fail login_transport_error(e) }
+    let status = x.status
+    let kept = x.headers.clone()
+    let raw = std.bytes.Bytes.new()
+    let failure: Option<Error> = .None
+    loop {
+        let open = try { x.read(mut raw)? } catch { e => {
+            failure = .Some(login_transport_error(e))
+            break
+        } }
+        if !open { break }
+    }
+    c.pool.finish(move x)
+    if failure is .Some(e) { fail e }
+    AuthReply { status, ok: status >= 200 && status <= 299, headers: kept, text: raw.into_str_lossy(), url: call.url.clone() }
+}
+
+priv fn login_transport_error(e: net.Error) -> Error { if e.kind is .Cancelled { Error { text: "login cancelled" } } else { transport_error(e) } }
+
+/// The text member `name` of a sign-in reply. `server` starts the error.
+priv fn login_text(body: core.Json, name: str, server: str) -> str fails { Error } {
+    let text = body.get_str(name) ?? ""
+    if text.is_empty() { fail Error { text: "$server has no $name" } }
+    text.to_owned()
+}
+
+/// When a token of `seconds` ends, in Unix milliseconds, less the safety margin.
+priv fn expires_after(seconds: i64, margin_ms: i64) -> i64 needs { std.sys.Clock } {
+    let most: i64 = 4_000_000_000_000_000
+    now_ms() + std.num.min(std.num.max(seconds, 0 - most), most) * 1000 - margin_ms
+}
+
+priv fn seconds_of(body: core.Json, name: str) -> Option<i64> { if body.get(name) is .Some(n) { n.as_i64() } else { .None } }
+
+/// A device login (RFC 8628): the user types [[DeviceLogin.user_code]] on a web page.
+pub struct DeviceLogin {
+    pub device_code: str
+    pub user_code: str
+    pub verification_uri: str
+    pub interval_ms: u64
+    pub expires_ms: u64
+}
+
+/// The times of a device login, with the limits that the servers leave out.
+priv fn device_times(body: core.Json, expires_default: u64) -> (u64, u64) {
+    let interval = if body.get("interval") is .Some(n) { n.as_u64() ?? 5 } else { 5 }
+    let expires = if body.get("expires_in") is .Some(n) { n.as_u64() ?? expires_default } else { expires_default }
+    // A century is long enough, and cannot overflow.
+    let most: u64 = 3_155_760_000
+    (std.num.min(std.num.max(interval, 1), most) * 1000, std.num.min(expires, most) * 1000)
+}
+
+priv enum Poll<T> {
+    Complete(T)
+    Pending
+    /// Wait this many seconds from now on, or 5 more.
+    SlowDown(Option<u64>)
+    Failed(Error)
+}
+
+/// The next delay after a `slow_down`, in milliseconds.
+priv fn slower(delay_ms: u64, asked: Option<u64>) -> u64 { if asked is .Some(seconds) { std.num.min(seconds, 3_155_760_000) * 1000 } else { delay_ms + 5_000 } }
+
+/// Asks for the token until the user finished the login. `request` gets the milliseconds that are
+/// left, which are its own limit: the time limit covers the whole operation, with the delays and
+/// the replies.
+priv fn poll_device<T>(interval_ms: u64, expires_ms: u64, wait_first: bool, request: (u64) -> Poll<T>) -> T needs { Io } fails { Error } {
+    let end = now_ms() + expires_ms.to_i64()
+    let delay = std.num.max(interval_ms, 1000)
+    let wait = wait_first
+    let cancelled = Error { text: "Device login was cancelled. Start login again to use a new authorization code." }
+    loop {
+        if wait { std.tasks.sleep(std.time.millis(std.num.max(std.num.min(delay.to_i64(), end - now_ms()), 0))) ?? fail cancelled }
+        wait = true
+        let left = end - now_ms()
+        if left > 0 {
+            // A day is more than any server needs for one reply, and fits every timer.
+            match request(std.num.min(left, 86_400_000).to_u64()) {
+                .Complete(value) => return value
+                .Pending => {}
+                .SlowDown(asked) => { delay = slower(delay, asked) }
+                .Failed(e) => { if now_ms() < end && !std.tasks.scope_cancelled() { fail e } }
+            }
+        }
+        if std.tasks.scope_cancelled() { fail cancelled }
+        if now_ms() >= end { fail Error { text: "The device authorization code expired during login. Start login again and use the new code before it expires." } }
+    }
+}
+
+/// What the browser's request to the local callback leads to.
+priv enum CallbackEnd {
+    Login(OAuthCredential)
+    /// The authorization code, and the client ID that the server gave this login.
+    Code { code: str, client_id: str }
+    Failed(Error)
+}
+
+/// The page that the browser gets, and the end of the login if this was the right request.
+priv struct CallbackAnswer { status: str = "400 Bad Request", page: str, end: Option<CallbackEnd> = .None }
+
+/// A listener for the callback of a browser login.
+pub struct CallbackServer { priv listener: std.os.Fd, priv port: u16 }
+
+priv fn listen_for_callback(host: str, port: u16) -> CallbackServer needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
+    let addr = std.sys.SocketAddr.parse_ip(host, port) ?? {
+        let found = std.sys.Dns.resolve(host) ?? []
+        let ip = if found.len() > 0 { found[0].clone() } else { "127.0.0.1" }
+        std.sys.SocketAddr.parse_ip(ip, port) ?? std.sys.SocketAddr.localhost(port)
+    }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    let actual = std.sys.Net.local_port(listener) ?? port
+    CallbackServer { listener: move listener, port: actual }
+}
+
+/// [[listen_for_callback]] with the error of a login. `context` goes before the system's text.
+priv fn listen_or_fail(host: str, port: u16, context: str) -> CallbackServer needs { std.sys.Net, std.sys.Dns } fails { Error } {
+    try { listen_for_callback(host, port)? } catch { e => fail if context.is_empty() { Error { text: io_text(e) } } else { Error { text: context.clone(), cause: io_text(e) } } }
+}
+
+pub fn CallbackServer.close(move s: CallbackServer) needs { std.sys.Net } {
+    let CallbackServer { listener, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// The address that the callback server listens on. A container can need `0.0.0.0`.
+priv fn callback_host(env: Environment) -> str { (env.vars.get_view("KISS_OAUTH_CALLBACK_HOST") ?? "127.0.0.1").to_owned() }
+
+/// The port of a URL, with the default of its scheme.
+priv fn known_port(url: std.url.Url) -> Option<u16> {
+    if url.port is .Some(port) { return .Some(port) }
+    match url.scheme {
+        "http" => .Some(80)
+        "https" => .Some(443)
+        _ => .None
+    }
+}
+
+/// Whether the query has a parameter `name` with this value.
+priv fn has_query(url: std.url.Url, name: str, value: str) -> bool {
+    let .Some(query) = url.query else { return false }
+    for part in query.split("&") {
+        let .Some(at) = (try part.find("=")).ok() else { continue }
+        if form_decoded(part[..at].clone()) == name && form_decoded(part[at + 1..].clone()) == value { return true }
+    }
+    false
+}
+
+/// The end of a login that needs no more steps.
+priv fn login_of(end: CallbackEnd) -> OAuthCredential fails { Error } {
+    match end {
+        .Login(login) => login.clone()
+        .Failed(e) => fail e.clone()
+        .Code { .. } => fail Error { text: "the login has a code and no token" }
+    }
+}
+
+/// The three members that every token reply must have.
+priv fn token_fields(v: core.Json, context: str) -> (str, str, i64) fails { Error } {
+    let access = v.get_str("access_token") ?? fail Error { text: context.clone(), cause: "error decoding response body" }
+    let refresh = v.get_str("refresh_token") ?? fail Error { text: context.clone(), cause: "error decoding response body" }
+    let seconds = seconds_of(v, "expires_in") ?? fail Error { text: context.clone(), cause: "error decoding response body" }
+    (access.to_owned(), refresh.to_owned(), seconds)
+}
+
+/// Answers the requests of the browser until one ends the login. `answer` gets the whole URL of
+/// each request, or `.None` when the request cannot be read. `late` is the error at the time limit.
+priv fn await_callback(server: CallbackServer, timeout_ms: u64, late: str, answer: (Option<std.url.Url>) -> CallbackAnswer) -> CallbackEnd needs { Io, std.sys.Net } fails { Error } {
+    let end = now_ms() + timeout_ms.to_i64()
+    loop {
+        await_readable(server.listener, end, late)?
+        let fd = std.sys.Net.accept(server.listener) ?? continue
+        defer std.sys.Net.close_quiet(move fd)
+        await_readable(fd, end, late)?
+        let request = first_bytes(fd) ?? ""
+        let given = answer(callback_url(request))
+        // The browser can leave before its answer, which changes nothing for the login.
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 ${given.status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${given.page.len()}\r\nConnection: close\r\n\r\n${given.page}")
+        if given.end is .Some(done) { return done.clone() }
+    }
+}
+
+priv fn first_bytes(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(fd, mut rx)?
+    std.text.from_utf8_lossy(rx)
+}
+
+/// Waits until `fd` has something to read, `end` at the latest.
+priv fn await_readable(fd: std.os.Fd, end: i64, late: str) needs { Io } fails { Error } {
+    let poller = std.sys.Poll.open() ?? fail Error { text: "the system gives no way to wait for the browser. Close some programs and try the login again" }
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable)) ?? fail Error { text: "the system gives no way to wait for the browser. Close some programs and try the login again" }
+    let events: Vec<std.sys.PollEvent> = []
+    while events.len() == 0 {
+        let left = end - now_ms()
+        if left <= 0 { fail Error { text: late.clone() } }
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(left.to_u64() * 1_000_000)) ?? 0
+        if std.tasks.scope_cancelled() { fail Error { text: "login cancelled" } }
+    }
+}
+
+/// The URL that the first line of a request asks for.
+priv fn callback_url(request: str) -> Option<std.url.Url> {
+    let line = request.split("\n")[0]
+    let words: Vec<str> = []
+    for word in line.split_whitespace() { words.push(word.clone()) }
+    if words.len() < 2 { return .None }
+    (try std.url.parse("http://localhost${words[1]}")).ok()
+}
