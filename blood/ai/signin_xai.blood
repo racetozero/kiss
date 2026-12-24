@@ -1,0 +1,66 @@
+/// The device login for xAI.
+namespace ai
+
+priv const XAI_CLIENT_ID: str = "b1a00492-073a-47ea-816f-4c329264a828"
+
+pub struct XaiLogin {
+    pub device_url: str = "https://auth.x.ai/oauth2/device/code"
+    pub token_url: str = "https://auth.x.ai/oauth2/token"
+}
+
+priv fn xai_post(c: Client, url: str, form: Vec<(str, str)>, total_ms: u64) -> (AuthReply, core.Json) needs { Io } fails { Error } {
+    let reply = auth_send(c, AuthCall { url: url.clone(), headers: [("accept", "application/json")], form: form.clone(), total_ms })?
+    let v = reply_json(reply, "xAI OAuth returned invalid JSON")?
+    (reply, v)
+}
+
+/// The page where the user types the code. xAI must send an https URL.
+priv fn xai_page(value: str) -> str fails { Error } {
+    let url = std.url.parse(value) ?? fail Error { text: "xAI returned an invalid verification URL", cause: url_problem(value) }
+    if url.scheme != "https" { fail Error { text: "xAI returned an untrusted verification URL" } }
+    url.href()
+}
+
+/// A refresh reply can leave out the refresh token, and then the old one stays.
+priv fn xai_credential(v: core.Json, old_refresh: Option<str>) -> OAuthCredential needs { std.sys.Clock } fails { Error } {
+    let access = login_text(v, "access_token", "xAI OAuth response")?
+    let refresh = old_refresh.clone()
+    if v.get_str("refresh_token") is .Some(fresh) { refresh = .Some(fresh.to_owned()) }
+    OAuthCredential {
+        access, refresh: refresh ?? fail Error { text: "xAI OAuth response has no refresh_token" }, expires: expires_after(seconds_of(v, "expires_in") ?? 3600, 300_000)
+    }
+}
+
+pub fn XaiLogin.start(l: XaiLogin, c: Client) -> DeviceLogin needs { Io } fails { Error } {
+    let (reply, v) = xai_post(c, l.device_url, [("client_id", XAI_CLIENT_ID), ("scope", "openid profile email offline_access grok-cli:access api:access"), ("referrer", "pi")], 0)?
+    if !reply.ok { fail Error { text: "xAI device authorization failed (HTTP ${status_text(reply.status)})" } }
+    let page = v.get_str("verification_uri_complete") ?? v.get_str("verification_uri") ?? fail Error { text: "xAI OAuth response has no verification_uri" }
+    let (interval_ms, expires_ms) = device_times(v, 900)
+    DeviceLogin {
+        device_code: login_text(v, "device_code", "xAI OAuth response")?, user_code: login_text(v, "user_code", "xAI OAuth response")?
+        verification_uri: xai_page(page.to_owned())?, interval_ms, expires_ms
+    }
+}
+
+pub fn XaiLogin.finish(l: XaiLogin, c: Client, device: DeviceLogin) -> OAuthCredential needs { Io } fails { Error } {
+    poll_device(device.interval_ms, device.expires_ms, true) { left =>
+        try {
+            let (reply, v) = xai_post(c, l.token_url, [("grant_type", DEVICE_GRANT), ("client_id", XAI_CLIENT_ID), ("device_code", device.device_code.clone())], left)?
+            if reply.ok { Poll.Complete(xai_credential(v, .None)?) } else {
+                match v.get_str("error") ?? "" {
+                    "authorization_pending" => Poll.Pending
+                    "slow_down" => Poll.SlowDown(.None)
+                    "access_denied" | "authorization_denied" => Poll.Failed(Error { text: "xAI device authorization was denied" })
+                    "expired_token" => Poll.Failed(Error { text: "xAI device code expired" })
+                    _ => Poll.Failed(Error { text: "xAI device login failed (HTTP ${status_text(reply.status)}): ${v.get_str("error") ?? "unknown error"}" })
+                }
+            }
+        } catch { e => Poll.Failed(e.clone()) }
+    }?
+}
+
+pub fn XaiLogin.refresh(l: XaiLogin, c: Client, login: OAuthCredential) -> OAuthCredential needs { Io } fails { Error } {
+    let (reply, v) = xai_post(c, l.token_url, [("grant_type", "refresh_token"), ("client_id", XAI_CLIENT_ID), ("refresh_token", login.refresh.clone())], 0)?
+    if !reply.ok { fail Error { text: "xAI token refresh failed (HTTP ${status_text(reply.status)})" } }
+    xai_credential(v, .Some(login.refresh.clone()))?
+}

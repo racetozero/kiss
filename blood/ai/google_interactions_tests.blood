@@ -1,0 +1,131 @@
+namespace ai
+
+priv fn hydrogen(c: Client) -> Model needs { std.sys.Fs } { model_of(Registry.from_builtin(c), c, "google-ai-ultra/gemini-4-hydrogen") }
+
+test "steps become one message with usage" {
+    provide { Io } {
+        let c = bare_client()
+        defer c.release()
+        let b = Builder.new(hydrogen(c))
+        let state = StepState {}
+        for event in [
+            "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"thought\"}}",
+            "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_summary\",\"content\":{\"type\":\"text\",\"text\":\"Need the file.\"}}}",
+            "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"c2\"}}",
+            "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"thought_signature\",\"signature\":\"ln\"}}",
+            "{\"event_type\":\"step.stop\",\"index\":0}",
+            "{\"event_type\":\"step.start\",\"index\":1,\"step\":{\"type\":\"model_output\"}}",
+            "{\"event_type\":\"step.delta\",\"index\":1,\"delta\":{\"type\":\"text\",\"text\":\"Reading it.\"}}",
+            "{\"event_type\":\"step.stop\",\"index\":1}",
+            "{\"event_type\":\"step.start\",\"index\":2,\"step\":{\"type\":\"function_call\",\"id\":\"call_1\",\"name\":\"read_file\",\"arguments\":{}}}",
+            "{\"event_type\":\"step.delta\",\"index\":2,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"{\\\"path\\\":\"}}",
+            "{\"event_type\":\"step.delta\",\"index\":2,\"delta\":{\"type\":\"arguments_delta\",\"arguments\":\"\\\"a.py\\\"}\"}}",
+            "{\"event_type\":\"step.stop\",\"index\":2}",
+            "{\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"requires_action\",\"usage\":{\"total_tokens\":184,\"total_input_tokens\":114,\"total_cached_tokens\":10,\"total_output_tokens\":26,\"total_thought_tokens\":44}}}",
+        ] { let _ = step_event(event, mut b, mut state, { _ => {} }) }
+        assert (state.status ?? "") == "requires_action"
+        let want: Vec<ContentBlock> = [
+            .Thinking(ThinkingContent { thinking: "Need the file.", signature: .Some("c2ln") }), ContentBlock.text("Reading it."),
+            .ToolCall(ToolCall { id: "call_1", name: "read_file", arguments: json("{\"path\":\"a.py\"}") }),
+        ]
+        assert b.message.content == want
+        let u = b.message.usage
+        assert u.input == 104 && u.cache_read == 10 && u.output == 70 && u.reasoning == .Some(44) && u.total_tokens == 184
+    }
+}
+
+/// The message that one reply to a short prompt makes, as text, and the request.
+priv fn interact(reply: Vec<net.Step>) -> (str, str) needs { Io, std.sys.Net } fails { std.sys.IoError } {
+    let (out, seen) = against([reply.clone()]) { c, url =>
+        let m = hydrogen(c)
+        m.base_url = "$url/v1beta"
+        let done = stream(c, m, Context { messages: [Message.user("Read a.py", 0)] }, StreamOptions { credential: .Some(.Bearer("ya29.token")) }, { _ => {} })
+        "${done.stop_reason.as_str()} ${done.text()} ${done.error_message ?? ""}"
+    }?
+    (out, seen[0].clone())
+}
+
+test "a turn posts to create per user quota with the bearer token" {
+    provide { Io, std.sys.Net.Live } {
+        let (out, request) = interact(sse_reply([
+            "{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}",
+            "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"Hello\"}}",
+            "{\"event_type\":\"step.stop\",\"index\":0}",
+            "{\"event_type\":\"interaction.completed\",\"interaction\":{\"status\":\"completed\"}}", "[DONE]",
+        ]))?
+        assert out == "stop Hello "
+        assert request.starts_with("POST /v1beta/interactions:createPerUserQuota HTTP/1.1")
+        assert request.lower().contains("authorization: bearer ya29.token")
+    }
+}
+
+test "an http error goes through the classifier" {
+    provide { Io, std.sys.Net.Live } {
+        let (out, _) = interact(net.reply("429 Too Many Requests", "content-type: application/json\r\nconnection: close\r\n", "{\"error\":{\"message\":\"rate limit exceeded (tokens per month)\"}}"))?
+        assert out.starts_with("error ") && out.contains(ALLOWANCE_MARKER)
+    }
+}
+
+test "a stream that ends before interaction completed fails" {
+    provide { Io, std.sys.Net.Live } {
+        let (out, _) = interact(sse_reply(["{\"event_type\":\"step.start\",\"index\":0,\"step\":{\"type\":\"model_output\"}}", "{\"event_type\":\"step.delta\",\"index\":0,\"delta\":{\"type\":\"text\",\"text\":\"Partial\"}}"]))?
+        assert out.starts_with("error Partial stream error:") && out.contains("interaction.completed")
+    }
+}
+
+priv fn read_history(thinking: bool) -> Vec<Message> {
+    let a = reply_from(test_model("google-interactions", "google-ai-ultra"))
+    if thinking { a.content.push(.Thinking(ThinkingContent { thinking: "Read the file first.", signature: .Some("c2lnbmF0dXJl") })) }
+    a.content.push(.ToolCall(ToolCall { id: "call_1", name: "read_file", arguments: json("{\"path\":\"a.py\"}") }))
+    [
+        Message.user("Read a.py", 0), .Assistant(move a),
+        .ToolResult(ToolResultMessage { tool_call_id: "call_1", tool_name: "read_file", content: [ContentBlock.text("x = 1")], is_error: false, timestamp: 0 }),
+    ]
+}
+
+test "replays the signed thought before its function call" {
+    let steps = interaction_steps(read_history(true))
+    assert steps[1].dump() == "{\"type\":\"thought\",\"signature\":\"c2lnbmF0dXJl\",\"summary\":[{\"type\":\"text\",\"text\":\"Read the file first.\"}]}"
+    assert steps[2].dump() == "{\"type\":\"function_call\",\"id\":\"call_1\",\"name\":\"read_file\",\"arguments\":{\"path\":\"a.py\"}}"
+    assert steps[3].dump() == "{\"type\":\"function_result\",\"call_id\":\"call_1\",\"name\":\"read_file\",\"result\":\"x = 1\"}"
+}
+
+test "unsigned function calls get googles skip sentinel" {
+    assert interaction_steps(read_history(false))[1].dump() == "{\"type\":\"thought\",\"signature\":\"$SKIP_THOUGHT_SIGNATURE\"}"
+}
+
+test "request is stateless and clamps thinking to a supported level" {
+    provide { Io } {
+        let c = bare_client()
+        defer c.release()
+        let context = Context {
+            system_prompt: .Some("Be brief."), messages: [Message.user("Read a.py", 0)]
+            tools: [ToolDef { name: "read_file", description: "Read a file", parameters: json("{\"type\":\"object\"}") }]
+        }
+        // Gemini 4 refuses "minimal" and cannot turn thinking off.
+        for level in [ThinkingLevel.Minimal, ThinkingLevel.Off] {
+            let body = interactions_request(hydrogen(c), context, StreamOptions { reasoning: level, temperature: .Some(0.5) })
+            assert pick(body, "store").dump() == "false" && pick(body, "stream").dump() == "true"
+            assert pick_str(body, "model") == "gemini-4-hydrogen" && pick_str(body, "system_instruction") == "Be brief."
+            assert pick_str(body, "tools.0.type") == "function"
+            assert pick_str(body, "generation_config.thinking_level") == "low" && pick_str(body, "generation_config.thinking_summaries") == "auto"
+            assert pick(body, "generation_config.temperature").is_null()
+        }
+    }
+}
+
+test "errors mark only per minute limits as retryable" {
+    let minute = interactions_error(429, .Some(30), "{\"error\":{\"message\":\"Resource exhausted. Please retry in 30s.\"}}", "gemini-4-hydrogen")
+    assert minute == "HTTP 429: Resource exhausted. Please retry in 30s. (retry-after: 30s)"
+    let allowance = interactions_error(429, .Some(5 * 3600 + 18 * 60), "{\"error\":{\"message\":\"You've reached your monthly Google AI Ultra allowance in third-party apps.\"}}", "gemini-4-hydrogen")
+    assert allowance.contains("Resets in 5h 18m.")
+    for text in ["rate limit exceeded (tokens per month)", "Rate limit exceeded for model x/y (limit: 5 requests per day)"] {
+        assert interactions_error(429, .None, "{\"error\":{\"message\":\"$text\"}}", "m").contains(ALLOWANCE_MARKER)
+    }
+    assert interactions_error(429, .None, "{\"error\":{\"message\":\"rate limit exceeded (limit: 0 requests per day)\"}}", "m").contains(NOT_ON_PLAN_MARKER)
+    let zero = interactions_error(429, .None, "[{\"error\":{\"message\":\"Quota exceeded\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.QuotaFailure\",\"violations\":[{\"quotaId\":\"PerMinute\",\"quotaValue\":\"0\"}]}]}}]", "gemini-3.5-flash-lite")
+    assert zero.contains("gemini-3.5-flash-lite is not available on the Google AI Ultra plan")
+    let unauthorized = interactions_error(401, .None, "data: {\"error\":{\"message\":\"Invalid token\"}}", "m")
+    assert unauthorized.contains("Invalid token") && unauthorized.contains("kiss login google-ai-ultra")
+    assert interactions_error(403, .None, "{\"error\":{\"message\":\"Forbidden\"}}", "m").contains("eligible Google AI Ultra plan")
+}

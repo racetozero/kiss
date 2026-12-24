@@ -1,0 +1,281 @@
+/// The adapter for Google Generative AI (Gemini) and Vertex AI.
+namespace ai
+
+/// Google Generative AI and Vertex AI.
+priv fn stream_google(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
+    let b = Builder.new(model)
+    let .Some(credential) = options.credential else { return b.fail("no API key for provider ${model.provider} (set GEMINI_API_KEY)", false, model, emit) }
+    let secret = credential.value().to_owned()
+    let body = google_request(model, context, options)
+    let url = try { google_url(client, model)? } catch { e => return b.fail(e.text, false, model, emit) }
+    let headers = net.Headers.new()
+    headers.push("content-type", "application/json")
+    if options.fast_mode && model.supports_fast_mode() { headers.push("X-Vertex-AI-LLM-Shared-Request-Type", "priority") }
+    if credential.is_bearer() {
+        headers.push("authorization", "Bearer $secret")
+    } else if model.api == "google-vertex" && secret.starts_with("vertex-oauth:") {
+        headers.push("authorization", "Bearer ${secret[13..]}")
+    } else {
+        headers.push("x-goog-api-key", secret)
+    }
+    for h in model.headers.entries { headers.push(h.0, h.1) }
+    apply_provider_headers(mut headers, model, context, options)
+
+    let x = try { open_reply(client, url, headers, body.dump())? } catch { e => return b.fail(e.text, e.aborted, model, emit) }
+    b.start(emit)
+    let state = GoogleState {}
+    let flow = read_google(mut x, mut b, mut state, emit)
+    client.pool.finish(move x)
+    if flow is .Failed(why) { return b.fail(why, false, model, emit) }
+    if flow is .Aborted { return b.fail("Request aborted", true, model, emit) }
+    finish_google(move b, state, model, emit)
+}
+
+priv struct GoogleState {
+    text: Option<u64> = .None
+    thinking: Option<u64> = .None
+    finish_reason: Option<str> = .None
+    /// Why Google blocked the prompt. It then sends no candidate.
+    prompt_block: str = ""
+}
+
+priv fn read_google(mut x: net.Exchange, mut b: Builder, mut state: GoogleState, emit: Event -> ()) -> Flow needs { Io } {
+    read_sse(mut x) { p, e => google_chunk(p.data(e), mut b, mut state, emit) }
+}
+
+priv fn finish_google(move b: Builder, state: GoogleState, model: Model, emit: Event -> ()) -> AssistantMessage {
+    if state.text is .Some(index) { b.end_text(index, emit) }
+    if state.thinking is .Some(index) { b.end_thinking(index, emit) }
+    b.message.raw_stop_reason = state.finish_reason.clone()
+    let reason = state.finish_reason ?? ""
+    match reason {
+        // CONTINUATION: the token limit of the request came first. KISS does not go on with the
+        // continuation token.
+        "MAX_TOKENS" | "CONTINUATION" => b.finish(.Length, model, emit)
+        "STOP" => b.finish(.Stop, model, emit)
+        _ if state.finish_reason is .Some(_) => b.fail("generation stopped: $reason", false, model, emit)
+        // A blocked prompt gets no finish reason. Sending it again does not help.
+        _ if !state.prompt_block.is_empty() => b.fail(state.prompt_block, false, model, emit)
+        // The last chunk has the reason, so without one the stream was cut off.
+        _ => b.fail(stream_error("the response ended before the provider sent a finish reason"), false, model, emit)
+    }
+}
+
+priv fn google_url(c: Client, model: Model) -> str needs { std.sys.Fs } fails { Error } {
+    if model.api != "google-vertex" { return "${without_end_slashes(model.base_url)}/models/${model.id}:streamGenerateContent?alt=sse" }
+    let project = c.provider_env("google-vertex", "GOOGLE_CLOUD_PROJECT")
+    if project is .None { project = c.provider_env("google-vertex", "GCLOUD_PROJECT") }
+    let .Some(name) = project else { fail Error { text: "Google Vertex needs GOOGLE_CLOUD_PROJECT" } }
+    let .Some(location) = c.provider_env("google-vertex", "GOOGLE_CLOUD_LOCATION") else { fail Error { text: "Google Vertex needs GOOGLE_CLOUD_LOCATION" } }
+    vertex_url(model, name, location)
+}
+
+priv fn vertex_url(model: Model, project: str, location: str) -> str {
+    let base = if model.base_url.is_empty() { "https://${location}-aiplatform.googleapis.com" } else { model.base_url.replace("{location}", location) }
+    "${without_end_slashes(base)}/v1/projects/$project/locations/$location/publishers/google/models/${model.id}:streamGenerateContent?alt=sse"
+}
+
+/// Reads one chunk. Data that is not JSON is skipped.
+priv fn google_chunk(data: [u8], mut b: Builder, mut state: GoogleState, emit: Event -> ()) -> Flow needs { std.sys.Random } {
+    let chunk = core.parse_json(std.text.from_utf8_lossy(data)) ?? { return .Continue }
+    if chunk.get("error") is .Some(error) { return .Failed((error.get_str("message") ?? "provider error").to_owned()) }
+    if chunk.get("usageMetadata") is .Some(usage) {
+        let cached = usage.get_u64("cachedContentTokenCount") ?? 0
+        b.message.usage.input = less(usage.get_u64("promptTokenCount") ?? 0, cached)
+        b.message.usage.cache_read = cached
+        b.message.usage.cache_read_available = usage.get("cachedContentTokenCount") is .Some(_)
+        let thoughts = usage.get_u64("thoughtsTokenCount") ?? 0
+        b.message.usage.output = (usage.get_u64("candidatesTokenCount") ?? 0) + thoughts
+        if thoughts > 0 { b.message.usage.reasoning = .Some(thoughts) }
+    }
+    if chunk.get_str("responseId") is .Some(id) { b.message.response_id = .Some(id.to_owned()) }
+    if chunk.get("promptFeedback") is .Some(feedback) && state.prompt_block.is_empty() { state.prompt_block = blocked_prompt(feedback) }
+    let .Some(candidates) = chunk.get("candidates") else { return .Continue }
+    let .Some(candidate) = candidates.at(0) else { return .Continue }
+    if candidate.get_str("finishReason") is .Some(reason) { state.finish_reason = .Some(reason.to_owned()) }
+    let .Some(content) = candidate.get("content") else { return .Continue }
+    if content.get("parts") is .Some(.Array(parts)) {
+        for part in parts { google_part(part, mut b, mut state, emit) }
+    }
+    .Continue
+}
+
+/// Why Google refused the prompt, or `""`.
+priv fn blocked_prompt(feedback: core.Json) -> str {
+    let .Some(reason) = feedback.get_str("blockReason") else { return "" }
+    let out = "Google prompt blocked: $reason"
+    if feedback.get_str("blockReasonMessage") is .Some(message) { out.push(". $message") }
+    let ratings: Vec<str> = []
+    if feedback.get("safetyRatings") is .Some(.Array(list)) {
+        for rating in list {
+            let .Some(category) = rating.get_str("category") else { continue }
+            ratings.push(if rating.get_str("probability") is .Some(p) { "$category ($p)" } else { category.to_owned() })
+        }
+    }
+    if ratings.len() > 0 { out.push(". Safety ${if ratings.len() == 1 { "rating" } else { "ratings" }}: ${std.text.join(ratings, ", ")}") }
+    out
+}
+
+priv fn end_google_thinking(b: Builder, mut state: GoogleState, emit: Event -> ()) {
+    if state.thinking is .Some(index) { b.end_thinking(index, emit) }
+    state.thinking = .None
+}
+
+priv fn google_part(part: core.Json, mut b: Builder, mut state: GoogleState, emit: Event -> ()) needs { std.sys.Random } {
+    if part.get("functionCall") is .Some(call) {
+        end_google_thinking(b, mut state, emit)
+        if state.text is .Some(index) { b.end_text(index, emit) }
+        state.text = .None
+        let index = b.begin_tool_call("call_${(std.Uuid.v4() ?? std.Uuid.nil()).text().replace("-", "")}", call.get_str("name") ?? "", emit)
+        if part.get_str("thoughtSignature") is .Some(signature) { b.set_tool_thought_signature(index, signature) }
+        b.end_tool_call(index, .Some(if call.get("args") is .Some(args) { args.to_owned() } else { .Null }), emit)
+        return
+    }
+    let .Some(text) = part.get_str("text") else { return }
+    if part.get_bool("thought") ?? false {
+        let index = state.thinking ?? b.begin_thinking(emit)
+        state.thinking = .Some(index)
+        b.append_thinking(index, text, emit)
+        if part.get_str("thoughtSignature") is .Some(signature) { b.set_thinking_signature(index, signature) }
+    } else {
+        end_google_thinking(b, mut state, emit)
+        let index = state.text ?? b.begin_text(emit)
+        state.text = .Some(index)
+        b.append_text(index, text, emit)
+    }
+}
+
+priv fn google_contents(context: Context) -> Vec<core.Json> {
+    let contents: Vec<core.Json> = []
+    for message in context.messages {
+        let parts = core.Json.array()
+        let role = "user"
+        match message {
+            .User(user) => match user.content {
+                .Text(t) => parts.push(member("text", core.Json.str(t)))
+                .Blocks(blocks) => {
+                    for block in blocks {
+                        match block {
+                            .Text(t) => parts.push(member("text", core.Json.str(t.text)))
+                            .Image(i) => {
+                                let data = member("mimeType", core.Json.str(i.mime_type))
+                                data.set_str("data", i.data)
+                                parts.push(member("inlineData", move data))
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            .Assistant(a) => {
+                role = "model"
+                for block in a.content {
+                    match block {
+                        .Text(t) => { if !t.text.is_empty() { parts.push(member("text", core.Json.str(t.text))) } }
+                        .ToolCall(call) => {
+                            let function = member("name", core.Json.str(call.name))
+                            function.set("args", call.arguments.clone())
+                            let part = member("functionCall", move function)
+                            if call.thought_signature is .Some(signature) { part.set_str("thoughtSignature", signature) }
+                            parts.push(move part)
+                        }
+                        // Thinking text does not go back. Signatures ride on the tool calls.
+                        _ => {}
+                    }
+                }
+                if parts.count() == 0 { continue }
+            }
+            .ToolResult(r) => {
+                let text = result_text(r.content, "")
+                let response = member("name", core.Json.str(r.tool_name))
+                // A blank output fails with HTTP 400.
+                response.set("response", member("output", core.Json.str(if trim(text).is_empty() { "(no tool output)" } else { text })))
+                parts.push(member("functionResponse", move response))
+            }
+        }
+        let content = member("role", core.Json.str(role))
+        content.set("parts", move parts)
+        contents.push(move content)
+    }
+    contents
+}
+
+/// Whether the model takes a thinking level and not a budget. The catalog decides first; without
+/// it, Gemini 3 and later take a level.
+priv fn takes_thinking_level(model: Model) -> bool {
+    if model.compat.thinking_config is .Some(format) { return format == "level" }
+    let id = std.text.ascii_lower_str(model.id)
+    let parts = id.split("gemini-")
+    if parts.len() > 1 {
+        let digits: u64 = 0
+        while digits < parts[1].len() && std.text.is_ascii_digit(parts[1].byte(digits)) { digits += 1 }
+        let major = std.num.parse_u64(parts[1][..digits]) ?? 0
+        if major >= 3 && major <= 4_294_967_295 { return true }
+    }
+    id == "gemini-flash-latest" || id == "gemini-flash-lite-latest" || id.contains("gemma-4") || id.contains("gemma4")
+}
+
+priv fn google_request(model: Model, context: Context, options: StreamOptions) -> core.Json {
+    let max_tokens = request_max_tokens(model, context, options)
+    let config = member("maxOutputTokens", core.Json.from_u64(max_tokens))
+    if options.temperature is .Some(t) { config.set("temperature", core.Json.from_f64(t)) }
+    if model.reasoning {
+        let level = model.map_thinking_level(options.reasoning)
+        if takes_thinking_level(model) && !(level is .Off) {
+            let thinking = member("thinkingLevel", core.Json.str(level.as_str().upper()))
+            thinking.set("includeThoughts", .Bool(true))
+            config.set("thinkingConfig", move thinking)
+        } else if thinking_budget(level, max_tokens) is .Some(budget) {
+            let thinking = member("thinkingBudget", core.Json.from_u64(budget))
+            thinking.set("includeThoughts", .Bool(true))
+            config.set("thinkingConfig", move thinking)
+        }
+    }
+    let body = member("contents", .Array(google_contents(context)))
+    body.set("generationConfig", move config)
+    if context.system_prompt is .Some(system) { body.set("systemInstruction", member("parts", .Array([member("text", core.Json.str(system))]))) }
+    if context.tools.len() > 0 {
+        let functions = core.Json.array()
+        for t in context.tools {
+            let function = member("name", core.Json.str(t.name))
+            function.set_str("description", t.description)
+            function.set("parameters", google_schema(t.parameters, false))
+            functions.push(move function)
+        }
+        body.set("tools", .Array([member("functionDeclarations", move functions)]))
+    }
+    body
+}
+
+/// Gemini refuses some JSON Schema keywords and ignores `const`. This drops the keywords, and
+/// writes a `const` text or number as an `enum` with one value. `names` marks an object whose keys
+/// are names, such as `properties`. Names of properties and literal data stay as they are.
+priv fn google_schema(schema: core.Json, names: bool) -> core.Json {
+    match schema {
+        .Array(items) => .Array([google_schema(item, false) for item in items])
+        .Object(members) => {
+            let out = core.Json.object()
+            for i in 0..members.len() {
+                let key = members.key_at(i).to_owned()
+                let value = members.value_at(i)
+                out.set(key, if names {
+                    google_schema(value, false)
+                } else {
+                    match key {
+                        "additionalProperties" | "$$schema" | "default" => continue
+                        "unevaluatedProperties" | "propertyNames" | "items" | "prefixItems" | "additionalItems" | "unevaluatedItems" | "contains"
+                            | "allOf" | "anyOf" | "oneOf" | "not" | "if" | "then" | "else" | "contentSchema" => google_schema(value, false)
+                        "properties" | "patternProperties" | "$$defs" | "definitions" | "dependentSchemas" | "dependencies" => google_schema(value, true)
+                        _ => value.to_owned()
+                    }
+                })
+            }
+            let constant = if out.get("const") is .Some(v) { v is .Str(_) | .Int(_) | .UInt(_) | .Float(_) } else { false }
+            if !names && constant && out.get("enum") is .None {
+                if out.remove("const") is .Some(v) { out.set("enum", .Array([v.clone()])) }
+            }
+            out
+        }
+        other => other.clone()
+    }
+}

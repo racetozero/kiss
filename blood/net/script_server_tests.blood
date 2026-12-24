@@ -1,0 +1,54 @@
+namespace net
+
+test "a redirect limit of zero hands over the redirect, and strict HTTP/2 sends nothing without it" {
+    provide { Io, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let s = ScriptServer.new()?
+        let p = Pool.new()
+        defer p.release()
+        scope {
+            let t = fork { try s.serve([reply("302 Found", "Location: /b\r\n", "there"), [.Hangup], reply("200 OK", "", "plain")]) }
+            let first = Request.get(s.url("/a"))
+            first.redirects = 0
+            assert fetch(p, move first) == "302 there"
+            let strict = Request.post(s.url("/strict"), std.bytes.of_str("secret"))
+            strict.http2_only = true
+            assert fetch(p, move strict).starts_with("error sending request for url")
+            assert fetch(p, Request.get(s.url("/b"))).contains("error")
+            let last = Request.get(s.url("/c"))
+            last.http1 = true
+            assert fetch(p, move last) == "200 plain"
+            assert t.join_ok().is_ok()
+        }
+        let seen = s.close()
+        assert seen.len() == 3 && seen[1].starts_with("GET /b ") && seen[2].starts_with("GET /c ")
+    }
+}
+
+/// One conversation over a scripted WebSocket.
+priv fn chat(url: str) -> str needs { Io } {
+    try {
+        let w = Ws.connect(Route {}, url, Headers.new(), 5_000)?
+        errdefer w.close()
+        w.send(.Text("one"))?
+        let got = w.next(.Some(5_000_000_000))?
+        let said = if got is .Message(.Text(t)) { t.clone() } else { "?" }
+        let protocol = "${w.headers.get("sec-websocket-protocol") ?? "-"}"
+        w.close()
+        "$said $protocol"
+    } catch {
+        Error { kind, .. } => "$kind"
+        UpgradeRefused { status, .. } => "$status"
+    }
+}
+
+test "the script server speaks WebSocket" {
+    provide { Io, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let s = ScriptServer.new()?
+        scope {
+            let t = fork { try s.serve([[.Upgrade("Sec-WebSocket-Protocol: p\r\n"), .Expect, .Frame("two")]]) }
+            assert chat("ws://127.0.0.1:${s.port}/x") == "two p"
+            let _ = t.join_ok()
+        }
+        assert s.close()[1] == "one"
+    }
+}

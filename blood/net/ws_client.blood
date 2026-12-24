@@ -33,7 +33,7 @@ priv fn Ws.fault(w: Ws, kind: ErrorKind, detail: str) -> Error { Error { kind, u
 priv fn dial(route: Route, url: str, limit_ms: u64) -> Conn needs { Io } fails { Error } {
     let x = Exchange { conn: conn_open(origin_of(url))?, url: url.clone(), body: [], events: [], status: 0, headers: Headers.new() }
     errdefer x.close()
-    let opts = KcOpts { connect_ms: limit_ms.to_i64(), total_ms: 0, http1: 1, websocket: 1, has_body: 0, stream_body: 0 }
+    let opts = KcOpts { connect_ms: limit_ms.to_i64(), total_ms: 0, http1: 1, http2_only: 0, websocket: 1, has_body: 0, stream_body: 0 }
     conn_begin(x.conn, url, "GET", "", [], opts, route)?
     while Kc.code(x.conn.kc) < 0 { exchange_turn(mut x)? }
     exchange_check(x, false)?
@@ -165,7 +165,7 @@ pub fn Ws.waker(mut w: Ws) -> std.sys.Waker fails { Error } {
 
 /// Says goodbye and closes. The peer's answer is not awaited.
 pub fn Ws.close(move w: Ws) needs { Io } {
-    let _ = try w.send(.Close { code: 1000, reason: "" })
+    w.send(.Close { code: 1000, reason: "" }) ?? ()
     w.drop()
 }
 

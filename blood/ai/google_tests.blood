@@ -1,0 +1,93 @@
+namespace ai
+
+priv fn gemini(id: str, api: str) -> Model {
+    Model {
+        id: id.clone(), api: api.clone(), provider: if api == "google-vertex" { "google-vertex" } else { "google" }
+        base_url: if api == "google-vertex" { "https://{location}-aiplatform.googleapis.com" } else { "https://example.invalid" }
+        reasoning: true, context_window: 100, max_tokens: 10
+    }
+}
+
+test "calls in one chunk get different ids" {
+    provide { Io } {
+        let c = bare_client()
+        defer c.release()
+        let b = Builder.new(Registry.from_builtin(c).provider_default(c, "google") ?? gemini("x", "google-generative-ai"))
+        let call = "{\"functionCall\":{\"name\":\"read\",\"args\":{}}}"
+        let state = GoogleState {}
+        let _ = google_chunk("{\"candidates\":[{\"content\":{\"parts\":[$call,$call]}}]}", mut b, mut state, { _ => {} })
+        let ids: Vec<str> = []
+        for block in b.message.content { if block is .ToolCall(t) { ids.push(t.id.clone()) } }
+        assert ids.len() == 2 && ids[0] != ids[1] && ids[0].len() == 37
+    }
+}
+
+test "tool schemas send const as enum and keep property names" {
+    let schema = json("{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"additionalProperties\":false,\"properties\":{\"mode\":{\"const\":\"fast\",\"default\":\"fast\"},\"default\":{\"type\":\"number\",\"const\":2},\"const\":{\"type\":\"boolean\",\"const\":true},\"choice\":{\"anyOf\":[{\"const\":\"a\"},{\"const\":\"b\",\"enum\":[\"b\"]}]}},\"examples\":[{\"const\":\"literal\"}]}")
+    assert google_schema(schema, false).dump() == "{\"type\":\"object\",\"properties\":{\"mode\":{\"enum\":[\"fast\"]},\"default\":{\"type\":\"number\",\"enum\":[2]},\"const\":{\"type\":\"boolean\",\"const\":true},\"choice\":{\"anyOf\":[{\"enum\":[\"a\"]},{\"const\":\"b\",\"enum\":[\"b\"]}]}},\"examples\":[{\"const\":\"literal\"}]}"
+}
+
+test "builds vertex stream url" {
+    assert vertex_url(gemini("gemini-test", "google-vertex"), "project-one", "us-central1") == "https://us-central1-aiplatform.googleapis.com/v1/projects/project-one/locations/us-central1/publishers/google/models/gemini-test:streamGenerateContent?alt=sse"
+    provide { Io, std.sys.Net.Live } {
+        // The priority header goes out only in fast mode.
+        for fast in [false, true] {
+            let (_, seen) = against_with([("GOOGLE_CLOUD_PROJECT", "p"), ("GOOGLE_CLOUD_LOCATION", "l")], [net.reply("400 Bad Request", "connection: close\r\n", "")]) { c, url =>
+                let m = gemini("gemini-test", "google-vertex")
+                m.base_url = url.clone()
+                stream(c, m, Context {}, StreamOptions { credential: .Some(.ApiKey("vertex-oauth:t")), fast_mode: fast }, { _ => {} }).error_message ?? ""
+            }?
+            let head = seen[0].lower()
+            assert head.starts_with("post /v1/projects/p/locations/l/publishers/google/models/gemini-test:streamgeneratecontent?alt=sse ")
+            assert head.contains("authorization: bearer t") && head.contains("x-vertex-ai-llm-shared-request-type: priority") == fast
+        }
+    }
+}
+
+test "gemini three uses discrete thinking levels" {
+    let m = gemini("gemini-3-flash-preview", "google-generative-ai")
+    m.thinking_level_map.set("low", .Some("medium"))
+    for id in ["gemini-3-flash-preview", "gemini-4-argon"] {
+        m.id = id.clone()
+        let body = google_request(m, Context {}, StreamOptions { reasoning: .Low })
+        assert pick_str(body, "generationConfig.thinkingConfig.thinkingLevel") == "MEDIUM"
+        assert pick(body, "generationConfig.thinkingConfig.thinkingBudget").is_null()
+    }
+    m.id = "gemini-2.5-pro"
+    assert pick(google_request(m, Context {}, StreamOptions { reasoning: .Low }), "generationConfig.thinkingConfig.thinkingBudget").dump() == "1024"
+}
+
+test "catalog thinking config decides for ids without a version" {
+    provide { Io } {
+        let c = bare_client()
+        defer c.release()
+        let helium = model_of(Registry.from_builtin(c), c, "google/gemini-helium")
+        assert helium.provider != "missing"
+        assert pick_str(google_request(helium, Context {}, StreamOptions { reasoning: .High }), "generationConfig.thinkingConfig.thinkingLevel") == "HIGH"
+        helium.id = "gemini-4-argon"
+        helium.compat.thinking_config = .Some("budget")
+        assert pick(google_request(helium, Context {}, StreamOptions { reasoning: .High }), "generationConfig.thinkingConfig.thinkingLevel").is_null()
+    }
+}
+
+test "a gemini stream over http emits its events" {
+    provide { Io, std.sys.Net.Live } {
+        let (out, seen) = against([
+            sse_reply([
+                "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hm\",\"thought\":true,\"thoughtSignature\":\"s\"},{\"text\":\"a\"}]}}]}",
+                "{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"b\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":9,\"cachedContentTokenCount\":4,\"candidatesTokenCount\":2,\"thoughtsTokenCount\":1}}",
+            ]),
+            sse_reply(["{\"promptFeedback\":{\"blockReason\":\"SAFETY\",\"blockReasonMessage\":\"no\",\"safetyRatings\":[{\"category\":\"C\",\"probability\":\"HIGH\"}]}}"]),
+        ]) { c, url =>
+            let m = gemini("gemini-3", "google-generative-ai")
+            m.base_url = "$url/v1beta/"
+            let lines: Vec<str> = []
+            let options = StreamOptions { credential: .Some(.ApiKey("k")) }
+            let done = stream(c, m, Context {}, options, { e => lines.push(event_line(e)) })
+            let blocked = stream(c, m, Context {}, options, { _ => {} })
+            "${std.text.join(lines, "|")} ${done.usage.input}/${done.usage.cache_read}/${done.usage.output} ${blocked.error_message ?? ""}"
+        }?
+        assert out == "start|think+ 0|think 0 hm|think- 0 hm|text+ 1|text 1 a|text 1 b|text- 1 ab|done stop 5/4/3 Google prompt blocked: SAFETY. no. Safety rating: C (HIGH)"
+        assert seen[0].starts_with("POST /v1beta/models/gemini-3:streamGenerateContent?alt=sse ") && seen[0].lower().contains("x-goog-api-key: k")
+    }
+}

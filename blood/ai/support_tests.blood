@@ -45,3 +45,24 @@ priv fn event_line(e: Event) -> str {
         .Error { reason, message } => "error ${reason.as_str()} ${message.error_message ?? ""}"
     }
 }
+
+/// A local server for `replies`, and what `f` makes of its URL. The requests that it saw follow.
+priv fn against(replies: Vec<Vec<net.Step>>, f: (Client, str) -> str) -> (str, Vec<str>) needs { Io, std.sys.Net } fails { std.sys.IoError } {
+    against_with([], replies, f)?
+}
+
+/// [[against]] with environment variables. `URL` in a value stands for the address of the server.
+priv fn against_with(vars: Vec<(str, str)>, replies: Vec<Vec<net.Step>>, f: (Client, str) -> str) -> (str, Vec<str>) needs { Io, std.sys.Net } fails { std.sys.IoError } {
+    let s = net.ScriptServer.new()?
+    let env = Environment.empty("/nonexistent/kiss-test")
+    for pair in vars { env.vars.insert(pair.0.clone(), pair.1.replace("URL", s.url(""))) }
+    let c = Client.new(move env)
+    defer c.release()
+    let out = ""
+    scope {
+        let t = fork { try s.serve(replies) }
+        out = f(c, s.url(""))
+        let _ = t.join_ok()
+    }
+    (out, s.close())
+}

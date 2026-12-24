@@ -1,0 +1,285 @@
+/// The logins that other coding agents keep on this computer, and their import into KISS.
+namespace ai
+
+@derive(Copy)
+pub enum ExternalKind { ApiKey, OAuth }
+
+@derive(Eq, Copy)
+priv enum StoreFormat { Codex, ClaudeCode, ClaudeKeychain, OpenCode, Pi, OpenClaw, Hermes }
+
+/// A login that was found. It names the place and never holds the secret.
+pub struct ExternalSource {
+    pub id: str
+    pub application: str
+    pub provider: str
+    pub kind: ExternalKind
+    pub location: str
+    priv format: StoreFormat
+    priv entry_key: str = ""
+}
+
+priv fn external_source(application: str, provider: str, kind: ExternalKind, location: str, format: StoreFormat, entry_key: str) -> ExternalSource {
+    ExternalSource {
+        id: "${std.text.ascii_lower_str(application).replace(" ", "-")}:$provider:$location", application: application.clone(), provider: provider.clone(), kind
+        location: location.clone(), format, entry_key: entry_key.clone()
+    }
+}
+
+/// The logins of the other agents of this user.
+pub fn Client.external_logins(c: Client) -> Vec<ExternalSource> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(home) = c.env.home else { return [] }
+    let found = external_logins_in(home)
+    if !c.env.keychain || !(std.os.target() is .MacOs) || keychain_secret(false) is .None { return found }
+    let entry = external_source("Claude Code", "anthropic", .OAuth, "macOS Keychain: Claude Code-credentials", .ClaudeKeychain, "")
+    // It stands where the file of Claude Code stands: after Codex.
+    let out: Vec<ExternalSource> = []
+    if found.len() > 0 && found[0].format == .Codex { out.push(found[0].clone()) }
+    out.push(entry)
+    for s in found { if s.format != .Codex { out.push(s.clone()) } }
+    out
+}
+
+priv fn external_logins_in(home: str) -> Vec<ExternalSource> needs { std.sys.Fs } {
+    let out: Vec<ExternalSource> = []
+    let codex = "$home/.codex/auth.json"
+    if (try read_codex_login(codex)).is_ok() { out.push(external_source("OpenAI Codex", "openai-codex", .OAuth, codex, .Codex, "")) }
+    let claude = "$home/.claude/.credentials.json"
+    if (try read_claude_login(claude)).is_ok() { out.push(external_source("Claude Code", "anthropic", .OAuth, claude, .ClaudeCode, "")) }
+    let shared: Vec<(str, str, StoreFormat)> = [("OpenCode", "$home/.local/share/opencode/auth.json", .OpenCode), ("Pi", "$home/.pi/agent/auth.json", .Pi)]
+    for path in openclaw_paths(home) { shared.push(("OpenClaw", path.clone(), .OpenClaw)) }
+    shared.push(("Hermes", "$home/.hermes/auth.json", .Hermes))
+    for store in shared {
+        let entries = shared_entries(store.1, store.2) ?? continue
+        for e in entries.entries {
+            let .Some(found) = classify_entry(store.2, e.0, e.1) else { continue }
+            out.push(external_source(store.0, found.0, found.1, store.1, store.2, e.0))
+        }
+    }
+    out
+}
+
+/// The places where OpenClaw can keep a login. The agent `main` comes before the others.
+priv fn openclaw_paths(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let agents = "$home/.openclaw/agents"
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(agents) ?? [] {
+        if e.name == "main" { continue }
+        if (try std.sys.Fs.list("$agents/${e.name}")).is_ok() { names.push(e.name.clone()) }
+    }
+    names.sort()
+    let folders: Vec<str> = ["$agents/main"]
+    for name in names { folders.push("$agents/$name") }
+    let out: Vec<str> = ["$home/.openclaw/agent/auth.json"]
+    for folder in folders {
+        out.push("$folder/agent/auth-profiles.json")
+        out.push("$folder/agent/auth.json")
+    }
+    out.push("$home/.openclaw/credentials/oauth.json")
+    out
+}
+
+/// Reads a file of another program. A symbolic link is refused, because it could point the import
+/// at any file.
+priv fn read_external(path: str) -> core.Json needs { std.sys.Fs } fails { Error } {
+    let st = try { std.sys.Fs.stat(path)? } catch { e => fail Error { text: "read external credential metadata at $path", cause: io_text(e) } }
+    if !(st.kind is .File) { fail Error { text: "external credential source is not a regular file: $path" } }
+    let raw = try { std.sys.Fs.read(path)? } catch { e => fail Error { text: "read external credentials at $path", cause: io_text(e) } }
+    let text = std.text.from_utf8_slice(raw) ?? fail Error { text: "parse external credentials at $path", cause: "the file is not UTF-8" }
+    try { core.parse_json(text)? } catch { e => fail Error { text: "parse external credentials at $path", cause: "$e" } }
+}
+
+priv fn read_codex_login(path: str) -> OAuthCredential needs { std.sys.Fs } fails { Error } {
+    let v = read_external(path)?
+    let null: core.Json = .Null
+    let tokens = v.get("tokens") ?? null
+    let access = (tokens.get_str("access_token") ?? fail Error { text: "Codex auth has no access token" }).to_owned()
+    let refresh = (tokens.get_str("refresh_token") ?? fail Error { text: "Codex auth has no refresh token" }).to_owned()
+    if trim(access).is_empty() || trim(refresh).is_empty() { fail Error { text: "Codex auth has an empty token" } }
+    let account = if tokens.get_str("account_id") is .Some(id) { Option<str>.Some(id.to_owned()) } else { jwt_account_id(access) }
+    let account_id = account ?? fail Error { text: "Codex auth has no ChatGPT account ID" }
+    let limit: i64 = 9_223_372_036_854_775
+    let ends = seconds_of(jwt_claims(access), "exp") ?? 0
+    OAuthCredential { access, refresh, expires: std.num.max(std.num.min(ends, limit), 0 - limit) * 1000, account_id }
+}
+
+/// Unix milliseconds from a number, the digits of one, or a time such as `2030-01-01T00:00:00Z`.
+priv fn expiry_millis(v: Option<view core.Json>) -> i64 {
+    let .Some(x) = v else { return 0 }
+    if x is .Str(text) { return (try std.num.parse_i64(text)).ok() ?? rfc3339_ms(.Some(text)) ?? 0 }
+    x.as_i64() ?? 0
+}
+
+priv fn claude_login(v: core.Json) -> OAuthCredential fails { Error } {
+    let o = v.get("claudeAiOauth") ?? v
+    let access = (o.get_str("accessToken") ?? fail Error { text: "Claude Code auth has no access token" }).to_owned()
+    let refresh = (o.get_str("refreshToken") ?? fail Error { text: "Claude Code auth has no refresh token" }).to_owned()
+    if trim(access).is_empty() || trim(refresh).is_empty() { fail Error { text: "Claude Code auth has an empty token" } }
+    OAuthCredential { access, refresh, expires: expiry_millis(o.get("expiresAt")) }
+}
+
+priv fn read_claude_login(path: str) -> OAuthCredential needs { std.sys.Fs } fails { Error } { claude_login(read_external(path)?)? }
+
+/// The login that Claude Code keeps in the macOS Keychain, or `""` when only its presence matters.
+priv fn keychain_secret(with_secret: bool) -> Option<str> needs { std.sys.Process } {
+    let security = std.sys.command("/usr/bin/security")
+    for word in ["find-generic-password", "-s", "Claude Code-credentials"] { std.sys.arg(mut security, word) }
+    if with_secret { std.sys.arg(mut security, "-w") }
+    let out = std.sys.Process.run_status(security) ?? { return .None }
+    if !(out.status is .Code { code: 0 }) { return .None }
+    .Some(if with_secret { trim(std.text.from_utf8_lossy(out.stdout)).to_owned() } else { "" })
+}
+
+/// The entries of a store that several providers share, by the store's own names.
+priv fn shared_entries(path: str, format: StoreFormat) -> Dict<core.Json> needs { std.sys.Fs } fails { Error } {
+    let v = read_external(path)?
+    match format {
+        .OpenClaw => openclaw_entries(v)
+        .Hermes => hermes_entries(v)
+        _ => object_entries(v)
+    }
+}
+
+priv fn object_entries(v: core.Json) -> Dict<core.Json> {
+    let out: Dict<core.Json> = Dict.new()
+    if v is .Object(o) { for i in 0..o.len() { out.set(o.key_at(i).to_owned(), o.value_at(i).to_owned()) } }
+    out
+}
+
+/// OpenClaw keeps several profiles for each provider; the default one wins, or else the first.
+priv fn openclaw_entries(v: core.Json) -> Dict<core.Json> {
+    let .Some(.Object(profiles)) = v.get("profiles") else { return object_entries(v) }
+    let out: Dict<core.Json> = Dict.new()
+    for i in 0..profiles.len() {
+        let id = profiles.key_at(i).to_owned()
+        let entry = profiles.value_at(i)
+        let provider = (entry.get_str("provider") ?? id.split(":")[0]).to_owned()
+        if id.ends_with(":default") || !id.contains(":") || !out.contains(provider) { out.set(provider, entry.to_owned()) }
+    }
+    out
+}
+
+/// Hermes keeps one login for each provider and a pool of more. The first of the pool wins.
+priv fn hermes_entries(v: core.Json) -> Dict<core.Json> {
+    let null: core.Json = .Null
+    let out = object_entries(v.get("providers") ?? null)
+    if v.get("credential_pool") is .Some(.Object(pool)) {
+        for i in 0..pool.len() { if pool.value_at(i) is .Array(entries) && entries.len() > 0 { out.set(pool.key_at(i).to_owned(), entries[0].clone()) } }
+    }
+    out
+}
+
+/// The API key of an entry. A key that starts with `!` is a command, which KISS does not run.
+priv fn entry_key(format: StoreFormat, entry: core.Json) -> Option<str> {
+    if entry is .Str(text) { return .Some(text.clone()) }
+    let (kind_at, kind, key_at) = match format {
+        .OpenCode => ("type", "api", "key")
+        .Hermes => ("auth_type", "api_key", "access_token")
+        _ => ("type", "api_key", "key")
+    }
+    if (entry.get_str(kind_at) ?? "") != kind { return .None }
+    let key = trim(entry.get_str(key_at) ?? "").to_owned()
+    if key.is_empty() || key.starts_with("!") { .None } else { .Some(key) }
+}
+
+priv fn entry_login(format: StoreFormat, entry: core.Json) -> Option<OAuthCredential> {
+    if !entry.is_object() { return .None }
+    let hermes = format == .Hermes
+    let kind = entry.get_str(if hermes { "auth_type" } else { "type" }) ?? "oauth"
+    if if hermes { !kind.starts_with("oauth") } else { kind != "oauth" } { return .None }
+    let access = (entry.get_str(if hermes { "access_token" } else { "access" }) ?? "").to_owned()
+    let refresh = (entry.get_str(if hermes { "refresh_token" } else { "refresh" }) ?? "").to_owned()
+    if trim(access).is_empty() || trim(refresh).is_empty() { return .None }
+    let expires = if hermes { seconds_of(entry, "expires_at_ms") ?? expiry_millis(entry.get("expires_at")) } else { seconds_of(entry, "expires") ?? { return .None } }
+    let out = OAuthCredential { access, refresh, expires, account_id: (entry.get_str("enterpriseUrl") ?? "").to_owned() }
+    if entry.get("availableModelIds") is .Some(.Array(ids)) {
+        let models: Vec<str> = []
+        for id in ids { if id is .Str(text) { models.push(text.clone()) } }
+        out.available_model_ids = .Some(move models)
+    }
+    // Pi's Google AI Ultra login: the refresh token works only with the key that it is bound to.
+    if entry.get("dpopKey") is .Some(k) { out.dpop_key = (try dpop_key_from(k)).ok() }
+    out.dpop_nonce = owned_member(entry, "dpopNonce")
+    // Pi's Radius login: the gateway that issued the tokens.
+    out.gateway = owned_member(entry, "gateway")
+    .Some(out)
+}
+
+/// KISS's name for the provider that another program calls `name`.
+priv fn canonical_provider(name: str, kind: ExternalKind) -> Option<str> {
+    let oauth = kind is .OAuth
+    let id = match name {
+        "openai-codex" | "openai_codex" | "openai" if oauth => "openai-codex"
+        "claude" => "anthropic"
+        "copilot" => "github-copilot"
+        "gemini" if !oauth => "google"
+        "azure-openai" | "azure-openai-responses" => "azure"
+        "togetherai" | "together-ai" => "together"
+        "moonshot" => "moonshotai"
+        "kimi" => "kimi-coding"
+        "zhipu" | "zhipuai" => "zai"
+        "hf" => "huggingface"
+        "ai-gateway" => "vercel-ai-gateway"
+        _ => name.clone()
+    }
+    if builtin_provider_ids().any({ known => known == id }) { .Some(id) } else { .None }
+}
+
+priv fn classify_entry(format: StoreFormat, name: str, entry: core.Json) -> Option<(str, ExternalKind)> {
+    let kind: ExternalKind = if entry_login(format, entry) is .Some(_) { .OAuth } else if entry_key(format, entry) is .Some(_) { .ApiKey } else { return .None }
+    let .Some(provider) = canonical_provider(name, kind) else { return .None }
+    .Some((provider, kind))
+}
+
+priv fn read_external_login(env: Environment, s: ExternalSource) -> AuthEntry needs { std.sys.Fs, std.sys.Process } fails { Error } {
+    match s.format {
+        .Codex => .OAuth(read_codex_login(s.location)?)
+        .ClaudeCode => .OAuth(read_claude_login(s.location)?)
+        .ClaudeKeychain => {
+            let secret = keychain_secret(true) ?? fail Error { text: "Claude Code Keychain credential is unavailable" }
+            let v = try { core.parse_json(secret)? } catch { e => fail Error { text: "Claude Code Keychain credential has invalid JSON", cause: "$e" } }
+            .OAuth(claude_login(v)?)
+        }
+        _ => {
+            let entries = shared_entries(s.location, s.format)?
+            let .Some(entry) = entries.get(s.entry_key) else { fail Error { text: "external credential entry is no longer present" } }
+            if entry_login(s.format, entry) is .Some(found) {
+                let login = found.clone()
+                if s.provider == "openai-codex" && login.account_id.is_empty() {
+                    login.account_id = jwt_account_id(login.access) ?? fail Error { text: "imported Codex token has no ChatGPT account ID" }
+                }
+                return .OAuth(login)
+            }
+            let key = entry_key(s.format, entry) ?? fail Error { text: "external credential entry is no longer valid" }
+            // Such a key can be the name of an environment variable.
+            if !(entry is .Str(_)) && env.filled(key) is .Some(value) { key = value.to_owned() }
+            .Key(key)
+        }
+    }
+}
+
+/// Copies one login into KISS's own store.
+pub fn Client.import_external(c: Client, source: ExternalSource) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    import_external_at(need_auth_path(c)?, c.env, source)?
+}
+
+priv fn import_external_at(path: str, env: Environment, source: ExternalSource) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    let entry = read_external_login(env, source)?
+    update_auth_at(path) { mut auth => auth.set(source.provider, entry.clone()) }?
+}
+
+/// Imports the login of another agent when exactly one of `sources` is for `provider` and KISS has
+/// none. Answers the name of the agent.
+pub fn Client.auto_import(c: Client, provider: str, sources: Vec<ExternalSource>) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Error } {
+    if c.stored_auth_kind(provider) is .Some(_) { return .None }
+    let matching: Vec<ExternalSource> = []
+    for s in sources { if s.provider == provider { matching.push(s.clone()) } }
+    if matching.len() != 1 { return .None }
+    let entry = read_external_login(c.env, matching[0])?
+    let done = update_auth_at(need_auth_path(c)?) { mut auth =>
+        if auth.contains(provider) { false } else {
+            auth.set(provider, entry.clone())
+            true
+        }
+    }?
+    if done { .Some(matching[0].application.clone()) } else { .None }
+}
