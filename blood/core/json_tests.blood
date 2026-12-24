@@ -1,0 +1,84 @@
+namespace core
+
+priv fn f(x: f64) -> str { Json.Float(x).dump() }
+
+test "floats print as serde_json prints them" {
+    assert f(1.0) == "1.0"
+    assert f(0.1) == "0.1"
+    assert f(-2.5) == "-2.5"
+    assert f(0.0) == "0.0"
+    assert f(1e15) == "1000000000000000.0"
+    assert f(1e16) == "1e+16"
+    assert f(123456789012345680.0) == "1.2345678901234568e+17"
+    assert f(1.7976931348623157e308) == "1.7976931348623157e+308"
+    assert f(0.00001) == "0.00001"
+    assert f(0.000001) == "1e-6"
+    assert f(5e-324) == "5e-324"
+    assert f(3.0) == "3.0"
+    assert f(1234.5678) == "1234.5678"
+}
+
+test "a removed key is replaced by the last member" {
+    let v = Json.object()
+    v.set("a", .Int(1))
+    v.set("b", .Int(2))
+    v.set("c", .Int(3))
+    let gone = v.remove("a")
+    assert gone is .Some(.Int(1))
+    assert v.dump() == r#"{"c":3,"b":2}"#
+}
+
+test "a repeated key keeps its place" {
+    let v = Json.object()
+    v.set("a", .Int(1))
+    v.set("b", .Int(2))
+    v.set("a", .Str("x"))
+    assert v.dump() == r#"{"a":"x","b":2}"#
+}
+
+test "large objects find every key through the index" {
+    let v = Json.object()
+    for i in 0u64..500 { v.set("key$i", Json.from_u64(i)) }
+    for i in 0u64..500 { assert v.get_u64("key$i") == .Some(i) }
+    assert v.get("key500") is .None
+    let _ = v.remove("key10")
+    assert v.get("key10") is .None
+    assert v.get_u64("key499") == .Some(499)
+}
+
+test "strings escape as serde_json escapes them" {
+    let v = Json.Str("a\"\\\n\t\r")
+    assert v.dump() == r#""a\"\\\n\t\r""#
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes(b"\x01\x08\x0c\x1f\x7f")
+    assert Json.Str(raw.to_str()?).dump() == "\"\\u0001\\b\\f\\u001f\x7f\""
+}
+
+test "pretty text indents by two spaces and keeps empty containers short" {
+    let v = Json.object()
+    v.set("a", Json.array())
+    let xs = Json.array()
+    xs.push(.Int(1))
+    v.set("b", move xs)
+    assert v.dump_pretty() == "{\n  \"a\": [],\n  \"b\": [\n    1\n  ]\n}"
+}
+
+priv fn why(text: str) -> str {
+    try {
+        let _ = parse_json(text)?
+        "ok"
+    } catch { e => "$e" }
+}
+
+test "parse errors read as serde_json words them" {
+    assert why("") == "EOF while parsing a value at line 1 column 0"
+    assert why("[1,]") == "trailing comma at line 1 column 4"
+    assert why("{\"a\" 1}") == "expected `:` at line 1 column 6"
+    assert why("\n\n  x") == "expected value at line 3 column 3"
+    assert why("1 2") == "trailing characters at line 1 column 3"
+    assert why("1e400") == "number out of range at line 1 column 5"
+}
+
+test "floats keep serde_json's inexact last digit" {
+    assert parse_json("2.7715077941825975e-163")?.dump() == "2.7715077941825978e-163"
+}

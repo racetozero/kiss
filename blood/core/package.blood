@@ -1,0 +1,4 @@
+/// Shared foundations: JSON that matches serde_json byte for byte, errors, cancellation, HTTP.
+Package {
+    name: "core"
+}

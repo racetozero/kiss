@@ -1,0 +1,22 @@
+namespace oracle.json
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    let b = input.view_of()
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if b[i] != 0 { continue }
+        try {
+            let v = core.parse_json_bytes(b[from..i])?
+            out.push_str("ok ")
+            v.dump_into(mut out)
+        } catch {
+            e => out.push_str("err $e")
+        }
+        out.push_byte('\n')
+        from = i + 1
+    }
+    std.sys.Stdio.write_out(out)?
+}
