@@ -1,0 +1,19 @@
+[package]
+name = "coding-oracle"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+kiss-coding = { path = "../../../crates/kiss-coding" }
+kiss-agent = { path = "../../../crates/kiss-agent" }
+kiss-ai = { package = "kiss-agent-ai", path = "../../../crates/kiss-ai" }
+serde_json = { version = "1", features = ["preserve_order"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+serde = "1"
+
+[profile.release]
+debug = false
+
+[workspace]

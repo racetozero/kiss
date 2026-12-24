@@ -360,6 +360,8 @@ pub fn SessionManager.branch_positions(m: SessionManager, from: Option<str>) -> 
     let out: Vec<u64> = []
     let at: Option<u64> = if from is .Some(id) { m.position(id) } else if m.leaf is .Some(id) { m.position(id) } else { .None }
     while at is .Some(i) {
+        // Two entries with one id can make a circle in a file that another program wrote.
+        if out.len() == m.slots.len() { break }
         out.push(i)
         at = if m.slots[i].parent is .Some(above) { m.position(above) } else { .None }
     }
