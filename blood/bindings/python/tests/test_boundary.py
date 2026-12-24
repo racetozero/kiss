@@ -133,17 +133,20 @@ async def test_a_cancelled_wait_loses_no_event(tmp_path: Path) -> None:
 
 
 async def test_objects_that_nobody_holds_go_away(tmp_path: Path) -> None:
-    def threads() -> int:
-        return sum(1 for thread in threading.enumerate() if thread.name.startswith('kiss '))
-
-    before = threads()
+    before = set(threading.enumerate())
     provider, session = await start(tmp_path, [[{'text': 'x'}]])
     streams = [session.events() for _ in range(10)]
-    assert threads() == before + 2
+    # The threads of the session and of the provider. Those of earlier tests can still be ending.
+    own = [
+        thread
+        for thread in threading.enumerate()
+        if thread not in before and thread.name.startswith('kiss ')
+    ]
+    assert len(own) == 2
     del provider, session, streams
     gc.collect()
     async with asyncio.timeout(5):
-        while threads() > before:
+        while any(thread.is_alive() for thread in own):
             await asyncio.sleep(0.01)
 
 

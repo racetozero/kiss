@@ -122,6 +122,23 @@ test "encoded commands carry a fresh id" {
     assert line == "{\"id\":\"$first\",\"type\":\"ping\"}"
 }
 
+priv fn command_error(text: str) -> str fails { core.JsonError } {
+    let read = try Command.from_json(core.parse_json(text)?)
+    match read {
+        .Ok(c) => c.name()
+        .Err(e) => e.text.clone()
+    }
+}
+
+test "a command without an id has the errors of serde" {
+    assert command_error("{\"type\":\"ping\",\"more\":1}")? == "ping"
+    assert command_error("{}")? == "missing field `type`"
+    assert command_error("5")? == "invalid type: integer `5`, expected internally tagged enum Command"
+    assert command_error("{\"type\":5}")? == "invalid type: integer `5`, expected variant identifier"
+    assert command_error("{\"type\":\"prompt\"}")? == "missing field `message`"
+    assert command_error("{\"type\":\"teleport\"}")?.starts_with("unknown variant `teleport`, expected one of `prompt`, `steer`, ")
+}
+
 test "responses and events are distinguished" {
     assert kind_of_line("{\"type\":\"response\",\"command\":\"ping\",\"success\":true}")? == "response ping true"
     assert kind_of_line("{\"type\":\"agent_start\"}")? == "event agent_start"
