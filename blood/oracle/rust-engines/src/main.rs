@@ -7,6 +7,7 @@
 
 mod generate;
 mod regexes;
+mod schemas;
 mod trees;
 
 use grep_matcher::Matcher;
@@ -74,9 +75,18 @@ async fn answer(request: &Value) -> Value {
         }
         "schema" => {
             let (schema, args) = (&request["schema"], &request["args"]);
+            // The tool shows five errors at most; more of them say more about the engine.
+            let failures: Option<Vec<Value>> = jsonschema::validator_for(schema).ok().map(|built| {
+                built
+                    .iter_errors(args)
+                    .take(50)
+                    .map(|e| json!([e.instance_path().to_string(), e.to_string()]))
+                    .collect()
+            });
             json!({
                 "coerced": kiss_agent::validate::coerce_arguments(schema, args.clone()),
                 "error": kiss_agent::validate::validate_arguments(schema, args).err(),
+                "failures": failures,
             })
         }
         "truncate" => json!({

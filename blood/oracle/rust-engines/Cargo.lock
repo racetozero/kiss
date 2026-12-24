@@ -1012,6 +1012,7 @@ dependencies = [
  "globset",
  "grep-matcher",
  "grep-regex",
+ "jsonschema",
  "kiss-agent",
  "kiss-coding",
  "serde_json",

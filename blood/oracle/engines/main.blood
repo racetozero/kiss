@@ -67,6 +67,30 @@ priv fn regex(request: core.Json) -> core.Json {
     }
 }
 
+priv fn validate(request: core.Json) -> core.Json {
+    let .Some(rules) = request.get("schema") else { return .Null }
+    let .Some(args) = request.get("args") else { return .Null }
+    let v = core.Json.object()
+    v.set("coerced", schema.coerce_arguments(rules, args.to_owned()))
+    let checked = try schema.validate_arguments(rules, args)
+    v.set("error", if checked is .Err(e) { .Str(e.message.clone()) } else { .Null })
+    let failures: core.Json = .Null
+    try {
+        let built = schema.Validator.compile(rules)?
+        failures = core.Json.array()
+        for f in built.failures(args, 50) {
+            let pair = core.Json.array()
+            pair.push(.Str(f.path.clone()))
+            pair.push(.Str(f.message.clone()))
+            failures.push(move pair)
+        }
+    } catch {
+        schema.BrokenSchema {} => failures = .Null
+    }
+    v.set("failures", move failures)
+    v
+}
+
 priv fn truncate(request: core.Json) -> core.Json {
     let text = (request.get_str("text") ?? "").to_owned()
     let lines = request.get_u64("lines") ?? 0
@@ -126,6 +150,7 @@ priv fn answer(request: core.Json, env: search.GitEnv, cancel: core.Cancel) -> c
         "diff" => diff(request)
         "edit" => edit(request)
         "regex" => regex(request)
+        "schema" => validate(request)
         _ => failed("unknown op")
     }
 }

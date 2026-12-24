@@ -1,0 +1,650 @@
+/// Schema documents and the addresses inside them: the crate `referencing` 0.64.1.
+///
+/// Documents are flattened into one list, so that a place in a schema has a number. References,
+/// caches and loops all go by that number.
+namespace schema
+
+@derive(Copy, Eq)
+enum Draft {
+    D4
+    D6
+    D7
+    D2019
+    D2020
+    /// `$schema` names a dialect of its own. It is read as 2020-12.
+    Unknown
+}
+
+fn Draft.rank(d: Draft) -> u64 {
+    match d {
+        .D4 => 4
+        .D6 => 6
+        .D7 => 7
+        .D2019 => 8
+        .D2020 => 9
+        .Unknown => 10
+    }
+}
+
+fn Draft.is_legacy(d: Draft) -> bool { d.rank() < 8 }
+fn Draft.is_2020(d: Draft) -> bool { d.rank() > 8 }
+
+fn Draft.of_uri(uri: str) -> Draft {
+    let end = uri.len()
+    while end > 0 && uri.byte(end - 1) == '#' { end -= 1 }
+    let text = uri[..end]
+    let rest = if text.starts_with("https://json-schema.org/") {
+        text[24..].clone()
+    } else if text.starts_with("http://json-schema.org/") {
+        text[23..].clone()
+    } else {
+        ""
+    }
+    match rest {
+        "draft/2020-12/schema" | "schema" => .D2020
+        "draft/2019-09/schema" => .D2019
+        "draft-07/schema" => .D7
+        "draft-06/schema" => .D6
+        "draft-04/schema" => .D4
+        _ => .Unknown
+    }
+}
+
+/// The schema cannot be used: it breaks its meta-schema, or a reference in it leads nowhere.
+@derive(Copy)
+pub struct BrokenSchema {}
+
+enum Item {
+    Leaf(core.Json)
+    List(Vec<u32>)
+    Members { keys: Vec<str>, kids: Vec<u32> }
+}
+
+struct Documents { items: Vec<Item> }
+
+fn Documents.add(mut d: Documents, v: core.Json) -> u32 {
+    let at = d.items.len()
+    d.items.push(.List([]))
+    let item: Item = match v {
+        .Array(xs) => {
+            let kids: Vec<u32> = []
+            for x in xs { kids.push(d.add(x)) }
+            .List(move kids)
+        }
+        .Object(o) => {
+            let keys: Vec<str> = []
+            let kids: Vec<u32> = []
+            for i in 0..o.len() {
+                keys.push(o.key_at(i).to_owned())
+                kids.push(d.add(o.value_at(i)))
+            }
+            .Members { keys, kids }
+        }
+        _ => .Leaf(v.clone())
+    }
+    d.items[at] = move item
+    at.to_u32()
+}
+
+/// The value at `at`, with `{}` in the places that `without` names.
+fn Documents.to_json(d: Documents, at: u32, without: Vec<u32>) -> core.Json {
+    if without.contains(at) { return core.Json.object() }
+    match d.items[at.to_u64()] {
+        .Leaf(v) => v.clone()
+        .List(kids) => {
+            let out: Vec<core.Json> = []
+            for k in kids { out.push(d.to_json(k, without)) }
+            .Array(move out)
+        }
+        .Members { keys, kids } => {
+            let out = core.JsonObject.new()
+            for i in 0..keys.len() { out.set(keys[i], d.to_json(kids[i], without)) }
+            .Object(move out)
+        }
+    }
+}
+
+fn Documents.get(d: Documents, at: u32, key: str) -> Option<u32> {
+    let .Members { keys, kids } = d.items[at.to_u64()] else { return .None }
+    for i in 0..keys.len() {
+        if keys[i] == key { return .Some(kids[i]) }
+    }
+    .None
+}
+
+fn Documents.is_object(d: Documents, at: u32) -> bool { d.items[at.to_u64()] is .Members { .. } }
+
+fn Documents.text(d: Documents, at: u32) -> Option<str> {
+    if d.items[at.to_u64()] is .Leaf(.Str(s)) { .Some(s.clone()) } else { .None }
+}
+
+fn Documents.get_text(d: Documents, at: u32, key: str) -> Option<str> {
+    d.text(d.get(at, key) ?? return .None)
+}
+
+fn Documents.flag(d: Documents, at: u32) -> Option<bool> {
+    if d.items[at.to_u64()] is .Leaf(.Bool(b)) { .Some(b) } else { .None }
+}
+
+fn Documents.elements(d: Documents, at: u32) -> Vec<u32> {
+    if d.items[at.to_u64()] is .List(kids) { kids.clone() } else { [] }
+}
+
+/// The draft of the schema at `at`, inside a schema of draft `outer`.
+fn Documents.draft_of(d: Documents, at: u32, outer: Draft) -> Draft {
+    if d.get_text(at, "$$schema") is .Some(uri) { Draft.of_uri(uri) } else { outer }
+}
+
+/// How the value of a keyword holds other schemas.
+@derive(Copy, Eq)
+priv enum Holds {
+    Nothing
+    Schema
+    List
+    Names
+    /// Like `Names`, but only members that are objects are schemas.
+    SomeNames
+}
+
+priv fn Documents.holds(d: Documents, draft: Draft, key: str, value: u32) -> Holds {
+    let rank = draft.rank()
+    match key {
+        "allOf" | "anyOf" | "oneOf" => .List
+        "properties" | "patternProperties" | "definitions" => .Names
+        "not" => .Schema
+        "additionalProperties" => if rank == 4 && !d.is_object(value) { .Nothing } else { .Schema }
+        "additionalItems" => if draft.is_2020() || (rank == 4 && !d.is_object(value)) { .Nothing } else { .Schema }
+        "items" => if !draft.is_2020() && d.items[value.to_u64()] is .List(_) { .List } else { .Schema }
+        "dependencies" => if draft.is_2020() { .Nothing } else { .SomeNames }
+        "contains" | "propertyNames" => .Schema
+        "if" | "then" | "else" => if rank == 6 { .Nothing } else { .Schema }
+        "contentSchema" | "unevaluatedItems" | "unevaluatedProperties" => if rank is 6 | 7 { .Nothing } else { .Schema }
+        "$$defs" | "dependentSchemas" => if rank is 6 | 7 { .Nothing } else { .Names }
+        "prefixItems" => if rank is 6 | 7 | 8 { .Nothing } else { .List }
+        _ => .Nothing
+    }
+}
+
+/// The schemas right below the schema at `at`, each with the keyword that holds it.
+fn Documents.schemas_in(d: Documents, at: u32, draft: Draft) -> Vec<(str, u32)> {
+    let out: Vec<(str, u32)> = []
+    let .Members { keys, kids } = d.items[at.to_u64()] else { return out }
+    for i in 0..keys.len() {
+        match d.holds(draft, keys[i], kids[i]) {
+            .Nothing => {}
+            .Schema => out.push((keys[i].clone(), kids[i]))
+            .List => {
+                for k in d.elements(kids[i]) { out.push((keys[i].clone(), k)) }
+            }
+            .Names => {
+                if d.items[kids[i].to_u64()] is .Members { kids: inner, .. } {
+                    for k in inner { out.push((keys[i].clone(), k)) }
+                }
+            }
+            .SomeNames => {
+                if d.items[kids[i].to_u64()] is .Members { kids: inner, .. } {
+                    for k in inner {
+                        if d.is_object(k) { out.push((keys[i].clone(), k)) }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The address that the schema at `at` gives itself, without a last `#`.
+fn Documents.id_of(d: Documents, at: u32, draft: Draft) -> Option<str> {
+    let id = d.get_text(at, if draft == .D4 { "id" } else { "$$id" }) ?? return .None
+    if draft.is_legacy() && (id.starts_with("#") || d.get(at, "$$ref") is .Some(_)) { return .None }
+    let end = id.len()
+    while end > 0 && id.byte(end - 1) == '#' { end -= 1 }
+    .Some(id[..end].clone())
+}
+
+@derive(Copy)
+struct Anchor {
+    at: u32
+    draft: Draft
+    is_dynamic: bool
+}
+
+/// Where a reference leads, and from where the schema there is read.
+struct Target {
+    at: u32
+    draft: Draft
+    base: u32
+    /// The document that was named, which can hold `base` as an embedded one.
+    document: u32
+    /// The name of the dynamic anchor, when it is one.
+    dynamic: Option<str>
+    /// What tells this target from others at the same place. Only `$recursiveRef` with a pointer
+    /// has it, which leads to the root all the same.
+    alias: str = ""
+}
+
+/// The address that references are relative to, and the addresses of the documents that led here,
+/// the last one at the end. Only `$dynamicRef` and `$recursiveRef` look at those.
+struct Place {
+    base: u32
+    scopes: Vec<u32>
+}
+
+struct Registry {
+    docs: Documents
+    uris: Vec<str>
+    uri_ids: Map<str, u32>
+    /// Documents by address.
+    resources: Map<u32, (u32, Draft)>
+    /// Anchors by address and name.
+    anchors: Map<(u32, str), Anchor>
+    /// The dynamic anchors of each address.
+    dynamic: Map<u32, Vec<str>>
+    is_loaded: Vec<Draft>
+    /// The objects that [[Registry.crawl]] or [[Registry.scan]] has seen.
+    priv crawled: Map<u32, bool>
+    /// Pointers in `$ref` that wait for [[Registry.scan_target]].
+    priv local: Vec<str>
+}
+
+fn Registry.new() -> Registry {
+    Registry {
+        docs: Documents { items: [] }
+        uris: []
+        uri_ids: Map.new()
+        resources: Map.new()
+        anchors: Map.new()
+        dynamic: Map.new()
+        is_loaded: []
+        crawled: Map.new()
+        local: []
+    }
+}
+
+fn Registry.uri(mut r: Registry, text: str) -> u32 {
+    if r.uri_ids.get_cloned(text) is .Some(id) { return id }
+    let id = r.uris.len().to_u32()
+    r.uris.push(text.clone())
+    r.uri_ids.insert(text.clone(), id)
+    id
+}
+
+/// The address of `reference` seen from `base`. A fragment of the base does not count.
+fn Registry.resolve(mut r: Registry, base: u32, reference: str) -> u32 fails { BrokenSchema } {
+    let from = r.uris[base.to_u64()].clone()
+    if (try from.find("#")) is .Ok(at) { from = from[..at].clone() }
+    let text = resolve_uri(from, reference) catch { BadUri {} => fail BrokenSchema {} }
+    r.uri(text)
+}
+
+/// Adds a document under its own address, or the default one, and everything that it holds. Every
+/// document that it names must be known.
+fn Registry.add_document(mut r: Registry, at: u32, draft: Draft) -> u32 fails { BrokenSchema } {
+    let id = r.docs.id_of(at, draft) ?? DEFAULT_BASE.clone()
+    let text = absolute_uri(id) catch { BadUri {} => fail BrokenSchema {} }
+    let base = r.uri(text)
+    r.resources.insert(base, (at, draft))
+    r.index_anchors(base, at, draft)
+    let outside: Vec<u32> = []
+    r.crawl(base, base, at, draft, false, mut outside)?
+    // A reference can lead to a place that no keyword knows. What lies there counts too.
+    while r.local.try_pop() is .Some(pointer) { r.scan_target(base, at, draft, pointer, mut outside)? }
+    for uri in outside {
+        if !r.knows(uri)? { fail BrokenSchema {} }
+    }
+    if draft == .Unknown {
+        let dialect = absolute_uri(r.docs.get_text(at, "$$schema") ?? "") catch { BadUri {} => fail BrokenSchema {} }
+        let end = dialect.find("#") ?? dialect.len()
+        let uri = r.uri(dialect[..end].clone())
+        if !r.knows(uri)? { fail BrokenSchema {} }
+    }
+    base
+}
+
+priv fn Registry.index_anchors(mut r: Registry, base: u32, at: u32, draft: Draft) {
+    if draft.is_legacy() {
+        if r.docs.get_text(at, if draft == .D4 { "id" } else { "$$id" }) is .Some(id) && id.starts_with("#") {
+            r.anchors.insert((base, id[1..].clone()), Anchor { at, draft, is_dynamic: false })
+        }
+        return
+    }
+    if r.docs.get_text(at, "$$anchor") is .Some(name) {
+        r.anchors.insert((base, name.clone()), Anchor { at, draft, is_dynamic: false })
+    }
+    if draft == .D2019 { return }
+    if r.docs.get_text(at, "$$dynamicAnchor") is .Some(name) {
+        r.anchors.insert((base, name.clone()), Anchor { at, draft, is_dynamic: true })
+        let names: Vec<str> = r.dynamic.remove(base) ?? []
+        names.push(name.clone())
+        r.dynamic.insert(base, move names)
+    }
+}
+
+/// Indexes what lies at and below `at` and collects the addresses that it refers to.
+priv fn Registry.crawl(mut r: Registry, root: u32, from: u32, at: u32, outer: Draft, is_unused: bool, mut outside: Vec<u32>)
+    fails { BrokenSchema } {
+    if !r.docs.is_object(at) { return }
+    r.crawled.insert(at, true)
+    let is_root = at == (r.resources.get(root) ?? (at, outer)).0 && from == root
+    let draft = if is_root { outer } else { r.docs.draft_of(at, outer) }
+    let base = from
+    if r.docs.id_of(at, draft) is .Some(id) {
+        base = r.resolve(from, id)?
+        if !is_root || base != root {
+            if base != from { r.resources.insert(base, (at, draft)) }
+            r.index_anchors(base, at, draft)
+        }
+    } else if !is_root {
+        r.index_anchors(base, at, draft)
+    }
+    // `then` and `else` without `if` say nothing, so what they refer to does not matter.
+    if !is_unused { r.note_reference(base, at, mut outside)? }
+    let has_if = r.docs.get(at, "if") is .Some(_)
+    for (key, child) in r.docs.schemas_in(at, draft) {
+        r.crawl(root, base, child, draft, is_unused || (!has_if && (key == "then" || key == "else")), mut outside)?
+    }
+}
+
+priv fn Registry.note_reference(mut r: Registry, base: u32, at: u32, mut outside: Vec<u32>) fails { BrokenSchema } {
+    let .Some(reference) = r.docs.get_text(at, "$$ref") else { return }
+    if reference.starts_with("#") {
+        r.local.push(reference[1..].clone())
+        return
+    }
+    let uri = r.resolve(base, reference)?
+    let text = r.uris[uri.to_u64()].clone()
+    let end = text.find("#") ?? text.len()
+    let document = r.uri(text[..end].clone())
+    outside.push(document)
+}
+
+/// Collects the references below a place that the crawl did not reach.
+priv fn Registry.scan_target(mut r: Registry, root_base: u32, root: u32, outer: Draft, pointer: str, mut outside: Vec<u32>)
+    fails { BrokenSchema } {
+    if !pointer.starts_with("/") { return }
+    let at = root
+    let draft = outer
+    let base = root_base
+    let path = pointer[1..].clone()
+    for part in path.split("/") {
+        let next: Option<u32> = .None
+        if r.docs.items[at.to_u64()] is .List(kids) {
+            let i = std.num.parse_u64(part) ?? return
+            if i < kids.len() { next = .Some(kids[i]) }
+        } else {
+            next = r.docs.get(at, part.replace("~1", "/").replace("~0", "~"))
+        }
+        at = next ?? return
+        draft = r.docs.draft_of(at, draft)
+        if r.docs.id_of(at, draft) is .Some(id) { base = r.resolve(base, id)? }
+    }
+    r.scan(base, at, draft, mut outside)?
+}
+
+priv fn Registry.scan(mut r: Registry, base: u32, at: u32, draft: Draft, mut outside: Vec<u32>) fails { BrokenSchema } {
+    if !r.docs.is_object(at) || r.crawled.contains(at) { return }
+    r.crawled.insert(at, true)
+    if !r.uris[base.to_u64()].starts_with("urn:") { r.note_reference(base, at, mut outside)? }
+    let has_if = r.docs.get(at, "if") is .Some(_)
+    for (key, child) in r.docs.schemas_in(at, draft) {
+        if !has_if && (key == "then" || key == "else") { continue }
+        let own = r.docs.draft_of(child, draft)
+        let next = base
+        if r.docs.id_of(child, own) is .Some(id) { next = r.resolve(base, id)? }
+        r.scan(next, child, own, mut outside)?
+    }
+}
+
+/// Whether a document has this address. The meta-schemas are loaded when something names them.
+priv fn Registry.knows(mut r: Registry, uri: u32) -> bool fails { BrokenSchema } {
+    if r.resources.contains(uri) { return true }
+    let text = r.uris[uri.to_u64()].clone()
+    for draft in [Draft.D4, .D6, .D7, .D2019, .D2020] {
+        let mark = match draft {
+            .D4 => "http://json-schema.org/draft-04/"
+            .D6 => "http://json-schema.org/draft-06/"
+            .D7 => "http://json-schema.org/draft-07/"
+            .D2019 => "https://json-schema.org/draft/2019-09/"
+            _ => "https://json-schema.org/draft/2020-12/"
+        }
+        if text.starts_with(mark) && !r.is_loaded.contains(draft) { let _ = r.load(draft)? }
+    }
+    r.resources.contains(uri)
+}
+
+/// Adds the documents of a draft's meta-schema and answers the address of the main one.
+fn Registry.load(mut r: Registry, draft: Draft) -> u32 fails { BrokenSchema } {
+    r.is_loaded.push(draft)
+    let documents = meta_schemas(draft)
+    let main = r.uri(documents[0].0)
+    for (uri, text) in documents {
+        let id = r.uri(uri)
+        if r.resources.contains(id) { continue }
+        let at = r.docs.add(core.parse_json(text) catch { core.JsonError { .. } => core.Json.object() })
+        r.resources.insert(id, (at, draft))
+        r.index_anchors(id, at, draft)
+        let outside: Vec<u32> = []
+        // The meta-schemas refer only to each other, so nothing is outside.
+        r.crawl(id, id, at, draft, false, mut outside)?
+    }
+    main
+}
+
+/// Where `reference` leads from `base`.
+fn Registry.lookup(mut r: Registry, base: u32, reference: str) -> Target fails { BrokenSchema } {
+    let uri = base
+    let fragment = ""
+    if reference.starts_with("#") {
+        fragment = reference[1..].clone()
+    } else {
+        let cut = reference.rfind("#") ?? reference.len()
+        if cut < reference.len() { fragment = reference[cut + 1..].clone() }
+        uri = r.resolve(base, reference[..cut])?
+    }
+    if !r.knows(uri)? { fail BrokenSchema {} }
+    let .Some((at, draft)) = r.resources.get_cloned(uri) else { fail BrokenSchema {} }
+    // The document can call itself by another address, which then is the base for what it holds.
+    if r.docs.id_of(at, draft) is .Some(id) {
+        let own = r.resolve(uri, id)?
+        if r.resources.get_cloned(own) is .Some((there, _)) && there == at { uri = own }
+    }
+    if fragment.is_empty() { return Target { at, draft, base: uri, document: uri, dynamic: .None } }
+    if fragment.starts_with("/") { return r.follow(uri, at, draft, fragment[1..])? }
+    let .Some(anchor) = r.anchor(uri, fragment)? else { fail BrokenSchema {} }
+    Target {
+        at: anchor.at
+        draft: anchor.draft
+        base: uri
+        document: uri
+        dynamic: if anchor.is_dynamic { .Some(move fragment) } else { .None }
+    }
+}
+
+/// The anchor `name` of the document at `uri`, or at the address that it gives itself.
+priv fn Registry.anchor(mut r: Registry, uri: u32, name: str) -> Option<Anchor> fails { BrokenSchema } {
+    if r.anchors.get_cloned((uri, name.clone())) is .Some(a) { return .Some(a) }
+    let .Some((at, draft)) = r.resources.get_cloned(uri) else { return .None }
+    let id = r.docs.id_of(at, draft) ?? return .None
+    let own = absolute_uri(id) catch { BadUri {} => fail BrokenSchema {} }
+    r.anchors.get_cloned((r.uri(own), name.clone()))
+}
+
+/// Walks a JSON pointer, minding the addresses and drafts of the schemas on the way.
+priv fn Registry.follow(mut r: Registry, document: u32, root: u32, outer: Draft, pointer: str) -> Target fails { BrokenSchema } {
+    let path = decode_percent(pointer) ?? fail BrokenSchema {}
+    let at = root
+    let draft = outer
+    let base = document
+    let steps: Vec<Option<str>> = []
+    for part in path.split("/") {
+        if r.docs.items[at.to_u64()] is .List(kids) {
+            let i = std.num.parse_u64(if part.starts_with("+") { part[1..] } else { part }) ?? fail BrokenSchema {}
+            if i >= kids.len() { fail BrokenSchema {} }
+            at = kids[i]
+            steps.push(.None)
+        } else {
+            let name = part.replace("~1", "/").replace("~0", "~")
+            at = r.docs.get(at, name) ?? fail BrokenSchema {}
+            steps.push(.Some(move name))
+        }
+        if !r.docs.is_schema_path(draft, steps, at) { continue }
+        let own = r.docs.draft_of(at, draft)
+        let next = base
+        if r.docs.id_of(at, own) is .Some(id) { next = r.resolve(base, id)? }
+        if next != base || own != draft { steps.clear() }
+        base = next
+        draft = own
+    }
+    Target { at, draft, base, document, dynamic: .None }
+}
+
+/// Whether the steps from a schema lead to a schema, and not to a value such as `default`.
+priv fn Documents.is_schema_path(d: Documents, draft: Draft, steps: Vec<Option<str>>, at: u32) -> bool {
+    let i: u64 = 0
+    while i < steps.len() {
+        let .Some(key) = steps[i] else {
+            i += 1
+            continue
+        }
+        if !draft.is_2020() && (key == "items" || key == "dependencies") && d.is_object(at) { return true }
+        i += 1
+        let rank = draft.rank()
+        let holds: Holds = match key {
+            "additionalProperties" | "not" => .Schema
+            "additionalItems" => if draft.is_2020() { .Nothing } else { .Schema }
+            "contains" | "propertyNames" => if rank > 4 { .Schema } else { .Nothing }
+            "if" | "then" | "else" => if rank > 6 { .Schema } else { .Nothing }
+            "contentSchema" | "unevaluatedItems" | "unevaluatedProperties" => if rank > 7 { .Schema } else { .Nothing }
+            "items" => if draft.is_2020() { .Schema } else { .Nothing }
+            "allOf" | "anyOf" | "oneOf" | "definitions" | "patternProperties" | "properties" => .Names
+            "$$defs" | "dependentSchemas" => if rank > 7 { .Names } else { .Nothing }
+            "prefixItems" => if draft.is_2020() { .Names } else { .Nothing }
+            _ => .Nothing
+        }
+        if holds == .Nothing { return false }
+        if holds == .Names {
+            if i >= steps.len() { return false }
+            i += 1
+        }
+    }
+    true
+}
+
+/// `text` without its `%xx`, or `.None` when the result is not UTF-8.
+priv fn decode_percent(text: str) -> Option<str> {
+    if !text.contains("%") { return .Some(text.clone()) }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '%' && i + 2 < text.len() && is_hex(text.byte(i + 1)) && is_hex(text.byte(i + 2)) {
+            out.push(hex_digit(text.byte(i + 1)) * 16 + hex_digit(text.byte(i + 2)))
+            i += 3
+        } else {
+            out.push(c)
+            i += 1
+        }
+    }
+    try std.text.from_utf8_slice(out)
+}
+
+/// The place after a step to `base`. `leaves` says that the step goes to another document.
+priv fn Registry.moved(r: Registry, from: Place, base: u32, leaves: bool) -> Place {
+    let scopes = from.scopes.clone()
+    if !r.uris[from.base.to_u64()].is_empty() && (scopes.is_empty() || leaves) { scopes.push(from.base) }
+    Place { base, scopes }
+}
+
+/// The place of a schema below `from`, which can have an address of its own.
+fn Registry.below(mut r: Registry, from: Place, at: u32, draft: Draft) -> Place fails { BrokenSchema } {
+    let id = r.docs.id_of(at, draft) ?? return from.clone()
+    let base = r.resolve(from.base, id)?
+    let scopes = from.scopes.clone()
+    let last = scopes.len()
+    if base != from.base && !(last > 0 && scopes[last - 1] == from.base) { scopes.push(from.base) }
+    Place { base, scopes }
+}
+
+fn Registry.enter(r: Registry, from: Place, t: Target) -> Place {
+    r.moved(from, t.base, t.document != from.base || t.base != t.document)
+}
+
+/// Follows `$dynamicRef`: a dynamic anchor can be taken over by a document that led here.
+fn Registry.enter_dynamic(mut r: Registry, from: Place, t: Target) -> (Target, Place) fails { BrokenSchema } {
+    let .Some(name) = t.dynamic else { return (t.clone(), r.enter(from, t)) }
+    let found = Anchor { at: t.at, draft: t.draft, is_dynamic: true }
+    let landed = t.document
+    let order: Vec<u32> = [from.base]
+    for i in 0..from.scopes.len() { order.push(from.scopes[from.scopes.len() - 1 - i]) }
+    for uri in order {
+        if r.anchor(uri, name)? is .Some(a) && a.is_dynamic {
+            found = a
+            landed = uri
+        }
+    }
+    let leaves = landed != from.base
+    if leaves {
+        // A document without dynamic anchors of its own changes nothing for later references.
+        leaves = false
+        for n in r.dynamic_names(from.base)? {
+            if !r.declares(from.scopes, n)? { leaves = true }
+        }
+    }
+    let place = r.moved(from, landed, leaves)
+    if r.docs.id_of(found.at, found.draft) is .Some(id) { place.base = r.resolve(landed, id)? }
+    (Target { at: found.at, draft: found.draft, base: place.base, document: landed, dynamic: .None }, place)
+}
+
+priv fn Registry.dynamic_names(mut r: Registry, uri: u32) -> Vec<str> fails { BrokenSchema } {
+    let out: Vec<str> = r.dynamic.get_cloned(uri) ?? []
+    let .Some((at, draft)) = r.resources.get_cloned(uri) else { return out }
+    if r.docs.id_of(at, draft) is .Some(id) {
+        let own = r.uri(absolute_uri(id) catch { BadUri {} => fail BrokenSchema {} })
+        if own != uri {
+            for n in r.dynamic.get_cloned(own) ?? [] { out.push(n.clone()) }
+        }
+    }
+    out
+}
+
+priv fn Registry.declares(mut r: Registry, scopes: Vec<u32>, name: str) -> bool fails { BrokenSchema } {
+    for uri in scopes {
+        if r.anchor(uri, name)? is .Some(a) && a.is_dynamic { return true }
+    }
+    false
+}
+
+/// Whether a schema that was entered through `outer` means the same when it is entered through
+/// `scopes`: the documents in between add no dynamic anchor.
+fn Registry.binds_alike(mut r: Registry, scopes: Vec<u32>, outer: Vec<u32>) -> bool fails { BrokenSchema } {
+    if scopes.len() < outer.len() || scopes.view_of()[..outer.len()] != outer.view_of() { return false }
+    for i in outer.len()..scopes.len() {
+        if outer.contains(scopes[i]) { continue }
+        for n in r.dynamic_names(scopes[i])? {
+            if !r.declares(outer, n)? { return false }
+        }
+    }
+    true
+}
+
+/// Follows `$recursiveRef`: to the outermost document that led here and allows it.
+fn Registry.enter_recursive(mut r: Registry, from: Place) -> (Target, Place) fails { BrokenSchema } {
+    let target = r.lookup(from.base, "#")?
+    let place = r.enter(from, target)
+    if !r.is_recursive(target.at) { return (move target, move place) }
+    let scopes = place.scopes.clone()
+    for i in 0..scopes.len() {
+        let uri = scopes[scopes.len() - 1 - i]
+        let next = r.lookup(place.base, r.uris[uri.to_u64()].clone())?
+        if r.is_recursive(next.at) {
+            place = r.enter(from, next)
+            target = move next
+        }
+    }
+    (move target, move place)
+}
+
+priv fn Registry.is_recursive(r: Registry, at: u32) -> bool {
+    let flag = r.docs.get(at, "$$recursiveAnchor") ?? return false
+    r.docs.flag(flag) == .Some(true)
+}

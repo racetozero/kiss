@@ -4,5 +4,5 @@ Package {
     entry: "oracle.engines.main"
     caps: [.Stdio, .Env, .Fs, .Scheduler]
     ffi: Ffi {}
-    deps: [Dep { name: "core" }, Dep { name: "rx" }, Dep { name: "search", caps: [.Env, .Fs, .Scheduler], allow_ffi: true }, Dep { name: "textdiff" }]
+    deps: [Dep { name: "core" }, Dep { name: "rx" }, Dep { name: "schema" }, Dep { name: "search", caps: [.Env, .Fs, .Scheduler], allow_ffi: true }, Dep { name: "textdiff" }]
 }

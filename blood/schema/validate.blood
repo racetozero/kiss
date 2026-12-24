@@ -1,0 +1,354 @@
+/// Checks tool arguments against a tool's schema, and turns loosely typed arguments into the values
+/// that the schema most likely means: the Rust module `validate`.
+namespace schema
+
+/// The arguments break the schema. The message names the paths, so that the model can correct them.
+@derive(Eq)
+pub struct InvalidArguments { message: str }
+
+priv const MAX_ERRORS: u64 = 5
+
+/// A compiled schema, to check many values with.
+pub struct Validator {
+    priv schema: core.Json
+    priv compiled: Compiled
+}
+
+/// Compiles `schema`. Fails when the schema breaks its meta-schema or refers to nothing.
+pub fn Validator.compile(schema: core.Json) -> Validator fails { BrokenSchema } {
+    let checker = Checker.new()
+    Validator { schema: schema.clone(), compiled: checker.compile(schema)? }
+}
+
+pub fn Validator.validate(v: Validator, args: core.Json) fails { InvalidArguments } {
+    if is_certainly_valid(v.schema, args) { return }
+    report(v.compiled.failures(args, MAX_ERRORS))?
+}
+
+/// The rules that `value` breaks, in the order in which the crate finds them.
+pub fn Validator.failures(v: Validator, value: core.Json, limit: u64) -> Vec<Failure> { v.compiled.failures(value, limit) }
+
+/// Checks `args` against `schema`. A broken schema is a bug in the tool and not the model's fault,
+/// so it accepts every call.
+pub fn validate_arguments(schema: core.Json, args: core.Json) fails { InvalidArguments } {
+    let checker = Checker.new()
+    checker.validate(schema, args)?
+}
+
+/// Turns loosely typed arguments into the values that `schema` most likely means: a numeric string
+/// becomes a number, a single value an array of one, a `null` in an optional property is dropped,
+/// and a union takes the first branch that the result satisfies. What cannot be turned stays.
+pub fn coerce_arguments(schema: core.Json, move args: core.Json) -> core.Json {
+    let checker = Checker.new()
+    checker.coerce(schema, move args)
+}
+
+priv fn report(failures: Vec<Failure>) fails { InvalidArguments } {
+    if failures.is_empty() { return }
+    let message = "Invalid tool arguments: "
+    for i in 0..failures.len() {
+        if i > 0 { message.push("; ") }
+        if !failures[i].path.is_empty() { message.push("${failures[i].path}: ") }
+        message.push(failures[i].message)
+    }
+    fail InvalidArguments { message }
+}
+
+/// Holds the compiled meta-schemas, which cost more than most schemas.
+struct Checker { metas: Map<u64, Compiled> }
+
+fn Checker.new() -> Checker { Checker { metas: Map.new() } }
+
+fn Checker.compile(mut k: Checker, schema: core.Json) -> Compiled fails { BrokenSchema } {
+    let registry = Registry.new()
+    let at = registry.docs.add(schema)
+    let draft = registry.docs.draft_of(at, .D2020)
+    if registry.docs.flag(at) is .None { k.check_schema(registry.docs, at, draft)? }
+    let base = registry.add_document(at, draft)?
+    let c = Compiler.new(move registry)
+    let root = c.root(at, draft, base)?
+    let Compiler { nodes, patterns, .. } = move c
+    Compiled { nodes, patterns, root }
+}
+
+/// Checks a schema against the meta-schema of its draft. A schema of another draft inside it has
+/// to satisfy its own.
+fn Checker.check_schema(mut k: Checker, docs: Documents, at: u32, draft: Draft) fails { BrokenSchema } {
+    let others: Vec<(u32, Draft)> = []
+    docs.other_drafts(at, draft, draft, mut others)
+    let without: Vec<u32> = []
+    for o in others { without.push(o.0) }
+    let value = docs.to_json(at, without)
+    if value.count() == 0 && value is .Object(_) { return }
+    let key = std.num.min(draft.rank(), 9u64)
+    let meta = k.metas.remove(key) ?? compile_meta(draft)?
+    let is_sound = meta.failures(value, 1).is_empty()
+    k.metas.insert(key, move meta)
+    if !is_sound { fail BrokenSchema {} }
+    for o in others {
+        if docs.flag(o.0) is .None { k.check_schema(docs, o.0, o.1)? }
+    }
+}
+
+priv fn compile_meta(draft: Draft) -> Compiled fails { BrokenSchema } {
+    let registry = Registry.new()
+    let base = registry.load(draft)?
+    let .Some((at, own)) = registry.resources.get_cloned(base) else { fail BrokenSchema {} }
+    let c = Compiler.new(move registry)
+    let root = c.root(at, own, base)?
+    let Compiler { nodes, patterns, .. } = move c
+    Compiled { nodes, patterns, root }
+}
+
+/// The schemas below `at` whose draft is known and is not `main`.
+priv fn Documents.other_drafts(d: Documents, at: u32, draft: Draft, main: Draft, mut found: Vec<(u32, Draft)>) {
+    for (_, child) in d.schemas_in(at, draft) {
+        let own = d.draft_of(child, draft)
+        if own != main && own != .Unknown { found.push((child, own)) } else { d.other_drafts(child, own, main, mut found) }
+    }
+}
+
+fn Checker.validate(mut k: Checker, schema: core.Json, args: core.Json) fails { InvalidArguments } {
+    if is_certainly_valid(schema, args) { return }
+    let compiled = k.compile(schema) catch { BrokenSchema {} => return }
+    report(compiled.failures(args, MAX_ERRORS))?
+}
+
+fn Checker.accepts(mut k: Checker, schema: core.Json, args: core.Json) -> bool {
+    let answer = try k.validate(schema, args)
+    answer is .Ok(_)
+}
+
+/// Whether `value` satisfies `schema`, when a few keywords alone show it. `false` means "not
+/// known". It is faster than the full check by far, and most calls pass it.
+priv fn is_certainly_valid(schema: core.Json, value: core.Json) -> bool {
+    if schema is .Bool(accepts) { return accepts }
+    let .Object(rules) = schema else { return false }
+    let properties: Option<view core.JsonObject> = .None
+    if rules.get("properties") is .Some(p) {
+        let .Object(o) = p else { return false }
+        properties = .Some(o)
+    }
+    for i in 0..rules.len() {
+        let rule = rules.value_at(i)
+        let is_fine = match rules.key_at(i) {
+            "description" | "title" | "default" | "examples" | "$$comment" => true
+            "type" => match rule {
+                .Str(name) => certainly_has_type(value, name)
+                .Array(names) => {
+                    let found = false
+                    for n in names {
+                        if n is .Str(name) && certainly_has_type(value, name) { found = true }
+                    }
+                    found
+                }
+                _ => false
+            }
+            "enum" => if rule is .Array(allowed) { allowed.contains(value) } else { false }
+            "const" => rule == value
+            "required" => {
+                let .Array(names) = rule else { return false }
+                for n in names {
+                    let .Str(name) = n else { return false }
+                    if value is .Object(o) && !o.contains(name) { return false }
+                }
+                true
+            }
+            "properties" => {
+                if value is .Object(o) && properties is .Some(known) {
+                    for j in 0..o.len() {
+                        if known.get(o.key_at(j)) is .Some(child) && !is_certainly_valid(child, o.value_at(j)) { return false }
+                    }
+                }
+                true
+            }
+            "additionalProperties" => {
+                if value is .Object(o) {
+                    for j in 0..o.len() {
+                        if properties is .Some(known) && known.contains(o.key_at(j)) { continue }
+                        if !is_certainly_valid(rule, o.value_at(j)) { return false }
+                    }
+                }
+                true
+            }
+            "items" => {
+                // An array here is the tuple form of the older drafts.
+                if rule is .Array(_) { return false }
+                if value is .Array(items) {
+                    for item in items {
+                        if !is_certainly_valid(rule, item) { return false }
+                    }
+                }
+                true
+            }
+            _ => false
+        }
+        if !is_fine { return false }
+    }
+    true
+}
+
+priv fn certainly_has_type(v: core.Json, name: str) -> bool {
+    // The full check also takes a float such as 1.0 as an integer.
+    if name == "integer" { v is .Int(_) | .UInt(_) } else { has_type(v, name, false) }
+}
+
+/// Unlike [[certainly_has_type]], a type name that is not known fits everything.
+priv fn fits_type(v: core.Json, name: str) -> bool {
+    match name {
+        "object" | "array" | "string" | "number" | "integer" | "boolean" | "null" => certainly_has_type(v, name)
+        _ => true
+    }
+}
+
+priv fn fits_any(v: core.Json, names: Vec<str>) -> bool {
+    for n in names {
+        if fits_type(v, n) { return true }
+    }
+    false
+}
+
+fn Checker.coerce(mut k: Checker, schema: core.Json, move args: core.Json) -> core.Json {
+    let value = move args
+    if !schema.is_object() { return value }
+    if schema.get("allOf") is .Some(.Array(members)) {
+        for m in members { value = k.coerce(m, move value) }
+    }
+    for key in ["anyOf", "oneOf"] {
+        let .Some(.Array(branches)) = schema.get(key) else { continue }
+        let fits = for b in branches {
+            if k.accepts(b, value) { break true }
+        } else { false }
+        if fits { continue }
+        for b in branches {
+            let turned = k.coerce(b, value.clone())
+            if k.accepts(b, turned) {
+                value = move turned
+                break
+            }
+        }
+    }
+    let allowed: Vec<core.Json> = []
+    if schema.get("const") is .Some(only) { allowed.push(only.to_owned()) }
+    if schema.get("enum") is .Some(.Array(options)) {
+        for o in options { allowed.push(o.clone()) }
+    }
+    if !allowed.contains(value) {
+        for a in allowed {
+            let is_meant = false
+            for kind in ["string", "number", "boolean"] {
+                if fits_type(a, kind) && coerce_primitive(value, kind) == a { is_meant = true }
+            }
+            if is_meant {
+                value = a.clone()
+                break
+            }
+        }
+    }
+    let types: Vec<str> = []
+    match schema.get("type") {
+        .Some(.Str(name)) => types.push(name.clone())
+        .Some(.Array(names)) => {
+            for n in names {
+                if n is .Str(name) { types.push(name.clone()) }
+            }
+        }
+        _ => {}
+    }
+    if !types.is_empty() && !fits_any(value, types) {
+        if types.contains("array") {
+            value = .Array([move value])
+        } else {
+            for t in types {
+                let turned = coerce_primitive(value, t)
+                if fits_any(turned, types) {
+                    value = move turned
+                    break
+                }
+            }
+        }
+    }
+    match move value {
+        .Object(o) => .Object(k.coerce_members(schema, o))
+        .Array(items) => {
+            let out: Vec<core.Json> = []
+            let rule = schema.get("items")
+            for item in items { out.push(if rule is .Some(r) { k.coerce(r, item.clone()) } else { item.clone() }) }
+            .Array(move out)
+        }
+        other => other.clone()
+    }
+}
+
+priv fn property_rule(schema: core.Json, name: str) -> Option<view core.Json> from { schema } {
+    let properties = schema.get("properties") ?? return .None
+    properties.get(name)
+}
+
+fn Checker.coerce_members(mut k: Checker, schema: core.Json, o: core.JsonObject) -> core.JsonObject {
+    let out = core.JsonObject.new()
+    let required: Vec<str> = []
+    if schema.get("required") is .Some(.Array(names)) {
+        for n in names {
+            if n is .Str(name) { required.push(name.clone()) }
+        }
+    }
+    for i in 0..o.len() {
+        let name = o.key_at(i)
+        let child = o.value_at(i)
+        let rule = property_rule(schema, name)
+        if rule is .Some(r) {
+            // An optional `null` that the property rejects means "left out".
+            if child.is_null() && !required.contains(name) && !k.accepts(r, child) { continue }
+            out.set(name, k.coerce(r, child.to_owned()))
+        } else if schema.get("additionalProperties") is .Some(r) && r.is_object() {
+            out.set(name, k.coerce(r, child.to_owned()))
+        } else {
+            out.set(name, child.to_owned())
+        }
+    }
+    out
+}
+
+/// `v` as `kind` when nothing is lost, as in Ajv's `coerceTypes`, or else `v` as it is.
+priv fn coerce_primitive(v: core.Json, kind: str) -> core.Json {
+    match kind {
+        "number" | "integer" => match v {
+            .Null => .Int(0)
+            .Bool(b) => .Int(if b { 1 } else { 0 })
+            .Str(text) => {
+                let number = core.parse_json(trim(text)) catch { core.JsonError { .. } => return v.clone() }
+                if !is_number(number) { return v.clone() }
+                // An integer property keeps the whole part.
+                if kind == "integer" && number is .Float(x) { .Int(whole_part(x)) } else { number }
+            }
+            _ => v.clone()
+        }
+        "boolean" => match v {
+            .Null => .Bool(false)
+            .Str("true") => .Bool(true)
+            .Str("false") => .Bool(false)
+            .Int(1) => .Bool(true)
+            .Int(0) => .Bool(false)
+            _ => v.clone()
+        }
+        "string" => match v {
+            .Null => .Str("")
+            .Int(_) | .UInt(_) | .Float(_) | .Bool(_) => .Str(v.dump())
+            _ => v.clone()
+        }
+        "null" => match v {
+            .Str("") | .Bool(false) | .Int(0) => .Null
+            .Float(x) => if x == 0.0 { .Null } else { v.clone() }
+            _ => v.clone()
+        }
+        _ => v.clone()
+    }
+}
+
+/// Rust's `x.trunc() as i64`, which stops at the ends of the type.
+priv fn whole_part(x: f64) -> i64 {
+    if x >= TWO_63 { return 9_223_372_036_854_775_807 }
+    if x <= -TWO_63 { return -9_223_372_036_854_775_807 - 1 }
+    x.trunc().to_i64()
+}

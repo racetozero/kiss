@@ -26,6 +26,7 @@ pub fn requests(kind: &str) -> Vec<Value> {
         "glob" => crate::trees::globs(),
         "trees" => crate::trees::requests(),
         "real" => crate::trees::real(),
+        "schema" => crate::schemas::requests(),
         other => panic!("unknown kind {other}"),
     }
 }
