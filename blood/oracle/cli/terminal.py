@@ -61,7 +61,7 @@ def on_terminal(argv: list[str], env: dict[str, str], size: tuple[int, int], whi
     waited = 0
     while True:
         ended = child.poll() is not None
-        ready, _, _ = select.select(list(sources), [], [], 0 if ended else 0.05)
+        ready, _, _ = select.select(list(sources), [], [], 0 if ended else 0.005)
         for source in ready:
             data = os.read(source, 65536)
             received[sources[source]] += data
@@ -70,7 +70,7 @@ def on_terminal(argv: list[str], env: dict[str, str], size: tuple[int, int], whi
         if ended and not ready:
             break
         waited += not ready
-        if waited > 200:
+        if waited > 4000:
             child.kill()
             raise SystemExit(f"{argv} did not end")
     os.close(slave)

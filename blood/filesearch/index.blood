@@ -5,7 +5,9 @@ pub const MAX_INDEX_ENTRIES: u64 = 500_000
 priv const MAX_RESULTS: u64 = 100
 /// From this many candidates on, ranking runs in parallel.
 priv const PARALLEL_FROM: u64 = 150_000
-priv const MAX_WORKERS: u64 = 4
+/// How many candidates a thread takes at a time. Small steps let the free cores do more of the work
+/// when others are busy.
+priv const STEP: u64 = 25_000
 
 @derive(Eq)
 pub struct FileSearchMatch {
@@ -244,15 +246,13 @@ priv fn search_index(x: FileIndex, query: FileSearchQuery, candidates: Option<[u
     if query.query.len() == 0 { return .Some((x.matches(query, x.default_order), [])) }
     let q = FuzzyQuery.new(query.query)
     let count = if candidates is .Some(list) { list.len() } else { x.len() }
-    let workers = std.num.min(std.tasks.Tasks.width(), MAX_WORKERS)
-    if count < PARALLEL_FROM || workers < 2 {
+    if count < PARALLEL_FROM || std.tasks.Tasks.width() < 2 {
         let Chunk { top, matched, stale } = x.rank_chunk(q, candidates, 0, count, ticket)
         if stale { return .None }
         return .Some((x.matches(query, x.sorted(move top)), matched))
     }
-    let size = (count + workers - 1) / workers
-    let starts: Vec<u64> = [w * size for w in 0..workers if w * size < count]
-    let chunks = std.tasks.par_map(starts) { from => x.rank_chunk(q, candidates, from, std.num.min(from + size, count), ticket) }
+    let starts: Vec<u64> = [step * STEP for step in 0..(count + STEP - 1) / STEP]
+    let chunks = std.tasks.par_map_dynamic(starts, 1) { from => x.rank_chunk(q, candidates, from, std.num.min(from + STEP, count), ticket) }
     let top = Top.new()
     let total: u64 = 0
     for c in chunks {
