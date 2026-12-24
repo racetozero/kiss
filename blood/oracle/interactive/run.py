@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import json
 import re
 import shutil
 import sys
@@ -59,7 +60,8 @@ def describe(outcome: Outcome, root: str) -> list[str]:
 def variants(case: Case) -> list[Case]:
     if not case.varies:
         return [case]
-    light = {**case.files, "home/.kiss/settings.json": '{"theme":"light"}'}
+    settings = "home/.kiss/agent/settings.json"
+    light = {**case.files, settings: json.dumps({**json.loads(case.files.get(settings, "{}")), "theme": "light"})}
     return [
         case,
         replace(case, name=f"{case.name} (narrow)", size=(44, 18)),

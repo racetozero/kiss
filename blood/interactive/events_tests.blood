@@ -222,7 +222,10 @@ test "a workflow approval is answered over the job view" {
         let b = bench(memory())
         defer b.release()
         let app = test_app()
+        app.cells.push(Cell.of(.Notice, "the conversation"))
         app.job_view = .Some(parts.JobView.new(0))
+        // The view takes the place of the conversation.
+        assert !visible_frame(mut app, b.x(), 200).contains("the conversation")
         app.open_approval(b.x(), test_plan(), 1)
         assert visible_frame(mut app, b.x(), 200).contains("Run it")
         b.desk.expect_answer(1)

@@ -155,24 +155,24 @@ def no_credentials(s: Session) -> None:
     s.snap("refused")
 
 
-@case(files={"home/.kiss/settings.json": '{"quietStartup":true}'})
+@case(files={"home/.kiss/agent/settings.json": '{"quietStartup":true}'})
 def quiet_startup(s: Session) -> None:
     s.snap()
 
 
-@case(files={"home/.kiss/settings.json": "{broken"})
+@case(files={"home/.kiss/agent/settings.json": "{broken"})
 def broken_settings(s: Session) -> None:
     s.snap()
 
 
-@case(files={"home/.kiss/keybindings.json": '{"app.tools.expand":"ctrl+y","nonsense":"ctrl+k"}'})
+@case(files={"home/.kiss/agent/keybindings.json": '{"app.tools.expand":"ctrl+y","nonsense":"ctrl+k"}'})
 def own_key_bindings(s: Session) -> None:
     s.snap()
     s.enter("/help")
     s.snap("help")
 
 
-@case(files={"home/.kiss/keybindings.json": "[1"})
+@case(files={"home/.kiss/agent/keybindings.json": "[1"})
 def broken_key_bindings(s: Session) -> None:
     s.snap()
 
@@ -531,7 +531,7 @@ def every_setting(s: Session) -> None:
     s.snap("last")
 
 
-@case(keeps=["home/.kiss/settings.json"])
+@case(keeps=["home/.kiss/agent/settings.json"])
 def settings_filter(s: Session) -> None:
     s.enter("/settings")
     s.type("theme")
@@ -542,7 +542,7 @@ def settings_filter(s: Session) -> None:
     s.snap("closed")
 
 
-@case(keeps=["home/.kiss/settings.json"], args=["--model", "mock/mock-2"])
+@case(keeps=["home/.kiss/agent/settings.json"], args=["--model", "mock/mock-2"])
 def models(s: Session) -> None:
     s.key("ctrl+p")
     s.snap("next model")
@@ -570,7 +570,7 @@ def models(s: Session) -> None:
     s.snap("advisor")
 
 
-@case(keeps=["home/.kiss/auth.json"])
+@case(keeps=["home/.kiss/agent/auth.json"])
 def log_in_with_a_key(s: Session) -> None:
     s.enter("/login typesafe")
     s.snap("methods")
@@ -589,7 +589,7 @@ def log_in_with_a_key(s: Session) -> None:
     s.snap("logged out")
 
 
-@case(replies=[text("one"), text("two"), text("three"), text("a summary of all"), text("four")])
+@case(files={"home/.kiss/agent/settings.json": '{"compaction":{"keepRecentTokens":20}}'}, replies=[text("one"), text("two"), text("three"), text("a summary of all"), text("four")])
 def compaction(s: Session) -> None:
     for i, answer in enumerate(("one", "two", "three")):
         s.enter(f"question {i} " + "with many words " * 40)
@@ -675,7 +675,7 @@ for line in sys.stdin:
 
 
 @case(
-    files={"work/server.py": MCP_SERVER, "home/.kiss/mcp.json": json.dumps({"mcpServers": {"tiny": {"command": "/usr/bin/python3", "args": ["$ROOT/work/server.py"]}, "off": {"command": "none", "disabled": True}, "broken": {"command": "/nonexistent"}}})},
+    files={"work/server.py": MCP_SERVER, "home/.kiss/agent/mcp.json": json.dumps({"mcpServers": {"tiny": {"command": "/usr/bin/python3", "args": ["$ROOT/work/server.py"]}, "off": {"command": "none", "disabled": True}, "broken": {"command": "/nonexistent"}}})},
     replies=[calls(("m1", "mcp", {"action": "call", "server": "tiny", "name": "echo", "arguments": {"text": "hey"}})), text("called")],
 )
 def mcp_servers(s: Session) -> None:
@@ -705,7 +705,7 @@ def export_and_import(s: Session) -> None:
     s.snap("imported")
 
 
-@case(files={"home/.kiss/settings.json": json.dumps({"statusLine": {"type": "command", "command": "printf '\\033[35mown\\033[0m line\\nsecond'", "padding": 2}})})
+@case(files={"home/.kiss/agent/settings.json": json.dumps({"statusLine": {"type": "command", "command": "printf '\\033[35mown\\033[0m line\\nsecond'", "padding": 2}})})
 def status_line(s: Session) -> None:
     s.until("second")
     s.snap()
@@ -744,18 +744,44 @@ def sessions(s: Session) -> None:
     s.snap("resumed")
 
 
-@case(files={"home/.kiss/workflows/audit.js": "export const meta = { name: 'audit', description: 'Audit every route', phases: [{ title: 'Look' }] }\nphase('Look')\nreturn await agent('look')\n"})
+SUBAGENTS = '{"subagents":{"enabled":true}}'
+WORKFLOW = "export const meta = { name: 'audit', description: 'Audit every route', phases: [{ title: 'Look' }] }\nphase('Look')\nreturn await agent('look')\n"
+
+
+@case(files={"home/.kiss/agent/workflows/audit.js": WORKFLOW, "home/.kiss/agent/settings.json": SUBAGENTS}, replies=[text("I looked.")], varies=True)
 def workflow(s: Session) -> None:
     s.type("/aud")
     s.snap("menu")
     s.key("enter")
     s.settle(0.5)
-    s.snap("approval")
+    s.snap("approval", busy=True)
+    s.key("down", "enter")
+    s.snap("the script", busy=True)
     s.key("escape")
-    s.settle(0.5)
     s.snap("refused")
+    s.enter("/audit")
+    s.settle(0.5)
+    s.key("enter")
+    s.until("finished")
+    s.snap("report")
     s.enter("/workflows")
-    s.snap("runs")
+    s.settle(0.5)
+    s.snap("the run")
+    s.key("down", "enter")
+    s.snap("an agent")
+    s.key("escape", "escape")
+    s.snap("closed")
+
+
+@case(files={"home/.kiss/agent/settings.json": SUBAGENTS}, replies=[
+    calls(("s1", "spawn_agent", {"task_name": "look", "message": "Look at it."})),
+    calls(("s2", "wait_agent", {"targets": ["look"]})),
+    text("Both are done."),
+])
+def subagents(s: Session) -> None:
+    s.enter("delegate")
+    s.until("Both are done.")
+    s.snap()
 
 
 @case(replies=[text("the first report"), text("the second report"), text("the third report")])

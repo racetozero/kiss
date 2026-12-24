@@ -169,6 +169,23 @@ pub struct OpenRun { pub run: u64, pub view_: parts.WorkflowView }
 /// `/accounts add` on the way: the next login for the provider becomes a new account.
 pub struct PendingAccount { pub provider: str, pub label: Option<str> }
 
+/// The name of the session on its active branch, as the footer shows it. An older branch can lack the
+/// name that the window title has. It is read again only when the branch changed.
+pub struct BranchName {
+    priv session: str = ""
+    priv leaf: str = ""
+    priv entries: u64 = 0
+    pub text: Option<str> = .None
+}
+
+pub fn BranchName.refresh(mut n: BranchName, s: coding.AgentSession) {
+    s.manager.with { mut m =>
+        let leaf: view str = m.leaf_id() ?? ""
+        if n.entries == m.entry_count() && n.leaf == leaf && n.session == m.session_id() { return }
+        n = BranchName { session: m.session_id().to_owned(), leaf: leaf.to_owned(), entries: m.entry_count(), text: m.session_name() }
+    }
+}
+
 pub struct App {
     pub theme: tui.Theme
     pub md: tui.MarkdownRenderer
@@ -196,6 +213,7 @@ pub struct App {
     /// The name of the session, as the window title shows it.
     pub title: Option<str> = .None
     pub title_dirty: bool = true
+    pub name: BranchName = BranchName {}
     /// The session waits for a generated title.
     pub titling: bool = false
     /// What the terminal hosts see while nothing works.

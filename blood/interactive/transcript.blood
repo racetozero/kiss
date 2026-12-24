@@ -230,13 +230,13 @@ pub fn Transcript.render(mut t: Transcript, width: u64, theme: tui.Theme, look: 
         t.rows[i].revision = t.revisions[i]
         t.rows[i].look = look
     }
+    t.prefix_in_frame = true
     // The renderer holds rows from `held_from` only. A thawed row before that which changed needs a
     // full replay, as a change above the viewport always does.
     if !t.thawed.is_empty() {
         if t.thawed_differs(view_at.held_from) { t.epoch += 1 }
         t.thawed = []
     }
-    t.prefix_in_frame = true
 }
 
 /// Frozen rows must stay above the viewport of the last frame. The renderer holds the rows that the
@@ -299,9 +299,10 @@ priv fn Transcript.thawed_differs(t: Transcript, held_from: u64) -> bool {
 @inline
 priv fn lend(line: str) -> view str { line }
 
-/// The rows after the frozen prefix.
+/// The rows after the frozen prefix. A frame that hides the transcript has none.
 pub fn Transcript.live_rows(t: Transcript) -> Vec<view str> {
     let out: Vec<view str> = []
+    if !t.prefix_in_frame { return out }
     let row = t.frozen_rows
     if t.frozen == 0 {
         row = t.head.len()

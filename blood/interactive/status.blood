@@ -34,6 +34,7 @@ pub fn App.refresh_status_line(mut app: App, x: Ctx, now: u64) -> Option<u64> ne
         // The time comes before the payload, so typing builds it seldom.
         let next = if line.started_at is .Some(last) { last + line.config.debounce() * 1_000_000 } else { 0 }
         if now < next { return .Some(next) }
+        app.name.refresh(x.session)
         payload = status_payload(app, x.session)
         if line.payload == .Some(payload.clone()) { return .None }
         command = (line.config.command() ?? "").to_owned()
@@ -93,7 +94,7 @@ priv fn status_payload(app: App, s: coding.AgentSession) -> str needs { std.sys.
         ]))
         ("exceeds_200k_tokens", .Bool(used > 200_000))
         ("kiss", object_of([
-            ("session_file", file), ("session_name", text_or_null(app.title)), ("git_branch", text_or_null(app.branch))
+            ("session_file", file), ("session_name", text_or_null(app.name.text)), ("git_branch", text_or_null(app.branch))
             ("provider", .Str(model.provider.clone())), ("thinking_level", .Str(s.thinking_level().as_str()))
         ]))
     ]).dump()
@@ -174,7 +175,7 @@ pub fn App.footer(app: App, x: Ctx, width: u64) -> Vec<str> needs { std.sys.Cloc
     let (used, window) = s.context_usage()
     let percent = if window > 0 { std.f64.min(used.to_f64() / window.to_f64() * 100.0, 100.0) } else { 0.0 }
     let branch = if app.branch is .Some(b) { " ($b)" } else { "" }
-    let name = if app.title is .Some(n) { " • $n" } else { "" }
+    let name = if app.name.text is .Some(n) { " • $n" } else { "" }
     let path = "${c.env.abbreviate_home(session_cwd(s))}$branch$name"
     let cache = if parts.usage_rate(totals) is .Some(rate) { "${fixed(rate, 1)}% cache" } else { "n/a cache" }
     let left = "↑${format_tokens(totals.input)} ↓${format_tokens(totals.output)} R${format_tokens(totals.cache_read)} W${format_tokens(totals.cache_write)} · ${fixed(percent, 1)}% ctx · $cache · $$${fixed(totals.cost.total, 3)}"

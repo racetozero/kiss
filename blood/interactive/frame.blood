@@ -40,6 +40,7 @@ pub fn App.whole_frame(mut app: App, x: Ctx, width: u64) -> Vec<str> needs { cod
 
 /// Brings the transcript up to date and answers the rows below it.
 priv fn App.draw(mut app: App, x: Ctx, width: u64, at: Viewport) -> Vec<str> needs { coding.Io } {
+    app.name.refresh(x.session)
     // A progress view takes the place of the transcript: it needs the height.
     let layer = app.layer()
     if layer is .WorkflowView | .JobView {
