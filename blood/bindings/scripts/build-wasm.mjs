@@ -51,4 +51,6 @@ run(process.env.WASM_OPT ?? "wasm-opt", [
   join(pkg, `${name}_bg.wasm`),
 ])
 rmSync(raw)
-for (const file of [`${name}.js`, `${name}.d.ts`]) copyFileSync(join("js", file), join(pkg, file))
+// One file with what scripts/module.js shares. The first line names the types for Deno.
+run("bun", ["build", join("js", `${name}.js`), "--format=esm", `--banner=/* @ts-self-types="./${name}.d.ts" */`, `--outfile=${join(pkg, `${name}.js`)}`])
+copyFileSync(join("js", `${name}.d.ts`), join(pkg, `${name}.d.ts`))

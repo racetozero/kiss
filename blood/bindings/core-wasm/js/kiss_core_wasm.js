@@ -1,13 +1,9 @@
-/* @ts-self-types="./kiss_core_wasm.d.ts" */
-
 // The border between a page and the agent loop in kiss_core_wasm_bg.wasm.
 //
 // The loop waits for the page in one import, kiss_wait. Asyncify, a pass of wasm-opt, lets it stop
 // there: the module copies its stack into a buffer and returns, and the next call of kiss_run puts
 // the stack back. Every agent has an instance of its own, so a stopped loop never meets another one.
-
-const encoder = new TextEncoder()
-const decoder = new TextDecoder("utf-8", { ignoreBOM: true })
+import { Loader, decoder, encoder, toJson } from "../../scripts/module.js"
 
 // What a message to the loop is. blood/bindings/core-wasm/page.blood has the same numbers.
 const STREAM_EVENT = 0
@@ -38,73 +34,31 @@ const MAX_ERROR_CHARS = 8 * 1024
 // Room for the stack of a stopped loop. It needs less than a tenth of it.
 const STACK_BYTES = 64 * 1024
 
-let wasmModule
-let firstInstance
-
-/** JSON for the module. A lone half of a surrogate pair is no text and becomes U+FFFD. */
-function toJson(value) {
-  const json = JSON.stringify(value) ?? "null"
-  if (!json.includes("\\ud")) return json
-  return json.replace(/\\(\\|ud[89a-f][0-9a-f]{2})/g, (found) => (found === "\\\\" ? found : "\\ufffd"))
-}
+// `instance.agent` is the Host that uses the instance.
+const loader = new Loader(
+  () => new URL("kiss_core_wasm_bg.wasm", import.meta.url),
+  (instance) => ({
+    kiss_event: (pointer, length) => instance.agent.publish(JSON.parse(instance.text(pointer, length))),
+    kiss_request: (pointer, length) => instance.agent.askModel(JSON.parse(instance.text(pointer, length))),
+    kiss_tool: (index, id, idLength, name, nameLength, args, argsLength) =>
+      instance.agent.startTool(
+        index,
+        instance.text(id, idLength),
+        instance.text(name, nameLength),
+        instance.text(args, argsLength),
+      ),
+    kiss_wait: () => instance.agent.wait(),
+    kiss_index: () => instance.agent.message.index,
+    kiss_size: () => instance.agent.message.bytes.length,
+    kiss_take: (pointer, length) => instance.bytes(pointer, length).set(instance.agent.message.bytes),
+    kiss_complain: (pointer, length) => console.error(instance.text(pointer, length)),
+    kiss_now: () => Date.now(),
+  }),
+)
 
 function describe(prefix, error) {
   const detail = error instanceof Error ? error.message : typeof error === "string" ? error : ""
   return detail === "" ? prefix : `${prefix}: ${[...detail.slice(0, 2 * MAX_ERROR_CHARS)].slice(0, MAX_ERROR_CHARS).join("")}`
-}
-
-/** One WebAssembly instance and the strings that go in and out of it. */
-class Instance {
-  /** The agent that uses this instance. */
-  agent = null
-  reply = new Uint8Array()
-
-  constructor(module) {
-    const text = (pointer, length) => decoder.decode(this.bytes(pointer, length))
-    this.exports = new WebAssembly.Instance(module, {
-      env: {
-        kiss_reply: (pointer, length) => {
-          this.reply = this.bytes(pointer, length).slice()
-        },
-        kiss_event: (pointer, length) => this.agent.publish(JSON.parse(text(pointer, length))),
-        kiss_request: (pointer, length) => this.agent.askModel(JSON.parse(text(pointer, length))),
-        kiss_tool: (index, id, idLength, name, nameLength, args, argsLength) =>
-          this.agent.startTool(index, text(id, idLength), text(name, nameLength), text(args, argsLength)),
-        kiss_wait: () => this.agent.wait(),
-        kiss_index: () => this.agent.message.index,
-        kiss_size: () => this.agent.message.bytes.length,
-        kiss_take: (pointer, length) => this.bytes(pointer, length).set(this.agent.message.bytes),
-        kiss_complain: (pointer, length) => console.error(text(pointer, length)),
-        kiss_now: () => Date.now(),
-      },
-    }).exports
-    this.exports.__wasm_call_ctors?.()
-  }
-
-  // The memory can grow, which ends every older view.
-  bytes(pointer, length) {
-    return new Uint8Array(this.exports.memory.buffer, pointer >>> 0, length >>> 0)
-  }
-
-  /** Calls `use` with the address and the length of a copy of each input. */
-  lend(inputs, use) {
-    const lent = inputs.map((input) => {
-      if (input.length === 0) return [0, 0]
-      const pointer = this.exports.blood_alloc(input.length, 16) >>> 0
-      if (pointer === 0) throw new Error("KISS_LIMIT: the page has no memory for this input")
-      this.bytes(pointer, input.length).set(input)
-      return [pointer, input.length]
-    })
-    try {
-      return use(...lent.flat())
-    } finally {
-      for (const [pointer, length] of lent) if (length > 0) this.exports.blood_free(pointer, length)
-    }
-  }
-
-  answer() {
-    return decoder.decode(this.reply)
-  }
 }
 
 /** The part of an agent that the module calls, and the prompt that runs. */
@@ -135,8 +89,7 @@ class Host {
 
   call(op, input = "") {
     if (this.#fault) throw this.#fault
-    const text = typeof input === "string" ? encoder.encode(input) : input
-    const done = this.#instance.lend([text], (pointer, length) =>
+    const done = this.#instance.lend([input], (pointer, length) =>
       this.#instance.exports.kiss_call(this.#handle, op, pointer, length),
     )
     if (done !== 1) throw new Error(this.#instance.answer())
@@ -347,7 +300,7 @@ export class KissAgent {
 
   /** Create an agent around an explicit host model provider. */
   static create(options, modelProvider) {
-    if (wasmModule === undefined) throw new Error("KISS_NOT_READY: await init() before KissAgent.create()")
+    if (!loader.first) throw new Error("KISS_NOT_READY: await init() before KissAgent.create()")
     // The checkpoint can be large, so it goes in as bytes and not as JSON.
     const { checkpoint, ...rest } = options ?? {}
     let saved
@@ -359,8 +312,8 @@ export class KissAgent {
     if (checkpoint != null && saved.length === 0) {
       throw new Error("KISS_CHECKPOINT: EOF while parsing a value at line 1 column 0")
     }
-    const text = encoder.encode(toJson(options !== null && typeof options === "object" ? rest : options))
-    const instance = firstInstance.agent ? new Instance(wasmModule) : firstInstance
+    const text = toJson(options !== null && typeof options === "object" ? rest : options)
+    const instance = loader.first.agent ? loader.instance() : loader.first
     const handle = instance.lend([text, saved], instance.exports.kiss_create)
     if (handle === 0n) throw new Error(instance.answer())
     return new KissAgent(new Host(instance, handle, modelProvider))
@@ -438,48 +391,5 @@ export class KissAgent {
 }
 if (Symbol.dispose) KissAgent.prototype[Symbol.dispose] = KissAgent.prototype.free
 
-function finishInit(module) {
-  wasmModule = module
-  firstInstance = new Instance(module)
-  return firstInstance.exports
-}
-
-/** Unwraps `{ module: ... }`, the argument that wasm-bindgen prefers. */
-function unwrap(argument, key) {
-  if (argument !== undefined && Object.getPrototypeOf(argument) === Object.prototype) return argument[key]
-  return argument
-}
-
-export function initSync(argument) {
-  if (firstInstance) return firstInstance.exports
-  const source = unwrap(argument, "module")
-  return finishInit(source instanceof WebAssembly.Module ? source : new WebAssembly.Module(source))
-}
-
-async function compile(source) {
-  if (source instanceof WebAssembly.Module) return source
-  if (typeof Response !== "function" || !(source instanceof Response)) return WebAssembly.compile(source)
-  if (!source.ok) {
-    throw new Error(`failed to fetch Wasm: ${source.status} ${source.statusText} fetching '${source.url}'`)
-  }
-  // The fast way needs a server that names the type of the file.
-  if (typeof WebAssembly.compileStreaming === "function" && source.headers.get("Content-Type") === "application/wasm") {
-    return WebAssembly.compileStreaming(source)
-  }
-  return WebAssembly.compile(await source.arrayBuffer())
-}
-
-export default async function init(argument) {
-  if (firstInstance) return firstInstance.exports
-  let source = unwrap(argument, "module_or_path")
-  source ??= new URL("kiss_core_wasm_bg.wasm", import.meta.url)
-  if (
-    typeof source === "string" ||
-    (typeof Request === "function" && source instanceof Request) ||
-    (typeof URL === "function" && source instanceof URL)
-  ) {
-    source = fetch(source)
-  }
-  const module = await compile(await source)
-  return firstInstance ? firstInstance.exports : finishInit(module)
-}
+export const initSync = loader.initSync
+export default loader.init

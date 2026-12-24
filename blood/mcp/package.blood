@@ -14,6 +14,8 @@ Package {
     test_caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]
     ffi: Ffi {
         symbols: ["mcp_*"]
-        common: Link { c_sources: ["child.c"] }
+        // Not `common`: a browser has no processes.
+        macos: Link { c_sources: ["child.c"] }
+        linux: Link { c_sources: ["child.c"] }
     }
 }

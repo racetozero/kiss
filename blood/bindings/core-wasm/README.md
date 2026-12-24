@@ -5,9 +5,17 @@ model/tool turn sequencing, tool argument validation, normalized events,
 cancellation, limits, and checkpoints run in WASM. It does **not** connect to a
 native KISS process and has no WebSocket dependency.
 
+Build it with Blood, a Clang that has the wasm32 target, `wasm-ld`, `wasm-opt`
+and Bun. `BLOOD_CC`, `BLOOD_WASM_LD` and `WASM_OPT` name the tools when `PATH`
+does not have them:
+
 ```sh
-wasm-pack build crates/kiss-core-wasm --target web --release
+cd blood/bindings/core-wasm && bun run build
 ```
+
+The loop is the one of the native program. It waits for JavaScript in the middle
+of its work, which `wasm-opt --asyncify` makes possible in every browser. Each
+agent has a WebAssembly instance and a memory of its own.
 
 ```ts
 import init, {
@@ -116,16 +124,16 @@ credentials, tools, and instructions.
 
 Current release budgets and measured baseline:
 
-- WASM: 567,046 bytes raw / 207,274 bytes gzip -9
-- generated wasm-bindgen loader: 35,043 bytes
+- WASM: 435,835 bytes raw / 185,117 bytes gzip -9
+- loader: 13,544 bytes
 - typed browser facade plus OpenAI-compatible adapter: 12,641 bytes
-- initial linear memory: 17 pages / 1,114,112 bytes
+- initial linear memory: 17 pages / 1,114,112 bytes for each agent
 
-Across three trials, the deterministic Deno performance fixture averaged 0.195
-ms per warm prompt. Batches of 25 isolated agents averaged 1.649 ms. These
-figures exclude model/network latency and exist to detect SDK regressions, not
-to predict inference speed.
+The deterministic Deno performance fixture averaged 0.04 ms per warm prompt.
+Batches of 25 isolated agents averaged 1.0 ms. These figures exclude
+model/network latency and exist to detect SDK regressions, not to predict
+inference speed.
 
-Run `deno test --allow-read --allow-net test/*.ts` after `wasm-pack build` to
+Run `deno test --allow-read --allow-net test/*.ts` after the build to
 exercise the actual generated module. The only listener is a hermetic fake
 OpenAI-compatible endpoint. The core agent tests use no server or WebSocket.

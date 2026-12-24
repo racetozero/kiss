@@ -295,6 +295,16 @@ pub fn decode_request(line: str) -> Request fails { ProtocolError } {
     }
 }
 
+/// Reads a command that has no id, as the bindings for other languages get it. The errors are those of
+/// serde.
+pub fn Command.from_json(v: core.Json) -> Command fails { ai.Error } {
+    let kind = ai.need_tag(v, "type", "Command", 0)?
+    if v.as_object() is .Some(members) { for i in 0..members.len() { check_member(kind, members.key_at(i), members.value_at(i))? } }
+    read_command(kind, v)?
+}
+
+priv const COMMAND_NAMES: str = "`prompt`, `steer`, `follow_up`, `abort`, `clear_queue`, `new_session`, `get_state`, `get_messages`, `get_entries`, `get_tree`, `get_last_assistant_text`, `get_session_stats`, `set_session_name`, `set_model`, `get_available_models`, `set_thinking_level`, `get_available_thinking_levels`, `set_steering_mode`, `set_follow_up_mode`, `compact`, `set_auto_compaction`, `set_auto_retry`, `bash`, `abort_bash`, `get_tools`, `export_html`, `switch_session`, `fork`, `get_fork_messages`, `ping`"
+
 priv fn read_command(kind: str, v: core.Json) -> Command fails { ai.Error } {
     match kind {
         "prompt" => .Prompt {
@@ -331,7 +341,7 @@ priv fn read_command(kind: str, v: core.Json) -> Command fails { ai.Error } {
         "fork" => .Fork(ai.need_text(v, "entryId")?)
         "get_fork_messages" => .GetForkMessages
         "ping" => .Ping
-        _ => fail ai.Error.new("unknown variant")
+        _ => fail ai.Error.new("unknown variant `$kind`, expected one of $COMMAND_NAMES")
     }
 }
 
