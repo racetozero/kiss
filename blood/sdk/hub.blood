@@ -67,7 +67,6 @@ priv fn close_hub(h: Hub) {
 pub struct EventStream {
     priv hub: Shared<Hub>
     priv id: u64
-    priv has_ended: bool = false
 }
 
 priv fn subscribe(h: Shared<Hub>) -> EventStream {
@@ -94,28 +93,20 @@ priv fn forget_reader(h: Hub, id: u64) {
 
 /// Waits for the next event, as JSON text. `.None` means that the session is closed, or that the
 /// scope of the caller ended.
-pub fn EventStream.recv(mut e: EventStream) -> Option<str> {
-    if e.has_ended { return .None }
+pub fn EventStream.recv(e: EventStream) -> Option<str> {
     loop {
         let seen = e.hub.with { h => h.changed.version() }
         let (event, is_closed) = e.hub.with { h => take_event(h, e.id) }
-        if event is .Some(_) { return event }
-        if is_closed {
-            e.has_ended = true
-            return .None
-        }
+        if event is .Some(_) || is_closed { return event }
         if e.hub.with({ h => h.changed.next(seen, .None) }) is .None { return .None }
     }
 }
 
 /// The next event when one is there already.
-pub fn EventStream.try_recv(mut e: EventStream) -> Option<str> {
-    if e.has_ended { return .None }
-    let (event, is_closed) = e.hub.with { h => take_event(h, e.id) }
-    e.has_ended = event is .None && is_closed
-    event
-}
+pub fn EventStream.try_recv(e: EventStream) -> Option<str> { e.hub.with { h => take_event(h, e.id) }.0 }
 
+/// The next event, or else whether the stream has ended. An ended stream stays ended, because its
+/// subscriber leaves the list.
 priv fn take_event(h: Hub, id: u64) -> (Option<str>, bool) {
     h.state.with { mut s =>
         let .Some(at) = s.readers.find_index({ r => r.id == id }) else { return (.None, true) }
@@ -125,7 +116,10 @@ priv fn take_event(h: Hub, id: u64) -> (Option<str>, bool) {
             s.readers[at].next = s.first
             return (.Some("{\"type\":\"event_lag\",\"skipped\":${s.first - next}}"), false)
         }
-        if s.events.get(next - s.first) is .None { return (.None, s.is_closed) }
+        if s.events.get(next - s.first) is .None {
+            if s.is_closed { let _ = s.readers.try_remove(at) }
+            return (.None, s.is_closed)
+        }
         s.readers[at].next = next + 1
         if next == s.first && s.readers.len() == 1 {
             s.first += 1

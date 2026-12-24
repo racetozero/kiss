@@ -1,0 +1,108 @@
+/// `kiss -p`: runs one prompt, prints the last answer, and ends with code 1 when it failed.
+namespace modes
+
+/// What the end of the run prints.
+priv struct PrintNotes {
+    /// The text of the last answer that has one.
+    text: Option<str> = .None
+    /// Why the last answer failed. A failed attempt that a retry then answered is no error.
+    error: Option<str> = .None
+    is_cut: bool = false
+    /// The results of workflows, in lines.
+    outcomes: Vec<str> = []
+}
+
+priv layer PrintFrontend(notes: Mutex<PrintNotes>): coding.Frontend needs { std.sys.Stdio } {
+    fn event(e: coding.SessionEvent) {
+        match e {
+            .Agent(.MessageEnd(m)) => if m is .Assistant(a) { notes.with { mut n => note_answer(mut n, a) } }
+            .WorkflowOutcome { run, name, status } => {
+                let which = if run is .Some(id) { " run $id" } else { "" }
+                let result = match status {
+                    .Cancelled => "was cancelled. No agents ran"
+                    .Completed => "completed"
+                    .Failed => "failed"
+                    .Stopped => "was stopped"
+                }
+                notes.with { mut n => n.outcomes.push("verified workflow$which `$name` $result") }
+            }
+            _ => {}
+        }
+    }
+
+    fn warning(text: str) { std.sys.Stdio.eprintln("warning: $text") }
+}
+
+priv fn note_answer(mut n: PrintNotes, a: ai.AssistantMessage) {
+    n.is_cut = a.stop_reason is .Length
+    n.error = .None
+    if a.stop_reason is .Error {
+        n.error = .Some(if a.error_message is .Some(why) { why.clone() } else { "" })
+        return
+    }
+    let text = a.text()
+    if !text.is_empty() { n.text = .Some(move text) }
+}
+
+/// `kiss --print [MESSAGES]`
+pub fn run_print(args: cmdline.Args, env: ai.Environment, cwd: str) -> u8 needs { sdk.Io } fails { ai.Error } {
+    std.sys.Process.ignore_sigpipe()
+    let u = build_startup(args, env, cwd, false)?
+    let notes = Mutex.new(PrintNotes {})
+    let failed = answer_prompt(u, notes)
+    u.release()
+    let n = Mutex.into_inner(move notes)
+    if failed is .Some(error) { fail error.clone() }
+    print_end(n)
+}
+
+priv fn answer_prompt(u: Startup, notes: Mutex<PrintNotes>) -> Option<ai.Error> needs { sdk.Io } {
+    provide { coding.Provider.Live(u.engine.client), agent.Tools.None, mcp.Tools(u.servers, u.engine.client), PrintFrontend(notes) } { run_one_prompt(u) }
+}
+
+/// Answers the exit code.
+priv fn print_end(n: PrintNotes) -> u8 needs { std.sys.Stdio } {
+    if n.error is .Some(why) {
+        std.sys.Stdio.eprintln("error: $why")
+        return 1
+    }
+    let out = std.bytes.Bytes.new()
+    if n.text is .Some(text) { out.push_str("$text\n") }
+    for line in n.outcomes { out.push_str("\n$line\n") }
+    std.sys.Stdio.write_out(out) ?? ()
+    if !n.is_cut { return 0 }
+    std.sys.Stdio.eprintln("warning: the response stopped at the model's output token limit, so it is incomplete. Ask for a shorter answer, or choose a model with a larger output limit")
+    1
+}
+
+/// Runs the prompt of the command line and of standard input to its end, for print and JSON mode.
+/// Answers why there was no prompt.
+priv fn run_one_prompt(u: Startup) -> Option<ai.Error> needs { sdk.Io, coding.Provider, coding.Frontend, agent.Tools } {
+    let failed: Option<ai.Error> = .None
+    sdk.live_session(u.engine, u.session, u.servers) {
+        for text in u.warnings { std.sys.Stdio.eprintln("warning: $text") }
+        match prompt_with_stdin(u.initial_message ?? "") {
+            .Err(error) => { failed = .Some(error) }
+            .Ok(prompt) => u.session.prompt_with_mode(u.engine, [agent.AgentMessage.user(prompt)], u.session.prompt_mode_for(prompt))
+        }
+    }
+    failed
+}
+
+/// The prompt of a run without a terminal: what was piped to standard input, a blank line, and the
+/// message of the command line.
+priv fn prompt_with_stdin(message: str) -> Result<str, ai.Error> needs { std.sys.Stdio } {
+    let prompt = message.clone()
+    if !std.sys.Stdio.is_tty(0) {
+        let input = std.bytes.Bytes.new()
+        loop {
+            let n = std.sys.Stdio.read_in(mut input) catch { e => return .Err(coding.io_error(e)) }
+            if n == 0 { break }
+        }
+        let text = input.into_str() catch { std.Malformed { .. } => return .Err(ai.Error.new("stream did not contain valid UTF-8")) }
+        let piped = ai.trim(text)
+        if !piped.is_empty() { prompt = if message.is_empty() { piped.to_owned() } else { "$piped\n\n$message" } }
+    }
+    if ai.trim(prompt).is_empty() { return .Err(ai.Error.new("no prompt provided. Pass a message as an argument, or pipe text to standard input")) }
+    .Ok(prompt)
+}

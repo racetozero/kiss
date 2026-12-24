@@ -53,14 +53,14 @@ priv fn in_session(move script: MockScript, body: (Session, MockProvider, str, m
 }
 
 /// The events that are there already.
-priv fn drain(mut e: EventStream) -> Vec<core.Json> {
+priv fn drain(e: EventStream) -> Vec<core.Json> {
     let out: Vec<core.Json> = []
     while e.try_recv() is .Some(text) { out.push(core.parse_json(text) ?? .Null) }
     out
 }
 
 /// Waits for an event of the type. False when the stream ended first.
-priv fn wait_for_type(mut e: EventStream, wanted: str) -> bool {
+priv fn wait_for_type(e: EventStream, wanted: str) -> bool {
     while e.recv() is .Some(text) { if event_type(core.parse_json(text) ?? .Null) == wanted { return true } }
     false
 }
@@ -93,7 +93,7 @@ test "a scripted model writes a real file through the write tool" {
         let faults = in_session(MockScript { turns: [[tool_call("write", "{\"path\":\"hello.txt\",\"content\":\"hello from kiss\\n\"}")], [.Text("Done.")]] }) { s, p, dir, mut t =>
             let stream = s.events()
             note(mut t, (try s.prompt("create hello.txt")).is_ok(), "(try s.prompt(create hello.txt)).is_ok()")
-            let events = drain(mut stream)
+            let events = drain(stream)
             stream.release()
             note(mut t, coding.read_text("$dir/hello.txt") == .Some("hello from kiss\n"), "coding.read_text(dirhello.txt) == .Some(hello from kissn)")
             let types = types_of(events)
@@ -133,7 +133,7 @@ test "a direct bash command returns its exit code and joins the history" {
         let faults = in_session(MockScript.text("ok")) { s, _p, _dir, mut t =>
             let stream = s.events()
             let r = s.execute(.Bash("printf 'from-bash'; exit 3"))
-            let events = drain(mut stream)
+            let events = drain(stream)
             stream.release()
             note(mut t, r.data == .Some("{\"output\":\"from-bash\",\"exitCode\":3,\"cancelled\":false,\"truncated\":false,\"fullOutputPath\":null}"), "r.data == .Some(outputfrom-bashexitCode3cancelledfalsetruncatedfalsefullOutputPathnull)")
             note(mut t, (s.execute(.GetMessages).data ?? "").contains("\"role\":\"bashExecution\""), "(s.execute(.GetMessages).data  ).contains(rolebashExecution)")
@@ -181,7 +181,7 @@ test "session statistics count the conversation" {
 }
 
 /// Waits until the shell command `id` printed `delta`.
-priv fn wait_for_shell(mut e: EventStream, id: str, delta: str) -> bool {
+priv fn wait_for_shell(e: EventStream, id: str, delta: str) -> bool {
     while e.recv() is .Some(text) {
         let v = core.parse_json(text) ?? core.Json.Null
         if v.get_str("id") == .Some(id) && v.get_str("delta") == .Some(delta) { return true }
@@ -195,9 +195,9 @@ priv fn two_shells(s: Session, dir: str) -> (Response, Response, bool) needs { I
     let stream = s.events()
     let answers = scope {
         let first = fork { shell_as(s, "first", "printf first; while [ ! -e release-first ]; do sleep 0.01; done") }
-        let has_started = wait_for_shell(mut stream, "first", "first")
+        let has_started = wait_for_shell(stream, "first", "first")
         let second = fork { shell_as(s, "second", "printf second; sleep 5") }
-        has_started = wait_for_shell(mut stream, "second", "second") && has_started
+        has_started = wait_for_shell(stream, "second", "second") && has_started
         coding.write_file("$dir/release-first", "") ?? ()
         let one = first.join_ok()
         let renewed = s.execute(.NewSession).success

@@ -332,17 +332,12 @@ priv fn check_member(kind: str, key: str, x: core.Json) fails { ai.Error } {
         ("prompt" | "steer" | "follow_up", "images") => { let _ = images_from(x)? }
         ("prompt", "streamingBehavior") => { if !x.is_null() { let _ = variant_of(x, "`steer` or `followUp`", ["steer", "followUp"])? } }
         ("set_steering_mode" | "set_follow_up_mode", "mode") => { let _ = read_mode(x)? }
-        ("set_auto_compaction" | "set_auto_retry", "enabled") => { if x.as_bool() is .None { fail wrong_member(x, "a boolean") } }
+        ("set_auto_compaction" | "set_auto_retry", "enabled") => { if x.as_bool() is .None { fail ai.wrong_type(x, "a boolean") } }
         _ => {}
     }
 }
 
-priv fn check_text(x: core.Json) fails { ai.Error } { if !x.is_str() { fail wrong_member(x, "a string") } }
-
-/// serde keeps the members of a tagged object in a form where `null` has another name.
-priv fn wrong_member(x: core.Json, expected: str) -> ai.Error {
-    if x.is_null() { ai.Error.new("invalid type: unit value, expected $expected") } else { ai.wrong_type(x, expected) }
-}
+priv fn check_text(x: core.Json) fails { ai.Error } { if !x.is_str() { fail ai.wrong_type(x, "a string") } }
 
 priv fn read_mode(x: core.Json) -> coding.QueueMode fails { ai.Error } {
     if variant_of(x, "`all` or `one-at-a-time`", ["all", "one-at-a-time"])? == "all" { .All } else { .OneAtATime }
@@ -355,20 +350,20 @@ priv fn variant_of(x: core.Json, expected: str, names: [str]) -> str fails { ai.
         if members.len() != 1 { fail ai.Error.new("invalid value: map, expected map with a single key") }
         name = members.key_at(0).to_owned()
     } else {
-        if !x.is_str() { fail wrong_member(x, "string or map") }
+        if !x.is_str() { fail ai.wrong_type(x, "string or map") }
         name = x.text().to_owned()
     }
     let is_known = false
     for known in names { is_known = is_known || known == name }
     if !is_known { fail ai.Error.new("unknown variant `$name`, expected $expected") }
-    if x.as_object() is .Some(members) && !members.value_at(0).is_null() { fail wrong_member(members.value_at(0), "unit") }
+    if x.as_object() is .Some(members) && !members.value_at(0).is_null() { fail ai.wrong_type(members.value_at(0), "unit") }
     name
 }
 
 priv fn read_images(v: core.Json) -> Vec<ImageInput> fails { ai.Error } { if v.get("images") is .Some(x) { images_from(x)? } else { [] } }
 
 priv fn images_from(x: core.Json) -> Vec<ImageInput> fails { ai.Error } {
-    let .Some(items) = x.as_array() else { fail wrong_member(x, "a sequence") }
+    let .Some(items) = x.as_array() else { fail ai.wrong_type(x, "a sequence") }
     let out: Vec<ImageInput> = []
     for item in items { out.push(image_from(item)?) }
     out
@@ -384,7 +379,7 @@ priv fn image_from(x: core.Json) -> ImageInput fails { ai.Error } {
         if parts.len() > 3 { fail ai.Error.new("invalid length ${parts.len()}, expected 3 elements in sequence") }
         return ImageInput { kind: parts[0].text().to_owned(), data: parts[1].text().to_owned(), mime_type: parts[2].text().to_owned() }
     }
-    let .Some(members) = x.as_object() else { fail wrong_member(x, "struct ImageInput") }
+    let .Some(members) = x.as_object() else { fail ai.wrong_type(x, "struct ImageInput") }
     for i in 0..members.len() { if members.key_at(i) is "type" | "data" | "mimeType" { check_text(members.value_at(i))? } }
     ImageInput { kind: ai.opt_text(x, "type")? ?? "image", data: ai.need_text(x, "data")?, mime_type: ai.need_text(x, "mimeType")? }
 }

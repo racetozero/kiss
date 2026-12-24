@@ -28,4 +28,13 @@ pub fn live_session(e: coding.Engine, s: coding.AgentSession, servers: mcp.Manag
     }
 }
 
+/// Saves nothing any more. A server whose client left ends its runs at once, as the end of the
+/// process does, and the session file keeps the finished turns without a trace of that end.
+pub fn stop_saving(s: coding.AgentSession) needs { coding.Io } {
+    s.manager.with { mut m =>
+        let unsaved = coding.SessionManager.in_memory(m.cwd().to_owned(), m.session_dir().to_owned())
+        let _ = std.mem.replace(mut m, move unsaved)
+    }
+}
+
 priv fn serve_mcp(servers: mcp.Manager, client: ai.Client) needs { mcp.Io } { if servers.config.enabled_server_count() > 0 { servers.run(client) } }
