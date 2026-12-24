@@ -340,7 +340,7 @@ priv fn rect_shade(color: str) -> (u32, str) {
     let has_alpha = lower.starts_with("rgba(")
     if (has_alpha || lower.starts_with("rgb(")) && lower.ends_with(")") {
         let inner = lower[if has_alpha { 5 } else { 4 }..lower.len() - 1].clone()
-        let parts = std.text.split_views(inner, ",")
+        let parts = parts_of(inner, ',')
         // With one bad part the whole color is ignored.
         let bytes = [parse_uint(trim(part), 255) for part in parts]
         if parts.len() == if has_alpha { 4 } else { 3 } && bytes[0] is .Some(r) && bytes[1] is .Some(g) && bytes[2] is .Some(b) {
@@ -679,7 +679,7 @@ priv fn note_budget(s: Sequence, columns: Vec<Column>, note: Note) -> u64 {
 priv fn wrap_note(text: str, budget: u64) -> str {
     if budget == 0 { return text.clone() }
     let out = ""
-    let rows = std.text.split_views(text, "\n")
+    let rows = parts_of(text, '\n')
     for i in 0..rows.len() {
         if i > 0 { out.push("\n") }
         let row: view str = rows[i]

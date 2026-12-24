@@ -9,6 +9,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
         return
     }
     let rounds: u64 = if args.len() > 1 && args[0] == "bench" { std.num.parse_u64(args[1]) ?? 1 } else { 1 }
+    let today: Option<i64> = if std.sys.Env.var("TODAY") is .Some(day) { .Some(std.num.parse_i64(day) ?? 0) } else { .None }
     let input = std.bytes.Bytes.new()
     while std.sys.Stdio.read_in(mut input)? > 0 {}
     let text = input.to_str() ?? ""
@@ -17,7 +18,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
         out.clear()
         for case in text.split("\0") {
             if case.is_empty() { continue }
-            render(case, mut out)
+            render(case, today, mut out)
             out.push_byte('\0')
         }
     }
@@ -28,7 +29,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(out)?
 }
 
-fn render(case: str, mut out: std.bytes.Bytes) {
+fn render(case: str, today: Option<i64>, mut out: std.bytes.Bytes) {
     let line = case.find("\n") ?? 0
     let head: view str = case[..line]
     let source = case[line + 1..].clone()
@@ -45,7 +46,7 @@ fn render(case: str, mut out: std.bytes.Bytes) {
             }
         }
         "mermaid" => {
-            match diagrams.draw_mermaid(source, arg, true) {
+            match diagrams.draw_mermaid(source, arg, true, today) {
                 .Drawn(text) if text.is_empty() => out.push_str("blank")
                 .Drawn(text) => {
                     out.push_str("ok\n")

@@ -16,6 +16,56 @@ priv fn parse_uint(s: str, max: u64) -> Option<u64> {
     .Some(n)
 }
 
+/// A number with an optional sign, from `-max - 1` to `max`.
+priv fn parse_int(s: view str, max: u64) -> Option<i64> {
+    if !s.starts_with("-") {
+        let .Some(n) = parse_uint(s, max) else { return .None }
+        return .Some(n.to_i64())
+    }
+    if s.len() == 1 || s.byte(1) == '+' { return .None }
+    let .Some(n) = parse_uint(cut(s, 1, s.len()), max + 1) else { return .None }
+    .Some(-1 - (n.to_i64() - 1))
+}
+
+/// `x` as Rust's `{}` writes it: the shortest digits that read back the same, never an exponent.
+priv fn float_text(x: f64) -> str {
+    let short = ""
+    short.push_f64_shortest(x)
+    if short.ends_with(".0") { return short[..short.len() - 2].clone() }
+    let e = short.find("e") ?? NONE
+    if e == NONE { return short }
+    let negative = short.starts_with("-")
+    let digits = cut(short, if negative { 1 } else { 0 }, e).to_owned().replace(".", "")
+    let exponent = parse_int(cut(short, e + 1, short.len()), 400) ?? 0
+    let out = if negative { "-" } else { "" }
+    if exponent < 0 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (-1 - exponent).to_u64()))
+        out.push(digits)
+        return out
+    }
+    let whole = exponent.to_u64() + 1
+    if digits.len() <= whole {
+        out.push(digits)
+        out.push(std.text.repeat("0", whole - digits.len()))
+    } else {
+        out.push(cut(digits, 0, whole))
+        out.push(".")
+        out.push(cut(digits, whole, digits.len()))
+    }
+    out
+}
+
+/// A value for people: whole, or with up to six digits after the point.
+priv fn short_float(x: f64) -> str {
+    if x == std.f64.trunc(x) && std.f64.abs(x) < 1e15 { return "${x.to_i64()}" }
+    let out = std.text.fmt_f64_fixed_ties_even(x, 6)
+    let end = out.len()
+    while out.byte(end - 1) == '0' { end -= 1 }
+    if out.byte(end - 1) == '.' { end += 1 }
+    out[..end].clone()
+}
+
 /// What Rust's `parse::<f64>` makes of `s`. It also reads `5.`, `.5`, `+1` and names like `inf`.
 priv fn parse_float(s: str) -> Option<f64> {
     let b: [u8] = s

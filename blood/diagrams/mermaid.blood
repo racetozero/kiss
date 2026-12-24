@@ -15,17 +15,18 @@ pub enum Drawing {
 
 /// Draws a Mermaid diagram in at most `width` columns, or answers `.None` when that is not possible.
 pub fn mermaid(source: str, width: u64) -> Option<str> {
-    match move draw_mermaid(source, width, true) {
+    match move draw_mermaid(source, width, true, .None) {
         .Drawn(text) => if text.is_empty() { .None } else { .Some(text) }
         _ => .None
     }
 }
 
 /// Like [[mermaid]], but says why there is no drawing. Set `complete` when the source has arrived in
-/// full; only then a flowchart that is too wide gets its labels wrapped harder and harder.
-pub fn draw_mermaid(source: str, width: u64, complete: bool) -> Drawing {
+/// full; only then a flowchart that is too wide gets its labels wrapped harder and harder. `today` is
+/// the local date in days from 1970-01-01, at which a `gantt` task without a start date starts.
+pub fn draw_mermaid(source: str, width: u64, complete: bool, today: Option<i64>) -> Drawing {
     try {
-        draw_kind(trim(source), width, complete)?
+        draw_kind(trim(source), width, complete, today)?
     } catch {
         Refusal.Empty => .Failed("empty or blank input")
         Refusal.Unknown(kind) => .Failed("unsupported diagram type: '$kind'")
@@ -33,11 +34,17 @@ pub fn draw_mermaid(source: str, width: u64, complete: bool) -> Drawing {
     }
 }
 
-priv fn draw_kind(source: str, width: u64, complete: bool) -> Drawing fails { Refusal } {
+priv fn draw_kind(source: str, width: u64, complete: bool, today: Option<i64>) -> Drawing fails { Refusal } {
     let kind = diagram_kind(source)?
     let text: str = match kind {
         "graph" | "flowchart" => return draw_flow(parse_flowchart(source)?, width, complete)?
         "statediagram" | "statediagram-v2" => return draw_flow(parse_state_diagram(source)?, width, complete)?
+        "pie" => draw_pie(source, width)?
+        "journey" => draw_journey(source)?
+        "timeline" => draw_timeline(source, width)?
+        "mindmap" => draw_mindmap(source, width)?
+        "gantt" => draw_gantt(source, width, today)?
+        "gitgraph" => draw_git_graph(source, width)?
         "sequencediagram" => draw_sequence(parse_sequence(known_arrows(source))?)?
         _ => fail .Unknown(kind)
     }
@@ -279,7 +286,7 @@ priv fn is_statement_word(word: str) -> bool {
 /// as written.
 priv fn known_arrows(source: str) -> str {
     let out = std.text.with_capacity(source.len())
-    let rows = std.text.split_views(source, "\n")
+    let rows = parts_of(source, '\n')
     for i in 0..rows.len() {
         if i > 0 { out.push("\n") }
         let line: view str = rows[i]

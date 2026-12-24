@@ -12,6 +12,7 @@ of the Blood program, or a result that differs from a Rust program that did not 
 import argparse
 import collections
 import concurrent.futures
+import datetime
 import os
 import pickle
 import subprocess
@@ -25,7 +26,7 @@ BLOOD = "build/diagrams-oracle"
 
 def run(program, records):
     data = "".join(records).encode()
-    done = subprocess.run([program], input=data, capture_output=True, timeout=3600)
+    done = subprocess.run([program], input=data, capture_output=True, timeout=3600, env={**os.environ, "TODAY": str((datetime.date.today() - datetime.date(1970, 1, 1)).days)})
     return done.returncode, done.stderr.decode(errors="replace"), done.stdout.decode().split("\0")[:-1]
 
 

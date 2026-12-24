@@ -74,6 +74,19 @@ priv fn lines(s: view str) -> Vec<view str> {
     out
 }
 
+/// The parts of `s` between the characters `mark`, which is ASCII.
+priv fn parts_of(s: view str, mark: u8) -> Vec<view str> {
+    let out: Vec<view str> = []
+    let from: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) != mark { continue }
+        out.push(cut(s, from, i))
+        from = i + 1
+    }
+    out.push(cut(s, from, s.len()))
+    out
+}
+
 /// `line` up to `%%` outside of quotes.
 priv fn without_comment(line: view str) -> view str {
     let quoted = false

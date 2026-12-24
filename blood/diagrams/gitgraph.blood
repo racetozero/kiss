@@ -1,0 +1,165 @@
+/// `gitGraph`: one row for each commit, one column for each branch. From `parser/git_graph.rs` and
+/// `render/git_graph.rs` of `mermaid-text` 0.58.0.
+namespace diagrams
+
+priv struct Lane {
+    name: str
+    /// The last commit on it, or `NONE`.
+    head: u64
+}
+
+/// A row of the drawing.
+priv enum GitRow {
+    /// A commit in the lane `at`, whose label is its id and tag.
+    Commit { at: u64, glyph: u32, label: str }
+    /// A line from the lane `from` to the lane `to`, with a corner at each end.
+    Arc { from: u64, to: u64, start: u32, end: u32 }
+}
+
+priv struct GitGraph {
+    lanes: Vec<Lane>
+    /// The lane of the checked out branch.
+    current: u64
+    /// The lane of each commit, and its id.
+    commits: Vec<u64>
+    ids: Vec<str>
+    rows: Vec<GitRow>
+}
+
+priv fn GitGraph.lane(g: GitGraph, name: str) -> u64 {
+    for i in 0..g.lanes.len() { if g.lanes[i].name == name { return i } }
+    NONE
+}
+
+/// Adds a commit to the current branch; `id` is empty for an automatic one.
+priv fn GitGraph.commit(mut g: GitGraph, id: Option<str>, tag: Option<str>, glyph: u32) {
+    let name = id.clone() ?? "c${g.commits.len()}"
+    let label = if tag is .Some(text) { "$name [$text]" } else { name.clone() }
+    g.lanes[g.current].head = g.commits.len()
+    g.commits.push(g.current)
+    g.ids.push(name)
+    g.rows.push(.Commit { at: g.current, glyph, label })
+}
+
+priv fn parse_git_graph(source: str) -> GitGraph fails { Refusal } {
+    let rows = statement_lines(source)
+    if rows.is_empty() { fail .Broken("missing `gitGraph` header line") }
+    if !rows[0].starts_with("gitGraph") { fail .Broken("expected `gitGraph` header, got ${debug_text(rows[0])}") }
+    let g = GitGraph { lanes: [], current: 0, commits: [], ids: [], rows: [] }
+    g.lanes.push(Lane { name: "main", head: NONE })
+    for i in 1..rows.len() {
+        let line: view str = rows[i]
+        let word = first_word(line)
+        if !(word is "commit" | "branch" | "checkout" | "merge" | "cherry-pick") { continue }
+        let after = word.len()
+        let name: view str = if line.len() > after && is_ascii_space(line.byte(after)) { trim(cut(line, after + 1, line.len())) } else { "" }
+        let shown = debug_text(name)
+        if word is "branch" | "checkout" | "merge" && name.is_empty() { fail .Broken("$word: missing branch name") }
+        let at = g.lane(name)
+        match word {
+            "commit" => g.commit(quoted_attribute(line, "id:"), quoted_attribute(line, "tag:"), '*')
+            "branch" => {
+                if at == NONE {
+                    let head = g.lanes[g.current].head
+                    at = g.lanes.len()
+                    g.lanes.push(Lane { name: name.to_owned(), head: NONE })
+                    g.rows.push(.Arc { from: if head == NONE { 0 } else { g.commits[head] }, to: at, start: 0x256D, end: 0x256E })
+                }
+                g.current = at
+            }
+            "checkout" => {
+                if at == NONE { fail .Broken("checkout: branch $shown does not exist") }
+                g.current = at
+            }
+            "merge" => {
+                if at == NONE { fail .Broken("merge: branch $shown does not exist") }
+                if g.lanes[at].head == NONE { fail .Broken("merge: branch $shown has no commits to merge") }
+                if at != g.current { g.rows.push(.Arc { from: g.current, to: at, start: 0x2570, end: 0x256F }) }
+                g.commit(quoted_attribute(line, "id:"), quoted_attribute(line, "tag:"), 'M')
+            }
+            _ => {
+                let .Some(id) = quoted_attribute(line, "id:") else { fail .Broken("cherry-pick: missing id attribute") }
+                if !g.ids.contains(id) { fail .Broken("cherry-pick: commit id ${debug_text(id)} not found") }
+                g.commit(.None, .None, 'C')
+            }
+        }
+    }
+    g
+}
+
+/// The text between the first quotes after `key`.
+priv fn quoted_attribute(line: view str, key: str) -> Option<str> {
+    let at = line.find(key) ?? NONE
+    if at == NONE { return .None }
+    let open = line.find_from("\"", at + key.len()) ?? NONE
+    if open == NONE { return .None }
+    let close = line.find_from("\"", open + 1) ?? NONE
+    if close == NONE { return .None }
+    .Some(cut(line, open + 1, close).to_owned())
+}
+
+priv fn draw_git_graph(source: str, width: u64) -> str fails { Refusal } {
+    let g = parse_git_graph(source)?
+    let count = g.lanes.len()
+    if count * g.rows.len() > MAX_CELLS { fail .Broken(TOO_LARGE) }
+    let room = less(width, 2 * count + 1)
+    // A lane shows from the row of its first arc on.
+    let shown: Vec<bool> = Vec.filled(count, false)
+    shown[0] = true
+    let out = ""
+    for row in g.rows {
+        match row {
+            .Commit { at, glyph, label } => {
+                for lane in 0..count {
+                    if lane > 0 { out.push(" ") }
+                    out.push_scalar(if lane == at { glyph } else if shown[lane] { LINE_UPRIGHT } else { ' ' })
+                }
+                out.push("  ")
+                if label.len() <= room {
+                    out.push(label)
+                } else if room > 0 {
+                    let left = room - 1
+                    for c in label.chars() {
+                        if left == 0 { break }
+                        out.push_scalar(c)
+                        left -= 1
+                    }
+                    out.push("…")
+                }
+            }
+            .Arc { from, to, start, end } => {
+                shown[to] = true
+                let (low, high) = (std.num.min(from, to), std.num.max(from, to))
+                for lane in 0..count {
+                    if lane > 0 { out.push(if lane > low && lane <= high { "─" } else { " " }) }
+                    out.push_scalar(if lane == from {
+                        start
+                    } else if lane == to {
+                        end
+                    } else if lane > low && lane < high {
+                        LINE_ACROSS
+                    } else if shown[lane] {
+                        LINE_UPRIGHT
+                    } else {
+                        ' '
+                    })
+                }
+            }
+        }
+        out.push("\n")
+    }
+    // The names below their lanes, as far as they fit. The crate counts bytes.
+    let at: u64 = 0
+    for i in 0..count {
+        if at < 2 * i {
+            push_spaces(mut out, 2 * i - at)
+            at = 2 * i
+        } else if at > 2 * i && i > 0 {
+            out.push(" ")
+            at += 1
+        }
+        out.push(g.lanes[i].name)
+        at += g.lanes[i].name.len()
+    }
+    out
+}
