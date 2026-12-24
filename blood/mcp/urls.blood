@@ -3,30 +3,7 @@ namespace mcp
 
 /// Parses `text`, and answers the reason in the words of Rust's `url` crate when it is not a URL.
 priv fn parse_url(text: str) -> std.url.Url from {} fails { ai.Error } {
-    std.url.parse(text) ?? { fail ai.Error { text: url_fault(text) } }
-}
-
-priv fn url_fault(text: str) -> str {
-    let t = text.trim()
-    let colon = t.find(":") ?? 0
-    let b: [u8] = t[..colon]
-    if b.len() == 0 || !is_alnum(b[0]) || b[0] <= 57 || !is_scheme(b) { return "relative URL without a base" }
-    let rest: view str = t[colon + 1..]
-    while rest.starts_with("/") || rest.starts_with("\\") { rest = rest[1..] }
-    let end: u64 = 0
-    while end < rest.len() && !(rest.byte(end) == '/' || rest.byte(end) == '?' || rest.byte(end) == '#') { end += 1 }
-    let host: view str = rest[..end]
-    if host.is_empty() || host.starts_with(":") { return "empty host" }
-    if host.starts_with("[") { return "invalid IPv6 address" }
-    if (try host.find(":")).ok() is .Some(_) { return "invalid port number" }
-    "invalid domain character"
-}
-
-priv fn is_alnum(c: u8) -> bool { (c | 32) >= 97 && (c | 32) <= 122 || c >= 48 && c <= 57 }
-
-priv fn is_scheme(b: [u8]) -> bool {
-    for c in b { if !(is_alnum(c) || c == '+' || c == '-' || c == '.') { return false } }
-    true
+    std.url.parse(text) ?? { fail ai.Error { text: core.url_fault(text) } }
 }
 
 /// Decodes `+` and `%XX` and keeps an escape that is not valid, as `form_urlencoded` does.

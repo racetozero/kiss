@@ -7,7 +7,7 @@ priv fn is_token(text: str) -> bool {
     let b: [u8] = text
     for c in b {
         let is_mark = c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
-        if !is_alnum(c) && !is_mark { return false }
+        if !core.is_alnum(c) && !is_mark { return false }
     }
     b.len() > 0
 }

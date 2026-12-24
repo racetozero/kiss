@@ -10,6 +10,7 @@ priv const DEFAULT_TIMEOUT_MS: u64 = 60_000
 /// request does not hold up the error.
 priv const DISCOVER_SECONDS: u64 = 10
 
+@derive(Copy)
 priv enum Job {
     /// Start a connection for a server.
     Connect { slot: u64, epoch: u64 }
@@ -186,7 +187,7 @@ priv fn Manager.enter(m: Manager, i: u64) -> u64 fails { ai.Error, CallFault } {
         match move door {
             .In(epoch) => return epoch
             .Wait(bell) => {
-                let _ = try bell.recv()
+                bell.recv() ?? ()
                 std.sync.Channel.release(move bell)
                 if std.tasks.scope_cancelled() { fail CallFault.Cancelled }
             }
@@ -473,7 +474,7 @@ pub fn Manager.disconnect(m: Manager, name: str) -> bool fails { ai.Error } {
             }
         }
         let .Some(b) = move bell else { return was_open }
-        let _ = try b.recv()
+        b.recv() ?? ()
         std.sync.Channel.release(move b)
         if std.tasks.scope_cancelled() { return was_open }
     }
@@ -482,7 +483,7 @@ pub fn Manager.disconnect(m: Manager, name: str) -> bool fails { ai.Error } {
 pub fn Manager.disconnect_all(m: Manager) {
     // All at once, so that slow servers do not wait for each other.
     for i in 0..m.slots.len() { m.slots[i].state.with { mut st => if st.phase is .Open { post(mut st, .Close) } } }
-    for i in 0..m.slots.len() { let _ = try m.disconnect(m.slots[i].name) }
+    for i in 0..m.slots.len() { let _ = m.disconnect(m.slots[i].name) ?? false }
 }
 
 @derive(Eq, Copy)

@@ -441,16 +441,26 @@ priv fn next_jobs(s: Slot, mut st: LinkState, workers: Vec<LinkWorker>, mut out:
     }
     let used = posting(workers)
     if st.is_retrying && st.refused.len() == 0 && used == 0 { st.is_retrying = false }
-    while used < MAX_POSTS {
-        let next: Option<LinkJob> = .None
-        if st.is_retrying { next = (try st.refused.remove(0)).ok() }
-        else if st.refused.len() == 0 && !st.wants_session { next = (try st.waiting.remove(0)).ok() }
-        let .Some(job) = next else { return }
+    if st.is_retrying { take_jobs(s, mut st.refused, MAX_POSTS - used, mut out) }
+    else if st.refused.len() == 0 && !st.wants_session { take_jobs(s, mut st.waiting, MAX_POSTS - used, mut out) }
+}
+
+/// Moves the first jobs of `list` to `out`, at most `room`.
+priv fn take_jobs(s: Slot, mut list: Vec<LinkJob>, room: u64, mut out: Vec<LinkJob>) {
+    if room == 0 || list.len() == 0 { return }
+    let rest: Vec<LinkJob> = []
+    let left = room
+    for job in std.mem.replace(mut list, []) {
+        if left == 0 {
+            rest.push(job.clone())
+            continue
+        }
         // Its reply may have come on another stream meanwhile.
         if job.id is .Some(id) && !is_waiting(s, id) { continue }
-        out.push(job)
-        used += 1
+        out.push(job.clone())
+        left -= 1
     }
+    list = move rest
 }
 
 /// Whether the session must be replaced and nothing of the old one is under way.
@@ -492,7 +502,9 @@ priv fn renew_session(client: ai.Client, s: Slot, l: Link, mut st: LinkState, mu
     }
     if std.perf.now_ns() >= end { fault = .Some(other_fault("Session recovery timed out; the server may have processed the POST")) }
     if fault is .Some(why) {
-        for i in 0..st.refused.len() { not_sent(s, l, st.refused[i].id, if i == 0 { why.clone() } else { expired_fault() }) }
+        // Only the first request learns why; for the others the session is just gone.
+        if st.refused.len() > 0 { not_sent(s, l, st.refused[0].id, why) }
+        for i in 1..st.refused.len() { not_sent(s, l, st.refused[i].id, expired_fault()) }
         st.refused.clear()
         return false
     }

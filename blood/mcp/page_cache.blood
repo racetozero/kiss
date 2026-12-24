@@ -43,7 +43,7 @@ priv fn cache_keep(mut c: PageCache, key: str, value: core.Json, age: u64) {
     let ttl = std.num.min(value.get_u64("ttlMs") ?? 0, MAX_TTL_MS)
     if ttl == 0 || age != c.age { return }
     cache_forget(mut c, key)
-    if c.list.len() >= MAX_CACHED { let _ = try c.list.remove(0) }
+    if c.list.len() >= MAX_CACHED { let _ = (try c.list.remove(0)).ok() }
     c.list.push(Kept { key: key.clone(), value: value.clone(), expires: std.perf.now_ns() + ttl * 1_000_000 })
 }
 

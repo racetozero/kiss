@@ -359,12 +359,13 @@ priv fn restore_login(client: ai.Client, store: Store, oauth: OAuthConfig) -> Si
     let .Some(saved) = found else { fail missing }
     if saved.token.is_null() { fail missing }
     if s.metadata is .None { s.metadata = .Some(discover(client, mut s, .None)?) }
-    let issuer: Option<str> = if s.metadata is .Some(m) { m.issuer.clone() } else { .None }
-    if saved.issuer is .Some(old) && issuer is .Some(now) && old != now {
+    let old = saved.issuer.clone() ?? ""
+    let now = if s.metadata is .Some(m) { m.issuer.clone() ?? "" } else { "" }
+    if !old.is_empty() && !now.is_empty() && old != now {
         // Tokens of another authorization server must not be sent. A client id that is a document
         // is valid everywhere.
         if is_document_url(saved.client_id) {
-            save_login(store, Saved { client_id: saved.client_id.clone(), issuer: .Some(now.clone()) }) catch { e => fail store_fault(e) }
+            save_login(store, Saved { client_id: saved.client_id.clone(), issuer: .Some(now) }) catch { e => fail store_fault(e) }
         } else { clear_saved(store) catch { e => fail store_fault(e) } }
         fail missing
     }

@@ -1,0 +1,285 @@
+namespace webmcp
+
+priv fn origin(text: str) -> Origin { origin_of(text) ?? Origin { scheme: "", host: "", port: .None } }
+
+test "origin policy applies allow then deny" {
+    let o = origin("https://example.com/page")
+    assert is_origin_allowed(Config {}, o)
+    assert !is_origin_allowed(Config { allowed_origins: .Some(["other.example"]) }, o)
+    assert !is_origin_allowed(Config { allowed_origins: .Some(["https://example.com"]), disallowed_origins: ["example.com"] }, o)
+    assert is_origin_allowed(Config { allowed_origins: .Some([" https://EXAMPLE.com:443/ "]) }, o)
+    assert is_origin_allowed(Config { allowed_origins: .Some(["localhost:8080"]) }, origin("http://localhost:8080/a"))
+}
+
+test "internal pages are not targets" {
+    for (url, is_offered) in [("chrome://settings", false), ("devtools://devtools", false), ("https://example.com", true), ("about:blank", true), ("no url", false)] {
+        assert is_page(Target { id: "1", title: "", url: url.clone(), kind: "page" }) == is_offered
+    }
+}
+
+test "agent tool has one compact action schema" {
+    let s = spec()
+    assert s.def.name == "webmcp" && s.sequential
+    assert s.def.parameters.dump().contains("\"enum\":[\"list\",\"describe\",\"call\"]")
+}
+
+/// A browser with one page that has the tools `search_flights` and `hang`.
+priv struct Browser {
+    listener: std.os.Fd
+    port: u16
+    /// The methods of the commands that came.
+    seen: Mutex<Vec<str>>
+    /// It takes the connection but never answers the upgrade.
+    is_deaf: bool
+    /// It answers the upgrade but no command.
+    is_silent: bool
+    /// It leaves after it is told to cancel a call.
+    is_open: Atomic<bool>
+}
+
+priv fn browser_new(is_deaf: bool, is_silent: bool) -> Browser needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    Browser { listener: move listener, port, seen: Mutex.new([]), is_deaf, is_silent, is_open: Atomic.new(false) }
+}
+
+priv fn browser_run(w: Browser) needs { std.sys.Net } {
+    let got = try std.sys.Net.accept(w.listener)
+    let .Ok(fd) = move got else { return }
+    w.is_open.store(true, .SeqCst)
+    let _: Option<()> = try browser_serve(w, fd)
+    std.sys.Net.close_quiet(move fd)
+    w.is_open.store(false, .SeqCst)
+}
+
+priv fn browser_serve(w: Browser, fd: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError, net.WsError } {
+    let rx = std.bytes.Bytes.new()
+    while !std.text.from_utf8_lossy(rx).contains("\r\n\r\n") { if std.sys.Net.recv(fd, mut rx)? == 0 { return } }
+    if w.is_deaf {
+        while std.sys.Net.recv(fd, mut rx)? > 0 {}
+        return
+    }
+    let accept = net.ws_accept(net.header_in(std.text.from_utf8_lossy(rx), "sec-websocket-key"))
+    std.sys.Net.send(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n\r\n")?
+    let codec = net.WsCodec.new(true)
+    let out = std.bytes.Bytes.new()
+    loop {
+        match codec.next(0, mut out)? {
+            .Some(.Text(text)) => {
+                let v = core.parse_json(text) ?? .Null
+                let method = (v.get_str("method") ?? "").to_owned()
+                w.seen.with { mut s => s.push(method.clone()) }
+                if w.is_silent { continue }
+                for reply in browser_replies(v, method) { codec.encode(.Text(reply.clone()), 0, mut out) }
+                std.sys.Net.send(fd, out)?
+                out.clear()
+                if method == "WebMCP.cancelInvocation" { return }
+            }
+            .Some(.Close { .. }) => return
+            .Some(_) => {}
+            .None => {
+                rx.clear()
+                if std.sys.Net.recv(fd, mut rx)? == 0 { return }
+                codec.feed(rx)
+            }
+        }
+    }
+}
+
+priv fn browser_replies(v: core.Json, method: str) -> Vec<str> {
+    let name = if v.get("params") is .Some(p) { (p.get_str("toolName") ?? "").to_owned() } else { "" }
+    let result = match method {
+        "Target.getTargets" => "{\"targetInfos\":[{\"targetId\":\"target-1\",\"title\":\"Travel\",\"url\":\"https://example.com/travel\",\"type\":\"page\",\"attached\":false}]}"
+        "Target.attachToTarget" => "{\"sessionId\":\"session-1\"}"
+        "WebMCP.invokeTool" => "{\"invocationId\":\"invoke-$name\"}"
+        _ => "{}"
+    }
+    let out: Vec<str> = ["{\"id\":${v.get_u64("id") ?? 0},\"result\":$result}"]
+    if method == "WebMCP.enable" {
+        let tools: Vec<str> = [
+            "{\"name\":\"search_flights\",\"description\":\"Search available flights\",\"frameId\":\"frame-1\",\"inputSchema\":{\"type\":\"object\"}}"
+            "{\"name\":\"hang\",\"description\":\"Never answers\",\"frameId\":\"frame-1\",\"inputSchema\":{\"type\":\"object\"}}"
+        ]
+        out.push("{\"method\":\"WebMCP.toolsAdded\",\"sessionId\":\"session-1\",\"params\":{\"tools\":[${std.text.join(tools, ",")}]}}")
+    }
+    if name == "search_flights" {
+        // The result of the page may come before the browser names the call.
+        out.insert(0, "{\"method\":\"WebMCP.toolResponded\",\"sessionId\":\"session-1\",\"params\":{\"invocationId\":\"invoke-search_flights\",\"status\":\"Completed\",\"output\":{\"flights\":3}}}") ?? ()
+    }
+    out
+}
+
+/// Runs `body` with a bridge to a scripted browser, and ends both.
+priv fn with_browser(is_deaf: bool, is_silent: bool, body: (Bridge, Browser) -> str) -> str needs { ai.Io, std.sys.Net } {
+    let made = try browser_new(is_deaf, is_silent)
+    let .Ok(w) = move made else { return "no browser" }
+    let b = Bridge.new(Config { cdp: .Some(core.Json.str("ws://127.0.0.1:${w.port}")) })
+    let client = ai.Client.new(ai.Environment.empty("/nowhere"))
+    let got = beside(b, w, client, body)
+    b.release()
+    client.release()
+    let Browser { listener, seen, .. } = move w
+    std.sys.Net.close_quiet(move listener)
+    let _ = Mutex.into_inner(move seen)
+    got
+}
+
+priv fn beside(b: Bridge, w: Browser, client: ai.Client, body: (Bridge, Browser) -> str) -> str needs { ai.Io, std.sys.Net } {
+    let got = ""
+    scope {
+        let server = fork { browser_run(w) }
+        let t = fork { b.run(client) }
+        got = body(b, w)
+        b.close()
+        t.join_ok()
+        server.join_ok()
+    }
+    got
+}
+
+/// Waits up to five seconds for `is_done`.
+priv fn eventually(is_done: () -> bool) -> bool needs { std.tasks.Tasks } {
+    for _ in 0..500 {
+        if is_done() { return true }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn show(r: Result<core.Json, ai.Error>) -> str {
+    match r {
+        .Ok(v) => v.dump()
+        .Err(e) => e.full()
+    }
+}
+
+priv fn connect_text(b: Bridge) -> str {
+    match try b.connect() {
+        .Ok(_) => "connected"
+        .Err(e) => e.full()
+    }
+}
+
+test "disconnect cancels connection setup before the handshake" {
+    provide { ai.Io, std.sys.Net.Live } {
+        let got = with_browser(true, false) { b, w =>
+            let text = ""
+            scope {
+                let t = fork { connect_text(b) }
+                let _ = eventually { => w.is_open.load(.SeqCst) }
+                b.disconnect()
+                text = t.join_ok()
+            }
+            "$text ${b.is_connected()}"
+        }
+        assert got == "Chrome connection setup was cancelled. Run /webmcp to connect again. false"
+    }
+}
+
+priv fn connect_until(b: Bridge, c: core.Cancel) needs { std.tasks.Tasks } {
+    c.run() { let _ = connect_text(b) }
+}
+
+test "dropping connection setup closes its prepared transport" {
+    provide { ai.Io, std.sys.Net.Live } {
+        let got = with_browser(false, true) { b, w =>
+            let c = core.Cancel.new()
+            scope {
+                let t = fork { connect_until(b, c) }
+                let _ = eventually { => w.seen.with { mut s => s.len() == 1 } }
+                c.cancel()
+                t.join_ok()
+            }
+            c.release()
+            "${eventually { => !w.is_open.load(.SeqCst) }} ${b.is_connected()}"
+        }
+        assert got == "true false"
+    }
+}
+
+priv fn stop_second_call(w: Browser, c: core.Cancel) needs { std.tasks.Tasks } {
+    let _ = eventually { => w.seen.with { mut s => s.count({ m => m == "WebMCP.invokeTool" }) == 2 } }
+    c.cancel()
+}
+
+/// Calls `hang` and stops waiting when the browser has the call.
+priv fn stopped_call(b: Bridge, w: Browser) -> str needs { std.tasks.Tasks } {
+    let c = core.Cancel.new()
+    defer c.release()
+    let got = ""
+    scope {
+        let t = fork { stop_second_call(w, c) }
+        c.run() { got = show(try b.call("https://example.com", "hang", core.Json.object())) }
+        t.join_ok()
+    }
+    got
+}
+
+/// Calls `hang` after the run was cancelled.
+priv fn late_call(b: Bridge) -> str needs { std.tasks.Tasks } {
+    let c = core.Cancel.new()
+    c.cancel()
+    let got = ""
+    c.run() { got = show(try b.call("https://example.com", "hang", core.Json.object())) }
+    c.release()
+    got
+}
+
+test "discovers describes and calls a page tool" {
+    provide { ai.Io, std.sys.Net.Live } {
+        let got = with_browser(false, false) { b, w =>
+            let out: Vec<str> = [connect_text(b), "${eventually { => b.tools().len() == 2 }}"]
+            out.push(match try b.describe("https://example.com", "search_flights") { .Ok(t) => t.description.clone() ?? "", .Err(e) => e.full() })
+            out.push(late_call(b))
+            out.push(show(try b.call("https://example.com", "search_flights", core.Json.object())))
+            out.push(stopped_call(b, w))
+            // The browser leaves after the notice, which ends the connected state.
+            out.push("${eventually { => !b.is_connected() }} ${b.tools().len()}")
+            out.push(w.seen.with { mut s => std.text.join(s, ",") })
+            std.text.join(out, "\n")
+        }
+        assert got == """
+connected
+true
+Search available flights
+WebMCP call cancelled
+{"invocationId":"invoke-search_flights","status":"Completed","output":{"flights":3}}
+WebMCP call cancelled
+true 0
+Target.setDiscoverTargets,Target.getTargets,Target.attachToTarget,Page.enable,WebMCP.enable,WebMCP.invokeTool,WebMCP.invokeTool,WebMCP.cancelInvocation
+""".trim()
+    }
+}
+
+test "a closed connection rejects requests without waiting for a timeout" {
+    provide { ai.Io, std.sys.Net.Live } {
+        let from = std.perf.now_ns()
+        let got = with_browser(false, false) { b, _w =>
+            let first = connect_text(b)
+            b.disconnect()
+            "$first ${show(try b.call("https://example.com", "hang", core.Json.object()))}"
+        }
+        assert got == "connected WebMCP is not connected. Run /webmcp before you use page tools."
+        assert std.perf.now_ns() - from < 5_000_000_000
+    }
+}
+
+test "the address of the browser is checked" {
+    provide { ai.Io } {
+        let client = ai.Client.new(ai.Environment.empty("/nowhere"))
+        let texts: Vec<str> = []
+        for cdp in ["\"ws://10.0.0.1/\"", "\"http://127.0.0.1/\"", "\"nothing\"", "70000", "true", "\"wss://example.com/x\""] {
+            let r = try socket_url(Config { cdp: .Some(core.parse_json(cdp) ?? .Null) }, client)
+            texts.push(match r { .Ok(u) => u.clone(), .Err(e) => e.full() })
+        }
+        client.release()
+        assert std.text.join(texts, "\n") == """
+plain ws:// WebMCP connections must use a loopback address
+webmcp.cdp URL must use ws:// or wss://
+webmcp.cdp must be a valid WebSocket URL: relative URL without a base
+webmcp.cdp port must be between 0 and 65535
+webmcp.cdp must be a port number or WebSocket URL
+wss://example.com/x
+""".trim()
+    }
+}
