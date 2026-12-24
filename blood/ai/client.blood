@@ -55,6 +55,8 @@ pub struct Client {
     priv adds: Mutex<Vec<AddLock>>
     /// The providers whose OAuth token a request refreshes now.
     priv refreshing: Mutex<Set<str>>
+    /// Stands for the installation ID of Codex when this machine has none.
+    priv installation_id: Mutex<str>
     /// The WebSockets of OpenAI Responses sessions.
     priv sockets: Mutex<SocketCache>
     /// Tells [[Client.upkeep]] that there is something new to look after.
@@ -66,18 +68,19 @@ pub fn Client.new(move env: Environment) -> Client {
     Client {
         env: move env, pool: move pool, auth_cache: Mutex.new(AuthCache {}), pool_cache: Mutex.new(PoolCache {}),
         fitted: Mutex.new(Map.new()), threads: Mutex.new(ThreadSessions {}), adds: Mutex.new(Vec.new_linear<AddLock>()), refreshing: Mutex.new(Set.new()),
-        sockets: Mutex.new(new_socket_cache()), upkeep_wake: std.sync.Channel.new<bool>(1),
+        installation_id: Mutex.new(""), sockets: Mutex.new(new_socket_cache()), upkeep_wake: std.sync.Channel.new<bool>(1),
     }
 }
 
 pub fn Client.release(move c: Client) needs { Io } {
-    let Client { pool, auth_cache, pool_cache, fitted, threads, adds, refreshing, sockets, upkeep_wake, .. } = move c
+    let Client { pool, auth_cache, pool_cache, fitted, threads, adds, refreshing, installation_id, sockets, upkeep_wake, .. } = move c
     pool.release()
     let _ = Mutex.into_inner(move auth_cache)
     let _ = Mutex.into_inner(move pool_cache)
     let _ = Mutex.into_inner(move fitted)
     let _ = Mutex.into_inner(move threads)
     let _ = Mutex.into_inner(move refreshing)
+    let _ = Mutex.into_inner(move installation_id)
     Vec.drain_with(Mutex.into_inner(move adds)) { move lock => close_add_lock(move lock) }
     close_socket_cache(Mutex.into_inner(move sockets))
     std.sync.Channel.release(move upkeep_wake)

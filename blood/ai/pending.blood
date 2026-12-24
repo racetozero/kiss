@@ -14,19 +14,6 @@ priv fn stream_cursor(client: Client, model: Model, context: Context, options: S
     not_ported(model, emit)
 }
 
-/// Google Generative AI and Vertex AI.
-priv fn stream_google(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
-    not_ported(model, emit)
-}
-
-priv fn stream_google_interactions(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
-    not_ported(model, emit)
-}
-
-priv fn stream_pi_messages(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
-    not_ported(model, emit)
-}
-
 /// Refreshes the OAuth login of `provider`, which is one of the names in `refreshes`.
 priv fn refresh_oauth(client: Client, provider: str, login: OAuthCredential) -> OAuthCredential needs { Io } fails { Error } {
     fail Error { text: "this build cannot refresh the $provider login yet. Use the Rust build of kiss once, which saves a fresh token, or sign in with an API key" }
@@ -48,18 +35,4 @@ priv fn auto_import_unique(client: Client, provider: str) -> bool { false }
 
 priv fn discover_cursor_models(client: Client, token: str) -> Vec<Model> needs { Io } fails { Error } {
     fail Error { text: "this build cannot list Cursor models yet" }
-}
-
-/// What OpenAI's remote compaction puts in the place of the history.
-pub struct RemoteCompaction {
-    pub replacement_history: Vec<core.Json>
-    pub usage: Option<Usage>
-}
-
-/// Whether the provider can compact a conversation itself. Until [[compact_remotely]] is ported no
-/// provider can, so sessions compact locally.
-pub fn supports_remote_compaction(model: Model) -> bool { false }
-
-pub fn compact_remotely(client: Client, model: Model, context: Context, options: StreamOptions) -> RemoteCompaction needs { Io } fails { Error } {
-    fail Error { text: "remote compaction is not supported for this model" }
 }
