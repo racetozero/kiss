@@ -1,11 +1,13 @@
 //! Reference answers for the Blood packages `textdiff`, `search`, `schema` and `rx`.
 //!
-//! `engines-oracle gen KIND` prints requests, one JSON object for each line. `engines-oracle`
+//! `engines-oracle gen KIND` prints requests, one JSON object for each line, and builds the files
+//! that they name. `engines-oracle`
 //! without arguments reads requests from standard input and prints one answer line for each.
 //! The Blood program `oracle/engines` answers the same requests, and `diff` compares the two.
 
 mod generate;
 mod regexes;
+mod trees;
 
 use grep_matcher::Matcher;
 use kiss_agent::tool::AgentTool;

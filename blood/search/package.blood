@@ -1,0 +1,10 @@
+/// The engines behind the grep, find and ls tools, and the output limits that every tool shares.
+///
+/// They return what the Rust tools return from ripgrep's crates: the same files, order, ignore
+/// rules, glob and regex dialect, and error texts.
+Package {
+    name: "search"
+    deps: [Dep { name: "core" }, Dep { name: "rx" }]
+    caps: [.Fs, .Env, .Scheduler]
+    test_caps: [.Fs, .Env, .Scheduler]
+}

@@ -23,6 +23,9 @@ pub fn requests(kind: &str) -> Vec<Value> {
         "edit" => edits(),
         "truncate" => truncations(),
         "regex" => crate::regexes::requests(),
+        "glob" => crate::trees::globs(),
+        "trees" => crate::trees::requests(),
+        "real" => crate::trees::real(),
         other => panic!("unknown kind {other}"),
     }
 }

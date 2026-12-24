@@ -1,0 +1,347 @@
+/// The directory walk of the grep and find tools: the files that `ignore::WalkBuilder` finds with
+/// hidden files skipped and git's ignore rules on, also outside a repository.
+///
+/// The walk goes level by level. All directories of one level are read in parallel, and each sees
+/// the finished levels above it, so there are no locks and the result does not depend on timing.
+namespace search
+
+/// The three ignore files of one directory.
+priv struct DirRules {
+    ignore: Rules
+    gitignore: Rules
+    exclude: Rules
+}
+
+/// A directory with rules. Rules of a directory hold for everything below it.
+priv struct Scope {
+    rules: DirRules
+    /// The next scope outward, or [[NO_SCOPE]].
+    outer: u32
+    /// How many bytes of a path lie before the part relative to this directory.
+    cut: u64
+    /// Whether the directory is above the root of the walk. Its `cut` then counts in the resolved
+    /// path of the root.
+    is_above: bool
+}
+
+priv const NO_SCOPE: u32 = 0xFFFF_FFFF
+
+/// A directory to read.
+priv struct Pending {
+    path: Vec<u8>
+    scope: u32
+}
+
+@derive(Copy)
+priv struct Entry {
+    name_at: u32
+    name_len: u32
+    /// The number of the directory, or [[NOT_A_DIR]] for a file.
+    dir: u32
+}
+
+priv const NOT_A_DIR: u32 = 0xFFFF_FFFF
+
+/// What a directory holds after the rules: files and directories in the order of the file system.
+priv struct Listing {
+    path: Vec<u8>
+    names: Vec<u8>
+    entries: Vec<Entry>
+    rules: Option<DirRules>
+}
+
+/// Which files to keep, by a glob on the path below the root or, for grep, on the full path too.
+pub struct FileFilter {
+    glob: Glob
+    or_full_path: bool
+}
+
+pub struct Tree {
+    priv root: Vec<u8>
+    priv is_file: bool
+    priv dirs: Vec<Listing>
+}
+
+/// How many directories one worker takes at a time.
+priv const DIRS_PER_STEP: u64 = 4
+priv const DENTS: u64 = 32_768
+
+/// What every directory of one level needs.
+priv struct WalkPlan {
+    root_len: u64
+    /// The resolved path of the root, with a `/`.
+    above: Vec<u8>
+    filter: Option<FileFilter>
+}
+
+/// Walks `root`, which must exist.
+pub fn walk(root: str, move filter: Option<FileFilter>, global: GlobalRules, cancel: core.Cancel) -> Tree
+    needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    let tree = Tree { root: std.bytes.of_str(root), is_file: false, dirs: [] }
+    let st = std.os.stat_bytes(tree.root) catch { _ => return tree }
+    let kind = std.sys.stat_meta(st).kind
+    if !(kind is .Dir) {
+        tree.is_file = kind is .File && is_wanted(filter, tree.root, tree.root.len())
+        return tree
+    }
+    let above = std.bytes.of_str(std.sys.Fs.resolve(root) ?? "")
+    let scopes: Vec<Scope> = []
+    let outer = add_scopes_above(above, mut scopes)
+    if !above.is_empty() && !above.view_of().ends_with(b"/") { above.push('/') }
+    let root_len = tree.root.len() + if tree.root.view_of().ends_with(b"/") { 0 } else { 1 }
+    let plan = WalkPlan { root_len, above: move above, filter: move filter }
+
+    let level: Vec<Pending> = [Pending { path: tree.root.clone(), scope: outer }]
+    while !level.is_empty() && !cancel.is_cancelled() {
+        let read: Vec<Listing> = if level.len() == 1 {
+            [read_dir(level[0], plan, scopes, global)]
+        } else {
+            std.tasks.par_map_dynamic(level, DIRS_PER_STEP) { p => read_dir(p, plan, scopes, global) }
+        }
+        let next: Vec<Pending> = []
+        let first = tree.dirs.len() + read.len()
+        for i in 0..read.len() {
+            let scope = level[i].scope
+            if std.mem.replace(mut read[i].rules, .None) is .Some(rules) {
+                let cut = read[i].path.len() + if read[i].path.view_of().ends_with(b"/") { 0 } else { 1 }
+                scopes.push(Scope { rules: rules.clone(), outer: scope, cut, is_above: false })
+                scope = scopes.len().to_u32() - 1
+            }
+            for k in 0..read[i].entries.len() {
+                let e = read[i].entries[k]
+                if e.dir == NOT_A_DIR { continue }
+                next.push(Pending { path: read[i].path_of(e), scope })
+                read[i].entries[k].dir = (first + next.len() - 1).to_u32()
+            }
+        }
+        tree.dirs.append_move(move read)
+        level = move next
+    }
+    tree
+}
+
+priv fn Listing.name(l: Listing, e: Entry) -> [u8] from { l } {
+    l.names.view_of()[e.name_at.to_u64()..(e.name_at + e.name_len).to_u64()]
+}
+
+priv fn Listing.path_of(l: Listing, e: Entry) -> Vec<u8> {
+    let path = l.path.clone()
+    if !path.view_of().ends_with(b"/") { path.push('/') }
+    path.push_bytes(l.name(e))
+    path
+}
+
+/// Whether the filter keeps the file `path`, whose part below the root starts at `root_len`.
+priv fn is_wanted(filter: Option<FileFilter>, path: [u8], root_len: u64) -> bool {
+    let .Some(f) = filter else { return true }
+    f.glob.is_match(path[root_len..]) || (f.or_full_path && f.glob.is_match(path))
+}
+
+/// Reads one directory. `scopes` holds the rules of every directory above it.
+priv fn read_dir(p: Pending, plan: WalkPlan, scopes: Vec<Scope>, global: GlobalRules) -> Listing needs { std.os.Libc } {
+    let l = Listing { path: p.path.clone(), names: [], entries: [], rules: .None }
+    let dir = std.os.DirFd.open_dir_bytes(p.path) catch { _ => return l }
+    defer std.os.DirFd.close_quiet(move dir)
+    let dents = std.bytes.Bytes.new()
+    let cursor = std.os.DirCursor.new()
+    let has_ignore = false
+    let has_gitignore = false
+    let has_git = false
+    while (try cursor.next(dir, mut dents, DENTS)) is .Ok(.Some(d)) {
+        let name = dents.view_range(d.name_off, d.name_off + d.name_len)
+        if name[0] == '.' {
+            has_ignore = has_ignore || name.eq(b".ignore")
+            has_gitignore = has_gitignore || name.eq(b".gitignore")
+            has_git = has_git || name.eq(b".git")
+        }
+        let is_dir = d.dtype == DT_DIR
+        if d.dtype == DT_UNKNOWN {
+            let st = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) catch { _ => continue }
+            let kind = std.sys.stat_meta(st).kind
+            is_dir = kind is .Dir
+            if !is_dir && !(kind is .File) { continue }
+        } else if !is_dir && d.dtype != DT_FILE {
+            continue
+        }
+        l.entries.push(Entry {
+            name_at: l.names.len().to_u32()
+            name_len: name.len().to_u32()
+            dir: if is_dir { 0 } else { NOT_A_DIR }
+        })
+        l.names.push_bytes(name)
+    }
+
+    let mine = DirRules {
+        ignore: if has_ignore { read_rules(dir, ".ignore") } else { Rules.new() }
+        gitignore: if has_gitignore { read_rules(dir, ".gitignore") } else { Rules.new() }
+        exclude: if has_git { read_exclude(dir) } else { Rules.new() }
+    }
+    // One buffer holds the path of each entry in turn, and one its path in the resolved root.
+    let full = l.path.clone()
+    if !full.view_of().ends_with(b"/") { full.push('/') }
+    let base = full.len()
+    let resolved = plan.above.clone()
+    resolved.push_bytes(full.view_of()[plan.root_len..])
+    let resolved_base = resolved.len()
+    let kept: u64 = 0
+    for i in 0..l.entries.len() {
+        let e = l.entries[i]
+        let is_dir = e.dir != NOT_A_DIR
+        full.truncate(base)
+        full.push_bytes(l.name(e))
+        resolved.truncate(resolved_base)
+        resolved.push_bytes(l.name(e))
+        let v = verdict_on(full, base, resolved, mine, scopes, p.scope, is_dir)
+        if v == .None { v = global.verdict(full, is_dir) }
+        if v == .Ignore || (v == .None && full[base] == '.') { continue }
+        if !is_dir && !is_wanted(plan.filter, full, plan.root_len) { continue }
+        l.entries[kept] = e
+        kept += 1
+    }
+    l.entries.truncate(kept)
+    if !(mine.ignore.is_empty() && mine.gitignore.is_empty() && mine.exclude.is_empty()) { l.rules = .Some(move mine) }
+    l
+}
+
+priv const DT_UNKNOWN: u8 = 0
+priv const DT_DIR: u8 = 4
+priv const DT_FILE: u8 = 8
+
+/// The verdict of the ignore files from the entry's own directory outward. Any `.ignore` file wins
+/// over any `.gitignore`, and that wins over `.git/info/exclude`; within one kind, the nearest
+/// file that has an opinion wins.
+priv fn verdict_on(
+    full: Vec<u8>, name_at: u64, resolved: Vec<u8>, mine: DirRules, scopes: Vec<Scope>, scope: u32, is_dir: bool,
+) -> Verdict {
+    let name: [u8] = full.view_of()[name_at..]
+    let first = mine.ignore.verdict(name, 0, is_dir)
+    if first != .None { return first }
+    let by_git = mine.gitignore.verdict(name, 0, is_dir)
+    let by_exclude = mine.exclude.verdict(name, 0, is_dir)
+    let at = scope
+    while at != NO_SCOPE {
+        let s = scopes[at.to_u64()]
+        let path: [u8] = if s.is_above { resolved.view_of()[s.cut..] } else { full.view_of()[s.cut..] }
+        let from = path.len() - name.len()
+        let v = s.rules.ignore.verdict(path, from, is_dir)
+        if v != .None { return v }
+        if by_git == .None { by_git = s.rules.gitignore.verdict(path, from, is_dir) }
+        if by_exclude == .None { by_exclude = s.rules.exclude.verdict(path, from, is_dir) }
+        at = s.outer
+    }
+    if by_git != .None { by_git } else { by_exclude }
+}
+
+/// Adds the rules of every directory above `path`, outermost first, and answers the innermost.
+priv fn add_scopes_above(path: Vec<u8>, mut scopes: Vec<Scope>) -> u32 needs { std.os.Libc } {
+    let outer = NO_SCOPE
+    for i in 0..path.len() {
+        if path[i] != '/' || path.len() == 1 { continue }
+        let parent: [u8] = path.view_of()[..std.num.max(i, 1u64)]
+        let dir = std.os.DirFd.open_dir_bytes(parent) catch { _ => continue }
+        defer std.os.DirFd.close_quiet(move dir)
+        let rules = DirRules {
+            ignore: read_rules(dir, ".ignore")
+            gitignore: read_rules(dir, ".gitignore")
+            exclude: read_exclude(dir)
+        }
+        if rules.ignore.is_empty() && rules.gitignore.is_empty() && rules.exclude.is_empty() { continue }
+        scopes.push(Scope { rules: move rules, outer, cut: i + 1, is_above: true })
+        outer = scopes.len().to_u32() - 1
+    }
+    outer
+}
+
+priv fn read_rules(dir: std.os.DirFd, name: str) -> Rules needs { std.os.Libc } {
+    if read_small(dir, name) is .Some(data) { Rules.parse(data) } else { Rules.new() }
+}
+
+/// The content of a regular file below `dir`. Opening does not wait for a pipe's other end.
+priv fn read_small(dir: std.os.DirFd, name: [u8]) -> Option<std.bytes.Bytes> needs { std.os.Libc } {
+    let fd = dir.open_at_bytes(name, std.os.O_RDONLY | std.os.O_NONBLOCK, 0) catch { _ => return .None }
+    defer std.os.close_quiet(move fd)
+    let st = std.sys.stat_meta(fd.fstat() catch { _ => return .None })
+    if !(st.kind is .File) { return .None }
+    let data = std.bytes.Bytes.with_capacity(st.len + 1)
+    while true {
+        let n = data.read_from_fd(fd, 4096) catch { _ => break }
+        if n == 0 { break }
+    }
+    .Some(data)
+}
+
+/// `.git/info/exclude`. In a linked worktree, `.git` is a file that names the real directory.
+priv fn read_exclude(dir: std.os.DirFd) -> Rules needs { std.os.Libc } {
+    let pointer = read_small(dir, ".git")
+    if pointer is .None { return read_rules(dir, ".git/info/exclude") }
+    let line = first_line(pointer) ?? return Rules.new()
+    if !line.starts_with("gitdir: ") { return Rules.new() }
+    let git_dir = line[8..].clone()
+    // These paths are relative to the working directory, as in the crate.
+    let cwd = std.os.DirFd.open_dir(".") catch { _ => return Rules.new() }
+    defer std.os.DirFd.close_quiet(move cwd)
+    let common = first_line(read_small(cwd, join_path(git_dir, "commondir"))) ?? return Rules.new()
+    let real = if common.starts_with(".") { join_path(git_dir, common) } else { common }
+    read_rules(cwd, join_path(real, "info/exclude"))
+}
+
+/// The first line of a file, or `.None` when it is empty or not UTF-8.
+priv fn first_line(data: Option<std.bytes.Bytes>) -> Option<str> {
+    let .Some(d) = data else { return .None }
+    let b = d.view_of()
+    if b.is_empty() { return .None }
+    let end = std.bytes.find_byte(b, 0, b.len(), '\n')
+    let line: [u8] = b[..end]
+    if end < b.len() && line.ends_with(b"\r") { line = line[..line.len() - 1] }
+    .Some(std.bytes.to_str(line) ?? return .None)
+}
+
+/// A file of the tree, by directory and entry.
+@derive(Copy)
+pub struct FileRef {
+    priv dir: u32
+    priv entry: u32
+}
+
+/// Whether the root itself is the only file.
+pub fn Tree.is_file(t: Tree) -> bool { t.is_file }
+
+/// The files, in path order or in the order of the file system, up to `limit`.
+pub fn Tree.files(t: Tree, sorted: bool, limit: u64) -> Vec<FileRef> {
+    let out: Vec<FileRef> = []
+    if t.dirs.is_empty() { return out }
+    // Each frame is a directory, its entries in the wanted order and the next one to take.
+    let frames: Vec<(u32, Vec<u32>, u64)> = [(0, t.order_of(0, sorted), 0)]
+    while !frames.is_empty() && out.len() < limit {
+        let top = frames.len() - 1
+        let at = frames[top].2
+        if at >= frames[top].1.len() {
+            let _ = frames.try_pop()
+            continue
+        }
+        frames[top].2 = at + 1
+        let dir = frames[top].0
+        let entry = frames[top].1[at]
+        let child = t.dirs[dir.to_u64()].entries[entry.to_u64()].dir
+        if child == NOT_A_DIR {
+            out.push(FileRef { dir, entry })
+        } else if child.to_u64() < t.dirs.len() {
+            frames.push((child, t.order_of(child, sorted), 0))
+        }
+    }
+    out
+}
+
+priv fn Tree.order_of(t: Tree, dir: u32, sorted: bool) -> Vec<u32> {
+    let l = t.dirs[dir.to_u64()]
+    let order: Vec<u32> = [i.to_u32() for i in 0..l.entries.len()]
+    // Rust compares paths by component, so sorting the names of each directory is enough.
+    if sorted { order.sort_unstable_by { a, b => l.name(l.entries[a.to_u64()]).cmp(l.name(l.entries[b.to_u64()])) } }
+    order
+}
+
+/// The full path of a file.
+pub fn Tree.path_of(t: Tree, f: FileRef) -> Vec<u8> {
+    let l = t.dirs[f.dir.to_u64()]
+    l.path_of(l.entries[f.entry.to_u64()])
+}
