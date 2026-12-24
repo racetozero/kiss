@@ -216,6 +216,9 @@ pub struct Matcher {
     priv resets: u64
     /// Whether a match can start after the start of the text. `^a` has no such match.
     priv restarts: bool
+    /// The only one or two bytes that a match can start with, once [[Matcher.first_bytes]] ran.
+    priv first: Option<(u8, u8)>
+    priv is_first_known: bool
 }
 
 pub fn Regex.matcher(re: Regex) -> Matcher {
@@ -233,6 +236,8 @@ pub fn Regex.matcher(re: Regex) -> Matcher {
         found: []
         resets: 0
         restarts: false
+        first: .None
+        is_first_known: false
     }
     for before in [Before.LineFeed, .Return, .WordByte, .Other] {
         let (holds, open) = split_truths(before)
@@ -474,15 +479,52 @@ pub fn Matcher.next_line(mut m: Matcher, re: Regex, text: [u8], from: u64) -> Op
     .None
 }
 
+/// The bytes that lead out of the start state, when there are at most two, such as `z` and `Z` for
+/// `(?i)z`. Everything between them can be stepped over.
+priv fn Matcher.first_bytes(mut m: Matcher, re: Regex) -> Option<(u8, u8)> {
+    if m.is_first_known { return m.first }
+    m.is_first_known = true
+    if re.looks != 0 || re.sample.len() > 64 { return .None }
+    let start = m.start_row(re)
+    if start <= QUIT { return .None }
+    let bytes: Vec<u8> = []
+    for b in 0u64..256 {
+        let c = re.class_of[b].to_u64()
+        let to = m.cells[start.to_u64() + c]
+        if to == UNKNOWN { to = m.fill(re, start, c) }
+        if to != start { bytes.push(b.to_u8()) }
+        if bytes.len() > 2 { return .None }
+    }
+    if bytes.is_empty() { return .None }
+    m.first = .Some((bytes[0], bytes[bytes.len() - 1]))
+    m.first
+}
+
 /// [[Matcher.next_line]] in one pass over the bytes, for a pattern that cannot reach over a line
 /// feed.
 priv fn Matcher.scan_lines(mut m: Matcher, re: Regex, text: [u8], from: u64) -> Option<(u64, u64)> {
     let n = text.len()
     if from >= n { return .None }
-    let row = m.start_row(re)
+    let first = m.first_bytes(re)
+    let start_row = m.start_row(re)
+    let row = start_row
     if row == DEAD { return .None }
     let i = from
+    let jumps: u64 = 0
+    let jumped: u64 = 0
     while true {
+        if row == start_row && first is .Some((a, b)) {
+            let to = std.bytes.find_byte2(text, i, n, a, b)
+            jumps += 1
+            jumped += to - i
+            i = to
+            // Short jumps cost more than they save.
+            if jumps == 64 {
+                if jumped < 1024 { first = .None }
+                jumps = 0
+                jumped = 0
+            }
+        }
         let hit = row == FOUND
         if !hit {
             let c = if i < n { re.class_of[text[i].to_u64()].to_u64() } else { re.sample.len() }
