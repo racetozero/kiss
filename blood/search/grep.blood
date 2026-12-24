@@ -161,7 +161,7 @@ priv fn search_files(names: Names, span: Span, re: rx.Regex, wanted: u64) -> Vec
     let left = wanted
     for i in span.from..span.to {
         if left == 0 { break }
-        let fd = std.os.open_bytes(names.path(i), std.os.O_RDONLY, 0) catch { _ => continue }
+        let fd = std.os.open_bytes(names.path(i), std.os.O_RDONLY, 0) catch { std.os.Errno { .. } => continue }
         defer std.os.close_quiet(move fd)
         search_file(fd, i.to_u32(), re, mut matcher, mut data, mut left, mut out)
     }
@@ -180,7 +180,7 @@ priv fn search_file(
     while !is_end {
         let want = data.len() + READ_AHEAD
         while data.len() < want {
-            let n = data.read_from_fd(fd, 65_536) catch { _ => return }
+            let n = data.read_from_fd(fd, 65_536) catch { std.os.Errno { .. } => return }
             if n == 0 {
                 is_end = true
                 break
@@ -190,7 +190,7 @@ priv fn search_file(
             is_start = false
             if has_wide_mark(data) {
                 while !is_end {
-                    let n = data.read_from_fd(fd, READ_AHEAD) catch { _ => return }
+                    let n = data.read_from_fd(fd, READ_AHEAD) catch { std.os.Errno { .. } => return }
                     is_end = n == 0
                 }
                 data = from_utf16(data)

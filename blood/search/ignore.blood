@@ -79,7 +79,7 @@ priv fn Rules.add_line(mut r: Rules, text: str) {
     // `dir/**` means what is inside `dir`, not `dir` itself.
     if line.ends_with("/**") { line = "$line/*" }
     let options = GlobOptions { literal_separator: true, allow_unclosed_class: true }
-    let tokens = parse_glob(line, options) catch { _ => return }
+    let tokens = parse_glob(line, options) catch { GlobError { .. } => return }
     let number = r.kinds.len().to_u32()
     r.kinds.push(RuleKind { keeps, only_dirs })
     match simple_glob(tokens) {
@@ -184,14 +184,14 @@ pub fn GlobalRules.load(env: GitEnv) -> GlobalRules needs { std.sys.Fs } {
     if env.git_config_system is .Some(p) && !p.is_empty() { sources.push(p.clone()) } else { sources.push("/etc/gitconfig") }
     let file: Option<str> = if config is .Some(c) { .Some(join_path(c, "git/ignore")) } else { .None }
     for source in sources {
-        let data = std.sys.Fs.read(source) catch { _ => continue }
+        let data = std.sys.Fs.read(source) catch { std.sys.IoError { .. } => continue }
         if excludes_file(data) is .Some(path) {
             file = .Some(expand_tilde(path, env.home))
             break
         }
     }
     let .Some(path) = file else { return GlobalRules.none() }
-    let data = std.sys.Fs.read(path) catch { _ => return GlobalRules.none() }
+    let data = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return GlobalRules.none() }
     let root = if env.cwd.starts_with("./") { env.cwd[2..].clone() } else { env.cwd.clone() }
     GlobalRules { rules: Rules.parse(data), root }
 }
@@ -210,13 +210,11 @@ priv fn excludes_file(data: [u8]) -> Option<str> {
     while at + key.len() <= data.len() {
         let start = at
         at += 1
-        let is_key = true
-        for i in 0..key.len() {
+        let is_key = for i in 0..key.len() {
             let c = data[start + i]
-            if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != key.byte(i) {
-                is_key = false
-                break
-            }
+            if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != key.byte(i) { break false }
+        } else {
+            true
         }
         if !is_key { continue }
         // Only white space stands between the start of a line and the key.

@@ -78,7 +78,7 @@ priv struct WalkPlan {
 pub fn walk(root: str, move filter: Option<FileFilter>, global: GlobalRules, cancel: core.Cancel) -> Tree
     needs { std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
     let tree = Tree { root: std.bytes.of_str(root), is_file: false, dirs: [] }
-    let st = std.os.stat_bytes(tree.root) catch { _ => return tree }
+    let st = std.os.stat_bytes(tree.root) catch { std.os.Errno { .. } => return tree }
     let kind = std.sys.stat_meta(st).kind
     if !(kind is .Dir) {
         tree.is_file = kind is .File && is_wanted(filter, tree.root, tree.root.len())
@@ -140,7 +140,7 @@ priv fn is_wanted(filter: Option<FileFilter>, path: [u8], root_len: u64) -> bool
 /// Reads one directory. `scopes` holds the rules of every directory above it.
 priv fn read_dir(p: Pending, plan: WalkPlan, scopes: Vec<Scope>, global: GlobalRules) -> Listing needs { std.os.Libc } {
     let l = Listing { path: p.path.clone(), names: [], entries: [], rules: .None }
-    let dir = std.os.DirFd.open_dir_bytes(p.path) catch { _ => return l }
+    let dir = std.os.DirFd.open_dir_bytes(p.path) catch { std.os.Errno { .. } => return l }
     defer std.os.DirFd.close_quiet(move dir)
     let dents = std.bytes.Bytes.new()
     let cursor = std.os.DirCursor.new()
@@ -156,7 +156,7 @@ priv fn read_dir(p: Pending, plan: WalkPlan, scopes: Vec<Scope>, global: GlobalR
         }
         let is_dir = d.dtype == DT_DIR
         if d.dtype == DT_UNKNOWN {
-            let st = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) catch { _ => continue }
+            let st = dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) catch { std.os.Errno { .. } => continue }
             let kind = std.sys.stat_meta(st).kind
             is_dir = kind is .Dir
             if !is_dir && !(kind is .File) { continue }
@@ -238,7 +238,7 @@ priv fn add_scopes_above(path: Vec<u8>, mut scopes: Vec<Scope>) -> u32 needs { s
     for i in 0..path.len() {
         if path[i] != '/' || path.len() == 1 { continue }
         let parent: [u8] = path.view_of()[..std.num.max(i, 1u64)]
-        let dir = std.os.DirFd.open_dir_bytes(parent) catch { _ => continue }
+        let dir = std.os.DirFd.open_dir_bytes(parent) catch { std.os.Errno { .. } => continue }
         defer std.os.DirFd.close_quiet(move dir)
         let rules = DirRules {
             ignore: read_rules(dir, ".ignore")
@@ -258,13 +258,13 @@ priv fn read_rules(dir: std.os.DirFd, name: str) -> Rules needs { std.os.Libc } 
 
 /// The content of a regular file below `dir`. Opening does not wait for a pipe's other end.
 priv fn read_small(dir: std.os.DirFd, name: [u8]) -> Option<std.bytes.Bytes> needs { std.os.Libc } {
-    let fd = dir.open_at_bytes(name, std.os.O_RDONLY | std.os.O_NONBLOCK, 0) catch { _ => return .None }
+    let fd = dir.open_at_bytes(name, std.os.O_RDONLY | std.os.O_NONBLOCK, 0) catch { std.os.Errno { .. } => return .None }
     defer std.os.close_quiet(move fd)
-    let st = std.sys.stat_meta(fd.fstat() catch { _ => return .None })
+    let st = std.sys.stat_meta(fd.fstat() catch { std.os.Errno { .. } => return .None })
     if !(st.kind is .File) { return .None }
     let data = std.bytes.Bytes.with_capacity(st.len + 1)
     while true {
-        let n = data.read_from_fd(fd, 4096) catch { _ => break }
+        let n = data.read_from_fd(fd, 4096) catch { std.os.Errno { .. } => break }
         if n == 0 { break }
     }
     .Some(data)
@@ -278,7 +278,7 @@ priv fn read_exclude(dir: std.os.DirFd) -> Rules needs { std.os.Libc } {
     if !line.starts_with("gitdir: ") { return Rules.new() }
     let git_dir = line[8..].clone()
     // These paths are relative to the working directory, as in the crate.
-    let cwd = std.os.DirFd.open_dir(".") catch { _ => return Rules.new() }
+    let cwd = std.os.DirFd.open_dir(".") catch { std.os.Errno { .. } => return Rules.new() }
     defer std.os.DirFd.close_quiet(move cwd)
     let common = first_line(read_small(cwd, join_path(git_dir, "commondir"))) ?? return Rules.new()
     let real = if common.starts_with(".") { join_path(git_dir, common) } else { common }
