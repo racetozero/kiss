@@ -17,17 +17,17 @@ test "a spinner frame of a long transcript writes few bytes" {
         defer b.release()
         let app = long_screen(360)
         let r = tui.DiffRenderer.new()
-        let first = app.paint(mut r, b.x(), 100, 40).len()
+        let first = frame_bytes(mut app, mut r, b.x(), 100, 40).len()
         // All but the cells at the end of the screen are frozen.
         assert app.cells.frozen_cells() > 340
         let run = hold(b.session)
-        let _ = app.paint(mut r, b.x(), 100, 40)
+        let _ = frame_bytes(mut app, mut r, b.x(), 100, 40)
         app.spinner += 1
-        let turn = app.paint(mut r, b.x(), 100, 40).len()
+        let turn = frame_bytes(mut app, mut r, b.x(), 100, 40).len()
         assert first > 100_000
         assert turn < 1_000
         // Nothing changed, so nothing is written but the place of the cursor.
-        assert app.paint(mut r, b.x(), 100, 40).len() < 100
+        assert frame_bytes(mut app, mut r, b.x(), 100, 40).len() < 100
         let_go(move run, b.session, b.desk)
     }
 }

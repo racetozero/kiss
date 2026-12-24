@@ -19,14 +19,12 @@ priv impl tui.Lines for Rows {
     fn line(r: Self, i: u64) -> view str { if i < r.live.len() { r.live[i] } else { r.tail[i - r.live.len()] } }
 }
 
-/// Draws a frame and answers the bytes for the terminal. When the terminal does not take them all,
-/// call [[tui.DiffRenderer.invalidate]].
-pub fn App.paint(mut app: App, mut r: tui.DiffRenderer, x: Ctx, width: u64, height: u64) -> std.bytes.Bytes needs { coding.Io } {
+/// Draws a frame and appends the bytes for the terminal to `out`. When the terminal does not take
+/// them all, call [[tui.DiffRenderer.invalidate]].
+pub fn App.paint(mut app: App, mut r: tui.DiffRenderer, x: Ctx, width: u64, height: u64, mut out: std.bytes.Bytes) needs { coding.Io } {
     let tail = app.draw(x, width, Viewport.of(r))
-    let out = std.bytes.Bytes.new()
     out.push_bytes(r.render_frozen_frame(app.cells, app.cells.epoch(), Rows { live: app.cells.live_rows(), tail }, width, height))
     app.cells.freeze(mut r, width)
-    out
 }
 
 /// Every row of a frame, for tests. No cell stays frozen.

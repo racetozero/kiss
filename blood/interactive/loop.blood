@@ -167,13 +167,18 @@ pub fn Console.refresh(mut c: Console, mut app: App, mut pace: Pace, x: Ctx, hos
     }
     c.terminal.push_activity(mut out, is_busy, app.spinner)
     if pace.dirty && !c.resize.is_pending() && (now >= pace.render_at || !is_busy && !has_input) {
-        out.push_bytes(app.paint(mut c.renderer, x, c.resize.accepted.width, c.resize.accepted.height))
+        app.paint(mut c.renderer, x, c.resize.accepted.width, c.resize.accepted.height, mut out)
         // The history has shown now, so what the context does not need can leave memory.
         x.session.manager.with { mut m => m.release_history() }
         pace.dirty = false
         pace.render_at = std.sync.wait_clock_ns() + if is_busy { ACTIVE_FRAME_NS } else { FRAME_NS }
     }
     if !out.is_empty() { tui.write_terminal(out)? }
+    if out.len() > LARGE_FRAME {
+        // A whole long conversation was rendered, and only its compressed rows stay.
+        out = std.bytes.Bytes.new()
+        let _ = std.mem.trim_heap()
+    }
 
     let next = earlier(c.resize.deadline(), c.decoder.escape_deadline())
     if pace.dirty && !c.resize.is_pending() { next = earlier(next, .Some(pace.render_at)) }

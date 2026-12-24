@@ -144,7 +144,7 @@ priv fn play(b: Bench, seed: u64) -> (str, u64) needs { TestIo } {
             continue
         }
         let expected = flat.render_frame(flat_app.whole_frame(b.x(), width), width, height).to_vec()
-        let actual = frozen_app.paint(mut frozen, b.x(), width, height)
+        let actual = frame_bytes(mut frozen_app, mut frozen, b.x(), width, height)
         if actual.view_of() != expected.view_of() { return ("step $step of seed $seed, choice $choice, ${frozen_app.cells.frozen_cells()} frozen of ${frozen_app.cells.len()} cells", frozen_frames) }
         if frozen_app.cells.frozen_cells() > 0 { frozen_frames += 1 }
     }

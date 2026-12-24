@@ -16,6 +16,8 @@ pub extern service Winch {
 priv const FRAME_NS: u64 = 16_000_000
 priv const ACTIVE_FRAME_NS: u64 = 33_000_000
 priv const SPINNER_NS: u64 = 80_000_000
+/// After a frame of more bytes than this, the freed memory goes back to the system.
+priv const LARGE_FRAME: u64 = 1_048_576
 /// How many messages one turn of the loop takes, so that keys get their turn.
 priv const MESSAGES_PER_TURN: u64 = 256
 

@@ -76,6 +76,13 @@ priv fn command_on(mut app: App, x: Ctx, desk: Desk, line: str) -> Flow needs { 
 priv fn hear(mut app: App, x: Ctx, move event: Event) needs { TestIo } { hear_msg(mut app, x, x.desk, Msg { event }) }
 priv fn hear_msg(mut app: App, x: Ctx, desk: Desk, move msg: Msg) needs { TestIo } { provide { Screen(desk) } { app.receive(x, move msg) } }
 
+/// The bytes that bring the terminal of `r` to the next frame.
+priv fn frame_bytes(mut app: App, mut r: tui.DiffRenderer, x: Ctx, width: u64, height: u64) -> std.bytes.Bytes needs { TestIo } {
+    let out = std.bytes.Bytes.new()
+    app.paint(mut r, x, width, height, mut out)
+    out
+}
+
 /// The text of a whole frame without its colors.
 priv fn visible_frame(mut app: App, x: Ctx, width: u64) -> str needs { TestIo } { tui.strip_ansi(std.text.join(app.whole_frame(x, width), "\n")) }
 

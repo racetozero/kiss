@@ -100,7 +100,8 @@ def measure(program: Path, history: int) -> dict[str, float]:
     s = Session(program, Case("speed", lambda _: None, args=args, size=(160, 40)), root, provider)
     try:
         out["first frame ms"] = (wait_for(s, b"Loading the session.") - started) * 1000
-        out["session ready ms"] = (wait_for(s, b"\x1b]7501;state=", 60) - started) * 1000
+        # The placeholder of the editor is at the end of the first frame that has the conversation.
+        out["session shown ms"] = (wait_for(s, b"/ commands, $ skills", 60) - started) * 1000
         s.settle(0.3)
         delays: list[float] = []
         for char in "typed":
