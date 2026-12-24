@@ -1,0 +1,50 @@
+namespace modes
+
+priv fn args_of(words: Vec<str>) -> cmdline.Args {
+    let argv: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str("kiss"))]
+    for w in words { argv.push(std.bytes.Bytes.from_vec(std.bytes.of_str(w))) }
+    let parsed = try cmdline.Args.parse(move argv, 100)
+    match move parsed {
+        .Ok(args) => args
+        .Err(_) => {
+            assert words.is_empty()
+            args_of([])
+        }
+    }
+}
+
+priv fn builtin_engine() -> coding.Engine needs { coding.Io } {
+    let client = ai.Client.new(ai.Environment.empty("/nonexistent/kiss-tests"))
+    let registry = ai.Registry.from_builtin(client)
+    coding.Engine.new(move client, move registry)
+}
+
+priv fn default_of(e: coding.Engine, provider: str) -> str needs { std.sys.Fs } { if e.registry.provider_default(e.client, provider) is .Some(m) { m.id.clone() } else { "" } }
+
+test "changed pi provider defaults are preferred" {
+    provide { coding.Io } {
+        let e = builtin_engine()
+        let defaults = [default_of(e, p) for p in ["xai", "meta", "openai", "openai-codex", "mistral", "fireworks", "together", "opencode-go", "anthropic"]]
+        e.release()
+        assert std.text.join(defaults, " ") == "grok-4.7 muse-spark-1.3 gpt-6.2-sol gpt-6.2-sol mistral-medium-latest accounts/fireworks/models/kimi-k3 moonshotai/Kimi-K3 kimi-k3.1-pro claude-opus-5-5"
+    }
+}
+
+/// The provider of the model for the start, `+login` when the user must sign in, or the error.
+priv fn start_with(e: coding.Engine, args: cmdline.Args, interactive: bool) -> str needs { std.sys.Fs } {
+    let (chosen, needs_login) = startup_model(args, e, interactive, .Err(ai.Error.new("no credentials"))) catch { error => return error.full() }
+    if needs_login { "${chosen.model.provider}+login" } else { chosen.model.provider.clone() }
+}
+
+test "fresh interactive startup allows login without credentials" {
+    provide { coding.Io } {
+        let e = builtin_engine()
+        let fresh = start_with(e, args_of([]), true)
+        let print = start_with(e, args_of([]), false)
+        let named = start_with(e, args_of(["--model", "bad-model"]), true)
+        e.release()
+        assert fresh == "openai-codex+login"
+        assert print == "no credentials"
+        assert named == "no credentials"
+    }
+}

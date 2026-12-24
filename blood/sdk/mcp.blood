@@ -1,0 +1,63 @@
+/// The seam for the servers of the Model Context Protocol (MCP), which are programs or web services
+/// that offer tools. This file is the only one that has to change when the package `mcp` joins:
+///
+/// - [[McpServer]] becomes `mcp.ServerEntry`, and [[load_mcp]] reads the user's files with
+///   `mcp.load_config` before it adds the servers of the caller;
+/// - [[McpHost]] holds an `mcp.Manager`; [[McpHost.serve]] runs `Manager.run`, and
+///   [[McpHost.spec]] and the layer [[McpHost.Tools]] pass to the tool of that package.
+///
+/// Until then no server counts as configured, so no session has the tool `mcp`.
+namespace sdk
+
+/// A server that the caller of the SDK declares for one session.
+@derive(Eq)
+pub struct McpServer {
+    pub name: str
+    /// The program of a server that speaks on its standard input and output.
+    pub command: Option<str> = .None
+    pub args: Vec<str> = []
+    pub env: Vec<(str, str)> = []
+    /// The address of a server that speaks HTTP.
+    pub url: Option<str> = .None
+    pub headers: Vec<(str, str)> = []
+}
+
+/// The servers of a session.
+pub struct LoadedMcp {
+    /// The declared servers; a later one replaces an earlier one with the same name.
+    pub servers: Vec<McpServer>
+}
+
+/// Whether this build can connect to a server.
+priv const HAS_MCP: bool = false
+
+/// Reads the configured servers, and adds `declared`.
+pub fn load_mcp(_env: ai.Environment, _cwd: str, _trusted: bool, declared: Vec<McpServer>) -> LoadedMcp needs { std.sys.Fs } fails { ai.Error } {
+    let servers: Vec<McpServer> = []
+    for server in declared {
+        servers.retain { have => have.name != server.name }
+        servers.push(server.clone())
+    }
+    LoadedMcp { servers }
+}
+
+/// How many servers are turned on.
+pub fn LoadedMcp.enabled_count(l: LoadedMcp) -> u64 { if HAS_MCP { l.servers.len() } else { 0 } }
+
+/// The connections of one session.
+pub struct McpHost { pub loaded: LoadedMcp }
+
+pub fn McpHost.new(_env: ai.Environment, move loaded: LoadedMcp) -> McpHost needs { std.sys.Fs } fails { ai.Error } { McpHost { loaded } }
+pub fn McpHost.release(move h: McpHost) { let McpHost { .. } = move h }
+
+/// What the model reads about the tool `mcp`.
+pub fn McpHost.spec(_h: McpHost) -> agent.ToolSpec { agent.ToolSpec.new("mcp", "", "{\"type\":\"object\"}") }
+
+/// Keeps the connections until `stop` is cancelled. The session forks it once.
+pub fn McpHost.serve(_h: McpHost, _client: ai.Client, stop: core.Cancel) needs { coding.Io } { let _ = stop.wait() }
+
+/// Runs the tool `mcp`, and passes every other tool on.
+pub layer McpHost.Tools(_h: Option<McpHost>): agent.Tools needs { agent.Tools } {
+    fn execute(call: agent.Call, update: agent.ToolResult -> ()) -> agent.ToolResult fails { ai.Error } { agent.Tools.execute(call, update)? }
+    ..
+}

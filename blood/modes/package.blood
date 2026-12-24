@@ -1,0 +1,21 @@
+/// The modes of `kiss` that need no screen: print, JSON, RPC and ACP, and the start that they share
+/// with the interactive mode.
+///
+/// The program calls one function per mode: [[modes.run_print]], [[modes.run_json]],
+/// [[modes.run_rpc]] and [[modes.run_acp]]. Each makes its own client from the environment and
+/// answers the exit code.
+Package {
+    name: "modes"
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "net", caps: [.Clock, .Random, .Net, .Scheduler, .Env], allow_ffi: true }
+        Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "agent", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "coding", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "sdk", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio], allow_ffi: true }
+        Dep { name: "cli", caps: [.Env, .Stdio, .Fs, .Clock, .Net, .Scheduler, .Random, .Process], allow_ffi: true }
+    ]
+    caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio]
+    test_caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio]
+    ffi: Ffi {}
+}

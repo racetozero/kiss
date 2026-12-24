@@ -1,0 +1,109 @@
+/// The one table of built-in tools. The command line and the SDK choose from it with the same rules.
+namespace sdk
+
+/// The tools of a session whose caller does not choose.
+pub const DEFAULT_TOOLS: [str; 4] = ["read", "write", "edit", "bash"]
+
+/// Every built-in tool.
+pub const ALL_TOOLS: [str; 8] = ["read", "write", "edit", "bash", "grep", "find", "ls", "mcp"]
+
+/// The tools with these names, in this order. A name that this build does not know is ignored, so
+/// that a configuration for a newer build still works.
+pub fn build_tools(names: Vec<str>, kit: coding.Toolkit, mcp: Option<McpHost>) -> Vec<coding.SessionTool> {
+    let out: Vec<coding.SessionTool> = []
+    for name in names {
+        if name == "mcp" {
+            if mcp is .Some(host) { out.push(coding.SessionTool.host(host.spec())) }
+        } else if kit.tool(name) is .Some(tool) {
+            out.push(tool.clone())
+        }
+    }
+    out
+}
+
+/// Applies an allowlist and a list of exclusions to the names of the built-in tools.
+///
+/// Plain entries replace the selection and may have `*`, which matches any characters. An entry
+/// `+name` or `-name` changes the selection of the plain entries, or else the defaults. The
+/// exclusions may have `*` too, and count last.
+pub fn select_tool_names(allow: Option<Vec<str>>, exclude: Vec<str>, no_tools: bool, defaults: Option<Vec<str>>) -> Vec<str> {
+    if no_tools { return [] }
+    let names: Vec<str> = [name.clone() for name in DEFAULT_TOOLS]
+    if defaults is .Some(entries) { names = if entries.is_empty() { [] } else { apply_tool_entries(names, entries) } }
+    if allow is .Some(entries) { names = if entries.is_empty() { [] } else { apply_tool_entries(names, entries) } }
+    let seen = Set.new<str>()
+    let out: Vec<str> = []
+    for name in names {
+        if !is_builtin(name) || matches_any(exclude, name) || !seen.insert(name.clone()) { continue }
+        out.push(name.clone())
+    }
+    out
+}
+
+/// Whether the tool `mcp` joins the selection without being named. An allowlist keeps it unless one
+/// of its entries names it. Without an allowlist the configured defaults decide, and an exclusion
+/// always removes it.
+pub fn includes_mcp_by_default(allow: Option<Vec<str>>, exclude: Vec<str>, defaults: Option<Vec<str>>) -> bool {
+    if matches_any(exclude, "mcp") { return false }
+    if allow is .Some(entries) {
+        if entries.is_empty() { return false }
+        let has_plain = false
+        for entry in entries {
+            let from: u64 = 0
+            while from < entry.len() && (entry.byte(from) == '+' || entry.byte(from) == '-') { from += 1 }
+            if entry[from..].starts_with("mcp") { return false }
+            has_plain = has_plain || from == 0
+        }
+        if has_plain { return true }
+    }
+    defaults is .None
+}
+
+priv fn is_builtin(name: str) -> bool {
+    for known in ALL_TOOLS { if known == name { return true } }
+    false
+}
+
+priv fn matches_any(patterns: Vec<str>, name: str) -> bool {
+    for pattern in patterns { if tool_pattern_matches(pattern, name) { return true } }
+    false
+}
+
+priv fn apply_tool_entries(base: Vec<str>, entries: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    let has_plain = false
+    for entry in entries {
+        if entry.starts_with("+") || entry.starts_with("-") { continue }
+        has_plain = true
+        if entry.contains("*") {
+            for name in ALL_TOOLS { if tool_pattern_matches(entry, name) { names.push(name.clone()) } }
+        } else {
+            names.push(entry.clone())
+        }
+    }
+    if !has_plain { names = base.clone() }
+    for entry in entries {
+        if entry.starts_with("+") {
+            let name = entry[1..].clone()
+            if !name.is_empty() && !names.contains(name) { names.push(move name) }
+        } else if entry.starts_with("-") {
+            let name = entry[1..].clone()
+            names.retain { have => have != name }
+        }
+    }
+    names
+}
+
+/// Matches the name of a tool against a pattern in which `*` stands for any characters.
+pub fn tool_pattern_matches(pattern: str, name: str) -> bool {
+    let parts = pattern.split("*")
+    if !name.starts_with(parts[0]) { return false }
+    let at = parts[0].len()
+    if parts.len() == 1 { return at == name.len() }
+    for i in 1..parts.len() - 1 {
+        at = name.find_from(parts[i], at) ?? return false
+        at += parts[i].len()
+    }
+    let last = parts[parts.len() - 1]
+    name.len() - at >= last.len() && name.ends_with(last)
+}
