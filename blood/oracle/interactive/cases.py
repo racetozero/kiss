@@ -760,7 +760,8 @@ def workflow(s: Session) -> None:
 
 @case(replies=[text("the first report"), text("the second report"), text("the third report")])
 def loop(s: Session) -> None:
-    s.enter("/loop --max 2 count to three")
+    # Without a limit the loop would go on for as long as the provider answers.
+    s.enter("/loop count to three --iterations 2")
     s.settle(0.6)
     s.snap("started")
     s.enter("/jobs")

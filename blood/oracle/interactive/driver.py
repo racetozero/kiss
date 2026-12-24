@@ -33,6 +33,7 @@ from screen import Screen  # noqa: E402
 
 LIMIT = 10.0
 TITLE_PROMPT = "Write a one-line title for this task"
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SANDBOX = """(version 1)(allow default)
 (deny process-exec (literal "/usr/bin/security") (literal "/usr/bin/osascript") (literal "/usr/bin/open"))
 (deny mach-lookup (global-name "com.apple.pasteboard.1"))
@@ -99,7 +100,7 @@ class Provider:
                     self.wfile.write(reply.body.encode())
                     for i, piece in enumerate(reply.pieces if isinstance(reply, Steps) else []):
                         if i > 0:
-                            provider.gate.acquire(timeout=LIMIT)
+                            provider.gate.acquire(timeout=60)
                         self.wfile.write(piece.encode())
                         self.wfile.flush()
                     self.wfile.flush()
@@ -122,6 +123,7 @@ class Provider:
 
     def close(self) -> None:
         self.stopped.set()
+        self.gate.release(100)
         self.server.shutdown()
         self.server.server_close()
 
@@ -198,10 +200,13 @@ class Session:
         return True
 
     def settle(self, quiet: float = 0.15, limit: float = LIMIT) -> None:
-        """Waits until the program has written nothing for a while."""
-        end = time.monotonic() + limit
-        while time.monotonic() < end and self.status is None:
+        """Waits until the program has written nothing for a while. A program that works turns its
+        spinner without a rest, so then this waits only a moment."""
+        started = time.monotonic()
+        while time.monotonic() < started + limit and self.status is None:
             if not self.read(quiet):
+                return
+            if time.monotonic() > started + 0.4 and any(c in SPINNER for c in self.screen.title):
                 return
 
     def until(self, wanted: str | Callable[[str], bool], limit: float = LIMIT) -> None:
@@ -257,14 +262,12 @@ class Session:
         self.key("enter")
 
     def snap(self, name: str = "", busy: bool = False) -> None:
-        """Keeps a picture. While the program works, its spinner never rests, so the picture waits
-        only a moment."""
-        if busy:
-            end = time.monotonic() + 0.3
-            while time.monotonic() < end:
-                self.read(end - time.monotonic())
-        else:
-            self.settle()
+        """Keeps a picture, of a program that rests, or with `busy` of one that works."""
+        if not busy:
+            end = time.monotonic() + LIMIT
+            while any(c in SPINNER for c in self.screen.title) and time.monotonic() < end:
+                self.read(0.05)
+        self.settle()
         self.pictures.append((name or f"picture {len(self.pictures) + 1}", self.screen.picture()))
 
     def go(self) -> None:
