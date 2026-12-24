@@ -1,0 +1,162 @@
+/// Files and images that the user attaches to a prompt, by dropping files onto the terminal or by
+/// pasting from the clipboard.
+namespace parts
+
+/// The paths that a terminal pastes when files are dragged onto it: `file://` URLs, quoted paths and
+/// backslash-escaped spaces, one per line or separated by spaces. A paste that is one unescaped path
+/// also counts. `.None` unless every path is absolute and exists, so ordinary text stays text.
+pub fn dropped_paths(pasted: str, home: Option<str>) -> Option<Vec<str>> needs { std.sys.Fs } {
+    let text = ai.trim(pasted).to_owned()
+    if text.starts_with("/") && coding.exists(text) { return .Some([text]) }
+    let tokens: Vec<str> = []
+    let token = ""
+    let has_token = false
+    // The open quote, or 0.
+    let quote: u32 = 0
+    let is_escaped = false
+    for c in text.chars() {
+        if is_escaped {
+            token.push_char(c)
+            is_escaped = false
+        } else if quote != 0 {
+            if c == quote { quote = 0 } else { token.push_char(c) }
+        } else if c == '\'' || c == '"' {
+            quote = c + 0
+            has_token = true
+        } else if c == '\\' {
+            is_escaped = true
+            has_token = true
+        } else if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0C {
+            // Terminals escape only ASCII spaces. Other ones, such as the U+202F before "PM" in the
+            // names of macOS screenshots, belong to the name.
+            if has_token { tokens.push(std.mem.replace(mut token, "")) }
+            has_token = false
+        } else {
+            token.push_char(c)
+            has_token = true
+        }
+    }
+    if quote != 0 { return .None }
+    if has_token { tokens.push(token) }
+    if tokens.is_empty() { return .None }
+    let paths: Vec<str> = []
+    for t in tokens {
+        let path = if t.starts_with("~/") { coding.join(home?, t[2..].clone()) } else if t.starts_with("file://") { path_of_url(t)? } else { t.clone() }
+        if !path.starts_with("/") || !coding.exists(path) { return .None }
+        paths.push(path)
+    }
+    .Some(paths)
+}
+
+/// The path of a `file:` URL on this machine.
+priv fn path_of_url(url: str) -> Option<str> {
+    let u = std.url.parse(url) ?? return .None
+    if !(u.host is "" | "localhost") { return .None }
+    let path = ""
+    std.url.decode_component(u.path, mut path) ?? return .Some(u.path.clone())
+    .Some(path)
+}
+
+/// Reads a file as an image when its first bytes are PNG, JPEG, GIF or WebP. The bytes are read now,
+/// because a dragged screenshot thumbnail names a temporary file that is soon deleted. A large
+/// image, such as a phone photo, is scaled down.
+pub fn read_image_file(path: str) -> Option<tui.EditorImage> needs { std.sys.Fs } fails { ai.Error } {
+    if !coding.is_file(path) { return .None }
+    let bytes = try { std.sys.Fs.read(path)? } catch { e => fail coding.io_error(e) }
+    let mime = agent.detect_image_mime(bytes.view_of()[..std.num.min(bytes.len(), 16u64)]) ?? return .None
+    let fitted = ai.fit_image(bytes) catch { e =>
+        fail ai.Error.new("the file starts like $mime but could not be decoded (${e.text}). Save it again as a PNG or JPEG, then attach it again")
+    }
+    .Some(if fitted is .Some(f) { editor_image(f) } else { tui.EditorImage { data: core.base64(bytes, .Standard), mime_type: mime } })
+}
+
+priv fn editor_image(f: ai.FittedImage) -> tui.EditorImage { tui.EditorImage { data: core.base64(f.bytes, .Standard), mime_type: f.mime_type.clone() } }
+
+/// The `@` mention that the file menu inserts for a path: relative to the session's directory when
+/// inside it, and quoted when it has spaces.
+pub fn file_mention(cwd: str, path: str) -> str needs { std.sys.Fs } {
+    let shown = path.clone()
+    let folder = if cwd.ends_with("/") { cwd.clone() } else { "$cwd/" }
+    if path.starts_with(folder) && path.len() > folder.len() { shown = path[folder.len()..].clone() }
+    if coding.is_dir(path) && !shown.ends_with("/") { shown.push("/") }
+    if shown.contains(" ") { "@\"$shown\"" } else { "@$shown" }
+}
+
+/// What a clipboard paste attaches.
+pub enum ClipboardContent {
+    /// Files copied in a file manager.
+    Files(Vec<str>)
+    Image(tui.EditorImage)
+    /// The clipboard has no files and no image.
+    Nothing
+}
+
+/// The C functions in `clipboard.c`.
+pub shareable extern service Pasteboard {
+    priv fn read(board: std.ffi.CStr) -> Option<std.ffi.MutPtr<u8>> = "kb_read"
+    priv fn kind(c: std.ffi.MutPtr<u8>) -> i32 = "kb_kind"
+    priv fn len(c: std.ffi.MutPtr<u8>) -> u64 = "kb_len"
+    priv fn copy(c: std.ffi.MutPtr<u8>, mut out: [u8]) = "kb_copy"
+    priv fn free(c: std.ffi.MutPtr<u8>) = "kb_free"
+}
+
+/// Reads copied files or an image from the system's clipboard. A terminal sends only text when it
+/// pastes, so an image reaches kiss as an empty paste or as Ctrl+V, and kiss reads the clipboard
+/// itself. The first call takes some time: call it in a task of its own.
+pub fn read_clipboard(env: ai.Environment) -> ClipboardContent needs { Pasteboard, std.sys.Process } fails { ai.Error } {
+    let content = try { if std.os.target() is .Linux { read_with_tool(env)? } else { read_pasteboard(c"Apple CFPasteboard general")? } }
+    match content {
+        .Ok(found) => found.clone()
+        .Err(e) => fail ai.Error.new("could not read the clipboard: ${e.text}. Clipboard images work only when kiss runs on the computer that holds the clipboard, not over SSH. On Linux, run kiss in a graphical session, or install wl-clipboard on Wayland. You can also save the image to a file and drop the file onto the terminal")
+    }
+}
+
+priv fn read_pasteboard(board: std.ffi.CStr) -> ClipboardContent needs { Pasteboard } fails { ai.Error } {
+    let c = Pasteboard.read(board) ?? fail ai.Error.new("out of memory")
+    defer Pasteboard.free(c)
+    let data = std.bytes.Bytes.zeroed(Pasteboard.len(c))
+    let len = data.len()
+    if len > 0 { Pasteboard.copy(c, mut data.slice_mut(0, len)) }
+    match Pasteboard.kind(c) {
+        0 => .Nothing
+        1 => {
+            let files = std.text.from_utf8_lossy(data).split("\0")
+            // Each path has a NUL after it.
+            files.truncate(files.len() - 1)
+            .Files(move files)
+        }
+        2 => .Image(png_image(data)?)
+        _ => fail ai.Error.new(std.text.from_utf8_lossy(data))
+    }
+}
+
+/// Asks `wl-paste` on Wayland and `xclip` on X11.
+priv fn read_with_tool(env: ai.Environment) -> ClipboardContent needs { std.sys.Process } fails { ai.Error } {
+    let is_wayland = env.var("WAYLAND_DISPLAY") is .Some(_)
+    if !is_wayland && env.var("DISPLAY") is .None { fail ai.Error.new("The selected clipboard is not supported with the current system configuration.") }
+    let list = clipboard_type(is_wayland, "text/uri-list")?
+    let files: Vec<str> = []
+    for line in std.text.from_utf8_lossy(list).lines() { if line.starts_with("file://") && path_of_url(line) is .Some(path) { files.push(path.clone()) } }
+    if !files.is_empty() { return .Files(move files) }
+    let png = clipboard_type(is_wayland, "image/png")?
+    if png.is_empty() { .Nothing } else { .Image(png_image(png)?) }
+}
+
+/// The clipboard's content in one format, which is empty when it has none.
+priv fn clipboard_type(is_wayland: bool, kind: str) -> Vec<u8> needs { std.sys.Process } fails { ai.Error } {
+    let argv: Vec<str> = if is_wayland { ["wl-paste", "--no-newline", "--type", kind.clone()] } else { ["xclip", "-selection", "clipboard", "-o", "-t", kind.clone()] }
+    let done = std.sys.run_bytes(std.sys.argv_command(argv), 0) catch { e => fail ai.Error.new("${argv[0]}: ${ai.io_text(e)}") }
+    if is_success(done.status) { done.stdout.clone() } else { [] }
+}
+
+/// A PNG file as an attachment that fits the limits of the providers.
+priv fn png_image(png: [u8]) -> tui.EditorImage fails { ai.Error } {
+    let pixels = image.decode(png, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) catch { _ => fail ai.Error.new("the clipboard returned an image that is not a valid PNG") }
+    fit_png(pixels)?
+}
+
+/// Encodes clipboard pixels as a PNG that fits the limits of the providers.
+priv fn fit_png(pixels: image.Image) -> tui.EditorImage fails { ai.Error } {
+    let fitted = ai.encode_fitted(pixels, false) catch { e => fail ai.Error.new("could not encode the clipboard image as PNG: ${e.text}") }
+    editor_image(fitted)
+}
