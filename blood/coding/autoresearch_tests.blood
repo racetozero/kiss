@@ -1,0 +1,208 @@
+/// The experiment tools, in temporary Git repositories with an identity of their own.
+namespace coding
+
+/// Runs Git in a test repository. The settings of the person who runs the tests do not count.
+priv fn test_git(dir: str, args: Vec<str>) -> str needs { Io } {
+    let g = git(dir, args) catch { error => return "error ${error.text}" }
+    if GitOutput.is_success(g) { g.out } else { "failed ${g.err}" }
+}
+
+/// Makes `dir` a repository whose `.auto/measure.sh` prints `METRIC t=` and the number in
+/// `value.txt`.
+priv fn make_test_repo(dir: str) needs { Io } fails { ai.Error } {
+    let _ = test_git(dir, ["init", "-q"])
+    for (key, value) in [("user.email", "test@example.com"), ("user.name", "test"), ("commit.gpgsign", "false"), ("core.hooksPath", "/dev/null")] { let _ = test_git(dir, ["config", key.clone(), value.clone()]) }
+    put(join(dir, "value.txt"), "10\n")?
+    put_measure(dir, "#!/bin/sh\nset -eu\necho \"METRIC t=$$(cat value.txt)\"\n")?
+    let _ = test_git(dir, ["add", "-A"])
+    let _ = test_git(dir, ["commit", "-q", "-m", "start"])
+}
+
+/// Writes the benchmark as a program.
+priv fn put_measure(dir: str, text: str) needs { Io } fails { ai.Error } {
+    let path = join(dir, MEASURE_PATH)
+    create_dir_all(parent(path) ?? "") catch { e => fail io_error(e) }
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o755) catch { e => fail io_error(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text) catch { e => fail io_error(e) }
+}
+
+priv fn log_of(text: str) -> ExperimentLog { ExperimentLog.parse(text) }
+
+test "metric lines keep first order and last value" {
+    let metrics = parse_metrics("noise\nMETRIC total_ms=12.5\nMETRIC heap_kb=3\nMETRIC total_ms=11\nMETRIC bad=inf\nMETRIC  x=nan\n")
+    assert metrics.len() == 2
+    assert metrics[0].0 == "total_ms" && metrics[0].1 == 11.0
+    assert metrics[1].0 == "heap_kb" && metrics[1].1 == 3.0
+    // A value ends its line, and the white space can be a line break, as in Rust's pattern.
+    assert parse_metrics("METRIC a=1 ms\nxMETRIC b=2\nMETRIC\nc=3\nMETRIC d=.5  \nMETRIC e-f=1").len() == 2
+}
+
+test "the rule keeps only strict improvements and never baselines a failure" {
+    assert decide(true, .None, .Some(10.0), .None, .Lower, false) == .Some((.Keep, 10.0))
+    assert decide(true, .None, .Some(9.0), .Some(10.0), .Lower, false) == .Some((.Keep, 9.0))
+    assert decide(true, .None, .Some(10.0), .Some(10.0), .Lower, false) == .Some((.Discard, 10.0))
+    assert decide(true, .None, .Some(10.0), .Some(10.0), .Lower, true) == .Some((.Keep, 10.0))
+    assert decide(true, .None, .Some(11.0), .Some(10.0), .Higher, false) == .Some((.Keep, 11.0))
+    assert decide(false, .None, .Some(1.0), .None, .Lower, false) == .Some((.Crash, 0.0))
+    assert decide(true, .Some(false), .Some(1.0), .None, .Lower, false) == .Some((.ChecksFailed, 1.0))
+    assert decide(true, .Some(true), .None, .None, .Lower, false) is .None
+}
+
+test "the log rebuilds segments baseline best and streak" {
+    let log = log_of("{\"type\":\"config\",\"name\":\"a\",\"metricName\":\"t\",\"metricUnit\":\"ms\",\"bestDirection\":\"lower\"}\n{\"run\":1,\"metric\":0,\"status\":\"crash\"}\n{\"run\":2,\"metric\":20,\"status\":\"keep\"}\nnot json\n{\"type\":\"hook\",\"event\":\"after\"}\n{\"run\":3,\"metric\":15,\"status\":\"keep\"}\n{\"type\":\"config\",\"name\":\"b\",\"metricName\":\"t\",\"metricUnit\":\"ms\",\"bestDirection\":\"lower\"}\n{\"run\":4,\"metric\":30,\"status\":\"keep\"}\n{\"run\":5,\"metric\":31,\"status\":\"discard\"}\n{\"run\":6,\"metric\":0,\"status\":\"crash\"}\n")
+    assert log.segment == 1
+    assert log.runs.len() == 6
+    assert ExperimentLog.segment_runs(log) == 3
+    assert ExperimentLog.baseline(log) == .Some(30.0)
+    assert ExperimentLog.best(log) == .Some(30.0)
+    assert ExperimentLog.failure_streak(log) == 2
+    assert log.name == .Some("b")
+}
+
+test "confidence compares the latest gain with the noise floor" {
+    let log = log_of("{\"type\":\"config\",\"metricName\":\"t\",\"bestDirection\":\"lower\"}\n{\"run\":1,\"metric\":100,\"status\":\"keep\"}\n{\"run\":2,\"metric\":101,\"status\":\"discard\"}\n{\"run\":3,\"metric\":99,\"status\":\"discard\"}\n{\"run\":4,\"metric\":90,\"status\":\"keep\"}\n")
+    // The deviation is 1, the median step 2, and the gain 10.
+    assert confidence(log) == .Some(10.0)
+}
+
+test "the compaction summary is built from the saved files" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            put(join(dir, PROMPT_PATH), "# Autoresearch: speed\n\nObjective: fast\n")?
+            put(join(dir, IDEAS_PATH), "- try a cache\n")?
+            let config = "{\"type\":\"config\",\"name\":\"speed\",\"metricName\":\"t\",\"metricUnit\":\"ms\",\"bestDirection\":\"lower\"}\n"
+            let log = config.clone()
+            for run in 1..=58 { log.push("{\"run\":$run,\"metric\":100,\"status\":\"discard\",\"description\":\"idea $run\"}\n") }
+            log.push("{\"run\":59,\"metric\":0,\"status\":\"crash\",\"description\":\"broke\",\"asi\":{\"rollback_reason\":\"benchmark failed (exit 1)\"}}\n$config")
+            log.push("{\"run\":60,\"metric\":100,\"status\":\"keep\",\"description\":\"baseline\",\"metricName\":\"t\",\"metricUnit\":\"ms\",\"direction\":\"lower\"}\n")
+            log.push("{\"run\":61,\"metric\":80,\"status\":\"keep\",\"description\":\"cache\",\"asi\":{\"hypothesis\":\"less work\",\"finding\":\"parsing dominates\"},\"timing\":{\"loopSeconds\":90,\"runSeconds\":12,\"checksSeconds\":3,\"spans\":[]}}\n")
+            put(join(dir, LOG_PATH), log)?
+            let summary = experiment_summary(dir)
+            for expected in [
+                "# Autoresearch Compaction Summary", "Goal: speed", "Metric: t (ms) - lower is better", "Runs so far: 2 (2 keep)", "Baseline (#60): 100ms", "Best     (#61): 80ms (-20.0%)"
+                "## Kept Milestones (current segment)", "- #61 80ms (-20.0%): cache - parsing dominates", "## Experiment Rules (.auto/prompt.md)\n\n# Autoresearch: speed"
+                "## Ideas Backlog (.auto/ideas.md)\n\n- try a cache", "## Recent Runs (last 50)", "#12 discard", "rollback: benchmark failed (exit 1)"
+                "loop 1m 30s · run 12s · checks 3s | hyp: less work", "## Next Step"
+                // A crash has no baseline.
+                "#59 crash         0 | desc: broke"
+            ] { assert summary.contains(expected) }
+            assert !summary.contains("#11 discard")
+        })?
+    }
+}
+
+test "compaction between turns defaults to 70 percent" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            assert compact_at_percent(dir) == .Some(70.0)
+            let cases: [(str, f64); 4] = [("false", 0.0), ("0", 0.0), ("50", 50.0), ("150", 100.0)]
+            for (config, expected) in cases {
+                put(join(dir, EXPERIMENT_CONFIG), "{\"compactAtPercent\": $config}")?
+                assert (compact_at_percent(dir) ?? 0.0) == expected
+            }
+            put(join(dir, EXPERIMENT_CONFIG), "{\"maxIterations\": 5}")?
+            assert compact_at_percent(dir) == .Some(70.0)
+            assert max_experiments(dir) == .Some(5)
+        })?
+    }
+}
+
+test "only the measure script may run when it exists" {
+    for command in ["./.auto/measure.sh", ".auto/measure.sh --quick", "bash -x .auto/measure.sh", "FOO=1 nice -n 10 time ./.auto/measure.sh", "/repo/.auto/measure.sh"] { assert runs_measure_script(command) }
+    for command in ["echo METRIC t=1; ./.auto/measure.sh", "python bench.py", "./.auto/measure.shx"] { assert !runs_measure_script(command) }
+}
+
+/// One call of an experiment tool: its text, or its failure.
+priv fn experiment(dir: str, name: str, args: str) -> str needs { Io } {
+    let cancel = core.Cancel.new()
+    let shell = agent.Shell.new(ai.Environment.empty("/nonexistent"), .None, .None)
+    let v = json(args)
+    let started = std.sync.wait_clock_ns()
+    let out = try { if name == "init" { init_experiment(dir, v)? } else { run_experiment(dir, shell, v, cancel, mut started)?.output_text() } } catch { error => "error ${error.full()}" }
+    core.Cancel.release(move cancel)
+    out
+}
+
+test "run experiment commits keeps reverts the rest and logs every run" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            make_test_repo(dir)?
+            assert (try check_clean_tree(dir)).is_ok()
+            assert experiment(dir, "run", "{\"description\":\"too early\"}").contains("init_experiment")
+            assert experiment(dir, "init", "{\"name\":\"speed\",\"metric_name\":\"t\",\"metric_unit\":\"ms\"}").starts_with("Experiment initialized: \"speed\"\nMetric: t (ms, lower is better)")
+            assert experiment(dir, "init", "{\"name\":\"speed\",\"metric_name\":\"a b\"}").starts_with("error metric_name \"a b\" is not valid.")
+            assert experiment(dir, "run", "{\"description\":\"baseline\"}").starts_with("KEEP #1")
+
+            // An improvement and a new file are committed.
+            put(join(dir, "value.txt"), "8\n")?
+            put(join(dir, "new.txt"), "x")?
+            let kept = experiment(dir, "run", "{\"description\":\"faster\",\"hypothesis\":\"less\"}")
+            assert kept.starts_with("KEEP #2")
+            assert kept.contains("Baseline t: 10ms | this: 8ms (-20.0% vs best, -20.0% vs baseline)")
+            assert test_git(dir, ["status", "--porcelain"]) == ""
+            assert test_git(dir, ["log", "--format=%s"]).contains("faster")
+
+            // A regression goes back, a new file too, and the learning goes to the run before it.
+            put(join(dir, "value.txt"), "9\n")?
+            put(join(dir, "junk.txt"), "x")?
+            assert experiment(dir, "run", "{\"description\":\"slower\",\"prev_learning\":\"fewer is faster\"}").starts_with("DISCARD #3")
+            assert read_back(join(dir, "value.txt")) == "8\n"
+            assert !exists(join(dir, "junk.txt"))
+            assert test_git(dir, ["status", "--porcelain"]) == ""
+
+            // A benchmark that passes without the metric changes nothing.
+            put_measure(dir, "#!/bin/sh\necho METRIC other=1\n")?
+            assert experiment(dir, "run", "{\"description\":\"format\"}").contains("Incompatible")
+            assert test_git(dir, ["status", "--porcelain"]) != ""
+
+            // A crash is logged, and does not move the baseline.
+            put_measure(dir, "#!/bin/sh\nexit 3\n")?
+            assert experiment(dir, "run", "{\"description\":\"broken\"}").starts_with("CRASH #4")
+            let log = ExperimentLog.read(dir)
+            assert log.runs.len() == 4
+            assert ExperimentLog.baseline(log) == .Some(10.0)
+            assert ExperimentLog.best(log) == .Some(8.0)
+            assert note(log.runs[1], "learning") == .Some("fewer is faster")
+            assert note(log.runs[3], "rollback_reason") == .Some("benchmark failed (exit 3)")
+            assert test_git(dir, ["status", "--porcelain"]) == ""
+            assert test_git(dir, ["log", "--format=%s"]).contains("chore(autoresearch): #4 crash")
+
+            put(join(dir, EXPERIMENT_CONFIG), "{\"maxIterations\": 4}")?
+            assert experiment(dir, "run", "{\"description\":\"more\"}").starts_with("Maximum experiments reached (4")
+            assert halt_reason(dir) == .Some(.LimitReached(4))
+        })?
+    }
+}
+
+test "checks failure blocks a keep" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            make_test_repo(dir)?
+            let _ = experiment(dir, "init", "{\"name\":\"s\",\"metric_name\":\"t\"}")
+            put(join(dir, CHECKS_PATH), "echo test failed\nexit 1\n")?
+            let text = experiment(dir, "run", "{\"description\":\"x\"}")
+            assert text.starts_with("CHECKS FAILED #1")
+            assert text.contains("test failed")
+            assert ExperimentLog.baseline(ExperimentLog.read(dir)) is .None
+        })?
+    }
+}
+
+priv fn refusal(dir: str) -> str needs { Io } { try { check_clean_tree(dir)?; "" } catch { error => error.full() } }
+
+test "a dirty tree or a folder outside git cannot start autoresearch" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let repo = join(dir, "repo")
+            create_dir_all(repo) catch { e => fail io_error(e) }
+            make_test_repo(repo)?
+            // Changes in `.auto/` do not count.
+            put(join(repo, ".auto/prompt.md"), "x")?
+            assert refusal(repo) == ""
+            put(join(repo, "value.txt"), "1\n")?
+            assert refusal(repo).contains("value.txt")
+            assert refusal(dir).contains("not in a Git repository")
+        })?
+    }
+}

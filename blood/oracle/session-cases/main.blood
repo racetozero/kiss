@@ -1,0 +1,185 @@
+namespace oracle.session
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("usage: session-cases CASES FILES PORT")
+        return 2
+    }
+    provide { coding.Io } {
+        let client = ai.Client.new(ai.Environment.read())
+        let registry = ai.Registry.load(client, .None)
+        let e = coding.Engine.new(move client, move registry)
+        let text = coding.read_text(args[0]) ?? ""
+        let index: u64 = 0
+        let code: u8 = 0
+        for line in text.lines() {
+            let done = try run_case(e, core.parse_json(line) ?? .Null, index, "${args[1]}/$index", args[2])
+            if done is .Err(error) {
+                std.sys.Stdio.eprintln("case $index: ${error.full()}")
+                code = 1
+            }
+            index += 1
+        }
+        e.release()
+        code
+    }
+}
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+fn text(v: core.Json, key: str) -> str { (v.get_str(key) ?? "").to_owned() }
+fn quoted(text: Option<str>) -> str { if text is .Some(t) { core.Json.str(t).dump() } else { "null" } }
+
+fn messages_json(messages: Vec<agent.AgentMessage>) -> str {
+    let out = std.bytes.Bytes.new()
+    coding.write_messages(messages, mut out)
+    out.into_str() ?? ""
+}
+
+/// What the frontend counts and does.
+struct Watcher {
+    triggers: Vec<core.Json>
+    /// How often each kind of event came.
+    seen: Mutex<Map<str, u64>>
+}
+
+/// Prints each event, and does what the scenario wants when it comes.
+layer Printer(w: Watcher, s: coding.AgentSession): coding.Frontend needs { coding.Io, std.sys.Stdio } {
+    fn event(e: coding.SessionEvent) { print_event(w, s, e) }
+    fn warning(text: str) { say("warning $text") }
+}
+
+fn print_event(w: Watcher, s: coding.AgentSession, e: coding.SessionEvent) needs { coding.Io, std.sys.Stdio } {
+    // How often a workflow announces itself and how much output comes at once depend on the time.
+    if e is .Workflow { .. } { return }
+    if e is .PromptEnd { cancelled } { return say("prompt_end $cancelled") }
+    if e is .SaveFailed(why) { return say("save_failed $why") }
+    let out = std.bytes.Bytes.new()
+    if !e.write_json(mut out) { return }
+    let line = out.into_str() ?? ""
+    let kind = line[9..line.find_from("\"", 9) ?? 9].clone()
+    if kind == "tool_execution_update" { return }
+    say(line)
+    let count = w.seen.with { mut m =>
+        let n = (m.lookup(kind) ?? 0) + 1
+        m.insert(kind.clone(), n)
+        n
+    }
+    for t in w.triggers {
+        if text(t, "event") == kind && t.get_u64("nth") == .Some(count) { act(w, s, text(t, "do"), text(t, "text")) }
+    }
+}
+
+fn act(w: Watcher, s: coding.AgentSession, what: str, message: str) needs { coding.Io, std.sys.Stdio } {
+    provide { Printer(w, s) } {
+        match what {
+            "steer" => s.queue_steering(agent.AgentMessage.user(message))
+            "follow_up" => s.queue_follow_up(agent.AgentMessage.user(message))
+            "abort" => s.abort()
+            "shell" => s.record_user_shell(session_id(s), shell("ls", message))
+            _ => s.add_for_next_turn(agent.AgentMessage.user(message))
+        }
+    }
+}
+
+fn session_id(s: coding.AgentSession) -> str { s.manager.with { mut m => m.session_id().to_owned() } }
+fn shell(command: str, output: str) -> agent.AgentMessage { .BashExecution(agent.BashExecution { command: command.clone(), output: output.clone(), exit_code: .Some(0), timestamp: 5 }) }
+
+fn model_of(v: core.Json, port: str, index: u64) -> ai.Model fails { ai.Error } {
+    let m = v.clone()
+    m.set_str("baseUrl", "http://127.0.0.1:$port/case/$index/v1")
+    ai.Model.from_json(m)?
+}
+
+fn run_case(e: coding.Engine, case: core.Json, index: u64, folder: str, port: str) needs { coding.Io, std.sys.Stdio } fails { ai.Error } {
+    say("=== case $index ${text(case, "name")}")
+    let work = "$folder/work"
+    let settings = coding.Settings.from_layers(ai.need(case, "settings")?.to_owned(), .None, "settings.json")
+    let manager = coding.SessionManager.create(work, "$folder/sessions")
+    for m in ai.need(case, "history")?.as_array() ?? [] { let _ = manager.append_message(agent.AgentMessage.from_json(m)?) }
+    let kit = coding.Toolkit.new(e.client.env, work, work, settings)
+    let tools: Vec<coding.SessionTool> = []
+    for name in ai.need(case, "tools")?.as_array() ?? [] { if kit.tool(name.text().to_owned()) is .Some(t) { tools.push(t.clone()) } }
+    let model = model_of(ai.need(case, "model")?, port, index)?
+    let other = model_of(ai.need(case, "other")?, port, index)?
+    let w = Watcher { triggers: [t.clone() for t in ai.need(case, "triggers")?.as_array() ?? []], seen: Mutex.new(Map.new()) }
+    let s = coding.AgentSession.new(e, coding.SessionSetup {
+        manager: move manager, settings: move settings, system_prompt: "SESSION PROMPT", model: model.clone(), tools: move tools, kit: move kit
+        api_key: .Some(("scripted", "secret"))
+    })
+    drive(w, s, e, case, model, other, work)
+    s.release()
+    let Watcher { seen, .. } = move w
+    let _ = Mutex.into_inner(move seen)
+}
+
+fn drive(w: Watcher, s: coding.AgentSession, e: coding.Engine, case: core.Json, model: ai.Model, other: ai.Model, work: str) needs { coding.Io, std.sys.Stdio } {
+    provide { coding.Provider.Live(e.client), agent.Tools.None, Printer(w, s) } {
+        s.live(e) {
+            let cancel = core.Cancel.new()
+            for op in (case.get("ops") ?? core.Json.Null).as_array() ?? [] {
+                say("op ${text(op, "op")}")
+                run_op(s, e, op, model, other, work, cancel) catch { error => say("${text(op, "op")} failed: ${error.full()}") }
+                say("queued ${messages_json(s.reclaim_queued())}")
+                let (used, window) = s.context_usage()
+                let totals = std.bytes.Bytes.new()
+                s.totals().write_json(mut totals)
+                say("after ${s.is_running()} $used $window ${totals.into_str() ?? ""}")
+                say("context ${messages_json(s.manager.with { mut m => m.context_messages() })}")
+            }
+            core.Cancel.release(move cancel)
+        }
+    }
+}
+
+fn run_op(s: coding.AgentSession, e: coding.Engine, op: core.Json, model: ai.Model, other: ai.Model, work: str, cancel: core.Cancel) needs { coding.Io, coding.Provider, coding.Frontend, agent.Tools, std.sys.Stdio } fails { ai.Error } {
+    let message = text(op, "text")
+    match text(op, "op") {
+        "prompt" => s.prompt_with_mode(e, [agent.AgentMessage.user(message)], if text(op, "mode") == "workflow" { .Workflow } else { .Ordinary })
+        "compact" => {
+            let instructions: Option<str> = if op.get_str("instructions") is .Some(t) { .Some(t.to_owned()) } else { .None }
+            s.compact(e, instructions)?
+        }
+        "model" => s.set_model(if text(op, "which") == "other" { other.clone() } else { model.clone() })
+        "level" => s.set_thinking_level(ai.ThinkingLevel.parse(text(op, "level")) ?? .Off)
+        "advisor" => s.set_advisor(.Some(coding.Advisor { model: other.clone(), thinking: .High }))
+        "navigate" => {
+            let pick = op.get_u64("pick") ?? 0
+            let target: str = s.manager.with { mut m => if m.entry_count() == 0 { "" } else { m.info(pick % m.entry_count()).id.to_owned() } }
+            if target.is_empty() { return }
+            let done = s.navigate_tree(e, target, op.get_bool("summarize") ?? false, .None, cancel)?
+            say("navigate ${quoted(done.editor_text)} ${done.summarized} ${done.cancelled}")
+        }
+        "shell" => s.record_user_shell(session_id(s), shell(text(op, "command"), text(op, "output")))
+        "next_turn" => s.add_for_next_turn(agent.AgentMessage.user(message))
+        "btw" => say("btw ${quoted(.Some(s.answer_btw(e, message, cancel)?.text))}")
+        "title" => say("title ${quoted(.Some(s.generate_title(e, message, cancel)?))}")
+        "recap" => say("recap ${quoted(.Some(s.generate_recap(e, .Some(message), cancel)?.text))}")
+        "new" => say("new ${(try s.new_session(e)).is_ok()}")
+        "fork" => {
+            let done = try s.replace_manager(e, { mut current => {
+                let leaf: Option<str> = if current.leaf_id() is .Some(id) { .Some(id.to_owned()) } else { .None }
+                try current.fork_active_branch(leaf, true)
+            } })
+            say("fork ${done.is_ok()}")
+        }
+        "job" => {
+            let kind: coding.JobKind = if text(op, "kind") == "loop" { .Loop } else { .Autoresearch }
+            let job = s.start_job(e, kind, coding.JobRequest.parse(kind, text(op, "arguments"))?)?
+            say(job.with { j => job_line(j) })
+            coding.release_job(move job)
+        }
+        "show" => say(coding.read_text("$work/${text(op, "path")}") ?? "")
+        other_op => say("unknown operation $other_op")
+    }
+}
+
+/// Waits for the end of a job and gives its state.
+fn job_line(j: coding.JobRecord) -> str {
+    loop {
+        let seen = j.version()
+        let now = j.snapshot()
+        if now.status.is_finished() || now.status is .Paused { return "job ${now.status.label()} ${now.iteration} ${now.tokens} ${quoted(now.latest_result)} ${quoted(now.error)}" }
+        if j.next_change(seen, .None) is .None { return "job cancelled" }
+    }
+}

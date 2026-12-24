@@ -1,0 +1,16 @@
+/// Runs the scenarios of `session_cases.py` through [[coding.AgentSession]].
+/// `blood/oracle/rust-session` does the same with the Rust crate, and
+/// `blood/oracle/session_check.sh` compares both.
+Package {
+    name: "oracle.session"
+    entry: "oracle.session.main"
+    caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio]
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "net", caps: [.Clock, .Random, .Net, .Scheduler, .Env], allow_ffi: true }
+        Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "agent", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "coding", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+    ]
+    ffi: Ffi {}
+}

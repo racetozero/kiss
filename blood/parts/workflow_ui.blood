@@ -322,13 +322,13 @@ pub fn workflow_progress_line(s: workflow.RunSnapshot, name: str, spinner: str, 
 }
 
 /// The text of the question before any agent starts.
-pub fn plan_summary(plan: WorkflowPlan) -> str {
+pub fn plan_summary(plan: coding.WorkflowPlan) -> str {
     let out = "${plan.name}\n${plan.description}\n\nWill start ${plan.agent_estimate()}."
     if !plan.phases.is_empty() { out.push("\nPhases: ${std.text.join(plan.phases, " → ")}") }
     out
 }
 
 /// The details of one run in the `/workflows` list.
-pub fn run_summary_detail(s: RunSummary) -> str {
+pub fn run_summary_detail(s: coding.RunSummary) -> str {
     "${s.status.label()} · ${s.finished_agents}/${s.total_agents} agents · ${format_tokens(s.tokens)} tokens · ${format_elapsed(s.elapsed_ns)}"
 }

@@ -215,56 +215,62 @@ priv fn is_blank(c: ai.UserContent) -> bool {
     }
 }
 
-/// The tool calls of the last assistant message that have no result yet, and its time.
-priv struct OpenCalls {
-    calls: Vec<(str, str)> = []
-    timestamp: i64 = 0
-}
-
-/// Turns session messages into provider messages.
+/// Turns session messages into provider messages, one after the other.
 ///
 /// A stopped stream or process can leave tool calls without results in a saved history. Each such
 /// call gets a result before the next turn, because providers refuse a call without one. No tool
 /// runs for this.
-pub fn convert_to_llm(messages: [AgentMessage]) -> Vec<ai.Message> { convert_parts(messages, []) }
-
-/// [[convert_to_llm]] for a conversation in two parts, `before` and then `added`.
-pub fn convert_parts(before: [AgentMessage], added: [AgentMessage]) -> Vec<ai.Message> {
-    let out: Vec<ai.Message> = Vec.with_capacity(before.len() + added.len())
-    let open = OpenCalls {}
-    convert_into(mut out, mut open, before)
-    convert_into(mut out, mut open, added)
-    close_calls(mut out, mut open)
-    out
+pub struct Conversion {
+    priv out: Vec<ai.Message> = []
+    /// The id and the name of each tool call of the last assistant message that has no result yet.
+    priv open: Vec<(str, str)> = []
+    /// The time of that message.
+    priv asked_at: i64 = 0
 }
 
-priv fn convert_into(mut out: Vec<ai.Message>, mut open: OpenCalls, messages: [AgentMessage]) {
-    for m in messages {
-        let .Some(converted) = to_llm(m) else { continue }
-        if converted is .ToolResult(r) {
-            open.calls.retain { call => call.0 != r.tool_call_id }
-        } else {
-            close_calls(mut out, mut open)
-            if converted is .Assistant(a) {
-                open.timestamp = a.timestamp
-                for block in a.content {
-                    if block is .ToolCall(call) { open.calls.push((call.id.clone(), call.name.clone())) }
-                }
+pub fn Conversion.new() -> Conversion { Conversion {} }
+
+pub fn Conversion.add(mut c: Conversion, m: AgentMessage) {
+    let .Some(converted) = to_llm(m) else { return }
+    if converted is .ToolResult(r) {
+        c.open.retain { call => call.0 != r.tool_call_id }
+    } else {
+        close_calls(mut c)
+        if converted is .Assistant(a) {
+            c.asked_at = a.timestamp
+            for block in a.content {
+                if block is .ToolCall(call) { c.open.push((call.id.clone(), call.name.clone())) }
             }
         }
-        out.push(move converted)
     }
+    c.out.push(move converted)
 }
 
-priv fn close_calls(mut out: Vec<ai.Message>, mut open: OpenCalls) {
-    for call in open.calls {
-        out.push(.ToolResult(ai.ToolResultMessage {
+pub fn Conversion.finish(move c: Conversion) -> Vec<ai.Message> {
+    close_calls(mut c)
+    c.out
+}
+
+priv fn close_calls(mut c: Conversion) {
+    for call in c.open {
+        c.out.push(.ToolResult(ai.ToolResultMessage {
             tool_call_id: call.0.clone()
             tool_name: call.1.clone()
             content: [ai.ContentBlock.text("The tool call has no saved result because the previous turn was interrupted. Its execution status is unknown. Check the current state before you repeat the call.")]
             is_error: true
-            timestamp: open.timestamp
+            timestamp: c.asked_at
         }))
     }
-    open.calls.clear()
+    c.open.clear()
+}
+
+/// [[Conversion]] for a whole conversation.
+pub fn convert_to_llm(messages: [AgentMessage]) -> Vec<ai.Message> { convert_parts(messages, []) }
+
+/// [[convert_to_llm]] for a conversation in two parts, `before` and then `added`.
+pub fn convert_parts(before: [AgentMessage], added: [AgentMessage]) -> Vec<ai.Message> {
+    let c = Conversion { out: Vec.with_capacity(before.len() + added.len()) }
+    for m in before { c.add(m) }
+    for m in added { c.add(m) }
+    c.finish()
 }

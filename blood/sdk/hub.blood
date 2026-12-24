@@ -1,0 +1,150 @@
+/// The event stream of a session: every subscriber gets every event that is published after it
+/// subscribed. The buffer is limited, so a subscriber that reads too slowly loses the oldest events
+/// and learns how many.
+namespace sdk
+
+/// The channel. All handles share it.
+priv struct Hub {
+    state: Mutex<HubState>
+    /// Signals each event and the end.
+    changed: coding.Watch
+}
+
+priv struct HubState {
+    /// JSON texts, the oldest first.
+    events: std.VecDeque<str>
+    /// The number of the oldest event that is kept.
+    first: u64 = 0
+    readers: Vec<HubReader> = []
+    next_id: u64 = 0
+    capacity: u64
+    is_closed: bool = false
+}
+
+/// Where a subscriber is: the number of the event that it gets next.
+@derive(Copy)
+priv struct HubReader { id: u64, next: u64 }
+
+/// `capacity` goes up to the next power of two, as in the Rust build.
+priv fn new_hub(capacity: u64) -> Shared<Hub> {
+    let room: u64 = 1
+    while room < capacity { room *= 2 }
+    Shared.new(Hub { state: Mutex.new(HubState { events: std.VecDeque.new(), capacity: room }), changed: coding.Watch.new() })
+}
+
+priv fn release_hub(move h: Shared<Hub>) {
+    Shared.release_with(move h) { move last =>
+        let Hub { state, changed } = move last
+        let _ = Mutex.into_inner(move state)
+        changed.release()
+    }
+}
+
+/// Publishes the event that `write` appends. Without subscribers `write` does not run.
+priv fn publish(h: Hub, write: (mut std.bytes.Bytes) -> bool) {
+    if h.state.with({ mut s => s.readers.is_empty() }) { return }
+    let out = std.bytes.Bytes.new()
+    if !write(mut out) { return }
+    let text = out.into_str() ?? return
+    h.state.with { mut s =>
+        if s.readers.is_empty() { return }
+        s.events.push_back(text.clone())
+        if s.events.len() > s.capacity {
+            let _ = s.events.pop_front()
+            s.first += 1
+        }
+    }
+    let _ = h.changed.signal()
+}
+
+/// Ends every stream after the events that it has not read yet.
+priv fn close_hub(h: Hub) {
+    h.state.with { mut s => s.is_closed = true }
+    let _ = h.changed.signal()
+}
+
+/// One subscriber. It goes back with [[EventStream.release]].
+pub struct EventStream {
+    priv hub: Shared<Hub>
+    priv id: u64
+}
+
+priv fn subscribe(h: Shared<Hub>) -> EventStream {
+    let id = h.with { hub => hub.state.with { mut s =>
+        s.next_id += 1
+        s.readers.push(HubReader { id: s.next_id, next: s.first + s.events.len() })
+        s.next_id
+    } }
+    EventStream { hub: h.share(), id }
+}
+
+pub fn EventStream.release(move e: EventStream) {
+    let EventStream { hub, id, .. } = move e
+    hub.with { h => forget_reader(h, id) }
+    release_hub(move hub)
+}
+
+priv fn forget_reader(h: Hub, id: u64) {
+    h.state.with { mut s =>
+        s.readers.retain { r => r.id != id }
+        drop_read(mut s)
+    }
+}
+
+/// Waits for the next event, as JSON text. `.None` means that the session is closed, or that the
+/// scope of the caller ended.
+pub fn EventStream.recv(e: EventStream) -> Option<str> {
+    loop {
+        let seen = e.hub.with { h => h.changed.version() }
+        let (event, is_closed) = e.hub.with { h => take_event(h, e.id) }
+        if event is .Some(_) || is_closed { return event }
+        if e.hub.with({ h => h.changed.next(seen, .None) }) is .None { return .None }
+    }
+}
+
+/// Ends the stream now, also for a task that waits in [[EventStream.recv]].
+pub fn EventStream.end(e: EventStream) {
+    e.hub.with { h =>
+        forget_reader(h, e.id)
+        let _ = h.changed.signal()
+    }
+}
+
+/// The next event when one is there already.
+pub fn EventStream.try_recv(e: EventStream) -> Option<str> { e.hub.with { h => take_event(h, e.id) }.0 }
+
+/// The next event, or else whether the stream has ended. An ended stream stays ended, because its
+/// subscriber leaves the list.
+priv fn take_event(h: Hub, id: u64) -> (Option<str>, bool) {
+    h.state.with { mut s =>
+        let .Some(at) = s.readers.find_index({ r => r.id == id }) else { return (.None, true) }
+        let next = s.readers[at].next
+        if next < s.first {
+            // The client hears of the gap, and reads the state again instead of guessing.
+            s.readers[at].next = s.first
+            return (.Some("{\"type\":\"event_lag\",\"skipped\":${s.first - next}}"), false)
+        }
+        if s.events.get(next - s.first) is .None {
+            if s.is_closed { let _ = s.readers.try_remove(at) }
+            return (.None, s.is_closed)
+        }
+        s.readers[at].next = next + 1
+        if next == s.first && s.readers.len() == 1 {
+            s.first += 1
+            return (s.events.pop_front(), false)
+        }
+        let text: Option<str> = if s.events.get(next - s.first) is .Some(kept) { .Some(kept.to_owned()) } else { .None }
+        drop_read(mut s)
+        (move text, false)
+    }
+}
+
+/// Forgets the events that every subscriber has read.
+priv fn drop_read(mut s: HubState) {
+    let least = s.first + s.events.len()
+    for r in s.readers { least = std.num.min(least, r.next) }
+    while s.first < least {
+        let _ = s.events.pop_front()
+        s.first += 1
+    }
+}

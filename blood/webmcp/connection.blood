@@ -23,6 +23,8 @@ priv struct Step { id: u64, method: str, end: u64, then: Then }
 
 priv struct Work {
     epoch: u64
+    /// The settings at the start of the connection.
+    config: Config
     steps: Vec<Step> = []
     /// Pages that [[Bridge.connect]] still has to attach to, one after the other.
     waiting: std.VecDeque<Target> = std.VecDeque.new()
@@ -42,11 +44,12 @@ priv fn connection(b: Bridge, client: ai.Client, epoch: u64) needs { ai.Io } {
 }
 
 priv fn talk(b: Bridge, client: ai.Client, epoch: u64) needs { ai.Io } {
-    let opened = try open_socket(b.config, client)
+    let config = b.config.with { mut c => c.clone() }
+    let opened = try open_socket(config, client)
     match move opened {
         .Ok(made) => {
             let ws = move made
-            let why = serve(b, epoch, mut ws)
+            let why = serve(b, epoch, config, mut ws)
             finish(b, epoch, ai.Error.new(why))
             ws.close()
         }
@@ -65,13 +68,13 @@ priv fn finish(b: Bridge, epoch: u64, why: ai.Error) {
 
 /// Moves messages until one side ends the connection, and answers what a setup that is not done
 /// gets as its error.
-priv fn serve(b: Bridge, epoch: u64, mut ws: net.Ws) -> str needs { ai.Io } {
+priv fn serve(b: Bridge, epoch: u64, config: Config, mut ws: net.Ws) -> str needs { ai.Io } {
     let waker = ws.waker() ?? { return "no wake channel" }
     let refused = b.state.with { mut st =>
         if st.epoch != epoch { Option<std.sys.Waker>.Some(move waker) } else { std.mem.replace(mut st.waker, .Some(move waker)) }
     }
     if move refused is .Some(w) { std.sys.Waker.release(move w) }
-    let w = Work { epoch }
+    let w = Work { epoch, config: config.clone() }
     let ask = core.Json.object()
     ask.set("discover", .Bool(true))
     send(b, mut w, "Target.setDiscoverTargets", ask, "", .ListTargets)
@@ -248,7 +251,7 @@ priv fn add_tools(b: Bridge, w: Work, session: str, params: core.Json) {
     let .Some(at) = w.targets.find_index { pair => pair.0 == session } else { return }
     let page = w.targets[at].1.clone()
     let .Some(o) = origin_of(page.url) else { return }
-    if !is_origin_allowed(b.config, o) { return }
+    if !is_origin_allowed(w.config, o) { return }
     let .Some(.Array(tools)) = params.get("tools") else { return }
     for v in tools {
         let .Some(name) = v.get_str("name") else { continue }

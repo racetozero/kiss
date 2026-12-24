@@ -132,18 +132,23 @@ priv fn request(r: Run, cancel: core.Cancel, mut is_started: bool) -> ai.Assista
     }
     let answer: Option<ai.AssistantMessage> = .None
     cancel.run() {
-        answer = Host.stream(model, context, options, { e =>
-            match e {
-                .Start(partial) => {
-                    is_started = true
-                    let started: AgentMessage = .Assistant(partial.to_owned())
-                    Host.event(.MessageStart(started))
+        scope {
+            let tok = std.tasks.scope_token()
+            answer = Host.stream(model, context, options, { e =>
+                match e {
+                    .Start(partial) => {
+                        is_started = true
+                        let started: AgentMessage = .Assistant(partial.to_owned())
+                        Host.event(.MessageStart(started))
+                    }
+                    // The returned message is the one of the terminal event.
+                    .Done { .. } | .Error { .. } => ()
+                    _ => Host.event(.MessageUpdate(e))
                 }
-                // The returned message is the one of the terminal event.
-                .Done { .. } | .Error { .. } => ()
-                _ => Host.event(.MessageUpdate(e))
-            }
-        })
+                // The outer scope learns of an abort from another task, after many events perhaps.
+                if cancel.is_cancelled() { tok.cancel() }
+            })
+        }
     }
     if move answer is .Some(message) { return message }
     failed_answer(model, "provider stream ended unexpectedly")

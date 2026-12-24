@@ -1,0 +1,149 @@
+/// The tools of a session: which ones the model sees, in which order, and what runs a call.
+///
+/// The first tool with a name wins, wherever it came from, as in the Rust build. So each tool in
+/// the list knows its source, and one layer runs a call by the source of the first tool with the
+/// name.
+namespace coding
+
+/// What runs a tool.
+@derive(Eq, Copy)
+priv enum ToolSource {
+    /// The file, shell and search tools of [[Toolkit]].
+    Kit
+    /// A layer of `agent.Tools` outside the session: MCP, WebMCP, or a tool of an SDK user.
+    Host
+    Subagents
+    Advisor
+    Workflow
+    Experiments
+}
+
+/// A tool that the model sees.
+pub struct SessionTool {
+    pub spec: agent.ToolSpec
+    priv source: ToolSource
+}
+
+/// A tool that a layer of `agent.Tools` around the session runs.
+pub fn SessionTool.host(move spec: agent.ToolSpec) -> SessionTool { SessionTool { spec, source: .Host } }
+
+/// The state of the built-in tools: the working directory, the shell, and the user's ignore rules.
+pub struct Toolkit {
+    pub basic: agent.BasicTools
+    pub search: SearchTools
+}
+
+/// `process_dir` is the directory of the process; see [[SearchTools.new]].
+pub fn Toolkit.new(env: ai.Environment, cwd: str, process_dir: str, settings: Settings) -> Toolkit needs { Io } {
+    Toolkit {
+        basic: agent.BasicTools {
+            place: agent.Place.new(env, cwd)
+            shell: agent.Shell.new(env, settings.shell_path.clone(), settings.shell_command_prefix.clone())
+        }
+        search: SearchTools.new(env, cwd, process_dir)
+    }
+}
+
+/// The built-in tool `name`: `read`, `write`, `edit`, `bash`, `grep`, `find` or `ls`.
+pub fn Toolkit.tool(k: Toolkit, name: str) -> Option<SessionTool> {
+    let found = k.basic.spec(name)
+    if found is .None { found = search_tool_spec(name) }
+    let .Some(spec) = move found else { return .None }
+    .Some(SessionTool { spec, source: .Kit })
+}
+
+/// Adds or replaces one tool for this process. The settings do not change.
+pub fn AgentSession.add_tool(s: AgentSession, move tool: SessionTool) {
+    s.state.with { mut st => put_tool(mut st.added_tools, tool.clone()) }
+    rebuild_tools(s)
+}
+
+/// Removes a tool that [[AgentSession.add_tool]] added. Answers whether there was one.
+pub fn AgentSession.remove_tool(s: AgentSession, name: str) -> bool {
+    let removed = s.state.with { mut st =>
+        let before = st.added_tools.len()
+        st.added_tools.retain { t => t.spec.def.name != name }
+        st.added_tools.len() != before
+    }
+    if removed { rebuild_tools(s) }
+    removed
+}
+
+/// Replaces the first tool with the same name, or adds the tool at the end.
+priv fn put_tool(mut tools: Vec<SessionTool>, move tool: SessionTool) {
+    for i in 0..tools.len() {
+        if tools[i].spec.def.name == tool.spec.def.name {
+            tools[i] = move tool
+            return
+        }
+    }
+    tools.push(move tool)
+}
+
+/// Makes the list that the model sees: the base tools with the added ones, the control tools for
+/// child agents, and the advisor.
+priv fn rebuild_tools(s: AgentSession) {
+    let delegates = s.subagents_enabled()
+    let changed = s.state.with { mut st =>
+        let tools = st.base_tools.clone()
+        for t in st.added_tools { put_tool(mut tools, t.clone()) }
+        if delegates { for spec in move control_specs() { tools.push(SessionTool { spec, source: .Subagents }) } }
+        if st.advisor is .Some(_) { tools.push(SessionTool { spec: advisor_spec(), source: .Advisor }) }
+        let same = tools.len() == st.tools.len()
+        if same {
+            for i in 0..tools.len() {
+                same = same && tools[i].spec.def.name == st.tools[i].spec.def.name && tools[i].spec.def.description == st.tools[i].spec.def.description
+            }
+        }
+        st.tools = move tools
+        !same
+    }
+    // Only another list changes the start of a request. A change of the settings that keeps the
+    // tools must not end the refreshes of the cache.
+    if changed { prefix_changed(s) }
+}
+
+/// The tools of a request in `mode`.
+priv fn tools_for(s: AgentSession, mode: PromptMode) -> Vec<SessionTool> {
+    let tools = s.state.with { mut st => st.tools.clone() }
+    if mode is .Workflow && s.workflows_enabled() { tools.push(SessionTool { spec: workflow_spec(), source: .Workflow }) }
+    tools
+}
+
+pub fn AgentSession.available_tool_names(s: AgentSession) -> Vec<str> { s.state.with { mut st => [t.spec.def.name.clone() for t in st.tools] } }
+
+/// The system prompt, and the name and the description of each tool, for an export.
+pub fn AgentSession.system_context(s: AgentSession) -> SystemContext {
+    s.state.with { mut st => SystemContext { prompt: st.system_prompt.clone(), tools: [(t.spec.def.name.clone(), t.spec.def.description.clone()) for t in st.tools] } }
+}
+
+/// What runs the tool `name`.
+priv fn tool_source(s: AgentSession, name: str) -> ToolSource {
+    s.state.with { mut st =>
+        for t in st.tools { if t.spec.def.name == name { return t.source } }
+        // It is in the list of workflow prompts only.
+        if name == WORKFLOW_TOOL_NAME { .Workflow } else { .Host }
+    }
+}
+
+/// Runs every tool of the session, and passes the ones of the host on.
+priv layer SessionTools(s: AgentSession, e: Engine, kit: Toolkit): agent.Tools needs { agent.Tools, Io, Provider, Frontend } {
+    fn prepare_arguments(name: str, move args: core.Json) -> core.Json {
+        match tool_source(s, name) {
+            .Kit => provide { agent.Tools.None, agent.Tools.Basic(kit.basic) } { agent.Tools.prepare_arguments(name, move args) }
+            .Host => agent.Tools.prepare_arguments(name, move args)
+            _ => args
+        }
+    }
+
+    fn execute(call: agent.Call, update: agent.ToolResult -> ()) -> agent.ToolResult fails { ai.Error } {
+        match tool_source(s, call.name) {
+            .Kit => provide { agent.Tools.None, agent.Tools.Basic(kit.basic), SearchTools.Layer(kit.search) } { agent.Tools.execute(call, update)? }
+            .Host => agent.Tools.execute(call, update)?
+            .Subagents => control_tool(s, e, call)?
+            .Advisor => ask_advisor(s, e, call.cancel)?
+            .Workflow => run_workflow_tool(s, e, call)?
+            .Experiments => experiment_tool(s, kit, call)?
+        }
+    }
+}

@@ -1,6 +1,8 @@
-/// Everything that makes the agent loop a coding agent, below the session facade: session files,
-/// settings, skills, prompt templates, project instructions, the system prompt, trust, the choice
-/// of the model, compaction, export, and the requests to decision models.
+/// Everything that makes the agent loop a coding agent. [[coding.AgentSession]] is the object that
+/// every mode drives; `agent_session.blood` says how. Below it are session files, settings, skills,
+/// prompt templates, project instructions, the system prompt, trust, the choice of the model,
+/// compaction, export, and the requests to decision models. Beside it are the child agents:
+/// subagents, jobs and workflows.
 Package {
     name: "coding"
     deps: [
@@ -8,6 +10,9 @@ Package {
         Dep { name: "net", caps: [.Clock, .Random, .Net, .Scheduler, .Env], allow_ffi: true }
         Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
         Dep { name: "agent", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "rx" }
+        Dep { name: "schema" }
+        Dep { name: "workflow", caps: [.Scheduler] }
         Dep { name: "search", caps: [.Fs, .Env, .Scheduler], allow_ffi: true }
     ]
     caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]

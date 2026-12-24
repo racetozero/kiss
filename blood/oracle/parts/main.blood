@@ -69,8 +69,8 @@ priv fn workflow_frames(v: core.Json) -> core.Json {
     }
     let warn = small(v, "warn")
     let line = parts.workflow_progress_line(s, name, "⠋", warn, theme)
-    let plan = parts.plan_summary(parts.WorkflowPlan { name: name.clone(), description: description.clone(), phases: titles, estimated_agents: warn, source: "" })
-    let detail = parts.run_summary_detail(parts.RunSummary {
+    let plan = parts.plan_summary(coding.WorkflowPlan { name: name.clone(), description: description.clone(), phases: titles, estimated_agents: warn, source: "" })
+    let detail = parts.run_summary_detail(coding.RunSummary {
         id: 1, name: name.clone(), description: description.clone(), status: s.status, total_agents: s.total_agents(), finished_agents: s.finished_agents(), tokens: s.tokens, elapsed_ns: s.elapsed_ns
     })
     let view = parts.WorkflowView.new(name, description)
@@ -90,8 +90,8 @@ priv fn workflow_frames(v: core.Json) -> core.Json {
     row([core.Json.str(line), core.Json.str(plan), core.Json.str(detail), row(frames)])
 }
 
-priv fn job_of(v: core.Json) -> parts.JobSnapshot {
-    let status: parts.JobStatus = match text(v, "status") {
+priv fn job_of(v: core.Json) -> coding.JobSnapshot {
+    let status: coding.JobStatus = match text(v, "status") {
         "queued" => .Queued
         "running" => .Running
         "paused" => .Paused
@@ -99,8 +99,8 @@ priv fn job_of(v: core.Json) -> parts.JobSnapshot {
         "failed" => .Failed
         _ => .Stopped
     }
-    let interval: Option<parts.Interval> = if v.get_u64("interval") is .Some(n) { .Some(parts.Interval { secs: n / 1_000_000_000, nanos: (n % 1_000_000_000).to_u32() }) } else { .None }
-    parts.JobSnapshot {
+    let interval: Option<coding.Interval> = if v.get_u64("interval") is .Some(n) { .Some(coding.Interval { secs: n / 1_000_000_000, nanos: (n % 1_000_000_000).to_u32() }) } else { .None }
+    coding.JobSnapshot {
         id: number(v, "id"), kind: if text(v, "kind") == "loop" { .Loop } else { .Autoresearch }, goal: text(v, "goal"), status, iteration: number(v, "iteration").to_u32()
         limit: small(v, "limit"), interval, tokens: number(v, "tokens"), elapsed_ns: number(v, "elapsed"), session_id: text(v, "session")
         latest_result: maybe(v, "result"), error: maybe(v, "error")

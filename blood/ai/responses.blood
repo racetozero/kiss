@@ -114,6 +114,8 @@ priv fn read_sse(mut x: net.Exchange, each: (SseParser, SseEvent) -> Flow) -> Fl
         }
         if !open { parser.finish() }
         while parser.next() is .Some(event) {
+            // One read may bring many events, and an abort counts at once.
+            if std.tasks.scope_cancelled() { return .Aborted }
             let flow = each(parser, event)
             if !(flow is .Continue) { return flow }
         }

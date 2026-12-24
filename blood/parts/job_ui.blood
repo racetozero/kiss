@@ -22,7 +22,7 @@ pub struct JobView {
 /// Opens on the newest of `count` jobs.
 pub fn JobView.new(count: u64) -> JobView { JobView { selected: less(count, 1) } }
 
-pub fn JobView.handle_key(mut v: JobView, key: tui.KeyEvent, jobs: Vec<JobSnapshot>) -> JobViewAction {
+pub fn JobView.handle_key(mut v: JobView, key: tui.KeyEvent, jobs: Vec<coding.JobSnapshot>) -> JobViewAction {
     let chosen: Option<u64> = if jobs.is_empty() { .None } else { .Some(jobs[std.num.min(v.selected, jobs.len() - 1)].id) }
     match key.key {
         .Escape | .Left => {
@@ -46,13 +46,13 @@ pub fn JobView.handle_key(mut v: JobView, key: tui.KeyEvent, jobs: Vec<JobSnapsh
     .None
 }
 
-pub fn JobView.render(mut v: JobView, jobs: Vec<JobSnapshot>, width: u64, theme: tui.Theme) -> Vec<str> {
+pub fn JobView.render(mut v: JobView, jobs: Vec<coding.JobSnapshot>, width: u64, theme: tui.Theme) -> Vec<str> {
     if jobs.is_empty() { return [theme.fg("muted", "No loop or autoresearch jobs have run.")] }
     v.selected = std.num.min(v.selected, jobs.len() - 1)
     if v.detail { return job_detail(jobs[v.selected], v.scroll, width, theme) }
     let lines: Vec<str> = [theme.fg("accent", theme.bold("Jobs")), ""]
     for i in 0..jobs.len() {
-        let job: view JobSnapshot = jobs[i]
+        let job: view coding.JobSnapshot = jobs[i]
         let is_selected = i == v.selected
         let limit = if job.limit is .Some(n) { "$n" } else { "∞" }
         let text = "${if is_selected { "▸" } else { " " }} #${pad_end("${job.id}", 3)} ${pad_end(job.kind.label(), 12)} ${pad_end(job.status.label(), 9)} ${pad_start("${job.iteration}/$limit", 7)} ${pad_start(format_tokens(job.tokens), 8)}"
@@ -65,10 +65,10 @@ pub fn JobView.render(mut v: JobView, jobs: Vec<JobSnapshot>, width: u64, theme:
     lines
 }
 
-priv fn job_detail(job: JobSnapshot, scroll: u64, width: u64, theme: tui.Theme) -> Vec<str> {
+priv fn job_detail(job: coding.JobSnapshot, scroll: u64, width: u64, theme: tui.Theme) -> Vec<str> {
     let progress = "iteration ${job.iteration}"
     if job.limit is .Some(n) { progress.push("/$n") }
-    if job.interval is .Some(i) { progress.push(" · every ${format_interval(i)}") }
+    if job.interval is .Some(i) { progress.push(" · every ${coding.format_interval(i)}") }
     let state = "${job.status.label()} · $progress · ${format_tokens(job.tokens)} tokens · ${format_elapsed(job.elapsed_ns)}"
     let lines: Vec<str> = [
         "${theme.fg("accent", theme.bold("${job.kind.label()} #${job.id}"))} ${theme.fg(job_color(job.status), state)}"
@@ -92,7 +92,7 @@ priv fn job_detail(job: JobSnapshot, scroll: u64, width: u64, theme: tui.Theme) 
     lines
 }
 
-priv fn job_color(s: JobStatus) -> str {
+priv fn job_color(s: coding.JobStatus) -> str {
     match s {
         .Queued => "dim"
         .Running => "accent"
@@ -117,12 +117,12 @@ test "status colors cover every terminal state" {
 }
 
 test "keys act on the selected job and leave the detail first" {
-    let job = JobSnapshot {
-        id: 7, kind: .Loop, goal: "goal", status: .Running, iteration: 2, limit: .Some(5), interval: .Some(Interval { secs: 90 }), tokens: 1500
+    let job = coding.JobSnapshot {
+        id: 7, kind: .Loop, goal: "goal", status: .Running, iteration: 2, limit: .Some(5), interval: .Some(coding.Interval { secs: 90 }), tokens: 1500
         elapsed_ns: 75_000_000_000, session_id: "s", latest_result: .None, error: .None
     }
-    let older = JobSnapshot { id: 3, ..job.clone() }
-    let jobs: Vec<JobSnapshot> = [older, job]
+    let older = coding.JobSnapshot { id: 3, ..job.clone() }
+    let jobs: Vec<coding.JobSnapshot> = [older, job]
     let v = JobView.new(2)
     assert v.handle_key(tui.KeyEvent.char('x'), jobs) == .Stop(7)
     assert v.handle_key(tui.KeyEvent { key: .Up }, jobs) == .None
