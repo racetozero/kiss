@@ -1,0 +1,75 @@
+/// Text helpers that follow Rust's `str` methods, where `std.text` differs: whitespace is Unicode
+/// White_Space, and a `\r` at the very end of a text is kept.
+namespace diagrams
+
+/// Bytes `from..to` of `s`, borrowed. A bare `s[from..to]` passed to `push` would be a copy.
+priv fn cut(s: view str, from: u64, to: u64) -> view str { s[from..to] }
+
+/// `s` without leading white space.
+priv fn trim_start(s: str) -> view str {
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if !std.text.is_whitespace(d.c) { break }
+        at += d.len
+    }
+    s[at..]
+}
+
+priv fn trim_end(s: str) -> view str {
+    let end = s.len()
+    while end > 0 {
+        let at = std.text.char_start_before(s, end)
+        if !std.text.is_whitespace(std.text.decode_char(s, at).c) { break }
+        end = at
+    }
+    s[..end]
+}
+
+priv fn trim(s: str) -> view str { trim_start(trim_end(s)) }
+
+/// The words of `s`: runs of characters that are not white space.
+priv fn words(s: view str) -> Vec<view str> {
+    let out: Vec<view str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if std.text.is_whitespace(d.c) {
+            if from < at { out.push(cut(s, from, at)) }
+            from = at + d.len
+        }
+        at += d.len
+    }
+    if from < at { out.push(cut(s, from, at)) }
+    out
+}
+
+/// The lines of `s` as Rust's `str::lines` reads them.
+priv fn lines(s: view str) -> Vec<view str> {
+    let out: Vec<view str> = []
+    let from: u64 = 0
+    let b: [u8] = s
+    for i in 0..b.len() {
+        if b[i] != '\n' { continue }
+        let end = if i > from && b[i - 1] == '\r' { i - 1 } else { i }
+        out.push(cut(s, from, end))
+        from = i + 1
+    }
+    if from < b.len() { out.push(cut(s, from, s.len())) }
+    out
+}
+
+priv fn strip_prefix(s: str, prefix: str) -> Option<view str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..]) } else { .None }
+}
+
+test "x" {
+    let v = " a b\u{3000}c ".clone()
+    let w = words(v)
+    assert w.len() == 3
+    assert trim(v) == "a b\u{3000}c"
+    let .Some(x) = strip_prefix(v, " a") else { return }
+    assert trim(x).len() == 5
+    assert lines("a\r\nb\r")[1] == "b\r"
+}

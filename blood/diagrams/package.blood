@@ -1,0 +1,6 @@
+/// LaTeX math as Unicode text and Mermaid diagrams as box drawings, byte-identical to the Rust
+/// crates `mdwright-latex` 0.1.3 and `mermaid-text` 0.58.0 as kiss calls them. `LICENSES.md` holds
+/// the notices of the crates this package is translated from.
+Package {
+    name: "diagrams"
+}
