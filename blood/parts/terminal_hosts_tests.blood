@@ -22,6 +22,9 @@ priv fn calls_of(h: HostLog) -> Vec<Vec<str>> needs { std.sys.Fs } {
     out
 }
 
+/// Leaves the hosts time to do something that they must not do.
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(ms)) ?? () }
+
 /// The calls as soon as they are what the test waits for, or after five seconds.
 @inline
 priv fn wait_calls(h: HostLog, is_right: Vec<Vec<str>> -> bool) -> Vec<Vec<str>> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
@@ -90,7 +93,7 @@ test "native hosts deliver state resume and cleanup" {
             checks.push(("status", any_with(second, "kiss-surface-3") && !second.any({ call => starts(call, ["notify"]) })))
 
             for _ in 0u64..1000 { hosts.update(.Idle, facts(m), args) }
-            std.tasks.sleep(std.time.millis(80)) ?? ()
+            pause(80)
             checks.push(("no repeats", calls_of(one).len() == first.len() && calls_of(two).len() == second.len()))
 
             hosts.update(.Working, facts(m), args)
@@ -323,7 +326,7 @@ test "herdr socket reports without launching cli" {
             let running = fork { hosts.run() }
             hosts.update(.Blocked { kind: .Permission, message: "Approve tool" }, facts(m), args)
             let end = std.sys.Clock.now() + 5_000_000_000
-            while requests.with({ mut all => all.len() }) < 2 && std.sys.Clock.now() < end { std.tasks.sleep(std.time.millis(10)) ?? () }
+            while requests.with({ mut all => all.len() }) < 2 && std.sys.Clock.now() < end { pause(10) }
             hosts.shutdown()
             running.join_ok()
             server.join_ok()

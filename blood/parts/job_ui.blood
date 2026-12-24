@@ -12,6 +12,7 @@ pub enum JobViewAction {
     Stop(u64)
 }
 
+@derive(Copy)
 pub struct JobView {
     priv selected: u64
     priv detail: bool = false
@@ -121,7 +122,7 @@ test "keys act on the selected job and leave the detail first" {
         elapsed_ns: 75_000_000_000, session_id: "s", latest_result: .None, error: .None
     }
     let older = coding.JobSnapshot { id: 3, ..job.clone() }
-    let jobs: Vec<coding.JobSnapshot> = [older.clone(), job.clone()]
+    let jobs: Vec<coding.JobSnapshot> = [older, job]
     let v = JobView.new(2)
     assert v.handle_key(tui.KeyEvent.char('x'), jobs) == .Stop(7)
     assert v.handle_key(tui.KeyEvent { key: .Up }, jobs) == .None

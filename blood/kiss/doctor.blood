@@ -43,7 +43,7 @@ priv struct CheckResult { target: Target, status: CheckStatus, detail: str }
 
 priv struct LocalCheck { name: str, status: CheckStatus, detail: str }
 
-priv fn doctor(c: ai.Client, summary: bool) -> u8 needs { Io, std.sys.Stdio } fails { ai.Error } {
+priv fn doctor(c: ai.Client, summary: bool) -> u8 needs { Io, std.sys.Stdio } {
     let registry = ai.Registry.load(c, .None)
     let local = local_checks(c, registry)
     let targets = provider_targets(c, registry)
