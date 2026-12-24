@@ -45,7 +45,7 @@ priv fn is_entity_name(s: str) -> bool {
 priv fn parse_er_diagram(source: str) -> ErDiagram fails { Refusal } {
     let rows = statement_lines(source)
     if rows.is_empty() { fail .Broken("missing `erDiagram` header line") }
-    if !rows[0].eq_ignore_ascii_case("erdiagram") { fail .Broken("expected `erDiagram` header, got ${debug_text(rows[0])}") }
+    if !rows[0].eq_ignore_ascii_case("erdiagram") { fail broken("expected `erDiagram` header, got ", rows[0]) }
     let d = ErDiagram { names: Map.new() }
     let open = NONE
     for i in 1..rows.len() {
@@ -120,7 +120,6 @@ priv fn parse_attribute_list(list: view str) -> Vec<Attribute> {
 
 /// `type name PK,FK "comment"`.
 priv fn parse_attribute(line: view str) -> Attribute fails { Refusal } {
-    let shown = debug_text(line)
     let head: view str = line
     let close = line.rfind("\"") ?? 0
     if close > 0 {
@@ -128,14 +127,14 @@ priv fn parse_attribute(line: view str) -> Attribute fails { Refusal } {
         if open != NONE { head = cut(line, 0, open) }
     }
     let parts = words(head)
-    if parts.is_empty() { fail .Broken("attribute row missing type: $shown") }
-    if parts.len() == 1 { fail .Broken("attribute row missing name: $shown") }
+    if parts.is_empty() { fail broken("attribute row missing type: ", line) }
+    if parts.len() == 1 { fail broken("attribute row missing name: ", line) }
     let keys = ""
     for i in 2..parts.len() {
         for part in parts_of(parts[i], ',') {
             let key = trim(part)
             if key.is_empty() { continue }
-            if !(key is "PK" | "FK" | "UK") { fail .Broken("unknown attribute key ${debug_text(key)} (expected PK / FK / UK) in $shown") }
+            if !(key is "PK" | "FK" | "UK") { fail .Broken("unknown attribute key ${debug_text(key)} (expected PK / FK / UK) in ${debug_text(line)}") }
             if !keys.is_empty() { keys.push(",") }
             keys.push(key)
         }
@@ -145,29 +144,28 @@ priv fn parse_attribute(line: view str) -> Attribute fails { Refusal } {
 
 /// `CUSTOMER ||--o{ ORDER : places`.
 priv fn read_link(mut d: ErDiagram, line: view str) fails { Refusal } {
-    let shown = debug_text(line)
     let colon = line.find(":") ?? line.len()
     let head = trim_end(cut(line, 0, colon))
     let at: u64 = 0
     while at + 1 < head.len() && !cut_is(head, at, "--") && !cut_is(head, at, "..") { at += 1 }
-    if at + 1 >= head.len() { fail .Broken("relationship line missing `--` or `..` connector: $shown") }
+    if at + 1 >= head.len() { fail broken("relationship line missing `--` or `..` connector: ", line) }
     let left = words(cut(head, 0, at))
     let right = words(cut(head, at + 2, head.len()))
-    if left.len() < 2 { fail .Broken("left side missing entity name + cardinality: $shown") }
+    if left.len() < 2 { fail broken("left side missing entity name + cardinality: ", line) }
     let from_sign: u32 = match left[left.len() - 1] {
         "||" => '1'
         "|o" => '?'
         "}|" => '+'
         "}o" => '*'
-        _ => fail .Broken("invalid left-side cardinality ${debug_text(left[left.len() - 1])} (expected ||, |o, }|, or }o) in $shown")
+        _ => fail .Broken("invalid left-side cardinality ${debug_text(left[left.len() - 1])} (expected ||, |o, }|, or }o) in ${debug_text(line)}")
     }
-    if right.len() < 2 { fail .Broken("right side missing cardinality + entity name: $shown") }
+    if right.len() < 2 { fail broken("right side missing cardinality + entity name: ", line) }
     let to_sign: u32 = match right[0] {
         "||" => '1'
         "o|" => '?'
         "|{" => '+'
         "o{" => '*'
-        _ => fail .Broken("invalid right-side cardinality ${debug_text(right[0])} (expected ||, o|, |{, or o{) in $shown")
+        _ => fail .Broken("invalid right-side cardinality ${debug_text(right[0])} (expected ||, o|, |{, or o{) in ${debug_text(line)}")
     }
     let block = trim(cut(head, 0, at))
     let from = d.entity(trim_end(cut(block, 0, block.len() - left[left.len() - 1].len())))

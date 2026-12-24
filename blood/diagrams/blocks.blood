@@ -39,7 +39,7 @@ priv fn draw_blocks_diagram(source: str, budget: u64) -> str fails { Refusal } {
     if rows.is_empty() { fail .Broken("missing `block-beta` or `block` header line") }
     let word = first_word(rows[0])
     if !word.eq_ignore_ascii_case("block-beta") && !word.eq_ignore_ascii_case("block") {
-        fail .Broken("expected `block-beta` or `block` header, got ${debug_text(rows[0])}")
+        fail broken("expected `block-beta` or `block` header, got ", rows[0])
     }
     let columns: u64 = 1
     let tiles: Vec<Tile> = []
@@ -235,7 +235,7 @@ priv fn push_links(mut out: str, links: Vec<TileLink>) {
 priv fn parse_tile_link(line: view str) -> TileLink fails { Refusal } {
     let at = line.find("-->") ?? 0
     let from = trim(cut(line, 0, at))
-    if from.is_empty() { fail .Broken("edge has empty source in ${debug_text(line)}") }
+    if from.is_empty() { fail broken("edge has empty source in ", line) }
     let to = trim(cut(line, at + 3, line.len()))
     let label: Option<str> = .None
     let close = if to.starts_with("|") { to.rfind("|") ?? 0 } else { 0 }
@@ -243,7 +243,7 @@ priv fn parse_tile_link(line: view str) -> TileLink fails { Refusal } {
         label = .Some(trim(cut(to, 1, close)).to_owned())
         to = trim(cut(to, close + 1, to.len()))
     }
-    if to.is_empty() { fail .Broken("edge has empty target in ${debug_text(line)}") }
+    if to.is_empty() { fail broken("edge has empty target in ", line) }
     TileLink { from: from.to_owned(), to: to.to_owned(), label }
 }
 
@@ -296,7 +296,7 @@ priv fn draw_packet(source: str, budget: u64) -> str fails { Refusal } {
     if rows.is_empty() { fail .Broken("missing `packet-beta` or `packet` header line") }
     let word = first_word(rows[0])
     if !word.eq_ignore_ascii_case("packet-beta") && !word.eq_ignore_ascii_case("packet") {
-        fail .Broken("expected `packet-beta` or `packet` header, got ${debug_text(rows[0])}")
+        fail broken("expected `packet-beta` or `packet` header, got ", rows[0])
     }
     let title: Option<str> = .None
     let fields: Vec<Field> = []
@@ -379,12 +379,12 @@ priv fn parse_field(line: view str) -> Field fails { Refusal } {
     let range = trim(cut(line, 0, colon))
     let dash = range.find("-") ?? NONE
     let (start, end) = if dash == NONE {
-        let bit = parse_uint(range, most) ?? fail .Broken("invalid bit index ${debug_text(range)}")
+        let bit = parse_uint(range, most) ?? fail broken("invalid bit index ", range)
         (bit, bit)
     } else {
         let (a, b) = (trim(cut(range, 0, dash)), trim(cut(range, dash + 1, range.len())))
-        let first = parse_uint(a, most) ?? fail .Broken("invalid bit range start ${debug_text(a)} in ${debug_text(range)}")
-        let last = parse_uint(b, most) ?? fail .Broken("invalid bit range end ${debug_text(b)} in ${debug_text(range)}")
+        let first = parse_uint(a, most) ?? fail broken_in("invalid bit range start ", a, range)
+        let last = parse_uint(b, most) ?? fail broken_in("invalid bit range end ", b, range)
         (first, last)
     }
     let label = trim(cut(line, colon + 1, line.len()))

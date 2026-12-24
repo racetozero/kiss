@@ -153,7 +153,7 @@ priv fn parse_sequence(source: str) -> Sequence fails { Refusal } {
                 s.teams.push(t.clone())
                 team = .None
             } else {
-                fail .Broken("unexpected line inside `box` group (only `participant`/`actor`/`end` are valid inside a box): ${debug_text(line)}")
+                fail broken("unexpected line inside `box` group (only `participant`/`actor`/`end` are valid inside a box): ", line)
             }
             continue
         }
@@ -198,7 +198,7 @@ priv fn parse_sequence(source: str) -> Sequence fails { Refusal } {
             let _ = s.declare(rest)?
             continue
         }
-        let .Some(found) = read_message(line) else { fail .Broken("unrecognised sequence diagram line: ${debug_text(line)}") }
+        let .Some(found) = read_message(line) else { fail broken("unrecognised sequence diagram line: ", line) }
         let from = s.person(found.from)
         if from == NONE { from = s.add_person(found.from.clone(), found.from.clone()) }
         let to = s.person(found.to)

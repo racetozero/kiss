@@ -239,15 +239,14 @@ priv fn reduce_crossings(dag: Dag, touching: Vec<Vec<u64>>, mut levels: Vec<Vec<
 
 priv fn order_by_median(dag: Dag, touching: Vec<Vec<u64>>, slots: Slots, mut level: Vec<u64>) {
     // Twice the median, so that a half stays an integer.
-    let keyed: Vec<(u64, u64)> = Vec.with_capacity(level.len())
+    let keys: Vec<u64> = Vec.with_capacity(level.len())
     let near: Vec<u64> = []
     for i in 0..level.len() {
         near.clear()
         connected(dag, touching, slots, level[i], mut near)
-        keyed.push((if near.is_empty() { 2 * i } else { doubled_median(mut near) }, level[i]))
+        keys.push(if near.is_empty() { 2 * i } else { doubled_median(mut near) })
     }
-    keyed.sort_by { a, b => a.0.cmp(b.0) }
-    for i in 0..level.len() { level[i] = keyed[i].1 }
+    level = [level[i] for i in rising(keys)]
 }
 
 priv fn doubled_median(mut xs: Vec<u64>) -> u64 {
@@ -293,10 +292,8 @@ priv fn group_by_root(dag: Dag, level: Vec<u64>) -> Vec<u64> {
         groups[at].0 += i
         groups[at].1.push(level[i])
     }
-    // The means `a.0 / a.1.len()` compared without rounding.
-    groups.sort_by { a, b => (a.0 * b.1.len()).cmp(b.0 * a.1.len()) }
     let out: Vec<u64> = Vec.with_capacity(level.len())
-    for group in groups { out.append_copy(group.1) }
+    for i in rising([ratio_key(g.0, g.1.len()) for g in groups]) { out.append_copy(groups[i].1) }
     out
 }
 
@@ -401,15 +398,11 @@ priv fn compact_clusters(dag: Dag, levels: Vec<Vec<u64>>, owners: Vec<Vec<u64>>,
         }
         if members.len() <= 1 { continue }
         let middle = if node_count > 0 { node_sum / node_count } else { sum / count }
-        let far: Vec<(u64, u64, u64)> = []
-        for m in members {
-            let center = xs[m.0][m.1] + widths[m.0][m.1] / 2
-            far.push((m.0, m.1, distance(center, middle)))
-        }
-        far.sort_by { a, b => b.2.cmp(a.2) }
-        for m in far {
-            let (level, i, away) = m
-            if away < CLUSTER_GAP { continue }
+        // From the farthest to the nearest.
+        let away = [distance(xs[m.0][m.1] + widths[m.0][m.1] / 2, middle) for m in members]
+        for k in rising([NONE - a for a in away]) {
+            let (level, i) = members[k]
+            if away[k] < CLUSTER_GAP { continue }
             let half = widths[level][i] / 2
             let x = xs[level][i]
             let center = x + half
@@ -466,7 +459,7 @@ priv fn span_over(a: Span, b: Span) -> Span {
 
 /// The clusters, each one after all it contains.
 priv fn inner_first(dag: Dag) -> Vec<u64> {
-    let keyed: Vec<(u64, u64)> = []
+    let keys: Vec<u64> = []
     for i in 0..dag.clusters.len() {
         let depth: u64 = 0
         let at = dag.clusters[i].parent
@@ -474,10 +467,9 @@ priv fn inner_first(dag: Dag) -> Vec<u64> {
             depth += 1
             at = dag.clusters[at].parent
         }
-        keyed.push((depth, i))
+        keys.push(NONE - depth)
     }
-    keyed.sort_by { a, b => b.0.cmp(a.0) }
-    [k.1 for k in keyed]
+    rising(keys)
 }
 
 /// Moves clusters apart that share a level and overlap.
@@ -530,8 +522,7 @@ priv fn part_clusters(dag: Dag, level_of: Vec<u64>, mut node_x: Vec<u64>) {
         let moved = false
         for family in families {
             if family.len() < 2 { continue }
-            let row = family.clone()
-            row.sort_by { a, b => boxes[a].low.cmp(boxes[b].low) }
+            let row = [family[i] for i in rising([boxes[c].low for c in family])]
             for i in 0..row.len() {
                 let c = row[i]
                 let frontier: u64 = 0
@@ -569,7 +560,7 @@ priv fn part_nodes(dag: Dag, level_of: Vec<u64>, mut node_x: Vec<u64>) {
     let rows: Vec<Vec<u64>> = Vec.from_fn(depth) { _ => [] }
     for node in 0..level_of.len() { rows[level_of[node]].push(node) }
     for row in mut rows {
-        row.sort_by { a, b => node_x[a].cmp(node_x[b]) }
+        row = [row[i] for i in rising([node_x[node] for node in row])]
         for i in 1..row.len() {
             let (left, right) = (row[i - 1], row[i])
             let (a, b) = (dag.owner[left], dag.owner[right])

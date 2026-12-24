@@ -334,12 +334,10 @@ priv fn attach_edges(g: Graph, spots: Vec<Cell>, geoms: Vec<Geom>, dirs: Vec<Dir
             let inner = false
             if leaving {
                 if fan {
-                    group.sort_by { a, b => {
-                        let (x, y) = (ends[a], ends[b])
-                        distance(x.from.col, x.to.col).cmp(distance(y.from.col, y.to.col))
-                            .then(x.to.row.cmp(y.to.row))
-                            .then(x.to.col.cmp(y.to.col))
-                    } }
+                    // By distance, then by the row and column of the other end.
+                    group = [group[i] for i in rising([ends[e].to.col for e in group])]
+                    group = [group[i] for i in rising([ends[e].to.row for e in group])]
+                    group = [group[i] for i in rising([distance(ends[e].from.col, ends[e].to.col) for e in group])]
                 }
             } else {
                 let side = true
@@ -350,7 +348,8 @@ priv fn attach_edges(g: Graph, spots: Vec<Cell>, geoms: Vec<Geom>, dirs: Vec<Dir
                     across = !is_horizontal(dirs[group[0]])
                 } else if fan {
                     inner = true
-                    group.sort_by { a, b => ends[a].from.row.cmp(ends[b].from.row).then(ends[a].from.col.cmp(ends[b].from.col)) }
+                    group = [group[i] for i in rising([ends[e].from.col for e in group])]
+                    group = [group[i] for i in rising([ends[e].from.row for e in group])]
                 }
             }
             let (low, size) = if across { (spots[node].row, geoms[node].height) } else { (spots[node].col, geoms[node].width) }

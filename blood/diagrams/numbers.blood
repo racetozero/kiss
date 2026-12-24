@@ -1,6 +1,18 @@
 /// Numbers and quoted texts as Rust's `parse` and `{:?}` treat them.
 namespace diagrams
 
+/// The places of `keys` from the smallest key to the largest; equal ones stay in order. Every sort of
+/// the package goes through here, because each `sort_by` adds 13 KB to the binary.
+priv fn rising(keys: Vec<u64>) -> Vec<u64> {
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() { pairs.push((keys[i], i)) }
+    pairs.sort()
+    [p.1 for p in pairs]
+}
+
+/// `a / b` as a number that sorts exactly like the fraction, for counts below 65,536.
+priv fn ratio_key(a: u64, b: u64) -> u64 { (std.num.min(a, 0xFFFF_FFFF) << 32) / b }
+
 /// An optional `+` and digits, at most `max`.
 priv fn parse_uint(s: str, max: u64) -> Option<u64> {
     let b: [u8] = s
@@ -133,3 +145,11 @@ priv fn debug_text(s: str) -> str {
     out.push("\"")
     out
 }
+
+/// A refusal whose message ends in a quoted text. Out of line, because there are a hundred of them.
+@cold
+priv fn broken(before: str, text: view str) -> Refusal { .Broken("$before${debug_text(text)}") }
+
+/// The same, with the line that the text is in.
+@cold
+priv fn broken_in(before: str, text: view str, line: view str) -> Refusal { .Broken("$before${debug_text(text)} in ${debug_text(line)}") }

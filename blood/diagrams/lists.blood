@@ -33,13 +33,13 @@ priv fn draw_pie(source: str, width: u64) -> str fails { Refusal } {
     let rows = statement_lines(source)
     if rows.is_empty() { fail .Broken("missing `pie` header line") }
     let head = first_word(rows[0])
-    if !head.eq_ignore_ascii_case("pie") { fail .Broken("expected `pie` header, got ${debug_text(head)}") }
+    if !head.eq_ignore_ascii_case("pie") { fail broken("expected `pie` header, got ", head) }
     let rest = trim(cut(rows[0], head.len(), rows[0].len()))
     let show_data = first_word(rest).eq_ignore_ascii_case("showData")
     if show_data { rest = trim(cut(rest, 8, rest.len())) }
     let word = first_word(rest)
     let title: view str = trim(cut(rest, word.len(), rest.len()))
-    if !word.is_empty() && !word.eq_ignore_ascii_case("title") { fail .Broken("unexpected token after `pie` header: ${debug_text(word)}") }
+    if !word.is_empty() && !word.eq_ignore_ascii_case("title") { fail broken("unexpected token after `pie` header: ", word) }
 
     let slices: Vec<Slice> = []
     let total: f64 = 0.0
@@ -89,16 +89,15 @@ priv fn draw_pie(source: str, width: u64) -> str fails { Refusal } {
 
 /// `"label" : value`.
 priv fn parse_slice(line: view str) -> Slice fails { Refusal } {
-    let shown = debug_text(line)
-    if !line.starts_with("\"") { fail .Broken("pie slice must start with a quoted label: $shown") }
+    if !line.starts_with("\"") { fail broken("pie slice must start with a quoted label: ", line) }
     let close = line.find_from("\"", 1) ?? 0
-    if close == 0 { fail .Broken("pie slice label is missing closing quote: $shown") }
+    if close == 0 { fail broken("pie slice label is missing closing quote: ", line) }
     let after = trim_start(cut(line, close + 1, line.len()))
-    if !after.starts_with(":") { fail .Broken("pie slice missing `:` between label and value: $shown") }
+    if !after.starts_with(":") { fail broken("pie slice missing `:` between label and value: ", line) }
     let text = trim(cut(after, 1, after.len()))
-    let .Some(value) = parse_float(text) else { fail .Broken("pie slice value is not numeric: ${debug_text(text)} in $shown") }
+    let .Some(value) = parse_float(text) else { fail broken_in("pie slice value is not numeric: ", text, line) }
     if !std.f64.is_finite(value) || value <= 0.0 {
-        fail .Broken("pie slice value must be a positive finite number: ${float_text(value)} in $shown")
+        fail .Broken("pie slice value must be a positive finite number: ${float_text(value)} in ${debug_text(line)}")
     }
     Slice { label: cut(line, 1, close).to_owned(), value }
 }
@@ -106,7 +105,7 @@ priv fn parse_slice(line: view str) -> Slice fails { Refusal } {
 priv fn draw_journey(source: str) -> str fails { Refusal } {
     let rows = statement_lines(source)
     if rows.is_empty() { fail .Broken("missing `journey` header line") }
-    if !rows[0].eq_ignore_ascii_case("journey") { fail .Broken("expected `journey` header, got ${debug_text(rows[0])}") }
+    if !rows[0].eq_ignore_ascii_case("journey") { fail broken("expected `journey` header, got ", rows[0]) }
     let title: view str = ""
     let titled = false
     let names: Vec<view str> = []
@@ -155,16 +154,15 @@ priv struct Visit {
 
 /// `title: score: actor, actor`.
 priv fn parse_visit(line: view str) -> Visit fails { Refusal } {
-    let shown = debug_text(line)
     let first = line.find(":") ?? line.len()
     let title = trim(cut(line, 0, first))
-    if title.is_empty() { fail .Broken("task line missing title: $shown") }
-    if first == line.len() { fail .Broken("task line missing score: $shown") }
+    if title.is_empty() { fail broken("task line missing title: ", line) }
+    if first == line.len() { fail broken("task line missing score: ", line) }
     let second = line.find_from(":", first + 1) ?? line.len()
     let text = trim(cut(line, first + 1, second))
-    let .Some(score) = parse_int(text, 2_147_483_647) else { fail .Broken("task score is not an integer: ${debug_text(text)} in $shown") }
-    if score < 1 || score > 5 { fail .Broken("task score must be between 1 and 5, got $score in $shown") }
-    if second == line.len() { fail .Broken("task line missing actors: $shown") }
+    let .Some(score) = parse_int(text, 2_147_483_647) else { fail broken_in("task score is not an integer: ", text, line) }
+    if score < 1 || score > 5 { fail .Broken("task score must be between 1 and 5, got $score in ${debug_text(line)}") }
+    if second == line.len() { fail broken("task line missing actors: ", line) }
     let actors = ""
     let list: view str = cut(line, second + 1, line.len())
     for part in parts_of(list, ',') {
@@ -173,14 +171,14 @@ priv fn parse_visit(line: view str) -> Visit fails { Refusal } {
         if !actors.is_empty() { actors.push(", ") }
         actors.push(actor)
     }
-    if actors.is_empty() { fail .Broken("task line has no actors: $shown") }
+    if actors.is_empty() { fail broken("task line has no actors: ", line) }
     Visit { title: title.to_owned(), score: score.to_u64(), actors }
 }
 
 priv fn draw_timeline(source: str, width: u64) -> str fails { Refusal } {
     let rows = statement_lines(source)
     if rows.is_empty() { fail .Broken("missing `timeline` header line") }
-    if !rows[0].eq_ignore_ascii_case("timeline") { fail .Broken("expected `timeline` header, got ${debug_text(rows[0])}") }
+    if !rows[0].eq_ignore_ascii_case("timeline") { fail broken("expected `timeline` header, got ", rows[0]) }
     let title: view str = ""
     let names: Vec<view str> = []
     // For each section its lines: a period, `:` and events between more of them.
@@ -243,7 +241,7 @@ priv fn draw_mindmap(source: str, width: u64) -> str fails { Refusal } {
         let line = trim(without_comment(raw))
         if line.is_empty() { continue }
         if !started {
-            if !line.eq_ignore_ascii_case("mindmap") { fail .Broken("expected `mindmap` header, got ${debug_text(line)}") }
+            if !line.eq_ignore_ascii_case("mindmap") { fail broken("expected `mindmap` header, got ", line) }
             started = true
             continue
         }

@@ -21,12 +21,7 @@ priv struct Rect {
 priv fn route_edges(mut g: Grid, direction: Direction, ends: Vec<Ends>, tips: Vec<u32>, back: Vec<bool>) -> Vec<Vec<Cell>> {
     let across = is_horizontal(direction)
     let paths: Vec<Vec<Cell>> = Vec.from_fn(ends.len()) { _ => [] }
-    let order: Vec<(u64, u64)> = []
-    for e in 0..ends.len() {
-        order.push((distance(ends[e].from.col, ends[e].to.col) + distance(ends[e].from.row, ends[e].to.row), e))
-    }
-    order.sort_by { a, b => a.0.cmp(b.0) }
-    for (_, e) in order {
+    for e in rising([distance(e.from.col, e.to.col) + distance(e.from.row, e.to.row) for e in ends]) {
         let (from, to) = (ends[e].from, ends[e].to)
         let path = if back[e] {
             route_edge(mut g, from, to, across, tips[e], true)

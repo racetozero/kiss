@@ -19,7 +19,7 @@ priv const QUADRANT_ROWS: u64 = 20
 priv fn draw_quadrants(source: str, budget: u64) -> str fails { Refusal } {
     let rows = statement_lines(source)
     if rows.is_empty() { fail .Broken("missing `quadrantChart` header line") }
-    if !rows[0].eq_ignore_ascii_case("quadrantChart") { fail .Broken("expected `quadrantChart` header, got ${debug_text(rows[0])}") }
+    if !rows[0].eq_ignore_ascii_case("quadrantChart") { fail broken("expected `quadrantChart` header, got ", rows[0]) }
     let title: Option<str> = .None
     // The names at the low and the high end of each axis.
     let axes: [Option<(str, str)>; 2] = [.None, .None]
@@ -76,14 +76,10 @@ priv fn draw_quadrants(source: str, budget: u64) -> str fails { Refusal } {
     c.write(QUADRANT_ROWS, less(center - 2, str_width(names[2])), names[2])
     c.write(QUADRANT_ROWS, center + 2, names[3])
 
-    let order: Vec<u64> = []
-    for i in 0..points.len() {
-        order.push(i)
-        c.put(point_row(points[i]), point_col(points[i], width), 0xB7)
-    }
-    // From right to left, so that a label can use the space before its point.
-    order.sort_by { a, b => if points[a].x > points[b].x { .Less } else if points[a].x < points[b].x { .Greater } else { .Equal } }
-    for i in order {
+    for p in points { c.put(point_row(p), point_col(p, width), 0xB7) }
+    // From right to left, so that a label can use the space before its point. The bits of floats that are
+    // not negative sort like the floats; adding 0 turns -0 into 0.
+    for i in rising([NONE - (p.x + 0.0).to_bits() for p in points]) {
         let (row, col) = (point_row(points[i]), point_col(points[i], width))
         let label = " ${points[i].name} (${std.text.fmt_f64_fixed_ties_even(points[i].x, 2)},${std.text.fmt_f64_fixed_ties_even(points[i].y, 2)})"
         let cells = str_width(label)
@@ -110,20 +106,19 @@ priv fn draw_quadrants(source: str, budget: u64) -> str fails { Refusal } {
 
 /// `name: [x, y]` with numbers from 0 to 1.
 priv fn parse_point(line: view str) -> Point fails { Refusal } {
-    let shown = debug_text(line)
     let colon = line.find(": [") ?? 0
     let name = trim(cut(line, 0, colon))
-    if name.is_empty() { fail .Broken("point name is empty in $shown") }
+    if name.is_empty() { fail broken("point name is empty in ", line) }
     let close = line.find_from("]", colon + 3) ?? NONE
-    if close == NONE { fail .Broken("malformed point syntax — missing `]` in $shown") }
+    if close == NONE { fail broken("malformed point syntax — missing `]` in ", line) }
     let inner: view str = cut(line, colon + 3, close)
     let comma = inner.find(",") ?? NONE
-    if comma == NONE { fail .Broken("malformed point syntax — expected `x, y` inside brackets in $shown") }
+    if comma == NONE { fail broken("malformed point syntax — expected `x, y` inside brackets in ", line) }
     let (first, second) = (cut(inner, 0, comma), cut(inner, comma + 1, inner.len()))
-    let .Some(x) = parse_float(trim(first)) else { fail .Broken("invalid x coordinate ${debug_text(first)} in $shown") }
-    let .Some(y) = parse_float(trim(second)) else { fail .Broken("invalid y coordinate ${debug_text(second)} in $shown") }
-    if !(x >= 0.0 && x <= 1.0) { fail .Broken("x coordinate ${float_text(x)} is outside [0, 1] in $shown") }
-    if !(y >= 0.0 && y <= 1.0) { fail .Broken("y coordinate ${float_text(y)} is outside [0, 1] in $shown") }
+    let .Some(x) = parse_float(trim(first)) else { fail broken_in("invalid x coordinate ", first, line) }
+    let .Some(y) = parse_float(trim(second)) else { fail broken_in("invalid y coordinate ", second, line) }
+    if !(x >= 0.0 && x <= 1.0) { fail .Broken("x coordinate ${float_text(x)} is outside [0, 1] in ${debug_text(line)}") }
+    if !(y >= 0.0 && y <= 1.0) { fail .Broken("y coordinate ${float_text(y)} is outside [0, 1] in ${debug_text(line)}") }
     Point { name: name.to_owned(), x, y }
 }
 
@@ -162,7 +157,7 @@ priv fn draw_sankey(source: str, budget: u64) -> str fails { Refusal } {
         if !started {
             let word = first_word(line)
             if !word.eq_ignore_ascii_case("sankey-beta") && !word.eq_ignore_ascii_case("sankey") {
-                fail .Broken("expected `sankey-beta` header, got ${debug_text(line)}")
+                fail broken("expected `sankey-beta` header, got ", line)
             }
             started = true
         } else if !line.starts_with("accTitle") && !line.starts_with("accDescr") {
@@ -244,7 +239,6 @@ priv fn sankey_comment(line: view str) -> u64 {
 
 /// `source,target,value`, where names can be in quotes.
 priv fn parse_flow(line: view str) -> Flow3 fails { Refusal } {
-    let shown = debug_text(line)
     let parts: Vec<view str> = []
     let quote: u8 = 0
     let from: u64 = 0
@@ -260,18 +254,18 @@ priv fn parse_flow(line: view str) -> Flow3 fails { Refusal } {
         }
     }
     parts.push(trim(cut(line, from, line.len())))
-    if parts.len() != 3 { fail .Broken("expected 3 CSV fields (source,target,value), got ${parts.len()} in $shown") }
+    if parts.len() != 3 { fail .Broken("expected 3 CSV fields (source,target,value), got ${parts.len()} in ${debug_text(line)}") }
     let names: Vec<str> = []
     for i in 0u64..2 {
         let p: view str = parts[i]
         let quoted = p.len() >= 2 && (p.byte(0) == '\'' || p.byte(0) == '"') && p.byte(p.len() - 1) == p.byte(0)
         names.push(if quoted { trim(cut(p, 1, p.len() - 1)).to_owned() } else { p.to_owned() })
     }
-    if names[0].is_empty() { fail .Broken("source field is empty in $shown") }
-    if names[1].is_empty() { fail .Broken("target field is empty in $shown") }
-    let .Some(value) = parse_float(parts[2]) else { fail .Broken("invalid numeric value ${debug_text(parts[2])} in $shown") }
-    if !std.f64.is_finite(value) { fail .Broken("value must be finite, got ${float_text(value)} in $shown") }
-    if value <= 0.0 { fail .Broken("value must be positive (got ${float_text(value)}) in $shown") }
+    if names[0].is_empty() { fail broken("source field is empty in ", line) }
+    if names[1].is_empty() { fail broken("target field is empty in ", line) }
+    let .Some(value) = parse_float(parts[2]) else { fail broken_in("invalid numeric value ", parts[2], line) }
+    if !std.f64.is_finite(value) { fail .Broken("value must be finite, got ${float_text(value)} in ${debug_text(line)}") }
+    if value <= 0.0 { fail .Broken("value must be positive (got ${float_text(value)}) in ${debug_text(line)}") }
     Flow3 { from: names[0].clone(), to: names[1].clone(), value }
 }
 
@@ -289,7 +283,7 @@ priv fn draw_xy_chart(source: str, budget: u64) -> str fails { Refusal } {
     if rows.is_empty() { fail .Broken("missing `xychart-beta` header line") }
     let word = first_word(rows[0])
     if !word.eq_ignore_ascii_case("xychart-beta") && !word.eq_ignore_ascii_case("xychart") {
-        fail .Broken("expected `xychart-beta` header, got ${debug_text(rows[0])}")
+        fail broken("expected `xychart-beta` header, got ", rows[0])
     }
     let title: Option<str> = .None
     let y = Axis {}
@@ -413,15 +407,15 @@ priv fn parse_axis(s: view str) -> Axis fails { Refusal } {
     let rest: view str = s
     if s.starts_with("\"") {
         let close = s.find_from("\"", 1) ?? 0
-        if close == 0 { fail .Broken("unclosed quote in axis definition ${debug_text(s)}") }
+        if close == 0 { fail broken("unclosed quote in axis definition ", s) }
         axis.label = cut(s, 1, close).to_owned()
         rest = trim(cut(s, close + 1, s.len()))
     }
     let arrow = rest.find(" --> ") ?? NONE
-    if arrow == NONE { fail .Broken("expected `<min> --> <max>` in axis definition, got ${debug_text(rest)}") }
+    if arrow == NONE { fail broken("expected `<min> --> <max>` in axis definition, got ", rest) }
     let (low, high) = (cut(rest, 0, arrow), cut(rest, arrow + 5, rest.len()))
-    let .Some(from) = parse_float(trim(low)) else { fail .Broken("invalid axis min value ${debug_text(low)}") }
-    let .Some(to) = parse_float(trim(high)) else { fail .Broken("invalid axis max value ${debug_text(high)}") }
+    let .Some(from) = parse_float(trim(low)) else { fail broken("invalid axis min value ", low) }
+    let .Some(to) = parse_float(trim(high)) else { fail broken("invalid axis max value ", high) }
     axis.low = from
     axis.high = to
     if axis.low >= axis.high { fail .Broken("axis min (${float_text(axis.low)}) must be less than max (${float_text(axis.high)})") }
@@ -430,10 +424,10 @@ priv fn parse_axis(s: view str) -> Axis fails { Refusal } {
 
 priv fn bracket_body(s: view str) -> str fails { Refusal } {
     let open = s.find("[") ?? NONE
-    if open == NONE { fail .Broken("expected `[` in list ${debug_text(s)}") }
+    if open == NONE { fail broken("expected `[` in list ", s) }
     let close = s.rfind("]") ?? NONE
-    if close == NONE { fail .Broken("expected `]` in list ${debug_text(s)}") }
-    if close <= open { fail .Broken("malformed bracket list ${debug_text(s)}") }
+    if close == NONE { fail broken("expected `]` in list ", s) }
+    if close <= open { fail broken("malformed bracket list ", s) }
     cut(s, open + 1, close).to_owned()
 }
 

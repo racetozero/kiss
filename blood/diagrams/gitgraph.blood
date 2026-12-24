@@ -44,7 +44,7 @@ priv fn GitGraph.commit(mut g: GitGraph, id: Option<str>, tag: Option<str>, glyp
 priv fn parse_git_graph(source: str) -> GitGraph fails { Refusal } {
     let rows = statement_lines(source)
     if rows.is_empty() { fail .Broken("missing `gitGraph` header line") }
-    if !rows[0].starts_with("gitGraph") { fail .Broken("expected `gitGraph` header, got ${debug_text(rows[0])}") }
+    if !rows[0].starts_with("gitGraph") { fail broken("expected `gitGraph` header, got ", rows[0]) }
     let g = GitGraph { lanes: [], current: 0, commits: [], ids: [], rows: [] }
     g.lanes.push(Lane { name: "main", head: NONE })
     for i in 1..rows.len() {
@@ -53,7 +53,6 @@ priv fn parse_git_graph(source: str) -> GitGraph fails { Refusal } {
         if !(word is "commit" | "branch" | "checkout" | "merge" | "cherry-pick") { continue }
         let after = word.len()
         let name: view str = if line.len() > after && is_ascii_space(line.byte(after)) { trim(cut(line, after + 1, line.len())) } else { "" }
-        let shown = debug_text(name)
         if word is "branch" | "checkout" | "merge" && name.is_empty() { fail .Broken("$word: missing branch name") }
         let at = g.lane(name)
         match word {
@@ -68,12 +67,12 @@ priv fn parse_git_graph(source: str) -> GitGraph fails { Refusal } {
                 g.current = at
             }
             "checkout" => {
-                if at == NONE { fail .Broken("checkout: branch $shown does not exist") }
+                if at == NONE { fail .Broken("checkout: branch ${debug_text(name)} does not exist") }
                 g.current = at
             }
             "merge" => {
-                if at == NONE { fail .Broken("merge: branch $shown does not exist") }
-                if g.lanes[at].head == NONE { fail .Broken("merge: branch $shown has no commits to merge") }
+                if at == NONE { fail .Broken("merge: branch ${debug_text(name)} does not exist") }
+                if g.lanes[at].head == NONE { fail .Broken("merge: branch ${debug_text(name)} has no commits to merge") }
                 if at != g.current { g.rows.push(.Arc { from: g.current, to: at, start: 0x2570, end: 0x256F }) }
                 g.commit(quoted_attribute(line, "id:"), quoted_attribute(line, "tag:"), 'M')
             }

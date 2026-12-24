@@ -11,7 +11,7 @@ priv struct Card {
 priv fn draw_requirements(source: str, width: u64) -> str fails { Refusal } {
     let rows = statement_lines(source)
     if rows.is_empty() { fail .Broken("missing `requirementDiagram` header line") }
-    if !rows[0].eq_ignore_ascii_case("requirementDiagram") { fail .Broken("expected `requirementDiagram` header, got ${debug_text(rows[0])}") }
+    if !rows[0].eq_ignore_ascii_case("requirementDiagram") { fail broken("expected `requirementDiagram` header, got ", rows[0]) }
     let requirements: Vec<Card> = []
     let elements: Vec<Card> = []
     let relations: Vec<str> = []
@@ -53,16 +53,15 @@ priv fn draw_requirements(source: str, width: u64) -> str fails { Refusal } {
         }
         let dash = line.find(" - ") ?? NONE
         if dash == NONE { continue }
-        let shown = debug_text(line)
         let after: view str = cut(line, dash + 3, line.len())
         let arrow = after.find(" -> ") ?? NONE
-        if arrow == NONE { fail .Broken("malformed relationship — expected `source - kind -> target`, got $shown") }
+        if arrow == NONE { fail .Broken("malformed relationship — expected `source - kind -> target`, got ${debug_text(line)}") }
         let from = trim(cut(line, 0, dash))
         let to = trim(cut(after, arrow + 4, after.len()))
-        if from.is_empty() || to.is_empty() { fail .Broken("malformed relationship — source or target is empty in $shown") }
+        if from.is_empty() || to.is_empty() { fail .Broken("malformed relationship — source or target is empty in ${debug_text(line)}") }
         let relation = std.text.lower(trim(cut(after, 0, arrow)))
         if !(relation is "contains" | "copies" | "derives" | "satisfies" | "verifies" | "refines" | "traces") {
-            fail .Broken("unknown relationship kind ${debug_text(relation)} in $shown")
+            fail .Broken("unknown relationship kind ${debug_text(relation)} in ${debug_text(line)}")
         }
         relations.push("  $from --[$relation]--> $to\n")
     }

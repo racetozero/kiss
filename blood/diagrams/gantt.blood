@@ -21,7 +21,7 @@ priv const LAST_DAY: i64 = 95_026_236
 priv fn draw_gantt(source: str, width: u64, today: Option<i64>) -> str fails { Refusal } {
     let rows = statement_lines(source)
     if rows.is_empty() { fail .Broken("missing `gantt` header line") }
-    if !rows[0].eq_ignore_ascii_case("gantt") { fail .Broken("expected `gantt` header, got ${debug_text(rows[0])}") }
+    if !rows[0].eq_ignore_ascii_case("gantt") { fail broken("expected `gantt` header, got ", rows[0]) }
     let title: Option<str> = .None
     let axis = "%m-%d"
     let groups: Vec<TaskGroup> = []
@@ -31,7 +31,7 @@ priv fn draw_gantt(source: str, width: u64, today: Option<i64>) -> str fails { R
         if after_keyword(line, "title") is .Some(rest) {
             title = .Some(rest.to_owned())
         } else if after_keyword(line, "dateFormat") is .Some(rest) {
-            if rest != "YYYY-MM-DD" { fail .Broken("gantt: only YYYY-MM-DD dateFormat is supported, got ${debug_text(rest)}") }
+            if rest != "YYYY-MM-DD" { fail broken("gantt: only YYYY-MM-DD dateFormat is supported, got ", rest) }
         } else if after_keyword(line, "axisFormat") is .Some(rest) {
             axis = rest.to_owned()
         } else if std.text.lower(first_word(line)) is "excludes" | "includes" | "tickinterval" | "weekday" | "click" | "todaymarker" {
@@ -62,7 +62,7 @@ priv fn draw_gantt(source: str, width: u64, today: Option<i64>) -> str fails { R
         let end = start + spec.days - 1
         if end > LAST_DAY { fail .Broken("gantt: task ${debug_text(spec.name)} ends after the last day of the calendar; shorten it") }
         if spec.id is .Some(id) {
-            if ends.contains(id) { fail .Broken("gantt: duplicate task id ${debug_text(id)}") }
+            if ends.contains(id) { fail broken("gantt: duplicate task id ", id) }
             ends.insert(id.clone(), end)
         }
         first = std.num.min(first, start)
@@ -133,9 +133,9 @@ priv struct TaskSpec {
 /// `name: tags, id, start, duration`, where all but the duration can be missing.
 priv fn parse_task(line: view str) -> TaskSpec fails { Refusal } {
     let colon = line.find(":") ?? NONE
-    if colon == NONE { fail .Broken("gantt: task line has no colon separator: ${debug_text(line)}") }
+    if colon == NONE { fail broken("gantt: task line has no colon separator: ", line) }
     let name = trim(cut(line, 0, colon))
-    if name.is_empty() { fail .Broken("gantt: task line has an empty name: ${debug_text(line)}") }
+    if name.is_empty() { fail broken("gantt: task line has an empty name: ", line) }
     let shown = debug_text(name)
     let list: view str = cut(line, colon + 1, line.len())
     let fields: Vec<view str> = []

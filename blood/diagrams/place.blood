@@ -302,8 +302,7 @@ priv fn nesting_depth(g: Graph, sg: Subgraph) -> u64 {
 priv fn subgraph_bounds(g: Graph, plan: Plan, cells: Vec<Cell>) -> Vec<Bounds> {
     let out: Vec<Bounds> = []
     for i in 0..g.subgraphs.len() { let _ = add_bounds(g, plan, cells, i, 0, mut out) }
-    out.sort_by { a, b => a.depth.cmp(b.depth) }
-    out
+    [out[i] for i in rising([b.depth for b in out])]
 }
 
 /// Appends the borders of a subgraph and those inside it. Answers where its own went, or `NONE`
