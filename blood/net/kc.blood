@@ -7,8 +7,8 @@ priv struct KcOpts {
     total_ms: i64
     http1: i32
     websocket: i32
-    no_proxy: i32
     has_body: i32
+    stream_body: i32
 }
 
 /// Wire `provide { net.Kc }` at a program root or test. Shareable because each curl handle has one
@@ -17,7 +17,7 @@ pub shareable extern service Kc {
     priv fn new() -> Option<std.ffi.MutPtr<u8>> = "kc_new"
     priv fn free(k: std.ffi.MutPtr<u8>) = "kc_free"
     priv fn end(k: std.ffi.MutPtr<u8>) = "kc_end"
-    priv fn begin(k: std.ffi.MutPtr<u8>, url: std.ffi.CStr, method: std.ffi.CStr, headers: std.ffi.CStr, body: [u8], o: KcOpts) -> i32 = "kc_begin"
+    priv fn begin(k: std.ffi.MutPtr<u8>, url: std.ffi.CStr, method: std.ffi.CStr, headers: std.ffi.CStr, proxy: std.ffi.CStr, ca_file: std.ffi.CStr, ca_dir: std.ffi.CStr, body: [u8], o: KcOpts) -> i32 = "kc_begin"
     priv fn step(k: std.ffi.MutPtr<u8>, fd: i32, mask: i32) = "kc_step"
     priv fn code(k: std.ffi.MutPtr<u8>) -> i32 = "kc_code"
     priv fn timer(k: std.ffi.MutPtr<u8>) -> i64 = "kc_timer"
@@ -28,10 +28,12 @@ pub shareable extern service Kc {
     priv fn head(k: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "kc_head"
     priv fn status(k: std.ffi.MutPtr<u8>) -> i32 = "kc_status"
     priv fn error(k: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "kc_error"
+    priv fn upload(k: std.ffi.MutPtr<u8>, bytes: [u8]) = "kc_upload"
     priv fn ws_send(k: std.ffi.MutPtr<u8>, bytes: [u8]) -> i64 = "kc_ws_send"
     priv fn ws_recv(k: std.ffi.MutPtr<u8>, mut out: [u8]) -> i64 = "kc_ws_recv"
+    priv fn system_proxy(kind: std.ffi.CStr, mut out: [u8]) -> u64 = "kc_system_proxy"
     priv fn ws_fd(k: std.ffi.MutPtr<u8>) -> i32 = "kc_ws_fd"
 }
 
 /// What a connection needs from its caller.
-pub bundle Io = { Kc, std.sys.Poll.Live, std.sys.Clock.Live }
+pub bundle Io = { Kc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live }

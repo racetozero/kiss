@@ -16,7 +16,8 @@ struct kc {
   CURLM *multi;
   CURL *easy;
   struct curl_slist *headers;
-  struct bytes head, body;
+  struct bytes head, body, up;
+  int32_t up_open, up_paused;
   int32_t fds[KC_SOCKS], masks[KC_SOCKS]; /* a mask carries its row's birth number above bit 1 */
   int32_t socks, births;
   int32_t code; /* -1 while running, then the CURLcode */
@@ -26,7 +27,7 @@ struct kc {
 
 struct kc_opts {
   int64_t connect_ms, total_ms;
-  int32_t http1, websocket, no_proxy, has_body;
+  int32_t http1, websocket, has_body, stream_body;
 };
 
 static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -49,6 +50,17 @@ static int push(struct bytes *b, const char *p, size_t n) {
 
 static size_t on_body(char *p, size_t s, size_t n, void *u) {
   return push(&((struct kc *)u)->body, p, s * n) ? s * n : 0;
+}
+
+static size_t pull(struct bytes *b, uint8_t *out, size_t n);
+
+/* Feeds a streamed request body; pauses the upload while the caller has nothing to send. */
+static size_t on_read(char *p, size_t s, size_t n, void *u) {
+  struct kc *k = u;
+  size_t got = pull(&k->up, (uint8_t *)p, s * n);
+  if (got || !k->up_open) return got;
+  k->up_paused = 1;
+  return CURL_READFUNC_PAUSE;
 }
 
 /* A new status line starts a new head, so a redirect's or a proxy's head never leaks through. */
@@ -100,7 +112,7 @@ struct kc *kc_new(void) {
   curl_multi_setopt(k->multi, CURLMOPT_SOCKETDATA, k);
   curl_multi_setopt(k->multi, CURLMOPT_TIMERFUNCTION, on_timer);
   curl_multi_setopt(k->multi, CURLMOPT_TIMERDATA, k);
-  curl_multi_setopt(k->multi, CURLMOPT_MAXCONNECTS, 2L);
+  curl_multi_setopt(k->multi, CURLMOPT_MAXCONNECTS, 1L);
   return k;
 }
 
@@ -112,7 +124,8 @@ void kc_end(struct kc *k) {
   }
   curl_slist_free_all(k->headers);
   k->headers = NULL;
-  k->head.len = k->head.from = k->body.len = k->body.from = 0;
+  k->head.len = k->head.from = k->body.len = k->body.from = k->up.len = k->up.from = 0;
+  k->up_open = k->up_paused = 0;
   /* One large reply must not stay allocated for the life of the connection. */
   if (k->body.cap > 65536) {
     free(k->body.data);
@@ -125,11 +138,14 @@ void kc_free(struct kc *k) {
   curl_multi_cleanup(k->multi);
   free(k->head.data);
   free(k->body.data);
+  free(k->up.data);
   free(k);
 }
 
-/* `headers` holds one header per line. `body` must stay in place until `kc_end`. */
+/* `headers` holds one header per line. `body` must stay in place until `kc_end`. An empty `proxy`
+ * means a direct connection, and empty CA paths mean the system's roots. */
 int32_t kc_begin(struct kc *k, const char *url, const char *method, const char *headers,
+                 const char *proxy, const char *ca_file, const char *ca_dir,
                  const uint8_t *body, size_t body_len, const struct kc_opts *o) {
   kc_end(k);
   CURL *e = k->easy = curl_easy_init();
@@ -160,11 +176,23 @@ int32_t kc_begin(struct kc *k, const char *url, const char *method, const char *
   curl_easy_setopt(e, CURLOPT_TIMEOUT_MS, (long)o->total_ms);
   curl_easy_setopt(e, CURLOPT_HTTP_VERSION,
                    (long)(o->http1 ? CURL_HTTP_VERSION_1_1 : CURL_HTTP_VERSION_2TLS));
-  if (o->no_proxy) curl_easy_setopt(e, CURLOPT_NOPROXY, "*");
+  /* Set both, so that curl never applies its own reading of the environment. */
+  curl_easy_setopt(e, CURLOPT_PROXY, proxy);
+  curl_easy_setopt(e, CURLOPT_NOPROXY, "");
+  if (*ca_file || *ca_dir) {
+    curl_easy_setopt(e, CURLOPT_CAINFO, *ca_file ? ca_file : NULL);
+    curl_easy_setopt(e, CURLOPT_CAPATH, *ca_dir ? ca_dir : NULL);
+  }
   if (o->websocket) {
     curl_easy_setopt(e, CURLOPT_CONNECT_ONLY, 1L);
   } else {
-    if (o->has_body) {
+    if (o->stream_body) {
+      k->up_open = 1;
+      push(&k->up, (const char *)body, body_len);
+      curl_easy_setopt(e, CURLOPT_POST, 1L);
+      curl_easy_setopt(e, CURLOPT_READFUNCTION, on_read);
+      curl_easy_setopt(e, CURLOPT_READDATA, k);
+    } else if (o->has_body) {
       curl_easy_setopt(e, CURLOPT_POST, 1L);
       curl_easy_setopt(e, CURLOPT_POSTFIELDS, body);
       curl_easy_setopt(e, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len);
@@ -229,6 +257,17 @@ size_t kc_error(const struct kc *k, uint8_t *out, size_t n) {
   return len;
 }
 
+/* Adds bytes to a streamed body, or ends it when `n` is 0. */
+void kc_upload(struct kc *k, const uint8_t *p, size_t n) {
+  if (n) push(&k->up, (const char *)p, n);
+  else k->up_open = 0;
+  if (k->up_paused) {
+    k->up_paused = 0;
+    curl_easy_pause(k->easy, CURLPAUSE_CONT);
+    k->timer_ms = 0;
+  }
+}
+
 /* The raw stream of a WebSocket connection. Both answer the byte count, 0 when the call would
  * block, -1 at the end of the stream, and -2 on an error. */
 int64_t kc_ws_send(struct kc *k, const uint8_t *p, size_t n) {
@@ -250,3 +289,54 @@ int32_t kc_ws_fd(const struct kc *k) {
   curl_easy_getinfo(k->easy, CURLINFO_ACTIVESOCKET, &fd);
   return (int32_t)fd;
 }
+
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
+#include <stdio.h>
+
+/* Writes "host:port" of the proxy that System Settings names for "HTTP" or "HTTPS", and answers its
+ * length, or 0. The frameworks load here, not at launch, because most runs never ask. */
+size_t kc_system_proxy(const char *kind, uint8_t *out, size_t n) {
+  void *sc = dlopen("/System/Library/Frameworks/SystemConfiguration.framework/SystemConfiguration", RTLD_LAZY);
+  void *cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", RTLD_LAZY);
+  if (!sc || !cf) return 0;
+  CFDictionaryRef (*copy)(const void *) = (CFDictionaryRef(*)(const void *))dlsym(sc, "SCDynamicStoreCopyProxies");
+  __typeof__(&CFDictionaryGetValue) get = (__typeof__(&CFDictionaryGetValue))dlsym(cf, "CFDictionaryGetValue");
+  __typeof__(&CFStringCreateWithCString) str = (__typeof__(&CFStringCreateWithCString))dlsym(cf, "CFStringCreateWithCString");
+  __typeof__(&CFNumberGetValue) num = (__typeof__(&CFNumberGetValue))dlsym(cf, "CFNumberGetValue");
+  __typeof__(&CFStringGetCString) text = (__typeof__(&CFStringGetCString))dlsym(cf, "CFStringGetCString");
+  __typeof__(&CFRelease) release = (__typeof__(&CFRelease))dlsym(cf, "CFRelease");
+  if (!copy || !get || !str || !num || !text || !release) return 0;
+  CFDictionaryRef all = copy(NULL);
+  if (!all) return 0;
+  const void *found[3];
+  const char *const suffix[3] = {"Enable", "Proxy", "Port"};
+  for (int i = 0; i < 3; i++) {
+    char name[32];
+    snprintf(name, sizeof name, "%s%s", kind, suffix[i]);
+    CFStringRef key = str(NULL, name, kCFStringEncodingUTF8);
+    found[i] = key ? get(all, key) : NULL;
+    if (key) release(key);
+  }
+  int32_t on = 0, port = 0;
+  char host[256] = "";
+  size_t len = 0;
+  if (found[0] && num(found[0], kCFNumberSInt32Type, &on) && on == 1 && found[1] &&
+      text(found[1], host, sizeof host, kCFStringEncodingUTF8) && host[0]) {
+    char full[272];
+    if (found[2] && num(found[2], kCFNumberSInt32Type, &port)) snprintf(full, sizeof full, "%s:%d", host, port);
+    else snprintf(full, sizeof full, "%s", host);
+    len = strlen(full);
+    if (len > n) len = 0;
+    memcpy(out, full, len);
+  }
+  release(all);
+  return len;
+}
+#else
+size_t kc_system_proxy(const char *kind, uint8_t *out, size_t n) {
+  (void)kind, (void)out, (void)n;
+  return 0;
+}
+#endif
