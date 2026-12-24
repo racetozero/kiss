@@ -311,13 +311,13 @@ priv fn markdown(mut out: std.bytes.Bytes, case: Vec<Vec<u8>>) {
     let step = number(case[1])
     let source = text(case[2])
     let r = tui.MarkdownRenderer.new(if step % 2 == 0 { tui.Theme.dark() } else { tui.Theme.light() })
-    show_all(mut out, "full", r.render_with_state(source, width, false, .Off))
+    show_all(mut out, "full", r.render_with_state(source, width, false, .Final))
     let cache = tui.StreamingMarkdownCache.new()
     let end: u64 = 0
     while end < source.len() {
         end = std.num.min(end + step, source.len())
         while !source.is_char_boundary(end) { end += 1 }
-        let lines = cache.render(r, source[0..end], width, .Off)
+        let lines = cache.render(mut r, source[0..end], width, .Streaming)
         out.push_str("$end ${lines.len()} ${digest(lines)}\n")
     }
 }

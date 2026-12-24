@@ -103,7 +103,14 @@ fn hosts(out: &mut String) {
             (_, _, true) => 'R',
             _ => 'U',
         };
-        write!(out, "{:x} {class}{join}{}{} ", c as u32, u8::from(data.is_virama(c)), u8::from(data.is_mark(c))).unwrap();
+        write!(
+            out,
+            "{:x} {class}{join}{}{} ",
+            c as u32,
+            u8::from(data.is_virama(c)),
+            u8::from(data.is_mark(c))
+        )
+        .unwrap();
         show(out, &mapped);
         out.push('\n');
     }
@@ -129,7 +136,14 @@ fn wrap(out: &mut String, case: &[Vec<u8>]) {
 }
 
 fn event_text(event: &InputEvent) -> String {
-    let key_text = |key: &KeyEvent| format!("{key} {}{}{}", u8::from(key.ctrl), u8::from(key.alt), u8::from(key.shift));
+    let key_text = |key: &KeyEvent| {
+        format!(
+            "{key} {}{}{}",
+            u8::from(key.ctrl),
+            u8::from(key.alt),
+            u8::from(key.shift)
+        )
+    };
     match event {
         InputEvent::Key(key) => format!("key {}", key_text(key)),
         InputEvent::KeyRepeat(key) => format!("repeat {}", key_text(key)),
@@ -231,7 +245,9 @@ fn select(out: &mut String, case: &[Vec<u8>]) {
     let (mut decoder, mut events) = (InputDecoder::default(), Vec::new());
     decoder.feed(&case[1], &mut events);
     for event in &events {
-        let InputEvent::Key(key) = event else { continue };
+        let InputEvent::Key(key) = event else {
+            continue;
+        };
         match key.key {
             Key::Up => list.move_selection(-1),
             Key::Down => list.move_selection(1),
@@ -269,7 +285,10 @@ fn frame_row(r: &mut Rng) -> String {
         3 => format!("\x1b[1mbold\x1b[22m {}", "long ".repeat(r.next(30))),
         4 => {
             let (a, b) = (r.next(9), r.next(20));
-            format!("\x1b]8;;https://x.dev/{a}\x07{}\x1b]8;;\x07", "link ".repeat(b))
+            format!(
+                "\x1b]8;;https://x.dev/{a}\x07{}\x1b]8;;\x07",
+                "link ".repeat(b)
+            )
         }
         5 => format!("{}👩‍👩‍👧 é{CURSOR_MARKER}", "日本".repeat(r.next(12))),
         _ => format!("plain row {}", r.next(100_000)),
@@ -347,7 +366,10 @@ fn frames(out: &mut String, case: &[Vec<u8>]) {
         flat.render_frame(&rows, width, height, &mut a).unwrap();
         frozen
             .render_frozen_frame(
-                FrozenPrefix { rows: &Prefix(&shared[..count]), epoch },
+                FrozenPrefix {
+                    rows: &Prefix(&shared[..count]),
+                    epoch,
+                },
                 &shared[count..],
                 width,
                 height,
@@ -423,7 +445,12 @@ fn events(out: &mut String, case: &[Vec<u8>]) {
                             write!(out, " {}", *column as usize).unwrap();
                         }
                     }
-                    Tag::Link { dest_url, title, .. } | Tag::Image { dest_url, title, .. } => {
+                    Tag::Link {
+                        dest_url, title, ..
+                    }
+                    | Tag::Image {
+                        dest_url, title, ..
+                    } => {
                         out.push(' ');
                         show(out, dest_url);
                         out.push_str(" | ");
@@ -451,9 +478,13 @@ fn events(out: &mut String, case: &[Vec<u8>]) {
 
 fn markdown(out: &mut String, case: &[Vec<u8>]) {
     let (width, step, source) = (number(&case[0]), number(&case[1]), text(&case[2]));
-    let theme = if step % 2 == 0 { Theme::dark() } else { Theme::light() };
+    let theme = if step % 2 == 0 {
+        Theme::dark()
+    } else {
+        Theme::light()
+    };
     let renderer = MarkdownRenderer::new(theme);
-    let lines = renderer.render_with_state(&source, width, false, MermaidMode::Off);
+    let lines = renderer.render_with_state(&source, width, false, MermaidMode::Final);
     show_all(out, "full", &lines);
     let mut cache = StreamingMarkdownCache::default();
     let mut end = 0;
@@ -462,7 +493,7 @@ fn markdown(out: &mut String, case: &[Vec<u8>]) {
         while !source.is_char_boundary(end) {
             end += 1;
         }
-        let lines = cache.render(&renderer, &source[..end], width, MermaidMode::Off);
+        let lines = cache.render(&renderer, &source[..end], width, MermaidMode::Streaming);
         // A digest keeps the output small; the full render above shows where a change is.
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
         for line in &lines {
@@ -511,7 +542,11 @@ fn main() {
         for (index, line) in input.lines().enumerate() {
             writeln!(out, "# {index}").unwrap();
             let case: Vec<Vec<u8>> = line.split(' ').map(unhex).collect();
-            run(&mut out, &case);
+            // The crate stops on a few odd inputs; show that and go on.
+            let mut result = String::new();
+            let done =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&mut result, &case)));
+            out.push_str(if done.is_ok() { &result } else { "panicked\n" });
         }
     }
     std::io::stdout().write_all(out.as_bytes()).unwrap();

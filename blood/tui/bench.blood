@@ -95,7 +95,7 @@ pub fn bench_tui_markdown_incremental_40k_200(mut b: std.perf.Bencher) -> u64 {
     let cache = StreamingMarkdownCache.new()
     let sum: u64 = 0
     while b.step() {
-        for part in 1u64..=200 { sum += cache.render(r, markdown[0..markdown.len() * part / 200], 100, .Off).len() }
+        for part in 1u64..=200 { sum += cache.render(mut r, markdown[0..markdown.len() * part / 200], 100, .Off).len() }
     }
     sum
 }

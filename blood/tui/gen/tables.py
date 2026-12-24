@@ -152,9 +152,8 @@ def cmark_tables(chars_file: str) -> str:
 
 
 def host_tables(hosts_file: str) -> str:
-    # ASCII digits, hyphens and dots are not letters for the bidirectional rule.
-    ascii_kinds: dict[str, str] = {**dict.fromkeys("0123456789", "EU00"), "-": "NU00", ".": "NU00"}
-    kinds: list[str] = [ascii_kinds.get(chr(point), "LU00") for point in range(0x80)]
+    # For the bidirectional rule, ASCII has letters, digits and neutral characters.
+    kinds: list[str] = ["LU00" if chr(point).isalpha() else "EU00" if chr(point).isdigit() else "NU00" for point in range(0x80)]
     points: list[str] = kinds + ["LU00"] * (0x110000 - 0x80)
     for line in Path(hosts_file).read_text().splitlines():
         code, kind, _ = line.split(" ", 2)

@@ -31,6 +31,7 @@ priv struct Codes {
 pub struct MarkdownRenderer {
     priv codes: Codes
     priv light: bool
+    priv highlighter: highlight.Engine
     pub code_indent: str = "  "
     /// The local date in days from 1970-01-01, where a Gantt chart without a start date starts.
     pub today: Option<i64> = .None
@@ -47,7 +48,7 @@ pub fn MarkdownRenderer.new(theme: Theme) -> MarkdownRenderer {
         quote: theme.color("mdQuote").fg_code(),
         warning: theme.color("warning").fg_code(),
     }
-    MarkdownRenderer { codes: move codes, light: std.text.lower(theme.name) == "light" }
+    MarkdownRenderer { codes: move codes, highlighter: highlight.Engine.new(), light: std.text.lower(theme.name) == "light" }
 }
 
 priv const DEFAULT_FG: str = "\u{1b}[39m"
@@ -82,11 +83,11 @@ priv struct Page {
 }
 
 /// Renders a complete document.
-pub fn MarkdownRenderer.render(r: MarkdownRenderer, markdown: str, width: u64) -> Vec<str> {
+pub fn MarkdownRenderer.render(mut r: MarkdownRenderer, markdown: str, width: u64) -> Vec<str> {
     r.render_with_state(markdown, width, false, .Streaming)
 }
 
-pub fn MarkdownRenderer.render_with_state(r: MarkdownRenderer, markdown: str, width: u64, streaming: bool, mermaid: MermaidMode) -> Vec<str> {
+pub fn MarkdownRenderer.render_with_state(mut r: MarkdownRenderer, markdown: str, width: u64, streaming: bool, mermaid: MermaidMode) -> Vec<str> {
     if markdown.contains("$") { r.render_blocks(escape_currency(markdown), width, streaming, mermaid) } else { r.render_blocks(markdown, width, streaming, mermaid) }
 }
 
@@ -113,7 +114,7 @@ priv fn escape_currency(markdown: str) -> str {
     s
 }
 
-priv fn MarkdownRenderer.render_blocks(r: MarkdownRenderer, s: str, width: u64, streaming: bool, mermaid: MermaidMode) -> Vec<str> {
+priv fn MarkdownRenderer.render_blocks(mut r: MarkdownRenderer, s: str, width: u64, streaming: bool, mermaid: MermaidMode) -> Vec<str> {
     let p = Cmark.new(s)
     let page = Page { out: [], styles: [], links: [], lists: [], width }
     // The open code block and the open table.
@@ -333,14 +334,14 @@ priv fn MarkdownRenderer.flush(r: MarkdownRenderer, mut page: Page) {
 
 // Code.
 
-priv fn MarkdownRenderer.code_block(r: MarkdownRenderer, mut out: Vec<str>, source: str, language: str, width: u64, streaming: bool, mermaid: MermaidMode, complete: bool) {
+priv fn MarkdownRenderer.code_block(mut r: MarkdownRenderer, mut out: Vec<str>, source: str, language: str, width: u64, streaming: bool, mermaid: MermaidMode, complete: bool) {
     let end = source.len()
     while end > 0 && source.byte(end - 1) == '\n' { end -= 1 }
     let drawn = language == "mermaid" && !(mermaid is .Off) && (!streaming || mermaid is .Streaming)
     if !drawn {
         if complete && !language.is_empty() && can_highlight(source) {
-            let theme: highlight.ThemeName = if r.light { .Latte } else { .Mocha }
-            if highlight.highlight_block(source[0..end], language, theme) is .Some(lines) {
+            let theme: highlight.ThemeName = if r.light { .CatppuccinLatte } else { .CatppuccinMocha }
+            if r.highlighter.highlight_block(source[0..end], language, theme) is .Some(lines) {
                 for line in lines { out.push("${r.code_indent}$line") }
                 return
             }
@@ -735,7 +736,7 @@ pub fn StreamingMarkdownCache.clear(mut c: StreamingMarkdownCache) { c = Streami
 
 /// Renders a growing document and reuses its complete top-level blocks. The lines stay valid until
 /// the next call.
-pub fn StreamingMarkdownCache.render(mut c: StreamingMarkdownCache, r: MarkdownRenderer, markdown: str, width: u64, mermaid: MermaidMode) -> [str] {
+pub fn StreamingMarkdownCache.render(mut c: StreamingMarkdownCache, mut r: MarkdownRenderer, markdown: str, width: u64, mermaid: MermaidMode) -> [str] {
     let grows = markdown.starts_with(c.stable)
     if !grows {
         c.boundary = 0

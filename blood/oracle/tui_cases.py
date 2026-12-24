@@ -3,15 +3,16 @@
 Usage: python3 oracle/tui_cases.py OUT_DIR [MARKDOWN_FILE...]
 
 Every case is a line of space-separated hex fields. The seed is fixed, so the files are always the
-same. The Markdown files given are cut into documents for the `events` and `markdown` groups.
+same; set TUI_ORACLE_SEED for others. The Markdown files given are cut into documents for the `events` and `markdown` groups.
 """
 
+import os
 import random
 import re
 import sys
 from pathlib import Path
 
-R: random.Random = random.Random(20261224)
+R: random.Random = random.Random(int(os.environ.get("TUI_ORACLE_SEED", "20261224")))
 
 
 def line(*fields: str | bytes | int) -> str:
@@ -61,7 +62,7 @@ def soup(size: int, styled: bool) -> str:
             out.append("\n")
     text: str = "".join(out)
     # The Rust crate stops on a NUL character in styled text, so styled cases have none.
-    return text.replace("\0", "") if styled else text
+    return text.replace("\0", "") if styled or "\x1b" in text else text
 
 
 def width_cases() -> list[str]:
@@ -192,10 +193,19 @@ def random_markdown(size: int) -> str:
     return "".join(out).replace("\0", "")
 
 
+DIAGRAMS: list[str] = [
+    "graph LR\n  A --> B", "flowchart TD\n  A[Read config] --> B{Valid?}\n  B -->|yes| C[Run]\n  B -->|no| D[Report error]",
+    "flowchart LR\n  A[First step with a long label] --> B[Second step with a long label] --> C[Third step with a long label]",
+    "sequenceDiagram\n  Alice->>Bob: Hello\n  Bob-)Carol: async\n  Carol--xAlice: lost", "this is not mermaid", "", "graph LR\n  A -->",
+    "stateDiagram-v2\n  [*] --> Idle\n  Idle --> Busy: start", "pie\n  \"a\" : 3\n  \"b\" : 1",
+]
+
+
 def sentence() -> str:
     parts: list[str] = [
         R.choice(["some text", "**bold text**", "*it*", "`code()`", "[a link](https://example.com/x)", "https://example.org/docs.", "日本語の文",
-                  "~~old~~", "costs $5", "a very long word_with_parts", "&lt;tag&gt;", "x < y", "[ref][b]", "\\*star\\*", "![img](a.png)"])
+                  "~~old~~", "costs $5", "a very long word_with_parts", "&lt;tag&gt;", "x < y", "[ref][b]", "\\*star\\*", "![img](a.png)",
+                  "$x^2 + \\pi$", "$$\\frac{a}{b}$$"])
         for _ in range(R.randrange(1, 12))
     ]
     return " ".join(parts)
@@ -216,7 +226,10 @@ def tidy_markdown() -> str:
             blocks.append(R.choice(["\n", "\n\n"]).join(rows))
         elif kind == 2:
             code: str = R.choice(["fn main() {}", "x = 1\n\n  y = 2", "", "a\tb", "日本"])
-            blocks.append(f"```{R.choice(['', 'zzz', 'zzz more'])}\n{code}\n```")
+            language: str = R.choice(["", "zzz", "zzz more", "rust", "Python", "js x"])
+            if R.randrange(3) == 0:
+                language, code = R.choice(["mermaid", "Mermaid"]), R.choice(DIAGRAMS)
+            blocks.append(f"```{language}\n{code}\n```")
         elif kind == 3:
             columns: int = R.randrange(1, 5)
             rows = ["|" + "|".join(" " + sentence().replace("|", "") + " " for _ in range(columns)) + "|" for _ in range(R.randrange(1, 5))]
@@ -242,7 +255,9 @@ def documents(paths: list[str]) -> list[str]:
 
 
 def without_backends(text: str) -> str:
-    """Take out what needs the highlight and diagram packages, which `tui` only stubs for now."""
+    """Take out what needs the packages `highlight` and `diagrams`, unless TUI_ORACLE_BACKENDS is set."""
+    if os.environ.get("TUI_ORACLE_BACKENDS"):
+        return text
     text = re.sub(r"^([ >\t]*)(```+|~~~+)[ \t]*[^\s`~][^\n`]*", r"\1\2zzz", text, flags=re.M)
     return text.replace("```rs", "```zz").replace("$", "S")
 

@@ -1,7 +1,9 @@
 /// Stand-ins for the packages `highlight` and `diagrams`, which are written at the same time.
 ///
 /// To merge: delete this file, add `Dep { name: "highlight" }` and `Dep { name: "diagrams" }` to
-/// `package.blood`, and delete the lines that name `BACKENDS_STUBBED` in the tests. Until then the
+/// `package.blood`, and in `markdown_tests.blood` delete the lines that name `BACKENDS_STUBBED` and
+/// the test "math without a unicode form keeps its source". Then run the oracle group `markdown`
+/// with TUI_ORACLE_BACKENDS=1, which keeps code, math and diagrams in its documents. Until then the
 /// Markdown renderer shows what it shows for an unknown language, for math that has no Unicode form
 /// and for a diagram that cannot be drawn.
 namespace tui
@@ -12,12 +14,18 @@ namespace highlight
 
 @derive(Copy)
 pub enum ThemeName {
-    Mocha
-    Latte
+    CatppuccinMocha
+    CatppuccinLatte
 }
 
+/// Keeps the syntaxes that earlier calls have decoded.
+@derive(Copy)
+pub struct Engine {}
+
+pub fn Engine.new() -> Engine { Engine {} }
+
 /// One string with SGR escapes for each line of `code`, or `.None` for an unknown `language`.
-pub fn highlight_block(_code: str, _language: str, _theme: ThemeName) -> Option<Vec<str>> { .None }
+pub fn Engine.highlight_block(mut _e: Engine, _code: str, _language: str, _theme: ThemeName) -> Option<Vec<str>> { .None }
 
 namespace diagrams
 

@@ -2,14 +2,20 @@ namespace tui
 
 priv fn dark() -> MarkdownRenderer { MarkdownRenderer.new(Theme.dark()) }
 
-priv fn styled_at(md: str, width: u64) -> str { std.text.join(dark().render(md, width), "\n") }
+priv fn render_dark(md: str, width: u64) -> Vec<str> {
+    let r = dark()
+    r.render(md, width)
+}
 
-priv fn plain_at(md: str, width: u64) -> Vec<str> { plain(dark().render(md, width)) }
+priv fn styled_at(md: str, width: u64) -> str { std.text.join(render_dark(md, width), "\n") }
+
+priv fn plain_at(md: str, width: u64) -> Vec<str> { plain(render_dark(md, width)) }
 
 priv fn plain_text(md: str) -> str { std.text.join(plain_at(md, 60), "\n") }
 
 priv fn mermaid_text(md: str, streaming: bool, mode: MermaidMode) -> str {
-    std.text.join(plain(dark().render_with_state(md, 80, streaming, mode)), "\n")
+    let r = dark()
+    std.text.join(plain(r.render_with_state(md, 80, streaming, mode)), "\n")
 }
 
 /// Words separated by one space.
@@ -59,7 +65,7 @@ test "fenced code uses syntax highlighting" {
 }
 
 test "terminal links wrap with a link on each row" {
-    let lines = dark().render("Read [a long linked label](https://example.com/docs) now.", 12)
+    let lines = render_dark("Read [a long linked label](https://example.com/docs) now.", 12)
     let linked: u64 = 0
     for line in lines {
         if line.contains("\u{1b}]8;;https://example.com/docs\u{1b}\\") { linked += 1 }
@@ -91,7 +97,7 @@ test "unterminated fence still renders" {
 
 test "table renders boxed grid with alignment" {
     let source = "| Feature | Status | Notes |\n|:--------|:------:|------:|\n| Tables | **done** | Right aligned `code` |\n| Mermaid | partial | short |"
-    let lines = dark().render(source, 60)
+    let lines = render_dark(source, 60)
     assert plain(lines) == [
         "┌─────────┬─────────┬──────────────────────┐",
         "│ Feature │ Status  │        Notes         │",
@@ -125,7 +131,7 @@ test "table wraps long prose" {
 }
 
 test "table wraps long links and unicode without losing text" {
-    let lines = dark().render("| Key | Value |\n|---|---|\n| 🔑 | [café 漢字 repeated words](https://example.com/docs) and `code` |", 22)
+    let lines = render_dark("| Key | Value |\n|---|---|\n| 🔑 | [café 漢字 repeated words](https://example.com/docs) and `code` |", 22)
     let linked: u64 = 0
     for line in lines {
         assert display_width(line) <= 22
@@ -138,7 +144,7 @@ test "table wraps long links and unicode without losing text" {
 }
 
 test "table cell styles end before the border" {
-    let lines = dark().render("| a |\n|---|\n| **bold words wrap here** |", 14)
+    let lines = render_dark("| a |\n|---|\n| **bold words wrap here** |", 14)
     let bold: u64 = 0
     for i in 3..lines.len() {
         if !lines[i].contains("\u{1b}[1m") { continue }
@@ -167,7 +173,7 @@ test "narrow table renders header value records" {
 
 test "table tiny width keeps cells" {
     assert plain_at("| a | b |\n|---|---|\n| x | y |", 60).contains("│ x   │ y   │")
-    let lines = dark().render("| a | b |\n|---|---|\n| x | y |", 1)
+    let lines = render_dark("| a | b |\n|---|---|\n| x | y |", 1)
     for line in lines { assert display_width(line) <= 1 }
     assert plain(lines).contains("y")
 }
@@ -225,7 +231,8 @@ test "mermaid top down flowcharts use compact layer gaps" {
 test "mermaid wider than the terminal keeps source and explains" {
     if BACKENDS_STUBBED { return }
     let source = "```mermaid\nsequenceDiagram\n  Alice->>Bob: Hello\n  Bob->>Carol: Hello\n  Carol->>Dave: Hello\n  Dave->>Erin: Hello\n```"
-    let text = std.text.join(plain(dark().render_with_state(source, 30, false, .Final)), "\n")
+    let r = dark()
+    let text = std.text.join(plain(r.render_with_state(source, 30, false, .Final)), "\n")
     assert text.contains("sequenceDiagram")
     assert text.contains("Mermaid diagram needs")
     assert squeezed(text).contains("Widen the terminal to see the diagram.")
@@ -291,7 +298,7 @@ priv fn matches_full_render(markdown: str, width: u64) -> bool {
     while end < b.len() {
         end += utf8_size(b[end])
         let full = r.render_with_state(markdown[0..end], width, true, .Off)
-        let lines = cache.render(r, markdown[0..end], width, .Off)
+        let lines = cache.render(mut r, markdown[0..end], width, .Off)
         if lines.len() != full.len() { return false }
         for i in 0..full.len() { if lines[i] != full[i] { return false } }
     }
@@ -306,10 +313,10 @@ test "incremental markdown reloads late link definitions" {
     let r = dark()
     let cache = StreamingMarkdownCache.new()
     let initial = "Read [the guide][guide].\n\nMore text.\n\n"
-    let _ = cache.render(r, initial, 80, .Off)
+    let _ = cache.render(mut r, initial, 80, .Off)
     let complete = "${initial}[guide]: https://example.com/guide\n"
     let full = r.render_with_state(complete, 80, true, .Off)
-    let same = std.slice.eq(cache.render(r, complete, 80, .Off), full)
+    let same = std.slice.eq(cache.render(mut r, complete, 80, .Off), full)
     assert same
 }
 
@@ -317,8 +324,8 @@ test "a growing document reads only its last blocks again" {
     let r = dark()
     let cache = StreamingMarkdownCache.new()
     let text = "One paragraph with **bold** text.\n\n".repeat(50)
-    let _ = cache.render(r, text, 80, .Off)
-    let _ = cache.render(r, "${text}Tail", 80, .Off)
+    let _ = cache.render(mut r, text, 80, .Off)
+    let _ = cache.render(mut r, "${text}Tail", 80, .Off)
     // The boundary is where the text after the last blank line starts.
     assert cache.boundary == text.len()
     assert cache.stable_lines == 99
