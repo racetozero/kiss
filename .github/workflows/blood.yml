@@ -84,7 +84,7 @@ jobs:
         if: matrix.container
         run: |
           apt-get update -qq
-          apt-get install -y -qq binutils ca-certificates clang-16 curl git libcurl4-openssl-dev python3
+          apt-get install -y -qq binutils ca-certificates clang-16 curl git libcurl4-openssl-dev lld-16 python3
           echo 'BLOOD_CC=/usr/bin/clang-16' >> "$GITHUB_ENV"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -97,7 +97,7 @@ jobs:
         if: endsWith(matrix.target, '-musl')
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq clang
+          sudo apt-get install -y -qq clang lld
           docker run --rm -v "$PWD":/src alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f \
             sh /src/blood/scripts/musl_sysroot.sh /src/target/musl-sysroot
       - name: Date the archive like the commit
