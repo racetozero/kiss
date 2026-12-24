@@ -12,6 +12,10 @@ priv enum ScalarType {
     Number
     /// `.inf`, `.nan` and numbers that do not fit.
     NotFinite
+    /// A plain `<<`. As a key it takes over the keys of another mapping; as a value it is a text.
+    Merge
+    /// A key with a tag that is not that of a text.
+    Tagged
 }
 
 priv enum NodeKind {
@@ -30,9 +34,12 @@ priv struct YamlTree {
     nodes: Vec<Node> = []
     /// The root, or nothing for an empty text.
     root: Option<u32> = .None
-    /// Where the root is, when it is known already that it is no mapping. The Rust build reports
-    /// this in the place of any later fault.
-    not_a_mapping: Option<Mark> = .None
+    /// The first thing that keeps the text from being a mapping with texts as keys. YAML allows it,
+    /// so such a header only has no keys. The Rust build reports it in the place of a later fault.
+    misfit: Option<YamlFault> = .None
+    /// A key of the root has a fault that does not matter when it is read as a text. It counts only
+    /// together with a misfit: then the Rust build reads the header again, without types.
+    has_key_fault: bool = false
 }
 
 priv struct YamlParser {
@@ -41,6 +48,11 @@ priv struct YamlParser {
     anchors: Map<str, u32>
     /// How deep the current node is; the root is 0.
     depth: u64 = 0
+    /// The next node is a key of the root mapping. The Rust build reads it as a text, whatever it
+    /// looks like, and refuses it for a tag of another type.
+    at_root_key: bool = false
+    /// The current node is inside a key of the root mapping.
+    in_root_key: bool = false
 }
 
 priv const EXPECTED_DOCUMENT: str = "did not find expected <document start>"
@@ -73,7 +85,9 @@ priv fn read_document(mut p: YamlParser) fails { YamlFault } {
     }
     let _ = start_document(mut p)?
     // The fault is at the content of the second document.
-    if !ends_document(peek_kind(mut p)?) { at = p.scan.tokens[0].at }
+    let content = peek_kind(mut p)?
+    at = p.scan.tokens[0].at
+    if content is .Alias(_) { fail yaml_fault(at, "alias references unknown anchor") }
     fail yaml_fault(at, "multiple YAML documents detected; use from_str_multiple or from_str_multiple_with_options")
 }
 
@@ -110,10 +124,30 @@ priv fn add_node(mut p: YamlParser, move kind: NodeKind, at: Mark) -> u32 {
     (p.tree.nodes.len() - 1).to_u32()
 }
 
-priv fn empty_node(mut p: YamlParser, at: Mark) -> u32 { add_node(mut p, .Scalar { text: "", kind: .Null }, at) }
+/// A node that is not written counts as a `~`.
+priv fn empty_node(mut p: YamlParser, at: Mark) -> u32 { add_node(mut p, .Scalar { text: "~", kind: .Null }, at) }
+
+priv fn note_misfit(mut p: YamlParser, why: str, at: Mark) { if p.tree.misfit is .None { p.tree.misfit = .Some(yaml_fault(at, why)) } }
 
 /// Notes a root that is no mapping. A null is an empty header.
-priv fn note_root(mut p: YamlParser, at: Mark) { if p.depth == 0 { p.tree.not_a_mapping = .Some(at) } }
+priv fn note_root(mut p: YamlParser, at: Mark) { if p.depth == 0 { note_misfit(mut p, "expected mapping start", at) } }
+
+/// Reads the key of a mapping, and refuses one that the mapping already has.
+priv fn parse_key(mut p: YamlParser, mut items: Vec<u32>, block: bool, is_missing: bool) fails { YamlFault } {
+    let is_root = p.depth == 1
+    p.at_root_key = is_root && !is_missing
+    p.in_root_key = is_root || p.in_root_key
+    let key = if is_missing { missing(mut p) } else { parse_node(mut p, block, block)? }
+    p.at_root_key = false
+    if is_root { p.in_root_key = false }
+    push_key(mut p, mut items, key)?
+    if !is_root { return }
+    let at = p.tree.nodes[key.to_u64()].at
+    match p.tree.nodes[key.to_u64()].kind {
+        .Scalar { kind, .. } => { if kind is .Null { note_misfit(mut p, "cannot deserialize null into string; use Option<String>", at) } }
+        _ => note_misfit(mut p, "expected string scalar", at)
+    }
+}
 
 /// Reads one node. `block` allows block collections, and `indentless` a sequence at the column of
 /// its key.
@@ -147,8 +181,18 @@ priv fn parse_node(mut p: YamlParser, block: bool, indentless: bool) -> u32 fail
 priv fn parse_content(mut p: YamlParser, block: bool, indentless: bool, tag: str, properties_at: Option<Mark>) -> u32 fails { YamlFault } {
     let kind = peek_kind(mut p)?
     let at = p.scan.tokens[0].at
+    let is_root_key = p.at_root_key
+    p.at_root_key = false
     if kind is .Scalar { text, style } {
         let _ = take_token(mut p)?
+        if is_root_key {
+            let name = core_tag(tag)
+            let is_other = has(["!!int", "!!float", "!!bool", "!!seq", "!!map", "!!timestamp"], name)
+            if is_other { note_misfit(mut p, "cannot deserialize tagged scalar into string", at) }
+            let typed: ScalarType = if name == "!!null" { .Null } else if is_other { .Tagged } else if name.is_empty() && style is .Plain { plain_type(text) } else { .Text }
+            if (try scalar_type(text, style, tag, at, true)).is_err() { p.tree.has_key_fault = true }
+            return add_node(mut p, .Scalar { text: text.clone(), kind: typed }, at)
+        }
         let typed = scalar_type(text, style, tag, at, p.depth > 0)?
         if !(typed is .Null) { note_root(mut p, at) }
         return add_node(mut p, .Scalar { text: text.clone(), kind: typed }, at)
@@ -172,16 +216,52 @@ priv fn parse_content(mut p: YamlParser, block: bool, indentless: bool, tag: str
     fail yaml_fault(at, if !block { "unexpected EOF while parsing an implicit flow mapping" } else if indentless { "unexpected EOF while parsing a block mapping" } else { "unexpected EOF while parsing a block sequence" })
 }
 
-/// Adds a key, and refuses one that the mapping already has.
-priv fn push_key(p: YamlParser, mut items: Vec<u32>, key: u32) fails { YamlFault } {
-    if p.tree.nodes[key.to_u64()].kind is .Scalar { text, .. } {
-        for i in 0..items.len() / 2 {
-            if p.tree.nodes[items[i * 2].to_u64()].kind is .Scalar { text: other, .. } && other == text {
-                fail yaml_fault(p.tree.nodes[key.to_u64()].at, "duplicate mapping key: $text, set DuplicateKeyPolicy in Options if acceptable")
-            }
-        }
+/// Adds a key, and refuses one that the mapping already has. A null, a whole number and a text are
+/// different keys even when they are written alike, and `<<` may come more than once.
+priv fn push_key(mut p: YamlParser, mut items: Vec<u32>, key: u32) fails { YamlFault } {
+    if repeated_key(p.tree, items, key) is .Some(text) {
+        if !p.in_root_key { fail yaml_fault(p.tree.nodes[key.to_u64()].at, "duplicate mapping key: $text, set DuplicateKeyPolicy in Options if acceptable") }
+        p.tree.has_key_fault = true
     }
     items.push(key)
+}
+
+priv fn repeated_key(tree: YamlTree, items: Vec<u32>, key: u32) -> Option<str> {
+    let .Scalar { text, kind } = tree.nodes[key.to_u64()].kind else { return .None }
+    if kind is .Merge { return .None }
+    for i in 0..items.len() / 2 {
+        if tree.nodes[items[i * 2].to_u64()].kind is .Scalar { text: other, kind: other_kind } {
+            let is_alike = other == text && !(other_kind is .Merge) && (kind is .Null) == (other_kind is .Null) && (kind is .Tagged) == (other_kind is .Tagged)
+            if is_alike && is_whole(kind, text) == is_whole(other_kind, other) { return .Some(text.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn is_whole(kind: ScalarType, text: str) -> bool {
+    kind is .Number && (text.starts_with("0x") || !(text.contains(".") || text.contains("e") || text.contains("E")))
+}
+
+/// Adds the value of the last key. That of a merge `<<` has to be a mapping or a list of mappings.
+priv fn push_value(mut p: YamlParser, mut items: Vec<u32>, value: u32) fails { YamlFault } {
+    let key = items[items.len() - 1]
+    items.push(value)
+    let is_merge = p.tree.nodes[key.to_u64()].kind is .Scalar { kind, .. } && kind is .Merge
+    if !is_merge { return }
+    if !p.in_root_key { return check_merged(p.tree, value)? }
+    if (try check_merged(p.tree, value)).is_err() { p.tree.has_key_fault = true }
+}
+
+priv fn check_merged(tree: YamlTree, id: u32) fails { YamlFault } {
+    match tree.nodes[id.to_u64()].kind {
+        .Scalar { kind, .. } => {
+            if !(kind is .Null) { fail yaml_fault(tree.nodes[id.to_u64()].at, "YAML merge value must be mapping or sequence of mappings") }
+        }
+        .Sequence(list) => {
+            for x in list { check_merged(tree, x)? }
+        }
+        .Mapping(_) => {}
+    }
 }
 
 /// The current place for a node that is not there.
@@ -197,16 +277,17 @@ priv fn block_mapping(mut p: YamlParser) -> Vec<u32> fails { YamlFault } {
         }
         if kind is .Key {
             let _ = take_token(mut p)?
-            let key = if peek_kind(mut p)? is .Key | .Value | .BlockEnd { missing(mut p) } else { parse_node(mut p, true, true)? }
-            push_key(p, mut items, key)?
+            let is_missing = peek_kind(mut p)? is .Key | .Value | .BlockEnd
+            parse_key(mut p, mut items, true, is_missing)?
         } else if kind is .Value {
-            items.push(missing(mut p))
+            parse_key(mut p, mut items, true, true)?
         } else {
             fail yaml_fault(p.scan.tokens[0].at, "while parsing a block mapping, did not find expected key")
         }
         if peek_kind(mut p)? is .Value {
             let _ = take_token(mut p)?
-            items.push(if peek_kind(mut p)? is .Key | .Value | .BlockEnd { missing(mut p) } else { parse_node(mut p, true, true)? })
+            let value = if peek_kind(mut p)? is .Key | .Value | .BlockEnd { missing(mut p) } else { parse_node(mut p, true, true)? }
+            push_value(mut p, mut items, value)?
         } else {
             items.push(missing(mut p))
         }
@@ -280,22 +361,22 @@ priv fn flow_mapping(mut p: YamlParser) -> Vec<u32> fails { YamlFault } {
         }
         if !(kind is .Key | .Value) {
             // A key alone, such as `{a, b}`.
-            let key = parse_node(mut p, false, false)?
-            push_key(p, mut items, key)?
+            parse_key(mut p, mut items, false, false)?
             let _ = peek_kind(mut p)?
             items.push(missing(mut p))
             continue
         }
         if kind is .Key {
             let _ = take_token(mut p)?
-            let key = if peek_kind(mut p)? is .Value | .FlowEntry | .FlowMappingEnd { missing(mut p) } else { parse_node(mut p, false, false)? }
-            push_key(p, mut items, key)?
+            let is_missing = peek_kind(mut p)? is .Value | .FlowEntry | .FlowMappingEnd
+            parse_key(mut p, mut items, false, is_missing)?
         } else {
-            items.push(missing(mut p))
+            parse_key(mut p, mut items, false, true)?
         }
         if peek_kind(mut p)? is .Value {
             let _ = take_token(mut p)?
-            items.push(if peek_kind(mut p)? is .FlowEntry | .FlowMappingEnd { missing(mut p) } else { parse_node(mut p, false, false)? })
+            let value = if peek_kind(mut p)? is .FlowEntry | .FlowMappingEnd { missing(mut p) } else { parse_node(mut p, false, false)? }
+            push_value(mut p, mut items, value)?
         } else {
             items.push(missing(mut p))
         }
@@ -303,11 +384,15 @@ priv fn flow_mapping(mut p: YamlParser) -> Vec<u32> fails { YamlFault } {
     items
 }
 
+/// The short form of a tag of YAML itself, such as `!!int`.
+priv fn core_tag(tag: str) -> str {
+    if tag.starts_with("!<tag:yaml.org,2002:") && tag.ends_with(">") { "!!${tag[20..tag.len() - 1]}" } else { tag.clone() }
+}
+
 /// The type of a scalar, by its tag or its text. `checked` refuses numbers that are not finite.
 priv fn scalar_type(text: str, style: ScalarStyle, tag: str, at: Mark, checked: bool) -> ScalarType fails { YamlFault } {
-    let core_tag = if tag.starts_with("!<tag:yaml.org,2002:") && tag.ends_with(">") { "!!${tag[20..tag.len() - 1]}" } else { tag.clone() }
     let trimmed = text.trim_matches(" \t\r\n")
-    let kind = match core_tag {
+    let kind = match core_tag(tag) {
         "!" | "!!str" => return .Text
         "!!null" => return .Null
         "!!int" => {
@@ -335,6 +420,7 @@ priv fn scalar_type(text: str, style: ScalarStyle, tag: str, at: Mark, checked: 
 
 priv fn plain_type(text: str) -> ScalarType {
     match text {
+        "<<" => return .Merge
         "" | "~" | "null" | "Null" | "NULL" => return .Null
         "true" | "True" | "TRUE" => return .True
         "false" | "False" | "FALSE" => return .False

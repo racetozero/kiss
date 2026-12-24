@@ -71,7 +71,10 @@ for group in "$@"; do
         for name in rust blood; do
             rm -rf "$out/files"
             cp -R "$work/cases/foreign" "$out/files"
+            started=$(date +%s)
             side $name open "$out/files" >"$out/$name" 2>"$out/$name.err" || failed=1
+            # An entry with a bad time stamp counts as written now.
+            perl -pi -e 'BEGIN { $from = shift } s/"timestamp":(\d{13})\b/$1 >= $from * 1000 && $1 <= time * 1000 + 1000 ? "\"timestamp\":NOW" : $&/ge' "$started" "$out/$name"
         done
         report "foreign files" "$out/rust" "$out/blood"
         report "foreign files, warnings" "$out/rust.err" "$out/blood.err"

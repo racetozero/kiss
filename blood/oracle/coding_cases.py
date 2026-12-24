@@ -284,7 +284,9 @@ def foreign_file(r: random.Random) -> bytes:
         case 0:
             return data
         case 1:
-            return data[: r.randint(0, len(data))]
+            # Half a character is not UTF-8. See the next case for why it does not go with bad lines.
+            cut = data[: r.randint(0, len(data))]
+            return cut.decode(errors="ignore").encode() if faults else cut
         case 2:
             # Rust prints its warnings while it reads, also for a file that it then cannot open. The
             # Blood build hands them over with the session, so a file has bad lines or bad bytes.

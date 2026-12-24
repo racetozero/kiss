@@ -76,6 +76,8 @@ BLOCKS = [
     "|\n  line one\n  line two", ">\n  folded\n  text\n\n  para", "|-\n  kept\n", ">+\n  a\n\n", "|2\n    deep\n   less", ">-\n    a\n  b", "|\n line\n   more\n", ">\n", "|\nno indent", "\n  next line\n  and more", "first\n  second", "first\nsecond",
     "\n  - a\n  - b", "\n- a\n- b", "\n  k: v\n  l: [1, 2]", '"two\n  lines"', "'x\n\n  y'", "|\n\ttab",
 ]
+ODD_KEYS = ["~", "null", '"null"', "", "5", "0x5", "05", ".inf", ".nan", "true", "[a, b]", "{a: 1}", "[]", "{}", "!!int 5", "!!int x", "!!str 5", "!!str ~", "!!null x", "!!bool true", "!!float 1.5", "!own key", "! ~", "&k name2", "!<tag:yaml.org,2002:int> 7", "? - a\n  - b\n", "<<", "a b", "'name'", "=", '"<<"', "{a: 1, a: 2}"]
+VALUES = ["x", "5", "", "{<<: x}", "{a: 1, a: 2}", "{a: 1, \"a\": 2}", "[{name: a}, {name: b}]", "[x]", "{name: merged, name2: 5}", "{~: 1, \"~\": 2}"]
 KEYS = ["name", "description", "argument-hint", "disable-model-invocation", "allowed-tools", "model", "metadata", "license", "version"]
 
 
@@ -115,6 +117,10 @@ def front_matter(r: random.Random) -> str:
             lines.append("1: one\ntrue: two\n~: three")
         case 12:
             lines.append("anchor: *missing")
+    if r.random() < 0.08:
+        lines.insert(r.randint(0, len(lines)), f"{r.choice(ODD_KEYS)}: {r.choice(VALUES)}")
+    if r.random() < 0.04:
+        lines.append(r.choice(["no colon here", "*missing", "a: b: c", "x: [a", "\"open"]))
     return "\n".join(lines)
 
 
