@@ -43,9 +43,10 @@ pub enum AgentOutcome {
 /// Blood traits are pure: a method cannot declare `needs`, so an implementation cannot open a file
 /// or a socket itself. A host whose agents need such services keeps them in a supervisor task. The
 /// runner then holds the sending end of the supervisor's channel: `run_agent` sends the request
-/// with `cancel.share()` and a reply channel, and waits for the reply. The supervisor forks one
-/// task per request and runs the agent inside `cancel.run() { .. }`. The test "a runner can hand
-/// its work to a supervisor that holds the services" is a complete example.
+/// with `cancel.share()` and a reply channel, and waits for the reply. The supervisor's tasks, as
+/// many as agents may run at once, take requests from the channel and run each agent inside
+/// `cancel.run() { .. }`. The test "a runner can hand its work to a supervisor that holds the
+/// services" is a complete example.
 pub trait AgentRunner {
     fn run_agent(r: Self, request: AgentRequest, cancel: core.Cancel) -> AgentOutcome
     /// Tokens this agent used, for the progress view. Hosts that do not track usage leave it out.

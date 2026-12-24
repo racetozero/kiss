@@ -126,13 +126,13 @@ priv fn Fiber.new(id: u32) -> Fiber {
 
 priv fn start(script: Script, args: core.Json, cwd: str) -> Interp {
     let heap = Heap.new(script.ast)
-    let args = heap.from_json(args)
-    let cwd = heap.text(cwd.clone())
+    let args_value = heap.from_json(args)
+    let cwd_value = heap.text(cwd.clone())
     let main = Fiber.new(0)
     main.scope = heap.scope(NONE)
     main.frames.push(Frame { kind: .Script, base: 0 })
     Interp {
-        heap: move heap, args, cwd, steps: 0, next_index: 0, fibers: [move main], idle: [], joins: [], idle_joins: []
+        heap: move heap, args: args_value, cwd: cwd_value, steps: 0, next_index: 0, fibers: [move main], idle: [], joins: [], idle_joins: []
         ready: [0], jobs: [], result: .None
     }
 }
