@@ -24,6 +24,7 @@ dependencies = [
  "kiss-agent-ai",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
 ]
 

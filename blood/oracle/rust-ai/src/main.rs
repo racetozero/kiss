@@ -150,6 +150,7 @@ fn options(value: &Value) -> StreamOptions {
         fast_mode: value["fastMode"] == true,
         session_id: value["sessionId"].as_str().map(str::to_string),
         disable_continuation: value["disableContinuation"] == true,
+        transport: serde_json::from_value(value["transport"].clone()).unwrap_or_default(),
         ..Default::default()
     }
 }
@@ -207,13 +208,65 @@ fn print_request(request: &[u8], split: usize) {
         })
         .map(|(name, value)| {
             // The Claude Code form sends a random request ID.
-            let random = name == "x-client-request-id" && value.len() == 36;
+            let random = name == "x-client-request-id" && (value.len() == 36 || value.len() == 32)
+                || name == "session-id" && value.len() == 32
+                || name == "sec-websocket-key";
             format!("> {name}: {}", if random { "random" } else { &value })
         })
         .collect();
     headers.sort();
     println!("{}", headers.join("\n"));
     println!("> {}", String::from_utf8_lossy(&request[split..]));
+}
+
+/// One step of a WebSocket conversation. Answers false when the client left.
+async fn socket_step(socket: &mut tokio::net::TcpStream, head: &[u8], step: &serde_json::Map<String, Value>) -> bool {
+    let frame = |op: u8, body: &[u8]| {
+        let mut out = vec![0x80 | op];
+        match body.len() {
+            n if n < 126 => out.push(n as u8),
+            n if n < 65536 => {
+                out.push(126);
+                out.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            n => {
+                out.push(127);
+                out.extend_from_slice(&(n as u64).to_be_bytes());
+            }
+        }
+        out.extend_from_slice(body);
+        out
+    };
+    let out = if let Some(more) = step.get("upgrade") {
+        let head = String::from_utf8_lossy(head);
+        let key = head.lines().find_map(|line| line.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))).unwrap().1.trim();
+        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+        format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{}\r\n", more.as_str().unwrap()).into_bytes()
+    } else if let Some(text) = step.get("frame") {
+        frame(1, text.as_str().unwrap().as_bytes())
+    } else if let Some(close) = step.get("close") {
+        let mut body = (close[0].as_u64().unwrap() as u16).to_be_bytes().to_vec();
+        body.extend_from_slice(close[1].as_str().unwrap().as_bytes());
+        frame(8, &body)
+    } else {
+        let Ok(first) = socket.read_u8().await else { return false };
+        let short = socket.read_u8().await.unwrap() & 0x7f;
+        let length = match short {
+            126 => socket.read_u16().await.unwrap() as usize,
+            127 => socket.read_u64().await.unwrap() as usize,
+            n => n as usize,
+        };
+        let mask = socket.read_u32().await.unwrap().to_be_bytes();
+        let mut body = vec![0; length];
+        socket.read_exact(&mut body).await.unwrap();
+        body.iter_mut().enumerate().for_each(|(i, byte)| *byte ^= mask[i % 4]);
+        if first & 15 != 1 {
+            return false;
+        }
+        println!("ws> {}", String::from_utf8(body).unwrap());
+        return true;
+    };
+    socket.write_all(&out).await.is_ok()
 }
 
 async fn serve(listener: &TcpListener, replies: &[Value]) {
@@ -239,6 +292,11 @@ async fn serve(listener: &TcpListener, replies: &[Value]) {
         print_request(&request, split);
         for step in reply.as_array().unwrap() {
             match step {
+                Value::Object(step) => {
+                    if !socket_step(&mut socket, &request[..split], step).await {
+                        break;
+                    }
+                }
                 Value::String(text) => {
                     if socket.write_all(text.as_bytes()).await.is_err() {
                         break;
@@ -261,7 +319,7 @@ async fn streams(path: &str) {
         model.base_url = format!("{base}{}", model.base_url);
         let mut context = Context {
             system_prompt: case["system"].as_str().map(str::to_string),
-            openai_responses_input: None,
+            openai_responses_input: case["responsesInput"].as_array().cloned(),
             messages: serde_json::from_value(case["messages"].clone()).unwrap(),
             tools: serde_json::from_value(case["tools"].clone()).unwrap(),
         };
@@ -273,16 +331,25 @@ async fn streams(path: &str) {
                     .unwrap(),
             );
         }
-        let options = options(&case["options"]);
+        let mut options = options(&case["options"]);
+        let one = [case["options"]["transport"].clone()];
+        let turns = case["turns"].as_array().map_or(&one[..], Vec::as_slice);
         let cancel_at = case["cancelAt"].as_u64().unwrap_or(u64::MAX);
         let mut lines = Vec::new();
         let read = async {
-            let mut stream = stream_simple(&model, &context, &options);
-            while let Some(event) = stream.next().await {
-                lines.push(event_line(&event));
-                last = event.terminal_message().cloned().or(last.take());
-                if lines.len() as u64 == cancel_at {
-                    options.cancel.cancel();
+            for (turn, transport) in turns.iter().enumerate() {
+                if turn > 0 {
+                    context.messages.extend(last.clone().map(Message::Assistant));
+                    context.messages.push(serde_json::from_value(json!({"role": "user", "content": "next", "timestamp": 60})).unwrap());
+                }
+                options.transport = serde_json::from_value(transport.clone()).unwrap_or_default();
+                let mut stream = stream_simple(&model, &context, &options);
+                while let Some(event) = stream.next().await {
+                    lines.push(event_line(&event));
+                    last = event.terminal_message().cloned().or(last.take());
+                    if lines.len() as u64 == cancel_at {
+                        options.cancel.cancel();
+                    }
                 }
             }
         };
@@ -447,7 +514,7 @@ async fn main() {
         "models" => models(),
         "patterns" => patterns(path),
         "texts" => texts(path),
-        "streams" => streams(path).await,
+        "streams" | "rest" | "sockets" => streams(path).await,
         "accounts" => accounts_file(),
         "bench" => bench(path),
         "bench-stream" => bench_stream(path).await,

@@ -27,10 +27,12 @@ check() {
         program=$target/release/ai-oracle
         [ "$side" = blood ] && program=$work/ai-cases
         env -i PATH=/usr/bin:/bin TMPDIR="${TMPDIR:-/tmp}" HOME="$work/cases/$home-$side" "$@" \
-            "$program" "$mode" "$work/cases/$file" >"$work/$mode-$home.$side" 2>"$work/$mode-$home.$side.err" || {
+            "$program" "$mode" "$work/cases/$file" >"$work/$mode-$home.$side.raw" 2>"$work/$mode-$home.$side.err" || {
             echo "$side $mode failed: $(head -c 300 "$work/$mode-$home.$side.err")"
             failed=1
         }
+        # The Google adapters make random call IDs.
+        LC_ALL=C sed -E 's/call_[0-9a-f]{32}/call_random/g' "$work/$mode-$home.$side.raw" >"$work/$mode-$home.$side"
     done
     if cmp -s "$work/$mode-$home.rust" "$work/$mode-$home.blood"; then
         echo "ok   $mode ($home): $(wc -l <"$work/$mode-$home.rust" | tr -d ' ') equal lines"
@@ -45,5 +47,7 @@ check models - empty
 check patterns patterns.tsv home OPENAI_API_KEY=k
 check texts texts.bin empty
 check streams streams.jsonl home
+check rest rest.jsonl home GOOGLE_CLOUD_PROJECT=p GOOGLE_CLOUD_LOCATION=l
+check sockets sockets.jsonl home
 check accounts - empty
 exit $failed

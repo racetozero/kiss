@@ -8,6 +8,7 @@ kiss-agent-ai = { path = "../../../crates/kiss-ai" }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
 
 [profile.release]
 debug = false

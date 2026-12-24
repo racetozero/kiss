@@ -12,6 +12,7 @@ pub enum Step {
     Upgrade(str)
     /// Sends a text message.
     Frame(str)
+    Close { code: u16, reason: str }
     /// Waits for a message and keeps its text in [[ScriptServer.seen]].
     Expect
 }
@@ -51,7 +52,8 @@ pub fn ScriptServer.serve(s: ScriptServer, replies: Vec<Vec<Step>>) needs { std.
             let .Some(text) = read_request(fd, mut rx)? else { break }
             s.seen.with { mut seen => seen.push(text.clone()) }
             i += 1
-            if !play(s, fd, text, replies[i - 1], mut rx)? { break }
+            // A client that left early ends its reply, not the script.
+            if !(play(s, fd, text, replies[i - 1], mut rx) ?? false) { break }
         }
     }
 }
@@ -69,6 +71,11 @@ priv fn play(s: ScriptServer, fd: std.os.Fd, request: str, steps: Vec<Step>, mut
             .Frame(text) => {
                 let out = std.bytes.Bytes.new()
                 codec.encode(.Text(text.clone()), 0, mut out)
+                std.sys.Net.send(fd, out)?
+            }
+            .Close { code, reason } => {
+                let out = std.bytes.Bytes.new()
+                codec.encode(.Close { code, reason: reason.clone() }, 0, mut out)
                 std.sys.Net.send(fd, out)?
             }
             .Expect => {

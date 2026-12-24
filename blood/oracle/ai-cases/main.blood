@@ -124,6 +124,7 @@ fn read_options(v: core.Json) -> ai.StreamOptions {
     options.fast_mode = v.get_bool("fastMode") ?? false
     if v.get_str("sessionId") is .Some(id) { options.session_id = .Some(id.to_owned()) }
     options.disable_continuation = v.get_bool("disableContinuation") ?? false
+    options.transport = ai.Transport.parse((v.get_str("transport") ?? "").to_owned()) ?? .Auto
     options
 }
 
@@ -159,6 +160,7 @@ fn event_line(e: ai.Event) -> str {
 }
 
 fn request_text(request: str) -> str {
+    if request.starts_with("{") { return "ws> $request" }
     let split = (try request.find("\r\n\r\n")).ok() ?? 0
     let lines = request[..split].lines()
     let out = "> ${lines[0]}\n"
@@ -168,7 +170,8 @@ fn request_text(request: str) -> str {
         let name = lines[i][..at].lower()
         let value = lines[i][at + 1..].trim()
         if name == "host" || name == "accept-encoding" || name == "connection" || (name == "accept" && value == "*/*") { continue }
-        if name == "x-client-request-id" && value.len() == 36 { value = "random" }
+        let random = name == "x-client-request-id" && (value.len() == 36 || value.len() == 32) || name == "session-id" && value.len() == 32 || name == "sec-websocket-key"
+        if random { value = "random" }
         headers.push("> $name: $value")
     }
     headers.sort()
@@ -182,7 +185,12 @@ fn read_replies(v: core.Json) -> Vec<Vec<net.Step>> {
     for reply in v.as_array() ?? { return out } {
         let steps: Vec<net.Step> = []
         for step in reply.as_array() ?? { return out } {
-            steps.push(if step.as_u64() is .Some(ms) { .Wait(ms) } else { .Send(step.text().to_owned()) })
+            steps.push(if step.as_u64() is .Some(ms) { .Wait(ms) }
+                else if step.get_str("upgrade") is .Some(more) { .Upgrade(more.to_owned()) }
+                else if step.get_str("frame") is .Some(text) { .Frame(text.to_owned()) }
+                else if step.get("expect") is .Some(_) { .Expect }
+                else if step.get("close") is .Some(.Array(close)) { .Close { code: (close[0].as_u64() ?? 0).to_u16(), reason: close[1].text().to_owned() } }
+                else { .Send(step.text().to_owned()) })
         }
         steps.push(.Hangup)
         out.push(move steps)
@@ -197,6 +205,7 @@ fn run_case(c: ai.Client, case: core.Json, base: str, mut last: Option<ai.Assist
     model.base_url = "$base${model.base_url}"
     let context = ai.Context {}
     if case.get_str("system") is .Some(system) { context.system_prompt = .Some(system.to_owned()) }
+    if case.get("responsesInput") is .Some(.Array(input)) { context.openai_responses_input = .Some(input.clone()) }
     if case.get("messages") is .Some(.Array(messages)) {
         for m in messages { context.messages.push(ai.Message.from_json(m)?) }
     }
@@ -218,16 +227,25 @@ fn run_case(c: ai.Client, case: core.Json, base: str, mut last: Option<ai.Assist
     let cancel = core.Cancel.new()
     defer cancel.release()
     let lines: Vec<str> = []
+    let turns: Vec<str> = if case.get("turns") is .Some(.Array(list)) { [t.text().to_owned() for t in list] } else { [options.transport.as_str()] }
     cancel.run() {
-        last = .Some(ai.stream(c, model, context, options, { e =>
-            lines.push(event_line(e))
-            if lines.len() == cancel_at { cancel.cancel() }
-        }))
+        for turn in 0..turns.len() {
+            if turn > 0 {
+                if last is .Some(reply) { context.messages.push(.Assistant(reply.clone())) }
+                context.messages.push(ai.Message.user("next", 60))
+            }
+            options.transport = ai.Transport.parse(turns[turn]) ?? .Auto
+            last = .Some(ai.stream(c, model, context, options, { e =>
+                lines.push(event_line(e))
+                if lines.len() == cancel_at { cancel.cancel() }
+            }))
+        }
     }
     lines
 }
 
-fn streams(c: ai.Client, path: str) needs { ai.Io, std.sys.Net, std.sys.Stdio } fails { Broken } {
+/// `apart` gives each case its own client, so that the sockets of its session close with it.
+fn streams(c: ai.Client, path: str, apart: bool) needs { ai.Io, std.sys.Net, std.sys.Stdio } fails { Broken } {
     let text = read_file(path)?
     let s = net.ScriptServer.new() ?? fail Broken { why: "no server" }
     let number: u64 = 0
@@ -241,7 +259,13 @@ fn streams(c: ai.Client, path: str) needs { ai.Io, std.sys.Net, std.sys.Stdio } 
         let lines: Vec<str> = []
         scope {
             let t = fork { try s.serve(replies) }
-            lines = run_case(c, case, s.url(""), mut last) ?? ["bad case"]
+            if apart {
+                let own = ai.Client.new(c.env.clone())
+                lines = run_case(own, case, s.url(""), mut last) ?? ["bad case"]
+                own.release()
+            } else {
+                lines = run_case(c, case, s.url(""), mut last) ?? ["bad case"]
+            }
             let _ = t.join_ok()
         }
         let seen = s.seen.with { mut seen => std.mem.take(mut seen) }
@@ -393,7 +417,8 @@ fn run(c: ai.Client, mode: str, path: str) needs { ai.Io, std.sys.Net, std.sys.S
         "models" => models(c)
         "patterns" => patterns(c, path)?
         "texts" => texts(path)?
-        "streams" => streams(c, path)?
+        "streams" | "rest" => streams(c, path, false)?
+        "sockets" => streams(c, path, true)?
         "accounts" => accounts(c)?
         "bench" => bench(c, path)?
         "bench-stream" => bench_stream(c, path)?
