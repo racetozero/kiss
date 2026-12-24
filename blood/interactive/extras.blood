@@ -4,16 +4,16 @@ namespace interactive
 // ----- WebMCP ----------------------------------------------------------------
 
 /// `/webmcp [connect|list|disconnect]`
-priv fn App.webmcp_command(mut app: App, x: Ctx, rest: str) {
+pub fn App.webmcp_command(mut app: App, x: Ctx, rest: str) {
     match rest {
-        "" | "connect" => if app.begin(x, "connecting to Chrome WebMCP", .Uncancellable, .WebMcp(.Connect)) { let _ = x.session.remove_tool(WEBMCP_TOOL) }
+        "" | "connect" => if app.begin(x, "connecting to Chrome WebMCP", .Uncancellable, .WebMcp(.Connect)) { let _ = x.session.remove_tool(webmcp.TOOL_NAME) }
         "list" => { let _ = app.begin(x, "reading Chrome WebMCP tools", .Uncancellable, .WebMcp(.List)) }
-        "disconnect" => if app.begin(x, "disconnecting Chrome WebMCP", .Uncancellable, .WebMcp(.Disconnect)) { let _ = x.session.remove_tool(WEBMCP_TOOL) }
+        "disconnect" => if app.begin(x, "disconnecting Chrome WebMCP", .Uncancellable, .WebMcp(.Disconnect)) { let _ = x.session.remove_tool(webmcp.TOOL_NAME) }
         _ => app.notice("usage: /webmcp [connect|list|disconnect]")
     }
 }
 
-priv fn App.finish_webmcp(mut app: App, x: Ctx, move result: Result<WebMcpAnswer, str>) {
+pub fn App.finish_webmcp(mut app: App, x: Ctx, move result: Result<WebMcpAnswer, str>) {
     app.command = .None
     match move result {
         .Ok(answer) => match answer {
@@ -25,12 +25,12 @@ priv fn App.finish_webmcp(mut app: App, x: Ctx, move result: Result<WebMcpAnswer
                 app.notice("WebMCP tools (untrusted page metadata):\n${std.text.join(["${t.origin}  ${t.name}  (${t.title})" for t in tools], "\n")}")
             }
             .Disconnected => {
-                let _ = x.session.remove_tool(WEBMCP_TOOL)
+                let _ = x.session.remove_tool(webmcp.TOOL_NAME)
                 app.notice("WebMCP disconnected")
             }
         }
         .Err(error) => {
-            let _ = x.session.remove_tool(WEBMCP_TOOL)
+            let _ = x.session.remove_tool(webmcp.TOOL_NAME)
             app.error("WebMCP failed: $error")
         }
     }
@@ -48,7 +48,7 @@ priv fn llama_settings(c: ai.Client) -> (str, Option<str>) needs { ai.Io } fails
 }
 
 /// `/llama`
-priv fn App.list_llama(mut app: App, x: Ctx) needs { Ui } {
+pub fn App.list_llama(mut app: App, x: Ctx) needs { Ui } {
     let found = try llama_settings(x.engine.client)
     match found {
         .Err(error) => app.error(error.full())
@@ -56,12 +56,12 @@ priv fn App.list_llama(mut app: App, x: Ctx) needs { Ui } {
     }
 }
 
-priv fn App.open_llama_picker(mut app: App, _x: Ctx, move models: Vec<LlamaModel>) {
+pub fn App.open_llama_picker(mut app: App, _x: Ctx, move models: Vec<LlamaModel>) {
     let items = [row(models[i].id, .Some(models[i].status.clone()), i) for i in 0..models.len()]
     app.show_rows(.Llama(models), "llama.cpp models (enter loads or unloads)", move items, 14)
 }
 
-priv fn App.change_llama(mut app: App, x: Ctx, model: LlamaModel) needs { Ui } {
+pub fn App.change_llama(mut app: App, x: Ctx, model: LlamaModel) needs { Ui } {
     let found = try llama_settings(x.engine.client)
     match found {
         .Err(error) => app.error(error.full())
@@ -79,8 +79,8 @@ priv fn list_llama(c: ai.Client, url: str, key: Option<str>, cancel: core.Cancel
             let out: Vec<LlamaModel> = []
             let .Some(.Array(models)) = reply.get("data") else { return .Err("could not read llama.cpp models: invalid type: null, expected a sequence") }
             for m in models {
-                let status = if m.get("status") is .Some(s) { s.get_str("value") ?? "" } else { "" }
-                out.push(LlamaModel { id: (m.get_str("id") ?? "").to_owned(), status: status.to_owned() })
+                let status: str = if m.get("status") is .Some(s) { (s.get_str("value") ?? "").to_owned() } else { "" }
+                out.push(LlamaModel { id: (m.get_str("id") ?? "").to_owned(), status })
             }
             .Ok(out)
         }
@@ -106,7 +106,8 @@ priv fn llama_request(c: ai.Client, url: str, key: Option<str>, body: Option<(st
         .Err(error) => .Err(error.full())
         .Ok(answer) => {
             if answer.0 >= 200 && answer.0 < 300 { return .Ok(answer.1.clone()) }
-            let message = if answer.1.get("error") is .Some(e) { e.get_str("message") ?? "llama.cpp request failed" } else { "llama.cpp request failed" }
+            let message = "llama.cpp request failed"
+            if answer.1.get("error") is .Some(e) && e.get_str("message") is .Some(text) { message = text.to_owned() }
             .Err("$message (HTTP ${ai.status_text(answer.0)})")
         }
     }
@@ -142,7 +143,7 @@ priv fn record_voice(d: Desk, _c: ai.Client, capture: u64, _backend: parts.Voice
 priv const PROVIDER_USAGE: str = "Usage:\n/provider add <id> <chat-completions|responses|codex> <base-url> <model> [KEY_ENV|auth:<provider>|--no-auth]\n/provider list\n/provider remove <id>"
 
 /// `/provider [list|add|remove]`
-priv fn App.provider_command(mut app: App, x: Ctx, arguments: str) needs { std.sys.Fs } {
+pub fn App.provider_command(mut app: App, x: Ctx, arguments: str) needs { std.sys.Fs } {
     let words = words_of(arguments)
     if words.is_empty() { words.push("list") }
     let c: view ai.Client = x.engine.client

@@ -4,7 +4,7 @@ namespace interactive
 
 /// Starts a prompt, or queues it when the session is busy. A queued prompt gets its cell when the
 /// run delivers it.
-priv fn App.deliver(mut app: App, x: Ctx, display: str, model_text: str, images: Vec<tui.EditorImage>, mode: coding.PromptMode, kind: coding.QueueKind) needs { Ui } {
+pub fn App.deliver(mut app: App, x: Ctx, display: str, model_text: str, images: Vec<tui.EditorImage>, mode: coding.PromptMode, kind: coding.QueueKind) needs { Ui } {
     if mode is .Workflow && coding.workflow_trigger(model_text) is .Some(trigger) {
         app.notice("running this as a dynamic workflow ($trigger) · /workflows opens the progress view")
     }
@@ -23,7 +23,7 @@ priv fn App.deliver(mut app: App, x: Ctx, display: str, model_text: str, images:
 }
 
 /// The model text of a submission that invokes skills, or `.None` when it does not.
-priv fn App.expand_skills(app: App, submission: tui.EditorSubmission) -> Result<Option<str>, str> needs { std.sys.Fs } {
+pub fn App.expand_skills(app: App, submission: tui.EditorSubmission) -> Result<Option<str>, str> needs { std.sys.Fs } {
     let display = ai.trim(submission.display_text).to_owned()
     let names_any = display.starts_with("/skill:")
     for word in words_of(display) { if word.starts_with("$") { names_any = true } }
@@ -49,13 +49,13 @@ pub fn App.slash_skills(app: App) -> Vec<coding.Skill> {
     [skill.clone() for skill in app.skills if !taken.contains(skill.name)]
 }
 
-priv fn App.abort_run(mut app: App, x: Ctx) needs { Ui } {
+pub fn App.abort_run(mut app: App, x: Ctx) needs { Ui } {
     x.session.abort()
     app.restore_queued(x)
 }
 
 /// Puts the messages that wait back into the editor.
-priv fn App.restore_queued(mut app: App, x: Ctx) needs { Ui } {
+pub fn App.restore_queued(mut app: App, x: Ctx) needs { Ui } {
     let images: u64 = 0
     let texts: Vec<str> = []
     for message in x.session.reclaim_queued() {
@@ -71,14 +71,14 @@ priv fn App.restore_queued(mut app: App, x: Ctx) needs { Ui } {
 }
 
 /// Asks the model for the name of a session that has none.
-priv fn App.generate_title(mut app: App, x: Ctx, prompt: str) {
+pub fn App.generate_title(mut app: App, x: Ctx, prompt: str) {
     if app.title is .Some(_) || app.titling || ai.trim(prompt).is_empty() { return }
     app.titling = true
     let _ = x.desk.start(.Title { session: x.session.manager.with({ mut m => m.session_id().to_owned() }), prompt: prompt.clone() })
 }
 
 /// Runs `!command`, or `!!command`, whose output the model does not see.
-priv fn App.run_shell(mut app: App, x: Ctx, typed: str) {
+pub fn App.run_shell(mut app: App, x: Ctx, typed: str) {
     let excluded = typed.starts_with("!")
     let command = ai.trim(if excluded { typed[1..].clone() } else { typed.clone() }).to_owned()
     let (cwd, session) = x.session.manager.with { mut m => (m.cwd().to_owned(), m.session_id().to_owned()) }
@@ -94,7 +94,7 @@ priv fn App.run_shell(mut app: App, x: Ctx, typed: str) {
 // ----- the command slot ------------------------------------------------------
 
 /// Reports the running command that blocks `action`, if there is one.
-priv fn App.command_blocks(mut app: App, action: view str) -> bool {
+pub fn App.command_blocks(mut app: App, action: view str) -> bool {
     let status = ""
     if app.command is .Some(c) { status = c.status.clone() } else { return false }
     app.notice("$action did not start because \"$status\" is still running. Wait for it or press Esc to cancel it, then try again")
@@ -102,20 +102,20 @@ priv fn App.command_blocks(mut app: App, action: view str) -> bool {
 }
 
 /// Starts `task` as the command that the footer reports. False when another one works.
-priv fn App.begin(mut app: App, x: Ctx, status: view str, control: CommandControl, move task: Task) -> bool {
+pub fn App.begin(mut app: App, x: Ctx, status: view str, control: CommandControl, move task: Task) -> bool {
     if app.command_blocks(status) { return false }
     app.command = .Some(Command { id: x.desk.start(move task), status: status.to_owned(), control })
     true
 }
 
-priv fn App.set_command_status(mut app: App, status: view str) {
+pub fn App.set_command_status(mut app: App, status: view str) {
     if app.command is .Some(c) && !(c.control is .Stopping | .StoppingLogin) {
         app.command = .Some(Command { id: c.id, status: status.to_owned(), control: c.control })
     }
 }
 
 /// Handles Esc or Ctrl+C for the running command. False when the key has no effect on it.
-priv fn App.cancel_command(mut app: App, x: Ctx) -> bool {
+pub fn App.cancel_command(mut app: App, x: Ctx) -> bool {
     let open = std.mem.replace(mut app.command, .None)
     let .Some(c) = move open else { return false }
     match c.control {
@@ -139,7 +139,7 @@ priv fn App.cancel_command(mut app: App, x: Ctx) -> bool {
 
 // ----- side requests ---------------------------------------------------------
 
-priv fn App.ask_btw(mut app: App, x: Ctx, question: str) {
+pub fn App.ask_btw(mut app: App, x: Ctx, question: str) {
     app.close_btw(x)
     app.btw = .Some(Btw { job: x.desk.start(.Btw(question.clone())), question: question.clone(), state: .Answering })
 }
@@ -151,7 +151,7 @@ pub fn App.start_recap(mut app: App, x: Ctx, automatic: bool) {
 }
 
 /// A recap that the user asked for goes on when he types; an automatic one does not.
-priv fn App.cancel_automatic_recap(mut app: App, x: Ctx) {
+pub fn App.cancel_automatic_recap(mut app: App, x: Ctx) {
     if app.recap_job is .Some(job) && job.automatic {
         x.desk.cancel(job.job)
         app.recap_job = .None
@@ -159,7 +159,7 @@ priv fn App.cancel_automatic_recap(mut app: App, x: Ctx) {
 }
 
 /// Turns automatic recaps on or off. Off ends one that is on its way, and on starts the time again.
-priv fn App.set_auto_recap(mut app: App, x: Ctx, enabled: bool) {
+pub fn App.set_auto_recap(mut app: App, x: Ctx, enabled: bool) {
     app.settings.auto_recap = .Some(enabled)
     app.recap_armed = enabled
     if enabled { app.last_activity = std.sync.wait_clock_ns() } else { app.cancel_automatic_recap(x) }
@@ -192,7 +192,7 @@ priv fn has_conversation(s: coding.AgentSession) -> bool needs { std.sys.Clock }
 
 // ----- copying ---------------------------------------------------------------
 
-priv fn App.copy_last_answer(mut app: App, x: Ctx) needs { Ui } {
+pub fn App.copy_last_answer(mut app: App, x: Ctx) needs { Ui } {
     let at = app.cells.last_where({ c => c.kind is .Answer | .Streaming | .Saved(.Answer) })
     let text: Option<str> = .None
     if at is .Some(i) {
@@ -216,7 +216,7 @@ priv fn copy_text(text: str) needs { tui.TerminalIo } { tui.write_terminal("\u{1
 // ----- voice -----------------------------------------------------------------
 
 /// Whether voice input used the event.
-priv fn App.voice_input(mut app: App, x: Ctx, event: tui.InputEvent) -> bool needs { Ui } {
+pub fn App.voice_input(mut app: App, x: Ctx, event: tui.InputEvent) -> bool needs { Ui } {
     if app.voice_mode is .Off { return false }
     let pressed = match event {
         // A held Space repeats while it records; the repeats belong to the hold. Without a
@@ -236,7 +236,7 @@ priv fn App.voice_input(mut app: App, x: Ctx, event: tui.InputEvent) -> bool nee
     // `/voice off` and other commands are typed as always.
     if app.editor.text().starts_with("/") { return false }
     let backend = parts.VoiceBackend.of(app.settings)
-    if try parts.check_voice(x.engine.client.env, backend) is .Err(error) {
+    if (try parts.check_voice(x.engine.client.env, backend)) is .Err(error) {
         app.error("could not record voice: ${error.full()}")
         return true
     }
@@ -247,7 +247,7 @@ priv fn App.voice_input(mut app: App, x: Ctx, event: tui.InputEvent) -> bool nee
 }
 
 /// Ends the recording. Its text comes later.
-priv fn App.stop_voice(mut app: App, x: Ctx) {
+pub fn App.stop_voice(mut app: App, x: Ctx) {
     if app.voice is .Recording { job, preview } {
         x.desk.finish_recording(job)
         app.voice = .Transcribing { job, preview: preview.clone() }
@@ -256,13 +256,16 @@ priv fn App.stop_voice(mut app: App, x: Ctx) {
 }
 
 /// Drops the recording and every late message from it.
-priv fn App.reset_voice(mut app: App, x: Ctx) {
-    if app.voice is .Recording { job, .. } | .Transcribing { job, .. } { x.desk.cancel(job) }
+pub fn App.reset_voice(mut app: App, x: Ctx) {
+    match app.voice {
+        .Recording { job, .. } | .Transcribing { job, .. } => x.desk.cancel(job)
+        .Idle => {}
+    }
     app.voice = .Idle
     app.voice_capture += 1
 }
 
-priv fn App.show_voice_preview(mut app: App, capture: u64, text: str) {
+pub fn App.show_voice_preview(mut app: App, capture: u64, text: str) {
     if capture != app.voice_capture { return }
     let next: VoiceState = match app.voice {
         .Recording { job, .. } => .Recording { job, preview: text.clone() }
@@ -272,7 +275,7 @@ priv fn App.show_voice_preview(mut app: App, capture: u64, text: str) {
     app.voice = move next
 }
 
-priv fn App.finish_voice(mut app: App, capture: u64, result: Result<str, str>) {
+pub fn App.finish_voice(mut app: App, capture: u64, result: Result<str, str>) {
     if capture != app.voice_capture { return }
     app.voice = .Idle
     match result {

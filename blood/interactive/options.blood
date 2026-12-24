@@ -65,7 +65,7 @@ priv fn decision_detail(x: Ctx, model: Option<coding.DecisionModel>, off: str) -
     if m.available(x.engine.client, x.engine.registry) { m.label() } else { "${m.label()} unavailable · /login ${m.provider()}" }
 }
 
-priv fn App.setting_value(app: App, x: Ctx, setting: Setting) -> str needs { std.sys.Fs } {
+pub fn App.setting_value(app: App, x: Ctx, setting: Setting) -> str needs { std.sys.Fs } {
     let s: view coding.Settings = app.settings
     match setting {
         .ThinkingLevel => x.session.thinking_level().as_str()
@@ -90,7 +90,7 @@ priv fn App.setting_value(app: App, x: Ctx, setting: Setting) -> str needs { std
 }
 
 /// Opens the list. After a change it opens again with the same filter and row.
-priv fn App.open_settings(mut app: App, x: Ctx, filter: str, selected: Option<u64>) needs { std.sys.Fs } {
+pub fn App.open_settings(mut app: App, x: Ctx, filter: str, selected: Option<u64>) needs { std.sys.Fs } {
     let items = [row(SETTINGS[i].1, .Some(app.setting_value(x, SETTINGS[i].0)), i) for i in 0..SETTINGS.len()]
     let list = tui.SelectList.new("Settings (enter/space changes a value)", move items, app.theme.clone())
     if selected is .Some(value) {
@@ -109,7 +109,7 @@ pub fn mermaid_mode(m: coding.MermaidRendering) -> tui.MermaidMode {
 }
 
 /// Moves row `value` to its next value and saves it.
-priv fn App.change_setting(mut app: App, x: Ctx, value: u64) needs { Ui } {
+pub fn App.change_setting(mut app: App, x: Ctx, value: u64) needs { Ui } {
     if value >= SETTINGS.len() { return }
     match SETTINGS[value].0 {
         .ThinkingLevel => {
@@ -120,7 +120,7 @@ priv fn App.change_setting(mut app: App, x: Ctx, value: u64) needs { Ui } {
         }
         .Theme => {
             let next = if app.theme.name == "light" { "dark" } else { "light" }
-            app.settings.theme = .Some(next)
+            app.settings.theme = .Some(next.clone())
             app.apply_theme(tui.Theme.named(.Some(next)))
             app.update_border(x.session)
         }
@@ -182,7 +182,7 @@ priv fn next_mode(x: Ctx, now: Option<coding.DecisionModel>) -> Option<Option<co
 }
 
 /// Writes the changed settings to the user's file, and gives them to the session.
-priv fn App.save_settings(mut app: App, x: Ctx) needs { std.sys.Fs } {
+pub fn App.save_settings(mut app: App, x: Ctx) needs { std.sys.Fs } {
     match try app.settings.save_global(x.engine.client.env) {
         .Ok(_) => x.session.update_settings(app.settings.clone())
         .Err(error) => app.error("could not save settings: ${error.full()}")

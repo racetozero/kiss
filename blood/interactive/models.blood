@@ -3,11 +3,11 @@ namespace interactive
 
 /// Which models of the catalog the accounts may use. Only GitHub Copilot restricts them, to the
 /// models that it listed at the login.
-priv struct ModelAccess { copilot: Option<Vec<str>> }
+pub struct ModelAccess { copilot: Option<Vec<str>> }
 
-priv fn ModelAccess.of(c: ai.Client) -> ModelAccess needs { std.sys.Fs } { ModelAccess { copilot: c.stored_oauth_model_ids("github-copilot") } }
+pub fn ModelAccess.of(c: ai.Client) -> ModelAccess needs { std.sys.Fs } { ModelAccess { copilot: c.stored_oauth_model_ids("github-copilot") } }
 
-priv fn ModelAccess.allows(a: ModelAccess, provider: str, id: str) -> bool {
+pub fn ModelAccess.allows(a: ModelAccess, provider: str, id: str) -> bool {
     if provider != "github-copilot" { return true }
     if a.copilot is .Some(ids) { ids.contains(id) } else { true }
 }
@@ -40,7 +40,7 @@ pub fn key_label(keys: tui.Keybindings, action: tui.Action) -> str {
 priv fn save_default_hint(keys: tui.Keybindings) -> str { if keys.key_for(.SaveDefault) is .Some(key) { "$key or shift+enter" } else { "shift+enter" } }
 
 /// Opens the model list, or the advisor list. The first time it asks the accounts for their models.
-priv fn App.open_catalog(mut app: App, x: Ctx, pattern: Option<str>, purpose: ModelPurpose) {
+pub fn App.open_catalog(mut app: App, x: Ctx, pattern: Option<str>, purpose: ModelPurpose) needs { std.sys.Fs } {
     let known = std.mem.replace(mut app.catalog, .None)
     if move known is .Some(registry) {
         // The answer comes as a message, as it does after a read.
@@ -51,7 +51,7 @@ priv fn App.open_catalog(mut app: App, x: Ctx, pattern: Option<str>, purpose: Mo
     let _ = app.begin(x, "reading account models", .Cancellable, .ReadCatalog { signed_in, pattern: pattern.clone(), purpose })
 }
 
-priv fn App.take_catalog(mut app: App, x: Ctx, move registry: ai.Registry, warnings: Vec<str>, pattern: Option<str>, purpose: ModelPurpose) needs { Ui } {
+pub fn App.take_catalog(mut app: App, x: Ctx, move registry: ai.Registry, warnings: Vec<str>, pattern: Option<str>, purpose: ModelPurpose) needs { Ui } {
     let command = if purpose is .Session { "/model" } else { "/advisor" }
     for w in warnings { app.notice("$w. Check your connection or sign in again with /login, then run $command again") }
     let chosen: Option<ai.Resolved> = .None
@@ -69,7 +69,7 @@ priv fn App.take_catalog(mut app: App, x: Ctx, move registry: ai.Registry, warni
     if warnings.is_empty() { app.catalog = .Some(move registry) }
 }
 
-priv fn App.use_model(mut app: App, x: Ctx, model: ai.Model, thinking: Option<ai.ThinkingLevel>) needs { Ui } {
+pub fn App.use_model(mut app: App, x: Ctx, model: ai.Model, thinking: Option<ai.ThinkingLevel>) needs { Ui } {
     x.session.set_model(model.clone())
     if thinking is .Some(level) {
         x.session.set_thinking_level(level)
@@ -77,7 +77,7 @@ priv fn App.use_model(mut app: App, x: Ctx, model: ai.Model, thinking: Option<ai
     }
 }
 
-priv fn App.open_models(mut app: App, x: Ctx, registry: ai.Registry, filter: Option<str>) needs { std.sys.Fs } {
+pub fn App.open_models(mut app: App, x: Ctx, registry: ai.Registry, filter: Option<str>) needs { std.sys.Fs } {
     let models = usable_models(x, registry)
     let items = [model_row(models[i], "", i) for i in 0..models.len()]
     let list = tui.SelectList.new("Select model from connected providers · /login connects more (enter uses, ${save_default_hint(app.keys)} saves default)", move items, app.theme.clone())
@@ -87,7 +87,7 @@ priv fn App.open_models(mut app: App, x: Ctx, registry: ai.Registry, filter: Opt
 }
 
 /// `/model [PATTERN]`
-priv fn App.model_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
+pub fn App.model_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
     let slash = rest.find("/") ?? rest.len()
     let provider = rest[..slash].clone()
     if rest.is_empty() || ai.is_dynamic_provider(provider) || ai.is_dynamic_provider(x.session.model().provider) && slash == rest.len() {
@@ -106,7 +106,7 @@ priv fn App.model_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
     }
 }
 
-priv fn App.choose_model(mut app: App, x: Ctx, model: ai.Model, save_default: bool) needs { Ui } {
+pub fn App.choose_model(mut app: App, x: Ctx, model: ai.Model, save_default: bool) needs { Ui } {
     x.session.set_model(model.clone())
     if !save_default { return }
     app.settings.default_provider = .Some(model.provider.clone())
@@ -126,7 +126,7 @@ pub fn App.keep_in_scope(mut app: App, model: ai.Model) -> bool {
 }
 
 /// Goes to the next (`step` 1) or the previous model of Ctrl+P.
-priv fn App.cycle_model(app: App, x: Ctx, step: i64) needs { Ui } {
+pub fn App.cycle_model(app: App, x: Ctx, step: i64) needs { Ui } {
     let usable = usable_models(x, x.engine.registry)
     let models: Vec<ai.Model> = if app.models.is_empty() { usable } else { [m.clone() for m in app.models if usable.any({ u => same_model(u, m) })] }
     if models.is_empty() { return }
@@ -145,7 +145,7 @@ priv fn App.cycle_model(app: App, x: Ctx, step: i64) needs { Ui } {
 // ----- the models of Ctrl+P --------------------------------------------------
 
 /// `/scoped-models`. The value of a row is the number of its model in the catalog.
-priv fn App.open_scoped_models(mut app: App, x: Ctx, filter: str, selected: Option<u64>) needs { std.sys.Fs } {
+pub fn App.open_scoped_models(mut app: App, x: Ctx, filter: str, selected: Option<u64>) needs { std.sys.Fs } {
     let r: view ai.Registry = x.engine.registry
     let access = ModelAccess.of(x.engine.client)
     let items: Vec<tui.SelectItem> = []
@@ -165,7 +165,7 @@ priv fn App.open_scoped_models(mut app: App, x: Ctx, filter: str, selected: Opti
     app.show(.ScopedModels, move list)
 }
 
-priv fn App.toggle_scoped_model(mut app: App, x: Ctx, value: u64, filter: str) needs { Ui } {
+pub fn App.toggle_scoped_model(mut app: App, x: Ctx, value: u64, filter: str) needs { Ui } {
     if value >= x.engine.registry.len() { return }
     let model = x.engine.registry.model(value)
     let count = app.models.len()
@@ -179,7 +179,7 @@ priv fn App.toggle_scoped_model(mut app: App, x: Ctx, value: u64, filter: str) n
 // ----- the advisor -----------------------------------------------------------
 
 /// `/advisor [off|PATTERN]`
-priv fn App.advisor_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
+pub fn App.advisor_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
     if rest.is_empty() { return app.open_catalog(x, .None, .Advisor) }
     if rest == "off" { return app.set_advisor(x, .None) }
     let found = coding.resolve_advisor(x.engine, rest)
@@ -195,7 +195,7 @@ priv fn App.advisor_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
     }
 }
 
-priv fn App.open_advisor(mut app: App, x: Ctx, registry: ai.Registry, filter: Option<str>) needs { std.sys.Fs } {
+pub fn App.open_advisor(mut app: App, x: Ctx, registry: ai.Registry, filter: Option<str>) needs { std.sys.Fs } {
     let models = usable_models(x, registry)
     let current = x.session.advisor()
     let selected = models.len()
@@ -215,7 +215,7 @@ priv fn App.open_advisor(mut app: App, x: Ctx, registry: ai.Registry, filter: Op
 
 /// Uses `advisor` from now on, and saves it as `provider/id`, with `:level` when it does not think
 /// at the default level.
-priv fn App.set_advisor(mut app: App, x: Ctx, move advisor: Option<coding.Advisor>) needs { Ui } {
+pub fn App.set_advisor(mut app: App, x: Ctx, move advisor: Option<coding.Advisor>) needs { Ui } {
     x.session.set_advisor(move advisor)
     let now = x.session.advisor()
     if now is .Some(a) {
@@ -234,7 +234,7 @@ priv fn App.set_advisor(mut app: App, x: Ctx, move advisor: Option<coding.Adviso
 // ----- thinking --------------------------------------------------------------
 
 /// `/thinking [LEVEL]`
-priv fn App.thinking_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
+pub fn App.thinking_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
     let model = x.session.model()
     if !model.reasoning { return app.notice("this model has no thinking levels") }
     if rest.is_empty() { return app.open_thinking(x, model) }
@@ -245,7 +245,7 @@ priv fn App.thinking_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
     app.notice(if applied == level { "thinking level set to ${level.as_str()}" } else { "this model does not support thinking level ${level.as_str()}, so it is set to ${applied.as_str()}" })
 }
 
-priv fn App.open_thinking(mut app: App, x: Ctx, model: ai.Model) {
+pub fn App.open_thinking(mut app: App, x: Ctx, model: ai.Model) {
     let current = x.session.thinking_level()
     let supported = model.supported_thinking_levels()
     let items: Vec<tui.SelectItem> = []
@@ -258,7 +258,7 @@ priv fn App.open_thinking(mut app: App, x: Ctx, model: ai.Model) {
     app.show(.Thinking, move list)
 }
 
-priv fn App.choose_thinking(mut app: App, x: Ctx, level: ai.ThinkingLevel, save_default: bool) needs { Ui } {
+pub fn App.choose_thinking(mut app: App, x: Ctx, level: ai.ThinkingLevel, save_default: bool) needs { Ui } {
     x.session.set_thinking_level(level)
     app.update_border(x.session)
     if !save_default { return }

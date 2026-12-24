@@ -29,7 +29,7 @@ pub fn App.input(mut app: App, x: Ctx, event: tui.InputEvent) -> Flow needs { Ui
 }
 
 /// A key for the topmost layer.
-priv fn App.key(mut app: App, x: Ctx, key: tui.KeyEvent) -> Flow needs { Ui } {
+pub fn App.key(mut app: App, x: Ctx, key: tui.KeyEvent) -> Flow needs { Ui } {
     match app.layer() {
         .Btw => {
             if key.key is .Escape | .Enter { app.close_btw(x) }
@@ -53,12 +53,12 @@ priv fn App.key(mut app: App, x: Ctx, key: tui.KeyEvent) -> Flow needs { Ui } {
     }
 }
 
-priv fn App.close_btw(mut app: App, x: Ctx) {
+pub fn App.close_btw(mut app: App, x: Ctx) {
     if app.btw is .Some(panel) && panel.state is .Answering { x.desk.cancel(panel.job) }
     app.btw = .None
 }
 
-priv fn App.editor_key(mut app: App, x: Ctx, key: tui.KeyEvent) -> Flow needs { Ui } {
+pub fn App.editor_key(mut app: App, x: Ctx, key: tui.KeyEvent) -> Flow needs { Ui } {
     if app.file_menu_key(x, key) { return .Continue }
     match app.command_menu_key(key) {
         .Ignored => {}
@@ -124,7 +124,7 @@ priv fn App.editor_key(mut app: App, x: Ctx, key: tui.KeyEvent) -> Flow needs { 
 }
 
 /// Runs the action that the user bound to a key. False when the editor handles it itself.
-priv fn App.editor_action(mut app: App, x: Ctx, action: tui.Action) -> bool needs { Ui } {
+pub fn App.editor_action(mut app: App, x: Ctx, action: tui.Action) -> bool needs { Ui } {
     match action {
         .Newline => {
             app.editor.newline()
@@ -156,7 +156,7 @@ priv fn App.editor_action(mut app: App, x: Ctx, action: tui.Action) -> bool need
 /// Sends the draft for the time when the run would stop. An open menu applies its selection first,
 /// as Enter does: a completed command name goes along, and any other completion is only inserted,
 /// because its command still needs its argument.
-priv fn App.queue_follow_up(mut app: App, x: Ctx) needs { Ui } {
+pub fn App.queue_follow_up(mut app: App, x: Ctx) needs { Ui } {
     let open = std.mem.replace(mut app.command_menu, .None)
     if move open is .Some(menu) && menu.selected() is .Some(chosen) {
         apply_completion(mut app.editor, chosen)
@@ -174,12 +174,12 @@ priv fn App.queue_follow_up(mut app: App, x: Ctx) needs { Ui } {
 
 /// A `!` shell command or a `/` command takes a paste as text: neither sends images, and a shell
 /// does not know `@` mentions.
-priv fn App.takes_attachments(app: App) -> bool {
+pub fn App.takes_attachments(app: App) -> bool {
     let text = app.editor.text()
     !text.starts_with("!") && !text.starts_with("/")
 }
 
-priv fn App.paste(mut app: App, x: Ctx, text: str) -> Flow needs { Ui } {
+pub fn App.paste(mut app: App, x: Ctx, text: str) -> Flow needs { Ui } {
     let layer = app.layer()
     if layer is .Prompt {
         if app.prompt is .Some(p) { app.prompt = .Some(Prompt { kind: p.kind.clone(), value: "${p.value}${ai.trim(text)}" }) }
@@ -207,7 +207,7 @@ pub fn App.sync_menus(mut app: App, x: Ctx) needs { std.sys.Fs } {
 }
 
 /// Gives an event to the editor, and handles what it submits.
-priv fn App.edit(mut app: App, x: Ctx, event: tui.InputEvent) -> Flow needs { Ui } {
+pub fn App.edit(mut app: App, x: Ctx, event: tui.InputEvent) -> Flow needs { Ui } {
     let submitted = app.editor.handle_event(event)
     let .Some(submission) = move submitted else {
         app.sync_menus(x)
@@ -242,7 +242,7 @@ priv fn App.edit(mut app: App, x: Ctx, event: tui.InputEvent) -> Flow needs { Ui
 }
 
 /// Notes that the user is there. An automatic recap is not wanted then.
-priv fn App.note_activity(mut app: App, x: Ctx) {
+pub fn App.note_activity(mut app: App, x: Ctx) {
     app.last_activity = std.sync.wait_clock_ns()
     app.recap_armed = true
     app.cancel_automatic_recap(x)
@@ -250,7 +250,7 @@ priv fn App.note_activity(mut app: App, x: Ctx) {
 
 /// Attaches files from a drop or from the clipboard. An image becomes an `[Image #N]` placeholder
 /// whose bytes go to the model with the prompt; any other file becomes an `@path` mention.
-priv fn App.attach_files(mut app: App, x: Ctx, paths: Vec<str>) needs { Ui } {
+pub fn App.attach_files(mut app: App, x: Ctx, paths: Vec<str>) needs { Ui } {
     let cwd = session_cwd(x.session)
     let model = x.session.model()
     for path in paths {
@@ -271,12 +271,12 @@ priv fn App.attach_files(mut app: App, x: Ctx, paths: Vec<str>) needs { Ui } {
 }
 
 /// Reads the clipboard beside the UI task; the answer is an [[Event.Clipboard]].
-priv fn App.read_clipboard(mut app: App, x: Ctx) {
+pub fn App.read_clipboard(mut app: App, x: Ctx) {
     app.clipboard_reads += 1
     let _ = x.desk.start(.ReadClipboard)
 }
 
-priv fn App.attach_clipboard(mut app: App, x: Ctx, move content: parts.ClipboardContent) needs { Ui } {
+pub fn App.attach_clipboard(mut app: App, x: Ctx, move content: parts.ClipboardContent) needs { Ui } {
     match move content {
         .Files(paths) => app.attach_files(x, paths)
         .Image(image) => {

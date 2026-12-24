@@ -3,7 +3,7 @@ namespace interactive
 
 /// Runs a workflow that is saved on the disk. The script says what to do, so no turn of the model is
 /// needed: it is parsed, the user agrees to its cost, and it runs.
-priv fn App.run_saved(mut app: App, x: Ctx, path: str, arguments: str) needs { std.sys.Fs } {
+pub fn App.run_saved(mut app: App, x: Ctx, path: str, arguments: str) needs { std.sys.Fs } {
     if !x.session.workflows_enabled() { return app.notice(WORKFLOWS_NEED_SUBAGENTS) }
     let source = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { path: at, kind } => return app.error("could not read $path: ${ai.io_text(std.sys.IoError { path: at, kind })}")
@@ -18,33 +18,33 @@ priv fn App.run_saved(mut app: App, x: Ctx, path: str, arguments: str) needs { s
 }
 
 /// Shows the plan of a workflow, and asks before any agent starts.
-priv fn App.open_approval(mut app: App, x: Ctx, move plan: coding.WorkflowPlan, ask: u64) {
-    let items = [row("Run it", .Some(plan.agent_estimate()), 0), row("View the script", .Some("read it before deciding"), 1), row("Cancel", .Some("nothing runs"), 2)]
+pub fn App.open_approval(mut app: App, x: Ctx, move plan: coding.WorkflowPlan, ask: u64) {
+    let items: Vec<tui.SelectItem> = [row("Run it", .Some(plan.agent_estimate()), 0), row("View the script", .Some("read it before deciding"), 1), row("Cancel", .Some("nothing runs"), 2)]
     // The next question replaces none that waits.
     if app.picker is .Some(p) && p.kind is .Approval { .. } { x.desk.answer(ask, .Cancel) }
     app.show_rows(.Approval { plan: plan.clone(), ask }, parts.plan_summary(plan), move items, 10)
 }
 
 /// Opens the progress view on run `id`, or on the newest one, where a run that works comes first.
-priv fn App.open_workflow(mut app: App, s: coding.AgentSession, id: Option<u64>) {
+pub fn App.open_workflow(mut app: App, s: coding.AgentSession, id: Option<u64>) {
     if !s.subagents_enabled() { return app.notice(WORKFLOWS_NEED_SUBAGENTS) }
     app.show_workflow(s, id)
     if app.workflow_view is .None { app.notice("no workflow has run in this session yet") }
 }
 
-priv fn App.show_workflow(mut app: App, s: coding.AgentSession, id: Option<u64>) {
+pub fn App.show_workflow(mut app: App, s: coding.AgentSession, id: Option<u64>) {
     let found = if id is .Some(n) { s.workflows.get(n) } else { s.workflows.active() }
     if found is .None && id is .None {
         if move found is .Some(gone) { coding.release_run(move gone) }
         found = s.workflows.latest()
     }
     let .Some(run) = move found else { return }
-    app.workflow_view = .Some(run.with { r => parts.WorkflowView.new(r.id, r.name, r.description) })
+    app.workflow_view = .Some(run.with { r => OpenRun { run: r.id, view_: parts.WorkflowView.new(r.name, r.description) } })
     coding.release_run(move run)
 }
 
 /// `/workflows`: the one run, or a list of them.
-priv fn App.open_workflow_runs(mut app: App, s: coding.AgentSession) {
+pub fn App.open_workflow_runs(mut app: App, s: coding.AgentSession) {
     if !s.subagents_enabled() { return app.notice(WORKFLOWS_NEED_SUBAGENTS) }
     let runs = s.workflows.summaries()
     if runs.is_empty() { return app.notice("no workflow has run in this session yet") }
@@ -52,24 +52,24 @@ priv fn App.open_workflow_runs(mut app: App, s: coding.AgentSession) {
     // The newest first: that is the one a user means who comes back.
     runs.reverse()
     let ids = [r.id for r in runs]
-    let items = [row(runs[i].name, .Some(parts.summary_detail(runs[i])), i) for i in 0..runs.len()]
+    let items = [row(runs[i].name, .Some(parts.run_summary_detail(runs[i])), i) for i in 0..runs.len()]
     app.show_rows(.WorkflowRuns(ids), "Workflow runs", move items, 10)
 }
 
 /// The keys of the progress view steer the run.
-priv fn App.workflow_view_key(mut app: App, x: Ctx, key: tui.KeyEvent) {
+pub fn App.workflow_view_key(mut app: App, x: Ctx, key: tui.KeyEvent) {
     let open = std.mem.replace(mut app.workflow_view, .None)
     let .Some(v) = move open else { return }
     let found = x.session.workflows.get(v.run)
     let .Some(run) = move found else { return }
     let action = run.with { r =>
         let snapshot = r.workflow.state.snapshot()
-        let chosen = snapshot.with { shot => v.handle_key(key, shot) }
+        let chosen = snapshot.with { shot => v.view_.handle_key(key, shot) }
         Shared.release(move snapshot)
         let state: view workflow.RunState = r.workflow.state
         match chosen {
             .TogglePause => if state.is_paused() { state.resume() } else { state.pause() }
-            .Stop => state.stop()
+            .StopRun => state.stop()
             .StopAgent(id) => state.stop_agent(id)
             .RestartAgent(id) => state.restart_agent(id)
             _ => {}
@@ -84,14 +84,14 @@ priv fn App.workflow_view_key(mut app: App, x: Ctx, key: tui.KeyEvent) {
     }
 }
 
-priv fn App.open_save_location(mut app: App, run: u64) {
+pub fn App.open_save_location(mut app: App, run: u64) {
     let project = "${coding.SaveLocation.Project.display_dir()} is shared with everyone who clones it"
     let personal = "${coding.SaveLocation.Personal.display_dir()} is available in every project"
     app.show_rows(.SaveLocation(run), "Save this workflow", [row("Save in this project", .Some(project), 0), row("Save for me", .Some(personal), 1)], 10)
 }
 
 /// Writes the script of a run to the disk, so that it becomes a slash command.
-priv fn App.save_workflow(mut app: App, x: Ctx, run: u64, location: coding.SaveLocation, name: str) needs { std.sys.Fs } {
+pub fn App.save_workflow(mut app: App, x: Ctx, run: u64, location: coding.SaveLocation, name: str) needs { std.sys.Fs } {
     let env: view ai.Environment = x.engine.client.env
     let found = x.session.workflows.get(run)
     let .Some(record) = move found else { return app.error("that workflow run is no longer available") }
@@ -106,7 +106,7 @@ priv fn App.save_workflow(mut app: App, x: Ctx, run: u64, location: coding.SaveL
 // ----- jobs ------------------------------------------------------------------
 
 /// `/loop` and `/autoresearch` start a job, or show the jobs when no goal follows.
-priv fn App.job_command(mut app: App, x: Ctx, kind: coding.JobKind, arguments: str) needs { Ui } {
+pub fn App.job_command(mut app: App, x: Ctx, kind: coding.JobKind, arguments: str) needs { Ui } {
     if ai.trim(arguments).is_empty() { return app.open_jobs(x.session) }
     let request = coding.JobRequest.parse(kind, arguments) catch { error => return app.error(error.full()) }
     let started = try x.session.start_job(x.engine, kind, request)
@@ -123,13 +123,13 @@ priv fn App.job_command(mut app: App, x: Ctx, kind: coding.JobKind, arguments: s
     }
 }
 
-priv fn App.open_jobs(mut app: App, s: coding.AgentSession) {
+pub fn App.open_jobs(mut app: App, s: coding.AgentSession) {
     let count = s.jobs.snapshots().len()
     if count == 0 { return app.notice("no loop or autoresearch jobs have run in this session") }
     app.job_view = .Some(parts.JobView.new(count))
 }
 
-priv fn App.job_view_key(mut app: App, x: Ctx, key: tui.KeyEvent) needs { Ui } {
+pub fn App.job_view_key(mut app: App, x: Ctx, key: tui.KeyEvent) needs { Ui } {
     let open = std.mem.replace(mut app.job_view, .None)
     let .Some(v) = move open else { return }
     let action = v.handle_key(key, x.session.jobs.snapshots())

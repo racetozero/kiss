@@ -3,7 +3,7 @@
 namespace interactive
 
 /// What background tasks need: everything that the UI task needs, and the session's own services.
-pub bundle Work = { parts.Io, coding.Provider, coding.Frontend, agent.Tools }
+pub bundle Work = { parts.Io, mcp.Io, coding.Provider, coding.Frontend, agent.Tools, std.sys.Stdio }
 
 /// Work that takes time. The values are copies, so nothing is shared with the UI task.
 pub enum Task {
@@ -25,6 +25,10 @@ pub enum Task {
     Recap(Option<str>)
     Title { session: str, prompt: str }
     Workflow { script: workflow.Script, args: core.Json, confirm: bool }
+    /// Serves the connections of the open `/mcp` panel.
+    ServeMcpPanel
+    /// Serves the connections behind the tool `mcp` of the session.
+    ServeMcpSession
     CheckMcp { server: McpServer, reconnect: bool }
     LogInMcp(McpServer)
     LogOutMcp { name: str, url: str }
@@ -36,7 +40,12 @@ pub enum Task {
 }
 
 /// A task that was started and has not ended.
-priv struct Running { id: u64, cancel: core.Cancel }
+priv struct Running {
+    id: u64
+    cancel: core.Cancel
+    /// Ends a voice recording, whose text the user still wants.
+    finish: core.Cancel
+}
 
 /// A workflow that waits for the user.
 priv struct Ask { id: u64, decision: Option<coding.ApprovalDecision> }
@@ -73,28 +82,32 @@ pub fn Desk.release(move d: Desk) {
 }
 
 priv fn release_running(move r: Running) {
-    let Running { cancel, .. } = move r
+    let Running { cancel, finish, .. } = move r
     core.Cancel.release(move cancel)
+    core.Cancel.release(move finish)
 }
 
 /// Sends a message to the UI task. A closed screen hears nothing any more.
 pub fn Desk.post(d: Desk, move event: Event) { let _ = d.inbox.try_send(Msg { event }).is_ok() }
 
 /// Sends a message that counts only while task `slot` has the command slot.
-priv fn Desk.report(d: Desk, slot: u64, move event: Event) { let _ = d.inbox.try_send(Msg { slot, event }).is_ok() }
+pub fn Desk.report(d: Desk, slot: u64, move event: Event) { let _ = d.inbox.try_send(Msg { slot, event }).is_ok() }
 
 priv fn next_id(d: Desk) -> u64 { d.last_id.fetch_add(1, .Relaxed) + 1 }
 
 /// Starts `task` and answers its number.
 pub fn Desk.start(d: Desk, move task: Task) -> u64 {
     let id = next_id(d)
-    d.running.with { mut list => list.push_linear(Running { id, cancel: core.Cancel.new() }) }
+    d.running.with { mut list => list.push_linear(Running { id, cancel: core.Cancel.new(), finish: core.Cancel.new() }) }
     let _ = d.started.try_send((id, move task)).is_ok()
     id
 }
 
 /// Asks task `id` to stop. A task that has ended does not mind.
 pub fn Desk.cancel(d: Desk, id: u64) { d.running.with { mut list => for r in list.view_linear() { if r.id == id { r.cancel.cancel() } } } }
+
+/// Ends the recording of task `id` and lets it send its text.
+pub fn Desk.finish_recording(d: Desk, id: u64) { d.running.with { mut list => for r in list.view_linear() { if r.id == id { r.finish.cancel() } } } }
 
 /// Whether task `id` was asked to stop. For tests.
 pub fn Desk.is_cancelled(d: Desk, id: u64) -> bool {
@@ -146,31 +159,31 @@ pub fn Desk.answer(d: Desk, ask: u64, decision: coding.ApprovalDecision) {
 
 /// Runs what is started until [[Desk.close]]. The scope around the UI task forks it once.
 pub fn Desk.serve(d: Desk, s: coding.AgentSession, e: coding.Engine) needs { Work } {
+    // A task cannot be given a value of its own, so it takes its work from here.
+    let handed = std.sync.Channel.unbounded<(u64, Task)>()
     d.closing.run() {
         scope {
             let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-            // A task cannot be given a value of its own, so it takes its work from here.
-            let handed = std.sync.Channel.unbounded<(u64, Task)>()
             while (try d.started.recv()).ok() is .Some(job) {
                 let _ = handed.try_send(move job).is_ok()
                 tasks.push_linear(fork { take_task(d, s, e, handed) })
             }
             tasks.drain_with { move t => t.join_ok() }
-            std.sync.Channel.release(move handed)
         }
     }
+    std.sync.Channel.release(move handed)
 }
 
 priv fn take_task(d: Desk, s: coding.AgentSession, e: coding.Engine, handed: std.sync.Channel<(u64, Task)>) needs { Work } {
     let .Ok(job) = handed.try_recv() else { return }
     let (id, task) = move job
     let shared = d.running.with { mut list =>
-        for r in list.view_linear() { if r.id == id { return Option<core.Cancel>.Some(r.cancel.share()) } }
+        for r in list.view_linear() { if r.id == id { return Option<Running>.Some(Running { id, cancel: r.cancel.share(), finish: r.finish.share() }) } }
         .None
     }
-    let .Some(cancel) = move shared else { return }
-    run_task(d, s, e, id, move task, cancel)
-    core.Cancel.release(move cancel)
+    let .Some(own) = move shared else { return }
+    run_task(d, s, e, id, move task, own.cancel, own.finish)
+    release_running(move own)
     let ended = d.running.with { mut list =>
         for i in 0..list.len_linear() { if list[i].id == id { return list.try_remove(i) } }
         .None
@@ -180,7 +193,7 @@ priv fn take_task(d: Desk, s: coding.AgentSession, e: coding.Engine, handed: std
     d.report(id, .CommandFinished)
 }
 
-priv fn run_task(d: Desk, s: coding.AgentSession, e: coding.Engine, id: u64, move task: Task, cancel: core.Cancel) needs { Work } {
+priv fn run_task(d: Desk, s: coding.AgentSession, e: coding.Engine, id: u64, move task: Task, cancel: core.Cancel, finish: core.Cancel) needs { Work } {
     let c: view ai.Client = e.client
     match move task {
         .StatusLine { run, command, payload, cwd, timeout_ms } => d.post(.StatusLine { run, lines: status_line_output(command, payload, cwd, timeout_ms) })
@@ -190,7 +203,7 @@ priv fn run_task(d: Desk, s: coding.AgentSession, e: coding.Engine, id: u64, mov
         .BrowserLogin(provider) => {
             let error: Option<str> = .None
             cancel.run() {
-                error = failure_of(try parts.login_browser(c, provider, { url => d.report(id, .LoginUrl { url: url.to_owned(), opened: parts.open_browser(c.env, url) }) }))
+                error = failure_of(try parts.login_browser(c, provider, { url => d.report(id, .LoginUrl { url: url.clone(), opened: parts.open_browser(c.env, url) }) }))
             }
             d.report(id, .LoginFinished { provider: move provider, error: move error })
         }
@@ -199,9 +212,9 @@ priv fn run_task(d: Desk, s: coding.AgentSession, e: coding.Engine, id: u64, mov
             cancel.run() { error = failure_of(try log_in_device(d, id, c, provider, github_domain)) }
             d.report(id, .LoginFinished { provider: move provider, error: move error })
         }
-        .FinishAnthropic { pending, input } => finish_login(d, id, c, cancel, "anthropic", { => ai.AnthropicLogin.from_env(c.env).finish(c, pending, input)? })
-        .FinishOpenRouter { pending, input } => finish_login(d, id, c, cancel, "openrouter", { => ai.OpenRouterLogin.from_env(c.env).finish(c, pending, input)? })
-        .FinishGoogle { pending, input } => finish_login(d, id, c, cancel, "google-ai-ultra", { => ai.GoogleUltraLogin {}.finish(c, pending, input)? })
+        .FinishAnthropic { pending, input } => finish_login(d, id, c, cancel, "anthropic", { => try ai.AnthropicLogin.from_env(c.env).finish(c, pending, input) })
+        .FinishOpenRouter { pending, input } => finish_login(d, id, c, cancel, "openrouter", { => try ai.OpenRouterLogin.from_env(c.env).finish(c, pending, input) })
+        .FinishGoogle { pending, input } => finish_login(d, id, c, cancel, "google-ai-ultra", { => try ai.GoogleUltraLogin {}.finish(c, pending, input) })
         .ListLlama { url, key } => d.report(id, .LlamaModels(list_llama(c, url, key, cancel)))
         .ChangeLlama { url, key, model, action } => d.report(id, .CommandDone(change_llama(c, url, key, model, action, cancel)))
         .Shell { command, cwd, session, excluded, settings } => run_user_command(d, s, c, id, command, cwd, session, excluded, settings, cancel)
@@ -210,7 +223,9 @@ priv fn run_task(d: Desk, s: coding.AgentSession, e: coding.Engine, id: u64, mov
         .Recap(previous) => d.post(.RecapFinished { job: id, result: answer_text(try s.generate_recap(e, previous, cancel)) })
         .Title { session, prompt } => d.post(.TitleFinished { session: move session, title: title_for(s, e, prompt, cancel) })
         .Workflow { script, args, confirm } => run_saved_workflow(d, s, e, id, move script, move args, confirm, cancel)
-        .CheckMcp { server, reconnect } => d.post(.McpChecked(check_mcp(d.mcp, c, move server, reconnect)))
+        .ServeMcpPanel => d.mcp.panel.serve(c)
+        .ServeMcpSession => d.mcp.session.serve(c)
+        .CheckMcp { server, reconnect } => d.post(.McpChecked(check_mcp(d.mcp, c, move server, reconnect, cancel)))
         .LogInMcp(server) => log_in_mcp(d, id, c, server, cancel)
         .LogOutMcp { name, url } => log_out_mcp(d, id, c, name, url)
         .WebMcp(command) => d.report(id, .WebMcp(run_webmcp(command)))
@@ -225,7 +240,7 @@ priv fn run_task(d: Desk, s: coding.AgentSession, e: coding.Engine, id: u64, mov
             }
             d.report(id, .CommandDone(move result))
         }
-        .Voice { capture, backend, language } => record_voice(d, c, capture, backend, language, cancel)
+        .Voice { capture, backend, language } => record_voice(d, c, capture, backend, language, cancel, finish)
         .RefreshVersion => { let _ = try parts.refresh_version_cache(c) }
     }
 }
@@ -289,13 +304,13 @@ priv fn read_catalog(d: Desk, e: coding.Engine, id: u64, signed_in: Vec<str>, mo
 }
 
 /// Runs the last step of a login whose code the user pasted.
-priv fn finish_login(d: Desk, id: u64, c: ai.Client, cancel: core.Cancel, provider: str, finish: () -> ai.OAuthCredential fails ai.Error) needs { Work } {
+priv fn finish_login(d: Desk, id: u64, c: ai.Client, cancel: core.Cancel, provider: str, finish: () -> Result<ai.OAuthCredential, ai.Error>) needs { Work } {
     let error: Option<str> = .None
     cancel.run() {
-        error = failure_of(try {
-            let login = finish()?
-            c.store_oauth(provider, login)?
-        })
+        match finish() {
+            .Ok(login) => error = failure_of(try c.store_oauth(provider, login))
+            .Err(e) => error = .Some(e.full())
+        }
     }
     d.report(id, .LoginFinished { provider: provider.clone(), error: move error })
 }
@@ -350,9 +365,10 @@ priv fn run_saved_workflow(d: Desk, s: coding.AgentSession, e: coding.Engine, id
     let record = s.prepare_workflow(plan, move script, move args)
     let result = record.with { r =>
         d.report(id, .WorkflowStarted { run: r.id, name: r.name.clone() })
-        match try s.run_workflow(e, r, cancel) {
+        let done: Result<core.Json, ai.Error> = try s.run_workflow(e, r, cancel)
+        match done {
             .Ok(value) => Result<str, str>.Ok(coding.report_text(value))
-            .Err(error) => .Err(error.full())
+            .Err(error) => Result<str, str>.Err(error.full())
         }
     }
     coding.release_run(move record)

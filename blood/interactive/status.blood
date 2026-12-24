@@ -114,8 +114,7 @@ priv fn text_or_null(text: Option<str>) -> core.Json { if text is .Some(t) { .St
 priv fn status_line_output(command: str, payload: str, cwd: str, timeout_ms: u64) -> Vec<str> needs { std.sys.Process } {
     let end = std.sync.wait_clock_ns() + timeout_ms * 1_000_000
     let shell = std.sys.command("sh")
-    shell.arg("-c")
-    shell.arg(command)
+    shell.args = ["-c", command.clone()]
     shell.cwd = cwd.clone()
     shell.timeout_ns = timeout_ms * 1_000_000
     let options = std.sys.SpawnOptions { stdout: .Capture, stderr: .Null, ..std.sys.SpawnOptions.piped() }
@@ -162,7 +161,7 @@ pub fn format_tokens(n: u64) -> str {
 priv fn fixed(value: f64, places: u64) -> str { std.text.fmt_f64_fixed_ties_even(value, places) }
 
 /// The last rows: the directory and the name of the session, then usage and model.
-priv fn App.footer(app: App, x: Ctx, width: u64) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
+pub fn App.footer(app: App, x: Ctx, width: u64) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
     if app.status_line is .Some(line) && !line.lines.is_empty() {
         let pad = " ".repeat(line.config.padding ?? 0)
         return [tui.truncate_to_width("$pad$l", width) for l in line.lines]

@@ -88,7 +88,7 @@ priv fn is_allowed_url(base: std.url.Url, u: std.url.Url, allow_private: bool) -
 
 /// Looks up the host of `u` and keeps the addresses that a request for `base` may use, in the form
 /// of [[net.Request.pin]]. It is empty when the host is an address or a proxy does the lookup.
-priv fn checked_pin(route: net.Route, base: std.url.Url, u: std.url.Url) -> str needs { std.sys.Dns } fails { ai.Error } {
+priv fn checked_pin(route: net.Route, base: std.url.Url, u: std.url.Url) -> str needs { std.sys.Dns, net.Kc } fails { ai.Error } {
     let own = own_class(base)
     if literal_class(u.host) is .Some(c) {
         if u.host != base.host && !is_allowed_class(c, own) { fail ai.Error { text: "OAuth request to `${u.text}` rejected: address not allowed for this resource" } }

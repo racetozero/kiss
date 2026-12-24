@@ -114,7 +114,7 @@ pub fn screen_event(e: coding.SessionEvent) -> Option<Event> {
         .Workflow { .. } | .Iterative { .. } => .Some(.Refresh)
         .WorkflowOutcome { run, name, status } => .Some(.WorkflowOutcome { run, name: name.to_owned(), status })
         .SaveFailed(error) => .Some(.SaveFailed(error.to_owned()))
-        .AccountSwitched(change) => .Some(.AccountSwitched(change.clone()))
+        .AccountSwitched(change) => .Some(.AccountSwitched(change.to_owned()))
     }
 }
 

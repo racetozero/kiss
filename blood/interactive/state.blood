@@ -162,6 +162,9 @@ pub fn PromptKind.is_login(k: PromptKind) -> bool { !(k is .TreeLabel(_) | .Bran
 /// Whether the input shows as dots.
 pub fn PromptKind.is_secret(k: PromptKind) -> bool { k is .ApiKey(_) | .ProviderConfig(_) | .Llama | .AnthropicManual(_) | .OpenRouterManual(_) | .GoogleManual(_) }
 
+/// The progress view of workflow `run`.
+pub struct OpenRun { pub run: u64, pub view_: parts.WorkflowView }
+
 /// `/accounts add` on the way: the next login for the provider becomes a new account.
 pub struct PendingAccount { pub provider: str, pub label: Option<str> }
 
@@ -205,12 +208,13 @@ pub struct App {
     pub file_menu: Option<FileMenu> = .None
     /// The search for the file menu that has not answered.
     pub file_request: Option<u64> = .None
-    /// The `/resume` browser.
+    /// The `/resume` browser, and what it read of the files so far.
     pub sessions: Option<parts.SessionPicker> = .None
+    pub session_list: coding.SessionList = coding.SessionList.new()
     pub prompt: Option<Prompt> = .None
     pub btw: Option<Btw> = .None
     /// The open progress view of a workflow.
-    pub workflow_view: Option<parts.WorkflowView> = .None
+    pub workflow_view: Option<OpenRun> = .None
     /// The open view of `/loop` and `/autoresearch` jobs.
     pub job_view: Option<parts.JobView> = .None
 
@@ -229,7 +233,6 @@ pub struct App {
     pub last_activity: u64 = 0
 
     pub mcp: McpPanel = McpPanel {}
-    pub webmcp: WebMcpPanel = WebMcpPanel {}
     /// Results of workflows as their runtime saw them, which wait for the end of the turn.
     pub outcomes: Vec<str> = []
     pub adding: Option<PendingAccount> = .None

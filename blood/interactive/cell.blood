@@ -229,12 +229,13 @@ pub fn tool_title(name: str, args: core.Json) -> str {
         if !server.is_empty() && !tool.is_empty() { return "mcp $server.$tool" }
     }
     let detail: view str = args.get_str("path") ?? args.get_str("pattern") ?? args.get_str("command") ?? ""
-    let short = first_chars(detail.to_owned().replace("\n", " "), 80)
+    let flat = detail.to_owned().replace("\n", " ")
+    let short = first_chars(flat, 80)
     if short.is_empty() { name.clone() } else { "$name $short" }
 }
 
 /// The first `count` characters of `text`.
-priv fn first_chars(text: str, count: u64) -> str {
+priv fn first_chars(text: view str, count: u64) -> view str {
     let at: u64 = 0
     let left = count
     while at < text.len() && left > 0 {

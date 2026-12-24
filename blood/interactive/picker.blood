@@ -6,7 +6,7 @@ namespace interactive
 priv fn row(label: view str, detail: Option<str>, value: u64) -> tui.SelectItem { tui.SelectItem { label: label.to_owned(), detail: detail.clone(), value } }
 
 /// Opens a list. A question about a workflow that waits must be answered first.
-priv fn App.show(mut app: App, move kind: PickerKind, move list: tui.SelectList) {
+pub fn App.show(mut app: App, move kind: PickerKind, move list: tui.SelectList) {
     if app.picker is .Some(p) && p.kind is .Approval { .. } {
         app.notice("answer the workflow approval first, then try again")
         return
@@ -15,19 +15,19 @@ priv fn App.show(mut app: App, move kind: PickerKind, move list: tui.SelectList)
 }
 
 /// [[App.show]] for rows that show up to `rows` at once.
-priv fn App.show_rows(mut app: App, move kind: PickerKind, title: str, move items: Vec<tui.SelectItem>, rows: u64) {
+pub fn App.show_rows(mut app: App, move kind: PickerKind, title: str, move items: Vec<tui.SelectItem>, rows: u64) {
     let list = tui.SelectList.new(title, move items, app.theme.clone())
     list.max_visible = rows
     app.show(move kind, move list)
 }
 
 /// Closes the list without a selection. A workflow that waited for it does not run.
-priv fn App.close_picker(mut app: App, x: Ctx) {
+pub fn App.close_picker(mut app: App, x: Ctx) {
     if app.picker is .Some(p) && p.kind is .Approval { ask, .. } { x.desk.answer(ask, .Cancel) }
     app.picker = .None
 }
 
-priv fn App.picker_key(mut app: App, x: Ctx, key: tui.KeyEvent) -> Flow needs { Ui } {
+pub fn App.picker_key(mut app: App, x: Ctx, key: tui.KeyEvent) -> Flow needs { Ui } {
     let leaves = key.key is .Escape || key == CTRL_C
     let open = std.mem.replace(mut app.picker, .None)
     let .Some(p) = move open else { return .Continue }
@@ -81,7 +81,7 @@ priv fn Picker.value(mut p: Picker) -> Option<u64> { if p.list.current() is .Som
 
 /// Does what the selected row stands for. `filter` is what the user typed, for the lists that open
 /// again; `save_default` also keeps a model or a level for later sessions.
-priv fn App.choose(mut app: App, x: Ctx, move kind: PickerKind, value: u64, filter: str, save_default: bool) needs { Ui } {
+pub fn App.choose(mut app: App, x: Ctx, move kind: PickerKind, value: u64, filter: str, save_default: bool) needs { Ui } {
     match move kind {
         .Model(models) => if value < models.len() { app.choose_model(x, models[value], save_default) }
         .Advisor(models) => app.set_advisor(x, if value < models.len() { .Some(coding.Advisor { model: models[value].clone(), thinking: .High }) } else { .None })
@@ -168,7 +168,7 @@ priv fn App.choose(mut app: App, x: Ctx, move kind: PickerKind, value: u64, filt
 
 // ----- one-line prompts ------------------------------------------------------
 
-priv fn App.prompt_key(mut app: App, x: Ctx, key: tui.KeyEvent) -> Flow needs { Ui } {
+pub fn App.prompt_key(mut app: App, x: Ctx, key: tui.KeyEvent) -> Flow needs { Ui } {
     let open = std.mem.replace(mut app.prompt, .None)
     let .Some(p) = move open else { return .Continue }
     match key.key {
@@ -197,7 +197,7 @@ priv fn App.prompt_key(mut app: App, x: Ctx, key: tui.KeyEvent) -> Flow needs { 
     .Continue
 }
 
-priv fn App.submit_prompt(mut app: App, x: Ctx, move kind: PromptKind, text: str) needs { Ui } {
+pub fn App.submit_prompt(mut app: App, x: Ctx, move kind: PromptKind, text: str) needs { Ui } {
     match move kind {
         .TreeLabel(target) => {
             let label: Option<str> = if text.is_empty() { .None } else { .Some(text.clone()) }

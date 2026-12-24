@@ -45,7 +45,7 @@ pub fn App.run_command(mut app: App, x: Ctx, command: str) -> Flow needs { Ui } 
         "fork" => app.open_fork(x)
         "clone" => app.clone_session(x)
         "trust" => {
-            let items = [row("Trust project", .Some("Load project settings, prompts, and skills"), 0), row("Do not trust project", .Some("Ignore project-local resources"), 1)]
+            let items: Vec<tui.SelectItem> = [row("Trust project", .Some("Load project settings, prompts, and skills"), 0), row("Do not trust project", .Some("Ignore project-local resources"), 1)]
             app.show_rows(.Trust, "Trust for ${session_cwd(x.session)}", move items, 10)
         }
         "accounts" => app.accounts_command(x, rest)
@@ -74,7 +74,7 @@ pub fn App.run_command(mut app: App, x: Ctx, command: str) -> Flow needs { Ui } 
 }
 
 /// A saved workflow, a prompt template or a skill by its name.
-priv fn App.run_named(mut app: App, x: Ctx, name: str, rest: str) needs { Ui } {
+pub fn App.run_named(mut app: App, x: Ctx, name: str, rest: str) needs { Ui } {
     // The script of a saved workflow says what to do, so the model has nothing to decide.
     let script: Option<str> = .None
     for w in app.workflows { if script is .None && w.name == name { script = .Some(w.path.clone()) } }
@@ -100,13 +100,13 @@ priv fn App.run_named(mut app: App, x: Ctx, name: str, rest: str) needs { Ui } {
 }
 
 /// Keys that the user can bind show as they are bound.
-priv fn App.show_help(mut app: App) {
+pub fn App.show_help(mut app: App) {
     let k: view tui.Keybindings = app.keys
     let text = "Input\n  Enter send · ${key_label(k, .Newline)} or Alt+Enter newline · Ctrl+W delete previous word · / commands and skills · $$ skills · @ files · ! shell · !! shell outside context\nModels and effort\n  ${key_label(k, .CycleThinking)} effort · ${key_label(k, .SelectModel)} select model · ${key_label(k, .CycleModel)} next model · ${key_label(k, .CycleModelBackward)} previous model\nSession\n  ${key_label(k, .Quit)} exit · Esc cancel · Ctrl+C interrupt or clear · double Esc tree\nDisplay and queues\n  ${key_label(k, .ExpandTools)} tools · ${key_label(k, .ToggleThinking)} thinking · ${key_label(k, .CopyLastResponse)} copy · ${key_label(k, .QueueFollowUp)} follow-up · ${key_label(k, .Dequeue)} dequeue\nWorkflows\n  /workflow <prompt> runs one task as a workflow · /workflows browses runs\n  arrows select · Enter open · Esc back · j/k scroll · f filter · p pause · x stop · r restart · s save"
     app.notice(text)
 }
 
-priv fn App.fast_command(mut app: App, x: Ctx, rest: str) {
+pub fn App.fast_command(mut app: App, x: Ctx, rest: str) {
     if !rest.is_empty() { return app.notice("usage: /fast") }
     let is_on = x.session.fast_mode()
     let model = x.session.model()
@@ -116,7 +116,7 @@ priv fn App.fast_command(mut app: App, x: Ctx, rest: str) {
 }
 
 /// `/cache-usage [all] [PROVIDER]`
-priv fn App.show_cache_usage(mut app: App, x: Ctx, rest: str) needs { Ui } {
+pub fn App.show_cache_usage(mut app: App, x: Ctx, rest: str) needs { Ui } {
     let words = words_of(rest)
     let all = !words.is_empty() && words[0] == "all"
     let names = words.len() - (if all { 1u64 } else { 0 })
@@ -135,7 +135,7 @@ priv fn App.show_cache_usage(mut app: App, x: Ctx, rest: str) needs { Ui } {
 }
 
 /// `/recap [now|on|off]`
-priv fn App.recap_command(mut app: App, x: Ctx, rest: str) needs { std.sys.Fs } {
+pub fn App.recap_command(mut app: App, x: Ctx, rest: str) needs { std.sys.Fs } {
     match rest {
         "" | "now" => app.start_recap(x, false)
         "on" | "off" => {
@@ -148,10 +148,10 @@ priv fn App.recap_command(mut app: App, x: Ctx, rest: str) needs { std.sys.Fs } 
 }
 
 /// `/voice [hold|tap|off|local|deepgram|elevenlabs]`
-priv fn App.voice_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
+pub fn App.voice_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
     let env: view ai.Environment = x.engine.client.env
     if parts.VoiceBackend.parse(rest) is .Some(backend) {
-        if try parts.check_voice(env, backend) is .Err(error) { return app.error("voice unavailable: ${error.full()}") }
+        if (try parts.check_voice(env, backend)) is .Err(error) { return app.error("voice unavailable: ${error.full()}") }
         app.reset_voice(x)
         app.settings.voice_backend = .Some(backend.name())
         app.save_settings(x)
@@ -165,7 +165,7 @@ priv fn App.voice_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
         _ => return app.error("usage: /voice [hold|tap|off|local|deepgram|elevenlabs]")
     }
     let backend = parts.VoiceBackend.of(app.settings)
-    if mode is .Off { app.reset_voice(x) } else if try parts.check_voice(env, backend) is .Err(error) { return app.error("voice unavailable: ${error.full()}") }
+    if mode is .Off { app.reset_voice(x) } else if (try parts.check_voice(env, backend)) is .Err(error) { return app.error("voice unavailable: ${error.full()}") }
     app.voice_mode = mode
     let notice = match mode {
         .Hold => "Voice mode enabled (hold). Hold space to record; release to transcribe. Requires a terminal with Kitty key-release support; use /voice tap otherwise."
@@ -177,7 +177,7 @@ priv fn App.voice_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
 }
 
 /// `/config voice-language CODE`
-priv fn App.config_command(mut app: App, x: Ctx, rest: str) needs { std.sys.Fs } {
+pub fn App.config_command(mut app: App, x: Ctx, rest: str) needs { std.sys.Fs } {
     if !rest.starts_with("voice-language ") { return app.notice("usage: /config voice-language <code> (for example en, es, or auto)") }
     let code = rest[15..].clone()
     let is_code = code.len() is 2 | 3
@@ -205,22 +205,23 @@ pub fn saved_workflows(x: Ctx) -> Vec<coding.SavedWorkflow> needs { coding.Io } 
 
 /// `/reload`: settings, skills, templates, workflows, context files, tools and keys again from the
 /// disk.
-priv fn App.reload(mut app: App, x: Ctx) needs { Ui } {
+pub fn App.reload(mut app: App, x: Ctx) needs { Ui } {
     let env: view ai.Environment = x.engine.client.env
     let reloaded = try modes.reload_runtime(x.args, env, session_cwd(x.session))
     let fresh = match move reloaded {
         .Ok(r) => move r
         .Err(error) => return app.error("reload failed: ${error.full()}")
     }
-    let modes.ReloadedRuntime { settings, skills, prompt_templates, context_file_paths, tools, kit, mcp, system_prompt, problems } = move fresh
+    let modes.ReloadedRuntime { settings, skills, prompt_templates, context_file_paths, tools, kit, servers, system_prompt, problems } = move fresh
     for problem in problems { app.notice(problem) }
     for problem in settings.problems { app.notice(problem) }
     app.models = modes.enabled_models(x.args, settings, x.engine.registry)
     app.skills = move skills
     app.templates = move prompt_templates
     app.context_files = move context_file_paths
-    let _ = x.session.remove_tool(WEBMCP_TOOL)
-    if move mcp is .Some(host) { host.release() }
+    let _ = x.session.remove_tool(webmcp.TOOL_NAME)
+    x.desk.mcp.session.replace(move servers)
+    let _ = x.desk.start(.ServeMcpSession)
     app.settings = settings.clone()
     x.session.reload(move settings, move system_prompt, move tools, move kit)
     app.workflows = saved_workflows(x)
@@ -228,7 +229,7 @@ priv fn App.reload(mut app: App, x: Ctx) needs { Ui } {
     app.apply_theme(tui.Theme.named(app.settings.theme))
     app.look.hide_thinking = app.settings.hide_thinking_block
     app.look.mermaid = mermaid_mode(app.settings.markdown.mermaid)
-    app.md.code_indent = app.settings.markdown.code_block_indent ?? "  "
+    app.md.code_indent = app.settings.markdown.code_block_indent.clone() ?? "  "
     app.recap_armed = app.settings.auto_recap_enabled()
     app.status_line = StatusLine.of(app.settings)
     app.last_activity = std.sync.wait_clock_ns()

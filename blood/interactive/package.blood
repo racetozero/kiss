@@ -22,10 +22,12 @@ Package {
         Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
         Dep { name: "workflow", caps: [.Scheduler] }
         Dep { name: "agent", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "mcp", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "webmcp", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
         Dep { name: "coding", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
         Dep { name: "tui", caps: [.Fs, .Stdio, .Env], allow_ffi: true }
         Dep { name: "slash" }
-        Dep { name: "filesearch", caps: [.Fs, .Env, .Scheduler, .Clock], allow_ffi: true }
+        Dep { name: "filesearch", caps: [.Fs, .Env, .Scheduler, .Clock, .Stdio], allow_ffi: true }
         Dep { name: "cli", caps: [.Env, .Stdio, .Fs, .Clock, .Net, .Scheduler, .Random, .Process], allow_ffi: true }
         Dep { name: "sdk", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio], allow_ffi: true }
         Dep { name: "modes", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio], allow_ffi: true }

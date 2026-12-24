@@ -126,7 +126,7 @@ pub fn App.receive(mut app: App, x: Ctx, move msg: Msg) needs { Ui } {
 }
 
 /// The events of the session itself.
-priv fn App.receive_session_event(mut app: App, x: Ctx, move event: Event) needs { Ui } {
+pub fn App.receive_session_event(mut app: App, x: Ctx, move event: Event) needs { Ui } {
     match move event {
         .PromptEnd { cancelled } => {
             // A message can arrive between Esc and the end of the run.
@@ -202,11 +202,11 @@ priv fn App.receive_session_event(mut app: App, x: Ctx, move event: Event) needs
     }
 }
 
-priv fn App.has_thinking_before(app: App, i: u64) -> bool { i > 0 && app.cells.cell(i - 1).kind is .Thinking }
+pub fn App.has_thinking_before(app: App, i: u64) -> bool { i > 0 && app.cells.cell(i - 1).kind is .Thinking }
 
 /// Whether the last cell is this message of the user already: whoever submits a prompt adds its
 /// cell, and queued messages show when the run delivers them.
-priv fn App.shows_last(mut app: App, s: coding.AgentSession, text: str) -> bool needs { coding.Io } {
+pub fn App.shows_last(mut app: App, s: coding.AgentSession, text: str) -> bool needs { coding.Io } {
     if app.cells.len() == 0 { return false }
     let last = app.cells.len() - 1
     if app.cells.cell(last).kind is .User { return app.cells.cell(last).text == text }
@@ -215,14 +215,14 @@ priv fn App.shows_last(mut app: App, s: coding.AgentSession, text: str) -> bool 
 }
 
 /// A tool or a shell command can have changed the project.
-priv fn App.files_changed(mut app: App, x: Ctx) needs { Ui } {
+pub fn App.files_changed(mut app: App, x: Ctx) needs { Ui } {
     app.close_file_menu(x)
     x.files.refresh_all()
     app.refresh_branch(x.session)
 }
 
 /// The end of a command whose result is one line.
-priv fn App.finish_command(mut app: App, result: Result<str, str>) {
+pub fn App.finish_command(mut app: App, result: Result<str, str>) {
     app.command = .None
     match result {
         .Ok(message) => app.notice(message)
@@ -230,7 +230,7 @@ priv fn App.finish_command(mut app: App, result: Result<str, str>) {
     }
 }
 
-priv fn App.finish_shell(mut app: App, x: Ctx, result: Result<ShellRun, str>) needs { Ui } {
+pub fn App.finish_shell(mut app: App, x: Ctx, result: Result<ShellRun, str>) needs { Ui } {
     app.files_changed(x)
     app.command = .None
     match result {
@@ -244,7 +244,7 @@ priv fn App.finish_shell(mut app: App, x: Ctx, result: Result<ShellRun, str>) ne
     }
 }
 
-priv fn App.finish_notice(mut app: App, error: Option<str>) {
+pub fn App.finish_notice(mut app: App, error: Option<str>) {
     app.notifications.delivery_finished(error is .None)
     if error is .Some(why) { app.notice("desktop notification failed (disabled for this session): $why") }
 }

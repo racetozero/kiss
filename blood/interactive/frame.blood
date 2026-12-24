@@ -82,7 +82,7 @@ priv fn App.workflow_rows(mut app: App, s: coding.AgentSession, width: u64) -> V
         rows = run.with { r =>
             let version = r.workflow.state.version()
             let snapshot = r.workflow.state.snapshot()
-            let drawn = snapshot.with { shot => v.render(shot, version, width, app.theme) }
+            let drawn = snapshot.with { shot => v.view_.render(shot, version, width, app.theme) }
             Shared.release(move snapshot)
             drawn
         }
@@ -100,7 +100,7 @@ priv fn App.job_rows(mut app: App, s: coding.AgentSession, width: u64) -> Vec<st
     rows
 }
 
-priv fn App.session_rows(mut app: App, width: u64) -> Vec<str> {
+priv fn App.session_rows(mut app: App, width: u64) -> Vec<str> needs { std.sys.Clock } {
     let open = std.mem.replace(mut app.sessions, .None)
     let .Some(p) = move open else { return [] }
     let rows = p.render(width, app.theme)
@@ -224,8 +224,9 @@ priv fn App.picker_rows(mut app: App, width: u64) -> Vec<str> {
 /// What stands between the editor and the footer: the voice preview, and an open menu.
 priv fn App.menu_rows(mut app: App, width: u64) -> Vec<str> {
     let rows: Vec<str> = []
-    if app.voice is .Recording { preview, .. } | .Transcribing { preview, .. } {
-        rows.push(app.theme.fg("dim", "  🎤 ${tui.truncate_to_width(preview, width.saturating_sub(5))}"))
+    match app.voice {
+        .Recording { preview, .. } | .Transcribing { preview, .. } => rows.push(app.theme.fg("dim", "  🎤 ${tui.truncate_to_width(preview, width.saturating_sub(5))}"))
+        .Idle => {}
     }
     let commands = std.mem.replace(mut app.command_menu, .None)
     if move commands is .Some(menu) {

@@ -51,7 +51,10 @@ priv fn trim_start(text: str) -> str {
     text[at..].clone()
 }
 
-priv fn has_whitespace(text: str) -> bool { text.chars().any({ c => std.text.is_whitespace(c) }) }
+priv fn has_whitespace(text: str) -> bool {
+    for c in text.chars() { if std.text.is_whitespace(c) { return true } }
+    false
+}
 
 priv struct Candidate { label: str, detail: Option<str>, value: str, search: str }
 
@@ -170,7 +173,7 @@ priv enum MenuKey { Ignored, Handled, Submit(tui.EditorSubmission) }
 
 priv fn is_plain(key: tui.KeyEvent) -> bool { !key.ctrl && !key.alt && !key.shift }
 
-priv fn App.command_menu_key(mut app: App, key: tui.KeyEvent) -> MenuKey {
+pub fn App.command_menu_key(mut app: App, key: tui.KeyEvent) -> MenuKey {
     let open = std.mem.replace(mut app.command_menu, .None)
     let .Some(menu) = move open else { return .Ignored }
     match key.key {
@@ -197,7 +200,7 @@ priv fn App.command_menu_key(mut app: App, key: tui.KeyEvent) -> MenuKey {
     .Handled
 }
 
-priv fn CommandMenu.selected(mut m: CommandMenu) -> Option<Replacement> {
+pub fn CommandMenu.selected(mut m: CommandMenu) -> Option<Replacement> {
     let at: Option<u64> = if m.list.current() is .Some(item) { .Some(item.value) } else { .None }
     m.replacements.get_cloned(at?)
 }
@@ -216,7 +219,7 @@ priv fn apply_completion(mut editor: tui.Editor, r: Replacement) {
 /// opening bracket, and may be quoted when it has spaces.
 pub fn file_prefix(editor: tui.Editor) -> Option<str> {
     let text = editor.line_before_cursor().to_owned()
-    if text.rfind("@\"") is .Some(start) {
+    if (try text.rfind("@\"")).ok() is .Some(start) {
         let before: u8 = if start == 0 { ' ' } else { text.byte(start - 1) }
         if (is_border(before) || before is '(' | '[' | '{' | '<' | '`') && !text[start + 2..].clone().contains("\"") { return .Some(text[start..].clone()) }
     }
@@ -268,8 +271,7 @@ pub fn App.take_files(mut app: App, move found: filesearch.FileSearchResult) {
     for match_ in found.values {
         let path = match_.path.clone()
         while path.ends_with("/") { path = path[..path.len() - 1].clone() }
-        let slash = path.rfind("/")
-        let name = if slash is .Some(at) { path[at + 1..].clone() } else { path.clone() }
+        let name = if (try path.rfind("/")).ok() is .Some(at) { path[at + 1..].clone() } else { path.clone() }
         items.push(tui.SelectItem { label: if match_.is_directory { "$name/" } else { name }, detail: .Some(path), value: items.len() })
     }
     let list = tui.SelectList.new("", move items, app.theme.clone())
@@ -279,7 +281,7 @@ pub fn App.take_files(mut app: App, move found: filesearch.FileSearchResult) {
 }
 
 /// Whether the file menu used the key.
-priv fn App.file_menu_key(mut app: App, x: Ctx, key: tui.KeyEvent) -> bool {
+pub fn App.file_menu_key(mut app: App, x: Ctx, key: tui.KeyEvent) -> bool {
     let open = std.mem.replace(mut app.file_menu, .None)
     let .Some(menu) = move open else { return false }
     if key.key is .Escape {

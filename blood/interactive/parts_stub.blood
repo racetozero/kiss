@@ -39,7 +39,7 @@ pub fn VoiceBackend.name(b: VoiceBackend) -> str {
         .Elevenlabs => "elevenlabs"
     }
 }
-pub fn voice_language(s: coding.Settings) -> str { s.voice_language ?? "en" }
+pub fn voice_language(s: coding.Settings) -> str { s.voice_language.clone() ?? "en" }
 pub fn check_voice(_env: ai.Environment, _b: VoiceBackend) fails { ai.Error } { fail ai.Error.new("ffmpeg not found in PATH; install ffmpeg for microphone capture") }
 
 pub struct TerminalHosts {}
