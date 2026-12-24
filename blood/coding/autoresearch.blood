@@ -91,7 +91,7 @@ priv struct ExperimentLog {
 pub fn ExperimentLog.read(cwd: str) -> ExperimentLog needs { std.sys.Fs } { ExperimentLog.parse(read_text(join(cwd, LOG_PATH)) ?? "") }
 
 /// A line that cannot be read counts as not there.
-priv fn ExperimentLog.parse(text: str) -> ExperimentLog {
+pub fn ExperimentLog.parse(text: str) -> ExperimentLog {
     let log = ExperimentLog {}
     for line in text.lines() {
         let v = core.parse_json(line) ?? continue
@@ -182,7 +182,7 @@ priv fn ExperimentLog.current(log: ExperimentLog) -> Vec<u64> {
     out
 }
 
-priv fn ExperimentLog.segment_runs(log: ExperimentLog) -> u64 { log.current().len() }
+pub fn ExperimentLog.segment_runs(log: ExperimentLog) -> u64 { log.current().len() }
 
 /// The positions of the kept runs since the last config line.
 priv fn ExperimentLog.kept(log: ExperimentLog) -> Vec<u64> {
@@ -192,7 +192,7 @@ priv fn ExperimentLog.kept(log: ExperimentLog) -> Vec<u64> {
 }
 
 /// The first kept run since the last config line. A failure never sets it.
-priv fn ExperimentLog.baseline(log: ExperimentLog) -> Option<f64> {
+pub fn ExperimentLog.baseline(log: ExperimentLog) -> Option<f64> {
     let kept = log.kept()
     if kept.is_empty() { .None } else { .Some(log.runs[kept[0]].metric) }
 }
@@ -206,10 +206,10 @@ priv fn ExperimentLog.best_run(log: ExperimentLog) -> Option<u64> {
     best
 }
 
-priv fn ExperimentLog.best(log: ExperimentLog) -> Option<f64> { if log.best_run() is .Some(i) { .Some(log.runs[i].metric) } else { .None } }
+pub fn ExperimentLog.best(log: ExperimentLog) -> Option<f64> { if log.best_run() is .Some(i) { .Some(log.runs[i].metric) } else { .None } }
 
 /// The discards and crashes at the end.
-priv fn ExperimentLog.failure_streak(log: ExperimentLog) -> u64 {
+pub fn ExperimentLog.failure_streak(log: ExperimentLog) -> u64 {
     let n: u64 = 0
     let all = log.current()
     all.reverse()
@@ -851,7 +851,7 @@ priv fn add_learning(cwd: str, run: u64, learning: str) needs { Io } fails { ai.
 /// What a call of Git printed.
 priv struct GitOutput { status: std.sys.Exit, out: str, err: str }
 
-priv fn GitOutput.is_success(g: GitOutput) -> bool { g.status is .Code { code } && code == 0 }
+pub fn GitOutput.is_success(g: GitOutput) -> bool { g.status is .Code { code } && code == 0 }
 
 priv fn git(cwd: str, args: Vec<str>) -> GitOutput needs { Io } fails { ai.Error } {
     let cmd = std.sys.command("git")

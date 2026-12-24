@@ -189,7 +189,7 @@ pub fn JobRecord.stop(j: JobRecord) {
 }
 
 /// Leaves the queue. A pause that came first stays.
-priv fn JobRecord.mark_running(j: JobRecord) needs { Frontend } {
+priv fn leave_job_queue(j: JobRecord) needs { Frontend } {
     let changed = j.state.with { mut st =>
         let was_queued = st.status is .Queued
         if was_queued { st.status = .Running }
@@ -204,7 +204,7 @@ priv fn JobRecord.finish(j: JobRecord, status: JobStatus) needs { Frontend } {
 }
 
 /// Waits while the job is paused. False when it was stopped.
-priv fn JobRecord.wait_until_ready(j: JobRecord) -> bool {
+priv fn wait_until_ready(j: JobRecord) -> bool {
     loop {
         let seen = j.resumed.version()
         if is_over(j.cancel) { return false }
@@ -324,8 +324,8 @@ priv fn run_job(s: AgentSession, e: Engine, j: JobRecord) needs { Io, Provider, 
     let .Some(permit) = move taken else { return }
     let has_permit = false
     j.cancel.run() { has_permit = permit.wait() }
-    if has_permit && j.wait_until_ready() {
-        j.mark_running()
+    if has_permit && wait_until_ready(j) {
+        leave_job_queue(j)
         j.child.with { child => iterate(s, e, j, child) }
     } else {
         j.finish(.Stopped)
@@ -338,7 +338,7 @@ priv fn iterate(s: AgentSession, e: Engine, j: JobRecord, child: AgentSession) n
     let turns_without_run: u32 = 0
     let iteration: u32 = 1
     loop {
-        if !j.wait_until_ready() { return j.finish(.Stopped) }
+        if !wait_until_ready(j) { return j.finish(.Stopped) }
         j.state.with { mut st => st.iteration = iteration }
         j.announce()
 
@@ -473,24 +473,33 @@ priv fn parse_interval(word: view str) -> Option<Interval> fails { ai.Error } {
 
 /// The number in digits with at most one dot. The dot alone is none.
 priv fn parse_decimal(text: view str) -> Option<f64> {
-    if text.is_empty() || text == "." { return .None }
-    let full = text.to_owned()
-    if full.starts_with(".") { full = "0$full" }
-    if full.ends_with(".") { full.push("0") }
-    let x = std.num.parse_f64(full) ?? return .None
-    if x.is_finite() { .Some(x) } else { .None }
+    let x = parse_float(text)
+    if x is .Some(n) && !n.is_finite() { .None } else { x }
 }
 
 /// `Duration::try_from_secs_f64`: rounds to the nearest nanosecond, and a half to the even one.
 priv fn interval_of(seconds: f64) -> Option<Interval> {
     if seconds >= 18_446_744_073_709_551_616.0 { return .None }
     let secs = seconds.to_u64()
-    // The rest behind the point has at most 53 bits, so it is exact as a fraction of 2^k.
-    let part = seconds - secs.to_f64()
-    let nanos = (part * 1_000_000_000.0).to_u64()
-    let error = part - nanos.to_f64() / 1_000_000_000.0
-    let half = 0.000_000_000_5
-    if error > half || (error == half && nanos % 2 == 1) { nanos += 1 }
+    // What stands behind the point is exactly `mantissa / 2^shift`, so whole numbers decide.
+    let bits = (seconds - secs.to_f64()).to_bits()
+    let shift = 1075 - ((bits >> 52) & 0x7FF)
+    let nanos: u64 = 0
+    // Below 2^-31 seconds it is less than half a nanosecond.
+    if bits != 0 && shift < 84 {
+        let product = std.u64.mul_wide((bits & 0xF_FFFF_FFFF_FFFF) | (1 << 52), 1_000_000_000)
+        let (above, is_tie) = if shift < 64 {
+            let rest = product.lo & ((1 << shift) - 1)
+            nanos = (product.hi << (64 - shift)) | (product.lo >> shift)
+            (rest > 1 << (shift - 1), rest == 1 << (shift - 1))
+        } else {
+            let high = shift - 64
+            nanos = product.hi >> high
+            let rest = product.hi & ((1 << high) - 1)
+            if high == 0 { (product.lo > 1 << 63, product.lo == 1 << 63) } else { (rest > 1 << (high - 1) || (rest == 1 << (high - 1) && product.lo > 0), rest == 1 << (high - 1) && product.lo == 0) }
+        }
+        if above || (is_tie && nanos % 2 == 1) { nanos += 1 }
+    }
     if nanos >= 1_000_000_000 {
         nanos -= 1_000_000_000
         secs += 1
