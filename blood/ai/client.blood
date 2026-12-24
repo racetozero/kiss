@@ -55,6 +55,10 @@ pub struct Client {
     priv adds: Mutex<Vec<AddLock>>
     /// The providers whose OAuth token a request refreshes now.
     priv refreshing: Mutex<Set<str>>
+    /// The WebSockets of OpenAI Responses sessions.
+    priv sockets: Mutex<SocketCache>
+    /// Tells [[Client.upkeep]] that there is something new to look after.
+    priv upkeep_wake: std.sync.Channel<bool>
 }
 
 pub fn Client.new(move env: Environment) -> Client {
@@ -62,11 +66,12 @@ pub fn Client.new(move env: Environment) -> Client {
     Client {
         env: move env, pool: move pool, auth_cache: Mutex.new(AuthCache {}), pool_cache: Mutex.new(PoolCache {}),
         fitted: Mutex.new(Map.new()), threads: Mutex.new(ThreadSessions {}), adds: Mutex.new(Vec.new_linear<AddLock>()), refreshing: Mutex.new(Set.new()),
+        sockets: Mutex.new(new_socket_cache()), upkeep_wake: std.sync.Channel.new<bool>(1),
     }
 }
 
 pub fn Client.release(move c: Client) needs { Io } {
-    let Client { pool, auth_cache, pool_cache, fitted, threads, adds, refreshing, .. } = move c
+    let Client { pool, auth_cache, pool_cache, fitted, threads, adds, refreshing, sockets, upkeep_wake, .. } = move c
     pool.release()
     let _ = Mutex.into_inner(move auth_cache)
     let _ = Mutex.into_inner(move pool_cache)
@@ -74,4 +79,22 @@ pub fn Client.release(move c: Client) needs { Io } {
     let _ = Mutex.into_inner(move threads)
     let _ = Mutex.into_inner(move refreshing)
     Vec.drain_with(Mutex.into_inner(move adds)) { move lock => close_add_lock(move lock) }
+    close_socket_cache(Mutex.into_inner(move sockets))
+    std.sync.Channel.release(move upkeep_wake)
+}
+
+priv fn wake_upkeep(c: Client) { let _ = c.upkeep_wake.try_send(true) }
+
+/// Looks after what outlives one request: it closes the WebSockets that nobody used for five
+/// minutes. The program root forks it once; it ends when its scope is cancelled. Without it an idle
+/// socket stays open until the next request of its session or [[Client.release]].
+pub fn Client.upkeep(c: Client) needs { Io } {
+    while !std.tasks.scope_cancelled() {
+        let next = close_idle_sockets(c)
+        if next is .Some(ns) {
+            let _: Option<bool> = try { with_timeout(std.time.nanos(ns)) { c.upkeep_wake.recv()? } }
+        } else {
+            let _ = try c.upkeep_wake.recv()
+        }
+    }
 }

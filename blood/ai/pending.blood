@@ -14,11 +14,6 @@ priv fn stream_cursor(client: Client, model: Model, context: Context, options: S
     not_ported(model, emit)
 }
 
-/// OpenAI Responses, for OpenAI, Azure OpenAI and ChatGPT Codex.
-priv fn stream_responses(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
-    not_ported(model, emit)
-}
-
 /// Google Generative AI and Vertex AI.
 priv fn stream_google(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
     not_ported(model, emit)

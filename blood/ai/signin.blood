@@ -1,0 +1,25 @@
+/// What the sign-in flows share.
+namespace ai
+
+/// The bytes of base64 text with the URL alphabet, with correct padding or without any.
+priv fn base64url_decode(text: str) -> Option<Vec<u8>> {
+    if (try std.enc.base64_decode_vec(text, .UrlNoPad)).ok() is .Some(raw) { return .Some(raw) }
+    (try std.enc.base64_decode_vec(text, .Url)).ok()
+}
+
+/// The claims of a JSON Web Token. The signature is not checked.
+priv fn jwt_claims(token: str) -> core.Json {
+    let parts = token.split(".")
+    if parts.len() < 2 { return .Null }
+    let .Some(raw) = base64url_decode(parts[1]) else { return .Null }
+    let text = std.text.from_utf8(raw) ?? { return .Null }
+    core.parse_json(text) ?? .Null
+}
+
+/// The ChatGPT account that an access token of OpenAI names.
+priv fn jwt_account_id(token: str) -> Option<str> {
+    let claims = jwt_claims(token)
+    let .Some(auth) = claims.get("https://api.openai.com/auth") else { return .None }
+    let .Some(id) = auth.get_str("chatgpt_account_id") else { return .None }
+    if id.is_empty() { .None } else { .Some(id.to_owned()) }
+}
