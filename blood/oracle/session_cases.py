@@ -58,11 +58,9 @@ def tool_call(r: random.Random) -> Json:
 
 
 def batch(r: random.Random) -> list[Json]:
-    """The calls of one message. `bash` makes them run one after the other. Without it they run at
-    the same time, so none may see what another one does."""
+    """The calls of one message. They run at the same time, so none may see what another one does."""
     calls = [tool_call(r) for _ in range(r.choice([1, 1, 1, 2, 3]))]
-    names = {c["name"] for c in calls}
-    if len(calls) == 1 or "bash" in names or not names & {"write", "edit"}:
+    if len(calls) == 1 or not {c["name"] for c in calls} & {"write", "edit"}:
         return calls
     return [call(r, "write", {"path": f"w{i}.txt", "content": words(r, 1, 9)}) for i in range(len(calls))]
 
@@ -395,7 +393,7 @@ class Provider(BaseHTTPRequestHandler):
                 # After an abort the Rust build may still take an event that is there already, at
                 # random. So a reply that may be aborted comes slowly.
                 if slow:
-                    time.sleep(0.02)
+                    time.sleep(0.08)
             if step.get("hold"):
                 time.sleep(8)
             self.wfile.write(b"0\r\n\r\n")
