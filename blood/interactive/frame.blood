@@ -1,0 +1,256 @@
+/// Drawing: the rows of a frame, and the bytes that bring the terminal there.
+namespace interactive
+
+priv const SPINNER: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+/// The file menu always has this many rows, so that nothing below it moves while the user types.
+priv const FILE_MENU_ROWS: u64 = 8
+
+/// The rows of a frame after the frozen part of the transcript.
+priv struct Rows {
+    live: Vec<view str>
+    tail: Vec<str>
+}
+
+priv impl tui.Lines for Rows {
+    @inline
+    fn count(r: Self) -> u64 { r.live.len() + r.tail.len() }
+    @inline
+    fn line(r: Self, i: u64) -> view str { if i < r.live.len() { r.live[i] } else { r.tail[i - r.live.len()] } }
+}
+
+/// Draws a frame and answers the bytes for the terminal. When the terminal does not take them all,
+/// call [[tui.DiffRenderer.invalidate]].
+pub fn App.paint(mut app: App, mut r: tui.DiffRenderer, x: Ctx, width: u64, height: u64) -> std.bytes.Bytes needs { coding.Io } {
+    let tail = app.draw(x, width, Viewport.of(r))
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(r.render_frozen_frame(app.cells, app.cells.epoch(), Rows { live: app.cells.live_rows(), tail }, width, height))
+    app.cells.freeze(mut r, width)
+    out
+}
+
+/// Every row of a frame, for tests. No cell stays frozen.
+pub fn App.whole_frame(mut app: App, x: Ctx, width: u64) -> Vec<str> needs { coding.Io } {
+    let tail = app.draw(x, width, Viewport {})
+    let out: Vec<str> = []
+    for line in app.cells.live_rows() { out.push(line.to_owned()) }
+    out.append_move(move tail)
+    out
+}
+
+/// Brings the transcript up to date and answers the rows below it.
+priv fn App.draw(mut app: App, x: Ctx, width: u64, at: Viewport) -> Vec<str> needs { coding.Io } {
+    // A progress view takes the place of the transcript: it needs the height.
+    let layer = app.layer()
+    if layer is .WorkflowView | .JobView {
+        app.cells.hidden_frame()
+        let rows: Vec<str> = app.cells.head().to_vec()
+        rows.push("")
+        if layer is .WorkflowView {
+            rows.append_move(app.workflow_rows(x.session, width))
+            rows.push("")
+            rows.append_move(app.editor.render(width))
+        } else {
+            if app.job_view is .Some(_) { rows.append_move(app.job_rows(x.session, width)) }
+            rows.push("")
+        }
+        rows.append_move(app.footer(x, width))
+        return rows
+    }
+    app.cells.render(width, app.theme, app.look, mut app.md, x.session.manager, at)
+    let rows = app.activity_rows(x.session, width)
+    match layer {
+        .Btw => rows.append_move(app.btw_rows(width))
+        .Prompt => rows.append_move(app.prompt_rows())
+        .Sessions => if app.sessions is .Some(_) { rows.append_move(app.session_rows(width)) }
+        .Picker => rows.append_move(app.picker_rows(width))
+        _ => {
+            rows.append_move(app.editor.render(width))
+            rows.append_move(app.menu_rows(width))
+            rows.append_move(app.footer(x, width))
+        }
+    }
+    rows
+}
+
+priv fn App.workflow_rows(mut app: App, s: coding.AgentSession, width: u64) -> Vec<str> {
+    let view = std.mem.replace(mut app.workflow_view, .None)
+    let .Some(v) = move view else { return [] }
+    let found = s.workflows.get(v.run)
+    let rows: Vec<str> = []
+    if move found is .Some(run) {
+        rows = run.with { r =>
+            let version = r.workflow.state.version()
+            let snapshot = r.workflow.state.snapshot()
+            let drawn = snapshot.with { shot => v.render(shot, version, width, app.theme) }
+            Shared.release(move snapshot)
+            drawn
+        }
+        coding.release_run(move run)
+    }
+    app.workflow_view = .Some(move v)
+    rows
+}
+
+priv fn App.job_rows(mut app: App, s: coding.AgentSession, width: u64) -> Vec<str> {
+    let view = std.mem.replace(mut app.job_view, .None)
+    let .Some(v) = move view else { return [] }
+    let rows = v.render(s.jobs.snapshots(), width, app.theme)
+    app.job_view = .Some(move v)
+    rows
+}
+
+priv fn App.session_rows(mut app: App, width: u64) -> Vec<str> {
+    let open = std.mem.replace(mut app.sessions, .None)
+    let .Some(p) = move open else { return [] }
+    let rows = p.render(width, app.theme)
+    app.sessions = .Some(move p)
+    rows
+}
+
+priv fn App.spin(app: App) -> str { SPINNER[app.spinner % 10] }
+
+/// What works now, and what waits.
+priv fn App.activity_rows(app: App, s: coding.AgentSession, width: u64) -> Vec<str> {
+    let t: view tui.Theme = app.theme
+    let rows: Vec<str> = [""]
+    let activity = match s.run_phase() {
+        .Idle => ""
+        .Streaming => "working"
+        .RetryWait => "waiting to retry"
+        .Compacting => "compacting"
+    }
+    if !activity.is_empty() { rows.push(t.fg("accent", "${app.spin()} $activity… (esc or ctrl+c to cancel)")) }
+    if app.command is .Some(c) {
+        let hint = match c.control {
+            .Cancellable | .LoggingIn => " (esc or ctrl+c to cancel)"
+            .Uncancellable | .StoppingLogin => ""
+            .Stopping => " (esc or ctrl+c to stop waiting)"
+        }
+        rows.push(t.fg("accent", "${app.spin()} ${c.status}$hint"))
+    }
+    if app.queue_note is .Some(note) { rows.push(t.fg("muted", note)) }
+    let active = s.workflows.active()
+    if move active is .Some(run) {
+        let line = run.with { r =>
+            let snapshot = r.workflow.state.snapshot()
+            let drawn = snapshot.with { shot => parts.workflow_progress_line(shot, r.name, app.spin(), app.settings.workflows.size.target_agents(), t) }
+            Shared.release(move snapshot)
+            drawn
+        }
+        coding.release_run(move run)
+        rows.push(move line)
+    }
+    let jobs = s.jobs.active_count()
+    if jobs > 0 { rows.push(parts.job_progress_line(jobs, t, width)) }
+    if app.recap is .Some(recap) {
+        rows.push(t.fg("muted", "※ recap: $recap"))
+    } else if app.recap_job is .Some(_) {
+        rows.push(t.fg("muted", "${app.spin()} creating recap..."))
+    }
+    rows
+}
+
+priv fn App.btw_rows(mut app: App, width: u64) -> Vec<str> {
+    let .Some(panel) = app.btw else { return [] }
+    let t: view tui.Theme = app.theme
+    let rows: Vec<str> = [t.fg("accent", t.bold("BTW"))]
+    for line in tui.wrap_text(panel.question, width.saturating_sub(2)) { rows.push(t.fg("muted", "  $line")) }
+    match panel.state {
+        .Answered(answer) => {
+            rows.push("")
+            rows.append_move(app.md.render(answer, width))
+            rows.push(t.fg("dim", "esc or enter closes"))
+        }
+        .Failed(error) => {
+            rows.push(t.fg("error", "✗ $error"))
+            rows.push(t.fg("dim", "esc or enter closes"))
+        }
+        .Answering => {
+            rows.push(t.fg("accent", "${app.spin()} answering..."))
+            rows.push(t.fg("dim", "esc cancels"))
+        }
+    }
+    rows
+}
+
+priv fn App.prompt_rows(app: App) -> Vec<str> {
+    let .Some(p) = app.prompt else { return [] }
+    let title = match p.kind {
+        .ApiKey(provider) => "API key for $provider"
+        .ProviderConfig(provider) => match provider {
+            "google-vertex" => "Google API_KEY|PROJECT|LOCATION"
+            "cloudflare-workers-ai" => "Cloudflare API_TOKEN|ACCOUNT_ID"
+            "cloudflare-ai-gateway" => "Cloudflare API_KEY|ACCOUNT_ID|GATEWAY_ID"
+            "databricks-unity-gateway" => "Databricks TOKEN|WORKSPACE_URL"
+            "snowflake-cortex" => "Snowflake PAT|ACCOUNT_OR_GATEWAY_URL"
+            _ => "Authentication values for $provider"
+        }
+        .Llama => "llama.cpp router URL, or URL|API_KEY"
+        .AnthropicManual(_) => "Paste the Anthropic callback URL or authorization code"
+        .OpenRouterManual(_) => "Paste the OpenRouter callback URL or authorization code"
+        .GoogleManual(_) => "Paste the final URL from the browser's address bar"
+        .GitHubDomain => "GitHub Enterprise domain (blank for github.com)"
+        .GoogleDefault => "Google PROJECT|LOCATION for Application Default Credentials"
+        .AwsProfile => "AWS PROFILE|REGION"
+        .TreeLabel(_) => "Label for the selected tree entry"
+        .BranchSummary(_) => "Custom branch summary instructions"
+        .WorkflowName { location, .. } => "Save the workflow as (lower-case, dashes): ${location.display_dir()}"
+    }
+    let shown = p.value.clone()
+    if p.kind.is_secret() {
+        shown = ""
+        for _ in p.value.chars() { shown.push("•") }
+    }
+    [app.theme.fg("accent", app.theme.bold(title)), move shown, app.theme.fg("dim", "enter save · esc cancel")]
+}
+
+priv fn App.picker_rows(mut app: App, width: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    let hint = ""
+    if app.picker is .Some(p) {
+        if p.kind is .McpActions { server, .. } && app.mcp.server(server) is .Some(shown) { rows = mcp_intro(app.theme, shown, width) }
+        if p.kind is .McpServers { hint = "↑/↓ navigate · enter inspect · esc close" }
+        if p.kind is .McpActions { .. } | .McpTools(_) { hint = "↑/↓ navigate · enter select · esc back" }
+    }
+    let open = std.mem.replace(mut app.picker, .None)
+    let .Some(p) = move open else { return rows }
+    rows.append_move(p.list.render(width))
+    app.picker = .Some(move p)
+    if !hint.is_empty() { rows.push(app.theme.fg("dim", hint)) }
+    rows
+}
+
+/// What stands between the editor and the footer: the voice preview, and an open menu.
+priv fn App.menu_rows(mut app: App, width: u64) -> Vec<str> {
+    let rows: Vec<str> = []
+    if app.voice is .Recording { preview, .. } | .Transcribing { preview, .. } {
+        rows.push(app.theme.fg("dim", "  🎤 ${tui.truncate_to_width(preview, width.saturating_sub(5))}"))
+    }
+    let commands = std.mem.replace(mut app.command_menu, .None)
+    if move commands is .Some(menu) {
+        rows.append_move(menu.list.render_compact(width, ""))
+        if menu.list.position_label() is .Some(position) { rows.push(app.theme.fg("dim", "  $position")) }
+        app.command_menu = .Some(move menu)
+        return rows
+    }
+    if app.file_menu is .None && app.file_request is .None { return rows }
+    let status = "Searching files…"
+    let shown: Vec<str> = []
+    let files = std.mem.replace(mut app.file_menu, .None)
+    if move files is .Some(menu) {
+        if !menu.values.is_empty() { shown = menu.list.render_compact(width, "") }
+        if app.file_request is .None {
+            status = if menu.values.is_empty() { "No matching files" } else {
+                let position = if menu.list.position_label() is .Some(label) { "$label · " } else { "" }
+                "$position↑↓ select · tab insert · esc close${if menu.index_limited { " · 500000-entry index limit" } else { "" }}"
+            }
+        }
+        app.file_menu = .Some(move menu)
+    }
+    while shown.len() < FILE_MENU_ROWS { shown.push("") }
+    shown.truncate(FILE_MENU_ROWS)
+    rows.append_move(move shown)
+    rows.push(app.theme.fg("dim", tui.truncate_to_width("  $status", width)))
+    rows
+}

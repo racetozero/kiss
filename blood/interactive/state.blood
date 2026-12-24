@@ -1,0 +1,305 @@
+/// The state of the screen. The UI task owns it.
+namespace interactive
+
+/// What the handlers borrow from the run: everything beside the state.
+@derive(Copy)
+pub struct Ctx {
+    pub session: view coding.AgentSession
+    pub engine: view coding.Engine
+    pub desk: view Desk
+    pub files: view filesearch.FileSearch
+    pub args: view cmdline.Args
+    /// The working directory of the process.
+    pub cwd: view str
+}
+
+/// The services of the UI task.
+pub bundle Ui = { parts.Io, coding.Frontend, tui.TerminalIo }
+
+@derive(Copy, Eq)
+pub enum VoiceMode { Off, Hold, Tap }
+
+pub enum VoiceState {
+    Idle
+    Recording { job: u64, preview: str }
+    /// The recording has ended, and its text is on the way.
+    Transcribing { job: u64, preview: str }
+}
+
+/// The background command that the footer reports and that blocks other commands.
+pub struct Command {
+    /// Its task on the desk.
+    pub id: u64
+    pub status: str
+    pub control: CommandControl
+}
+
+@derive(Copy, Eq)
+pub enum CommandControl {
+    Cancellable
+    /// A login keeps the slot until its credential is stored, even after a cancel, so that a second
+    /// login cannot race the first one.
+    LoggingIn
+    Uncancellable
+    /// It was asked to stop and has not ended. Another cancel gives the slot free.
+    Stopping
+    StoppingLogin
+}
+
+/// A question beside the conversation, `/btw`.
+pub struct Btw {
+    pub job: u64
+    pub question: str
+    pub state: BtwState
+}
+
+pub enum BtwState { Answering, Answered(str), Failed(str) }
+
+/// A recap on the way.
+@derive(Copy)
+pub struct RecapJob { pub job: u64, pub automatic: bool }
+
+@derive(Copy, Eq)
+pub enum AccountAction { Manage, Add, Use, Remove }
+
+@derive(Copy, Eq)
+pub enum McpAction { ViewTools, Authenticate, ClearAuthentication, Reconnect, ToggleDisabled }
+
+pub enum LoginChoice {
+    Method(ai.LoginMethod)
+    External(ai.ExternalSource)
+}
+
+pub struct LlamaModel { pub id: str, pub status: str }
+
+/// What an open list selects.
+pub enum PickerKind {
+    Model(Vec<ai.Model>)
+    /// The row after the last model is "No advisor".
+    Advisor(Vec<ai.Model>)
+    Thinking
+    ScopedModels
+    Tree
+    /// How to leave the branch for the entry with this id.
+    TreeSummary(str)
+    Fork
+    LoginProviders(Vec<str>)
+    LoginMethods { provider: str, choices: Vec<LoginChoice> }
+    Logout(Vec<str>)
+    AccountProviders { providers: Vec<str>, action: AccountAction }
+    /// The accounts of one provider. [[ADD_ACCOUNT]] is the row that adds one.
+    Accounts { provider: str, action: AccountAction }
+    AccountActions { provider: str, index: u64 }
+    Settings
+    Trust
+    ImportConfirm(str)
+    /// Whether to go on with the session at `path`, whose working directory is gone, in `cwd`. At
+    /// startup a cancel quits.
+    MissingCwd { path: str, cwd: str, startup: bool }
+    Llama(Vec<LlamaModel>)
+    McpServers
+    McpActions { server: str, actions: Vec<McpAction> }
+    McpTools(str)
+    /// A workflow that waits for the user; see [[Desk.answer]].
+    Approval { plan: coding.WorkflowPlan, ask: u64 }
+    WorkflowRuns(Vec<u64>)
+    /// Where to save the script of a run.
+    SaveLocation(u64)
+}
+
+pub struct Picker {
+    pub kind: PickerKind
+    pub list: tui.SelectList
+}
+
+pub enum Replacement {
+    CommandName(str)
+    CommandArgument { command: str, value: str }
+    Skill { prefix: str, sigil: str, name: str }
+}
+
+/// The menu of `/commands`, their arguments, or skills.
+pub struct CommandMenu {
+    pub list: tui.SelectList
+    pub replacements: Vec<Replacement>
+}
+
+/// The menu of `@files`.
+pub struct FileMenu {
+    pub prefix: str
+    pub list: tui.SelectList
+    pub values: Vec<filesearch.FileSearchMatch>
+    pub index_limited: bool
+}
+
+/// A line of input in place of the editor.
+pub struct Prompt {
+    pub kind: PromptKind
+    pub value: str = ""
+}
+
+pub enum PromptKind {
+    ApiKey(str)
+    ProviderConfig(str)
+    Llama
+    AnthropicManual(ai.AnthropicPending)
+    OpenRouterManual(ai.OpenRouterPending)
+    GoogleManual(ai.GoogleUltraPending)
+    GitHubDomain
+    GoogleDefault
+    AwsProfile
+    /// The label of a tree entry.
+    TreeLabel(str)
+    /// Instructions for the summary of the branch that a move to this entry leaves.
+    BranchSummary(str)
+    WorkflowName { run: u64, location: coding.SaveLocation }
+}
+
+/// Whether the prompt asks for login input. Such a prompt cancels a pending `/accounts add` when it
+/// goes away, and the terminal host shows it as waiting for authentication.
+pub fn PromptKind.is_login(k: PromptKind) -> bool { !(k is .TreeLabel(_) | .BranchSummary(_) | .WorkflowName { .. }) }
+
+/// Whether the input shows as dots.
+pub fn PromptKind.is_secret(k: PromptKind) -> bool { k is .ApiKey(_) | .ProviderConfig(_) | .Llama | .AnthropicManual(_) | .OpenRouterManual(_) | .GoogleManual(_) }
+
+/// `/accounts add` on the way: the next login for the provider becomes a new account.
+pub struct PendingAccount { pub provider: str, pub label: Option<str> }
+
+pub struct App {
+    pub theme: tui.Theme
+    pub md: tui.MarkdownRenderer
+    pub cells: Transcript
+    pub look: Look = Look {}
+    pub editor: tui.Editor
+    pub keys: tui.Keybindings
+
+    pub settings: coding.Settings
+    pub skills: Vec<coding.Skill> = []
+    pub templates: Vec<coding.PromptTemplate> = []
+    pub context_files: Vec<str> = []
+    /// The models that Ctrl+P goes through; none means all.
+    pub models: Vec<ai.Model> = []
+    /// Workflows on the disk, each of which is a slash command.
+    pub workflows: Vec<coding.SavedWorkflow> = []
+
+    pub voice_mode: VoiceMode = .Off
+    pub voice: VoiceState = .Idle
+    /// Names the current capture, so that late messages of a cancelled one count for nothing.
+    pub voice_capture: u64 = 0
+
+    pub queue_note: Option<str> = .None
+    pub spinner: u64 = 0
+    /// The name of the session, as the window title shows it.
+    pub title: Option<str> = .None
+    pub title_dirty: bool = true
+    /// The session waits for a generated title.
+    pub titling: bool = false
+    /// What the terminal hosts see while nothing works.
+    pub idle_status: tui.ProgramStatus = .Idle
+    pub notifications: parts.Notifications
+    pub branch: Option<str> = .None
+    pub status_line: Option<StatusLine> = .None
+
+    pub picker: Option<Picker> = .None
+    pub command_menu: Option<CommandMenu> = .None
+    pub file_menu: Option<FileMenu> = .None
+    /// The search for the file menu that has not answered.
+    pub file_request: Option<u64> = .None
+    /// The `/resume` browser.
+    pub sessions: Option<parts.SessionPicker> = .None
+    pub prompt: Option<Prompt> = .None
+    pub btw: Option<Btw> = .None
+    /// The open progress view of a workflow.
+    pub workflow_view: Option<parts.WorkflowView> = .None
+    /// The open view of `/loop` and `/autoresearch` jobs.
+    pub job_view: Option<parts.JobView> = .None
+
+    pub command: Option<Command> = .None
+    /// The model list with the models of the accounts, once every list loaded.
+    pub catalog: Option<ai.Registry> = .None
+    pub ctrl_c_armed: bool = false
+    pub escape_armed: bool = false
+    /// Clipboard reads that have not returned. Enter waits for them, so that no prompt goes out
+    /// before its pasted image is there.
+    pub clipboard_reads: u64 = 0
+
+    pub recap: Option<str> = .None
+    pub recap_job: Option<RecapJob> = .None
+    pub recap_armed: bool = true
+    pub last_activity: u64 = 0
+
+    pub mcp: McpPanel = McpPanel {}
+    pub webmcp: WebMcpPanel = WebMcpPanel {}
+    /// Results of workflows as their runtime saw them, which wait for the end of the turn.
+    pub outcomes: Vec<str> = []
+    pub adding: Option<PendingAccount> = .None
+}
+
+pub fn App.notice(mut app: App, text: view str) { app.cells.push(Cell { kind: .Notice, text: text.to_owned() }) }
+pub fn App.error(mut app: App, text: view str) { app.cells.push(Cell { kind: .Error, text: text.to_owned() }) }
+
+/// The part of the screen that owns the keyboard and the input area. Only [[App.layer]] orders the
+/// layers. A lower layer keeps its contents and goes on when the layers above it close.
+@derive(Copy, Eq, Show)
+pub enum Layer { Btw, Prompt, WorkflowView, JobView, Sessions, Picker, Editor }
+
+pub fn App.layer(app: App) -> Layer {
+    if app.btw is .Some(_) { return .Btw }
+    if app.prompt is .Some(_) { return .Prompt }
+    // A question that something waits for goes over the views.
+    if app.picker is .Some(p) && p.kind is .Approval { .. } | .Trust { return .Picker }
+    if app.workflow_view is .Some(_) { return .WorkflowView }
+    if app.job_view is .Some(_) { return .JobView }
+    if app.sessions is .Some(_) { return .Sessions }
+    if app.picker is .Some(_) { .Picker } else { .Editor }
+}
+
+/// Whether the screen waits for work: a run, a command, a side answer, a recap or a title. The
+/// spinner turns then, and no recap starts.
+pub fn App.is_busy(app: App, s: coding.AgentSession) -> bool {
+    if s.is_running() || app.command is .Some(_) || app.recap_job is .Some(_) || app.titling { return true }
+    app.btw is .Some(panel) && panel.state is .Answering
+}
+
+/// Busy, or background work that a terminal host shows as working: a workflow, or a job that may
+/// sleep for hours between its steps.
+pub fn App.is_working(app: App, s: coding.AgentSession) -> bool { app.is_busy(s) || has_active_run(s) || s.jobs.has_queued_or_running() }
+
+priv fn has_active_run(s: coding.AgentSession) -> bool {
+    let active = s.workflows.active()
+    let .Some(run) = move active else { return false }
+    coding.release_run(move run)
+    true
+}
+
+/// What the program status protocol and the terminal hosts show.
+pub fn App.status(app: App, s: coding.AgentSession) -> tui.ProgramStatus {
+    if app.picker is .Some(p) {
+        if p.kind is .Approval { .. } { return .Blocked { kind: .Permission, message: "Workflow approval required" } }
+        if p.kind is .Trust { return .Blocked { kind: .Permission, message: "Project trust decision required" } }
+    }
+    if app.prompt is .Some(p) && p.kind.is_login() { return .Blocked { kind: .Auth, message: "Login input required" } }
+    if app.is_working(s) { .Working } else { app.idle_status.clone() }
+}
+
+pub fn App.set_title(mut app: App, title: Option<str>) {
+    if app.title == title { return }
+    app.title = title.clone()
+    app.title_dirty = true
+}
+
+pub fn App.apply_theme(mut app: App, move theme: tui.Theme) {
+    let indent = app.md.code_indent.clone()
+    let today = app.md.today
+    app.md = tui.MarkdownRenderer.new(theme)
+    app.md.code_indent = move indent
+    app.md.today = today
+    app.editor.set_theme(theme.clone())
+    app.theme = move theme
+    app.cells.clear_rows()
+}
+
+/// The border of the editor shows the thinking level, or that a shell command is typed.
+pub fn App.update_border(mut app: App, s: coding.AgentSession) {
+    app.editor.border_color_token = if app.editor.text().starts_with("!") { "bashMode" } else { thinking_color(s.thinking_level()) }
+}

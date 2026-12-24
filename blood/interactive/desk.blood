@@ -1,0 +1,360 @@
+/// The background work of the screen. The UI task hands the desk a [[Task]] and gets a number for
+/// it; the desk runs each in a task of its own, which reports with messages.
+namespace interactive
+
+/// What background tasks need: everything that the UI task needs, and the session's own services.
+pub bundle Work = { parts.Io, coding.Provider, coding.Frontend, agent.Tools }
+
+/// Work that takes time. The values are copies, so nothing is shared with the UI task.
+pub enum Task {
+    StatusLine { run: u64, command: str, payload: str, cwd: str, timeout_ms: u64 }
+    Notify(parts.NoticeCommand)
+    ReadClipboard
+    /// Asks the providers of `signed_in` for their models.
+    ReadCatalog { signed_in: Vec<str>, pattern: Option<str>, purpose: ModelPurpose }
+    BrowserLogin(str)
+    DeviceLogin { provider: str, github_domain: str }
+    FinishAnthropic { pending: ai.AnthropicPending, input: str }
+    FinishOpenRouter { pending: ai.OpenRouterPending, input: str }
+    FinishGoogle { pending: ai.GoogleUltraPending, input: str }
+    ListLlama { url: str, key: Option<str> }
+    ChangeLlama { url: str, key: Option<str>, model: str, action: str }
+    Shell { command: str, cwd: str, session: str, excluded: bool, settings: coding.Settings }
+    MoveInTree { target: str, summarize: bool, instructions: Option<str> }
+    Btw(str)
+    Recap(Option<str>)
+    Title { session: str, prompt: str }
+    Workflow { script: workflow.Script, args: core.Json, confirm: bool }
+    CheckMcp { server: McpServer, reconnect: bool }
+    LogInMcp(McpServer)
+    LogOutMcp { name: str, url: str }
+    WebMcp(WebMcpCommand)
+    Share { id: str, jsonl: str, page: str, destination: coding.SessionShareDestination }
+    Update(str)
+    Voice { capture: u64, backend: parts.VoiceBackend, language: str }
+    RefreshVersion
+}
+
+/// A task that was started and has not ended.
+priv struct Running { id: u64, cancel: core.Cancel }
+
+/// A workflow that waits for the user.
+priv struct Ask { id: u64, decision: Option<coding.ApprovalDecision> }
+
+pub struct Desk {
+    /// The messages for the UI task.
+    pub inbox: std.sync.Channel<Msg>
+    priv started: std.sync.Channel<(u64, Task)>
+    priv running: Mutex<Vec<Running>>
+    priv asks: Mutex<Vec<Ask>>
+    priv answered: coding.Watch
+    priv last_id: Atomic<u64>
+    priv closing: core.Cancel
+    /// The connections of the panel for MCP servers.
+    pub mcp: McpDesk
+}
+
+pub fn Desk.new() -> Desk {
+    Desk {
+        inbox: std.sync.Channel.unbounded(), started: std.sync.Channel.unbounded(), running: Mutex.new(Vec.new_linear<Running>()), asks: Mutex.new([])
+        answered: coding.Watch.new(), last_id: Atomic.new(0u64), closing: core.Cancel.new(), mcp: McpDesk.new()
+    }
+}
+
+pub fn Desk.release(move d: Desk) {
+    let Desk { inbox, started, running, asks, answered, closing, mcp, .. } = move d
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move started)
+    Mutex.into_inner(move running).drain_with { move r => release_running(move r) }
+    let _ = Mutex.into_inner(move asks)
+    answered.release()
+    core.Cancel.release(move closing)
+    mcp.release()
+}
+
+priv fn release_running(move r: Running) {
+    let Running { cancel, .. } = move r
+    core.Cancel.release(move cancel)
+}
+
+/// Sends a message to the UI task. A closed screen hears nothing any more.
+pub fn Desk.post(d: Desk, move event: Event) { let _ = d.inbox.try_send(Msg { event }).is_ok() }
+
+/// Sends a message that counts only while task `slot` has the command slot.
+priv fn Desk.report(d: Desk, slot: u64, move event: Event) { let _ = d.inbox.try_send(Msg { slot, event }).is_ok() }
+
+priv fn next_id(d: Desk) -> u64 { d.last_id.fetch_add(1, .Relaxed) + 1 }
+
+/// Starts `task` and answers its number.
+pub fn Desk.start(d: Desk, move task: Task) -> u64 {
+    let id = next_id(d)
+    d.running.with { mut list => list.push_linear(Running { id, cancel: core.Cancel.new() }) }
+    let _ = d.started.try_send((id, move task)).is_ok()
+    id
+}
+
+/// Asks task `id` to stop. A task that has ended does not mind.
+pub fn Desk.cancel(d: Desk, id: u64) { d.running.with { mut list => for r in list.view_linear() { if r.id == id { r.cancel.cancel() } } } }
+
+/// Whether task `id` was asked to stop. For tests.
+pub fn Desk.is_cancelled(d: Desk, id: u64) -> bool {
+    d.running.with { mut list =>
+        for r in list.view_linear() { if r.id == id { return r.cancel.is_cancelled() } }
+        false
+    }
+}
+
+/// Ends [[Desk.serve]] and every task.
+pub fn Desk.close(d: Desk) {
+    d.closing.cancel()
+    d.started.close()
+}
+
+// ----- approval of workflows ------------------------------------------------
+
+/// Asks the user whether a workflow may run, and waits. A screen that goes away is no consent.
+pub fn Desk.ask_approval(d: Desk, plan: coding.WorkflowPlan) -> coding.ApprovalDecision {
+    let id = next_id(d)
+    d.asks.with { mut list => list.push(Ask { id, decision: .None }) }
+    d.post(.Approval { plan: plan.clone(), ask: id })
+    let decision: coding.ApprovalDecision = .Cancel
+    loop (seen: u64 = 0) {
+        let given = d.asks.with { mut list =>
+            for ask in list { if ask.id == id { return ask.decision } }
+            .None
+        }
+        if given is .Some(answer) {
+            decision = answer
+            break
+        }
+        let .Some(version) = d.answered.next(seen, .None) else { break }
+        continue(version)
+    }
+    d.asks.with { mut list => list.retain { ask => ask.id != id } }
+    decision
+}
+
+/// Whether somebody still waits for the answer to `ask`.
+pub fn Desk.is_asked(d: Desk, ask: u64) -> bool { d.asks.with { mut list => list.any { a => a.id == ask && a.decision is .None } } }
+
+pub fn Desk.answer(d: Desk, ask: u64, decision: coding.ApprovalDecision) {
+    d.asks.with { mut list => for a in mut list { if a.id == ask && a.decision is .None { a.decision = .Some(decision) } } }
+    let _ = d.answered.signal()
+}
+
+// ----- running --------------------------------------------------------------
+
+/// Runs what is started until [[Desk.close]]. The scope around the UI task forks it once.
+pub fn Desk.serve(d: Desk, s: coding.AgentSession, e: coding.Engine) needs { Work } {
+    d.closing.run() {
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            // A task cannot be given a value of its own, so it takes its work from here.
+            let handed = std.sync.Channel.unbounded<(u64, Task)>()
+            while (try d.started.recv()).ok() is .Some(job) {
+                let _ = handed.try_send(move job).is_ok()
+                tasks.push_linear(fork { take_task(d, s, e, handed) })
+            }
+            tasks.drain_with { move t => t.join_ok() }
+            std.sync.Channel.release(move handed)
+        }
+    }
+}
+
+priv fn take_task(d: Desk, s: coding.AgentSession, e: coding.Engine, handed: std.sync.Channel<(u64, Task)>) needs { Work } {
+    let .Ok(job) = handed.try_recv() else { return }
+    let (id, task) = move job
+    let shared = d.running.with { mut list =>
+        for r in list.view_linear() { if r.id == id { return Option<core.Cancel>.Some(r.cancel.share()) } }
+        .None
+    }
+    let .Some(cancel) = move shared else { return }
+    run_task(d, s, e, id, move task, cancel)
+    core.Cancel.release(move cancel)
+    let ended = d.running.with { mut list =>
+        for i in 0..list.len_linear() { if list[i].id == id { return list.try_remove(i) } }
+        .None
+    }
+    if move ended is .Some(r) { release_running(move r) }
+    // Whatever became of the task, the slot that it had is free now.
+    d.report(id, .CommandFinished)
+}
+
+priv fn run_task(d: Desk, s: coding.AgentSession, e: coding.Engine, id: u64, move task: Task, cancel: core.Cancel) needs { Work } {
+    let c: view ai.Client = e.client
+    match move task {
+        .StatusLine { run, command, payload, cwd, timeout_ms } => d.post(.StatusLine { run, lines: status_line_output(command, payload, cwd, timeout_ms) })
+        .Notify(command) => d.post(.NotificationSent(parts.send_notice(command)))
+        .ReadClipboard => d.post(.Clipboard(parts.read_clipboard(c.env)))
+        .ReadCatalog { signed_in, pattern, purpose } => read_catalog(d, e, id, signed_in, move pattern, purpose, cancel)
+        .BrowserLogin(provider) => {
+            let error: Option<str> = .None
+            cancel.run() {
+                error = failure_of(try parts.login_browser(c, provider, { url => d.report(id, .LoginUrl { url: url.to_owned(), opened: parts.open_browser(c.env, url) }) }))
+            }
+            d.report(id, .LoginFinished { provider: move provider, error: move error })
+        }
+        .DeviceLogin { provider, github_domain } => {
+            let error: Option<str> = .None
+            cancel.run() { error = failure_of(try log_in_device(d, id, c, provider, github_domain)) }
+            d.report(id, .LoginFinished { provider: move provider, error: move error })
+        }
+        .FinishAnthropic { pending, input } => finish_login(d, id, c, cancel, "anthropic", { => ai.AnthropicLogin.from_env(c.env).finish(c, pending, input)? })
+        .FinishOpenRouter { pending, input } => finish_login(d, id, c, cancel, "openrouter", { => ai.OpenRouterLogin.from_env(c.env).finish(c, pending, input)? })
+        .FinishGoogle { pending, input } => finish_login(d, id, c, cancel, "google-ai-ultra", { => ai.GoogleUltraLogin {}.finish(c, pending, input)? })
+        .ListLlama { url, key } => d.report(id, .LlamaModels(list_llama(c, url, key, cancel)))
+        .ChangeLlama { url, key, model, action } => d.report(id, .CommandDone(change_llama(c, url, key, model, action, cancel)))
+        .Shell { command, cwd, session, excluded, settings } => run_user_command(d, s, c, id, command, cwd, session, excluded, settings, cancel)
+        .MoveInTree { target, summarize, instructions } => d.report(id, .TreeMoved(text_of_error(try s.navigate_tree(e, target, summarize, instructions, cancel))))
+        .Btw(question) => d.post(.BtwFinished { job: id, result: answer_text(try s.answer_btw(e, question, cancel)) })
+        .Recap(previous) => d.post(.RecapFinished { job: id, result: answer_text(try s.generate_recap(e, previous, cancel)) })
+        .Title { session, prompt } => d.post(.TitleFinished { session: move session, title: title_for(s, e, prompt, cancel) })
+        .Workflow { script, args, confirm } => run_saved_workflow(d, s, e, id, move script, move args, confirm, cancel)
+        .CheckMcp { server, reconnect } => d.post(.McpChecked(check_mcp(d.mcp, c, move server, reconnect)))
+        .LogInMcp(server) => log_in_mcp(d, id, c, server, cancel)
+        .LogOutMcp { name, url } => log_out_mcp(d, id, c, name, url)
+        .WebMcp(command) => d.report(id, .WebMcp(run_webmcp(command)))
+        .Share { id: session, jsonl, page, destination } => {
+            d.report(id, .CommandDone(share_session(c, session, jsonl, page, destination, cancel)))
+            std.sys.Fs.remove(page) ?? ()
+        }
+        .Update(cwd) => {
+            let result: Result<str, str> = match try parts.update(c, cwd, .Captured) {
+                .Ok(message) => .Ok(message.clone())
+                .Err(error) => .Err("update failed: ${error.full()}")
+            }
+            d.report(id, .CommandDone(move result))
+        }
+        .Voice { capture, backend, language } => record_voice(d, c, capture, backend, language, cancel)
+        .RefreshVersion => { let _ = try parts.refresh_version_cache(c) }
+    }
+}
+
+/// The result with the whole text of the error, as the screen shows it.
+priv fn text_of_error<T>(move r: Result<T, ai.Error>) -> Result<T, str> {
+    match move r {
+        .Ok(value) => .Ok(move value)
+        .Err(error) => .Err(error.full())
+    }
+}
+
+priv fn failure_of(r: Result<(), ai.Error>) -> Option<str> { if r is .Err(error) { .Some(error.full()) } else { .None } }
+
+priv fn answer_text(r: Result<coding.SideAnswer, ai.Error>) -> Result<str, str> {
+    match r {
+        .Ok(answer) => .Ok(answer.text.clone())
+        .Err(error) => .Err(error.full())
+    }
+}
+
+/// How long a session waits for a title.
+priv const TITLE_WAIT_NS: u64 = 15_000_000_000
+
+priv fn title_for(s: coding.AgentSession, e: coding.Engine, prompt: str, cancel: core.Cancel) -> Option<str> needs { Work } {
+    let title: Option<str> = .None
+    if run_within(cancel, TITLE_WAIT_NS, { => title = (try s.generate_title(e, prompt, cancel)).ok() }) { return .None }
+    title
+}
+
+/// Runs `body` in a scope that ends when `cancel` is cancelled or `limit_ns` have passed, and
+/// answers whether the time ran out.
+priv fn run_within(cancel: core.Cancel, limit_ns: u64, body: () -> ()) -> bool needs { std.tasks.Tasks } {
+    let own = core.Cancel.new()
+    let is_late = false
+    scope {
+        let clock = fork {
+            let _ = cancel.wait_for(.Some(limit_ns))
+            own.cancel()
+        }
+        own.run() { body() }
+        is_late = own.is_cancelled() && !cancel.is_cancelled()
+        std.tasks.scope_token().cancel()
+        clock.join_ok()
+    }
+    core.Cancel.release(move own)
+    is_late
+}
+
+/// How long the providers have to list the models of the accounts.
+priv const CATALOG_WAIT_NS: u64 = 30_000_000_000
+
+priv fn read_catalog(d: Desk, e: coding.Engine, id: u64, signed_in: Vec<str>, move pattern: Option<str>, purpose: ModelPurpose, cancel: core.Cancel) needs { Work } {
+    let registry = e.registry.clone()
+    let warnings: Vec<str> = []
+    if run_within(cancel, CATALOG_WAIT_NS, { => warnings = registry.refresh_dynamic(e.client, { provider => signed_in.contains(provider) }) }) {
+        warnings = ["account model discovery timed out"]
+    }
+    if cancel.is_cancelled() { return }
+    d.report(id, .Catalog { registry: move registry, warnings: move warnings, pattern: move pattern, purpose })
+}
+
+/// Runs the last step of a login whose code the user pasted.
+priv fn finish_login(d: Desk, id: u64, c: ai.Client, cancel: core.Cancel, provider: str, finish: () -> ai.OAuthCredential fails ai.Error) needs { Work } {
+    let error: Option<str> = .None
+    cancel.run() {
+        error = failure_of(try {
+            let login = finish()?
+            c.store_oauth(provider, login)?
+        })
+    }
+    d.report(id, .LoginFinished { provider: provider.clone(), error: move error })
+}
+
+/// Shows the code of a device login and waits for the user to enter it on the page.
+priv fn log_in_device(d: Desk, id: u64, c: ai.Client, provider: str, github_domain: str) needs { Work } fails { ai.Error } {
+    let env: view ai.Environment = c.env
+    let device = match provider {
+        "openai-codex" => ai.CodexLogin {}.start_device(c)?
+        "github-copilot" => ai.CopilotLogin { domain: github_domain.clone() }.start(c)?
+        "kimi-coding" => ai.KimiLogin.from_env(env).start(c)?
+        "meta" => ai.MetaLogin {}.start(c)?
+        "xai" => ai.XaiLogin {}.start(c)?
+        "radius" => ai.RadiusLogin.from_env(env).start_device(c)?
+        _ => fail ai.Error.new("device login is not available for $provider")
+    }
+    let opened = parts.open_browser(env, device.verification_uri)
+    d.report(id, .DeviceCode { provider: provider.clone(), url: device.verification_uri.clone(), code: device.user_code.clone(), opened })
+    let login = match provider {
+        "openai-codex" => ai.CodexLogin {}.finish_device(c, device)?
+        "github-copilot" => ai.CopilotLogin { domain: github_domain.clone() }.finish(c, device)?
+        "kimi-coding" => ai.KimiLogin.from_env(env).finish(c, device)?
+        "meta" => ai.MetaLogin {}.finish(c, device)?
+        "xai" => ai.XaiLogin {}.finish(c, device)?
+        _ => ai.RadiusLogin.from_env(env).finish_device(c, device)?
+    }
+    c.store_oauth(provider, login)?
+}
+
+/// Runs a `!` command of the user like the SDK runs its shell commands, and records it.
+priv fn run_user_command(d: Desk, s: coding.AgentSession, c: ai.Client, id: u64, command: str, cwd: str, session: str, excluded: bool, settings: coding.Settings, cancel: core.Cancel) needs { Work } {
+    let done = try sdk.run_user_shell(c.env, settings, command, cwd, cancel, { piece => d.report(id, .ShellOutput(piece.clone())) })
+    match done {
+        .Err(error) => d.report(id, .ShellFinished(.Err(error.full())))
+        .Ok(r) => {
+            let code: Option<i32> = if r.exit_code is .Some(n) { .Some(n.to_i32()) } else { .None }
+            s.record_user_shell(session, .BashExecution(agent.BashExecution {
+                command: command.clone(), output: r.output.clone(), exit_code: code, cancelled: r.cancelled, truncated: r.truncated
+                full_output_path: r.full_output_path.clone(), exclude_from_context: excluded, timestamp: ai.now_ms()
+            }))
+            d.report(id, .ShellFinished(.Ok(ShellRun { output: r.output.clone(), exit_code: code, cancelled: r.cancelled })))
+        }
+    }
+}
+
+/// Runs a workflow that is saved on the disk, after the user agreed to its cost.
+priv fn run_saved_workflow(d: Desk, s: coding.AgentSession, e: coding.Engine, id: u64, move script: workflow.Script, move args: core.Json, confirm: bool, cancel: core.Cancel) needs { Work } {
+    let plan = coding.WorkflowPlan.of(script)
+    let decision: coding.ApprovalDecision = .Cancel
+    cancel.run() { decision = if confirm { d.ask_approval(plan) } else { .Approve } }
+    if decision is .Cancel || cancel.is_cancelled() { return }
+    let record = s.prepare_workflow(plan, move script, move args)
+    let result = record.with { r =>
+        d.report(id, .WorkflowStarted { run: r.id, name: r.name.clone() })
+        match try s.run_workflow(e, r, cancel) {
+            .Ok(value) => Result<str, str>.Ok(coding.report_text(value))
+            .Err(error) => .Err(error.full())
+        }
+    }
+    coding.release_run(move record)
+    d.report(id, .WorkflowFinished { name: plan.name.clone(), result: move result })
+}

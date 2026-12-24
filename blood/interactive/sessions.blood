@@ -1,0 +1,494 @@
+/// The session: its tree, forks, the `/resume` browser, import, export and sharing.
+namespace interactive
+
+/// The cells of a session that was opened. They need no text yet: the session knows each role.
+pub fn session_cells(s: coding.AgentSession) -> Vec<Cell> {
+    s.manager.with { mut m =>
+        let cells: Vec<Cell> = []
+        for i in m.branch_positions(.None) {
+            let info = m.info(i)
+            let id = info.id.to_owned()
+            let .Some(role) = info.role else { continue }
+            match role {
+                .User => cells.push(Cell.saved(.User, id))
+                .Assistant => {
+                    if info.has_thinking { cells.push(Cell.saved(.Thinking, id)) }
+                    cells.push(Cell.saved(.Answer, id))
+                }
+                .BashExecution => cells.push(Cell.saved(.Shell, id))
+                _ => {}
+            }
+        }
+        cells
+    }
+}
+
+/// Drops what belonged to the session before: the title, the transcript, the recap and the side
+/// answer. `restore` shows the history of the new session; /new and a fork from a message start
+/// empty.
+priv fn App.adopt_session(mut app: App, x: Ctx, restore: bool) needs { Ui } {
+    app.set_title(x.session.manager.with { mut m => m.session_name() })
+    app.titling = false
+    app.idle_status = .Idle
+    app.cells.replace(if restore { session_cells(x.session) } else { [] })
+    if app.recap_job is .Some(job) { x.desk.cancel(job.job) }
+    app.recap_job = .None
+    app.recap = .None
+    app.close_btw(x)
+    app.update_border(x.session)
+    app.refresh_branch(x.session)
+}
+
+/// One line of at most 60 characters.
+priv fn preview(text: str) -> str { first_chars(text.replace("\n", " "), 60) }
+
+// ----- the tree --------------------------------------------------------------
+
+/// `/tree`. The value of a row is the position of its entry.
+priv fn App.open_tree(mut app: App, x: Ctx) needs { coding.Io } {
+    let result = x.session.manager.with { mut m => tree_rows(mut m) }
+    match move result {
+        .Err(error) => app.error(error)
+        .Ok(items) => {
+            if items.is_empty() { return app.notice("session is empty") }
+            let list = tui.SelectList.new("Tree (enter select · ctrl+y copy · ctrl+l label · esc cancel)", move items, app.theme.clone())
+            list.max_visible = 15
+            list.selected = list.items.len() - 1
+            app.show(.Tree, move list)
+        }
+    }
+}
+
+priv fn tree_rows(mut m: coding.SessionManager) -> Result<Vec<tui.SelectItem>, str> needs { coding.Io } {
+    let leaf: Option<str> = if m.leaf_id() is .Some(id) { .Some(id.to_owned()) } else { .None }
+    let labels = ai.Dict.new<str>()
+    let items: Vec<tui.SelectItem> = []
+    for i in 0..m.entry_count() {
+        let kind = m.info(i).kind
+        if !(kind is .Message | .Compaction | .BranchSummary) { continue }
+        let id = m.info(i).id.to_owned()
+        let title = match try m.with_entry(i) { e => entry_title(e) } {
+            .Ok(text) => text
+            .Err(error) => return .Err(error.full())
+        }
+        items.push(row("$title${if leaf == .Some(id.clone()) { " ← leaf" } else { "" }}", m.label_of(id), i))
+    }
+    .Ok(items)
+}
+
+priv fn entry_title(e: coding.SessionEntry) -> str {
+    match e.body {
+        .Compaction(_) => "· compaction"
+        .BranchSummary(_) => "· branch summary"
+        .Message(message) => match message {
+            .User(user) => "user: ${preview(visible_user_text(user.content.as_text()))}"
+            .Assistant(answer) => "assistant: ${preview(answer.text())}"
+            .ToolResult(r) => "tool: ${r.tool_name}"
+            _ => message.role()
+        }
+        _ => ""
+    }
+}
+
+/// The text of an entry for the clipboard.
+priv fn entry_text(e: coding.SessionEntry) -> str {
+    match e.body {
+        .Compaction(c) => c.summary.clone()
+        .BranchSummary(b) => b.summary.clone()
+        .Message(message) => match message {
+            .User(user) => visible_user_text(user.content.as_text())
+            .Assistant(answer) => answer.text()
+            .ToolResult(r) => ai.join_text(r.content, "\n")
+            .BashExecution(run) => run.output.clone()
+            _ => ""
+        }
+        _ => ""
+    }
+}
+
+priv fn App.copy_entry(mut app: App, x: Ctx, at: u64) needs { Ui } {
+    let read = x.session.manager.with { mut m => (try m.with_entry(at) { e => entry_text(e) }).ok() }
+    let .Some(text) = read else { return }
+    if text.is_empty() { return app.notice("selected entry has no text to copy") }
+    copy_text(text)
+    app.notice("copied selected tree entry")
+}
+
+/// Asks for the label of an entry. False when there is no such entry.
+priv fn App.label_entry(mut app: App, x: Ctx, at: u64) -> bool {
+    let found: Option<(str, Option<str>)> = x.session.manager.with { mut m =>
+        if at >= m.entry_count() { return .None }
+        let id = m.info(at).id.to_owned()
+        .Some((id.clone(), m.label_of(id)))
+    }
+    let .Some(entry) = found else { return false }
+    app.prompt = .Some(Prompt { kind: .TreeLabel(entry.0.clone()), value: entry.1.clone() ?? "" })
+    true
+}
+
+/// A selected entry becomes the leaf. A prompt at the leaf still moves to its parent, and goes back
+/// to the editor.
+priv fn App.choose_entry(mut app: App, x: Ctx, at: u64) {
+    let found: Option<(str, bool)> = x.session.manager.with { mut m =>
+        if at >= m.entry_count() { return .None }
+        let info = m.info(at)
+        let is_leaf = m.leaf_id() is .Some(leaf) && leaf == info.id
+        let goes_back = info.kind is .CustomMessage || info.role is .Some(.User | .Custom)
+        .Some((info.id.to_owned(), is_leaf && !goes_back))
+    }
+    let .Some(entry) = found else { return }
+    if entry.1 { return app.notice("already at the selected entry") }
+    let items = [
+        row("No summary", .Some("Move without a summary"), 0)
+        row("Summarize", .Some("Keep a summary of the branch that you leave"), 1)
+        row("Summarize with custom prompt", .Some("Add instructions for the branch summary"), 2)
+    ]
+    app.show_rows(.TreeSummary(entry.0.clone()), "Summarize branch?", move items, 10)
+}
+
+priv fn App.move_in_tree(mut app: App, x: Ctx, target: str, summarize: bool, instructions: Option<str>) {
+    let status = if summarize { "summarizing branch" } else { "moving in session tree" }
+    let _ = app.begin(x, status, .Cancellable, .MoveInTree { target: target.clone(), summarize, instructions: instructions.clone() })
+}
+
+// ----- forks -----------------------------------------------------------------
+
+/// `/fork`: the messages of the user, to start a new session before one of them.
+priv fn App.open_fork(mut app: App, x: Ctx) needs { coding.Io } {
+    let result: Result<Vec<tui.SelectItem>, str> = x.session.manager.with { mut m =>
+        let items: Vec<tui.SelectItem> = []
+        for i in 0..m.entry_count() {
+            if !(m.info(i).role is .Some(.User)) { continue }
+            match try m.with_entry(i) { e => preview(entry_text(e)) } {
+                .Ok(text) => items.push(row(text, .None, i))
+                .Err(error) => return .Err(error.full())
+            }
+        }
+        .Ok(items)
+    }
+    match move result {
+        .Err(error) => app.error(error)
+        .Ok(items) => {
+            if items.is_empty() { return app.notice("no user messages to fork from") }
+            let list = tui.SelectList.new("Fork from user message", move items, app.theme.clone())
+            list.max_visible = 14
+            list.selected = list.items.len() - 1
+            app.show(.Fork, move list)
+        }
+    }
+}
+
+priv fn App.fork_at(mut app: App, x: Ctx, at: u64) needs { Ui } {
+    let read = x.session.manager.with { mut m =>
+        if at >= m.entry_count() { return Option<(str, str)>.None }
+        let id = m.info(at).id.to_owned()
+        let text = (try m.with_entry(at) { e => entry_text(e) }).ok()
+        if text is .Some(t) { .Some((id, t.clone())) } else { .None }
+    }
+    let .Some(entry) = read else { return }
+    match try x.session.replace_manager(x.engine, { mut current => try current.fork_active_branch(.Some(entry.0.clone()), false) }) {
+        .Ok(_) => {
+            app.adopt_session(x, false)
+            app.editor.set_text(entry.1)
+            app.notice("forked to a new session")
+        }
+        .Err(error) => app.error("fork failed: ${error.full()}")
+    }
+}
+
+/// `/clone`
+priv fn App.clone_session(mut app: App, x: Ctx) needs { Ui } {
+    let leaf: Option<str> = x.session.manager.with { mut m => if m.leaf_id() is .Some(id) { .Some(id.to_owned()) } else { .None } }
+    if leaf is .None { return app.notice("nothing to clone yet") }
+    match try x.session.replace_manager(x.engine, { mut current => try current.fork_active_branch(leaf, true) }) {
+        .Ok(_) => {
+            app.adopt_session(x, true)
+            app.notice("cloned to a new session")
+        }
+        .Err(error) => app.error("clone failed: ${error.full()}")
+    }
+}
+
+/// `/new`
+priv fn App.new_session(mut app: App, x: Ctx) needs { Ui } {
+    match try x.session.new_session(x.engine) {
+        .Ok(_) => {
+            app.adopt_session(x, false)
+            app.notice("started a new session")
+        }
+        .Err(error) => app.error("could not create session: ${error.full()}")
+    }
+}
+
+// ----- the browser of /resume ------------------------------------------------
+
+priv fn App.open_sessions(mut app: App, x: Ctx, everywhere: bool, query: str) needs { Ui } {
+    let (cwd, dir, file) = x.session.manager.with { mut m =>
+        let path: Option<str> = if m.session_file() is .Some(p) { .Some(p.to_owned()) } else { .None }
+        (m.cwd().to_owned(), m.session_dir().to_owned(), path)
+    }
+    match try parts.discover_sessions(x.engine.client.env, cwd, dir, everywhere) {
+        // An empty list still opens, so that Tab can show all projects.
+        .Ok(records) => app.sessions = .Some(parts.SessionPicker.new(records, everywhere, file, query))
+        .Err(error) => app.error("could not list sessions: ${error.full()}. Check that the session folders are readable, then run /resume again")
+    }
+}
+
+priv fn App.session_picker_key(mut app: App, x: Ctx, key: tui.KeyEvent) needs { Ui } {
+    let open = std.mem.replace(mut app.sessions, .None)
+    let .Some(p) = move open else { return }
+    match p.handle_key(key) {
+        .None => app.sessions = .Some(move p)
+        .Close => {}
+        .ToggleScope => app.open_sessions(x, !p.everywhere, p.query)
+        .Resume(record) => {
+            if record.source is .Kiss(path) && !record.cwd.is_empty() && !coding.exists(record.cwd) {
+                app.ask_missing_cwd(x, path, record.cwd, false)
+            } else {
+                app.switch_session(x, record)
+            }
+        }
+        .Rename { path, name } => {
+            match try app.rename_session(x, path, name) {
+                .Ok(_) => p.renamed(path, name)
+                .Err(error) => p.notice = .Some("Could not rename the session: ${error.full()}")
+            }
+            app.sessions = .Some(move p)
+        }
+    }
+}
+
+priv fn App.rename_session(mut app: App, x: Ctx, path: str, name: str) needs { Ui } fails { ai.Error } {
+    let is_current = x.session.manager.with { mut m =>
+        let current = m.session_file() is .Some(open) && open == path
+        if current { let _ = m.append_session_info(name) }
+        current
+    }
+    if is_current { return app.set_title(.Some(name.clone())) }
+    let other = coding.SessionManager.open(x.engine.client.env, path, .Page)?
+    let _ = other.append_session_info(name)
+    if other.take_save_error() is .Some(error) { fail ai.Error.new(error) }
+}
+
+priv fn App.switch_session(mut app: App, x: Ctx, record: parts.SessionRecord) needs { Ui } {
+    let env: view ai.Environment = x.engine.client.env
+    let result = try x.session.replace_manager(x.engine, { mut current => try open_record(env, mut current, record) })
+    match result {
+        .Ok(_) => {
+            app.adopt_session(x, true)
+            app.notice("resumed ${record.source.name()} session ${record.id}")
+        }
+        .Err(error) => app.error("could not resume session: ${error.full()}")
+    }
+}
+
+/// Opens a session of KISS, or copies the texts of a session of another agent into a new one.
+priv fn open_record(env: ai.Environment, mut current: coding.SessionManager, record: parts.SessionRecord) -> coding.SessionManager needs { parts.Io } fails { ai.Error } {
+    if record.source is .Kiss(path) { return coding.SessionManager.open_in(path, current.session_dir().to_owned(), .Hold)? }
+    let messages = parts.import_session(env, record.source)?
+    if messages.is_empty() { fail ai.Error.new("session has no user or assistant text") }
+    let next = current.create_sibling_in(record.cwd)
+    next.append_messages_with_session_info(move messages, record.title)
+    next
+}
+
+// ----- sessions from elsewhere -----------------------------------------------
+
+/// The value of the row that cancels.
+priv fn cancel_choice(x: Ctx, cwd: str) -> u64 {
+    let choices = modes.missing_cwd_choices(x.engine.client.env, cwd)
+    for i in 0..choices.len() { if choices[i].0 is .Cancel { return i } }
+    choices.len()
+}
+
+/// Asks whether to go on with the session at `path`, whose directory `stored` is gone, in the
+/// directory of the process.
+pub fn App.ask_missing_cwd(mut app: App, x: Ctx, path: str, stored: str, startup: bool) {
+    let cwd = x.cwd.to_owned()
+    let choices = modes.missing_cwd_choices(x.engine.client.env, cwd)
+    let items = [row(choices[i].1, .None, i) for i in 0..choices.len()]
+    app.show_rows(.MissingCwd { path: path.clone(), cwd, startup }, "Session cwd does not exist: $stored", move items, 10)
+}
+
+priv fn App.resume_elsewhere(mut app: App, x: Ctx, path: str, cwd: str, value: u64) needs { Ui } {
+    let choices = modes.missing_cwd_choices(x.engine.client.env, cwd)
+    let choice: modes.MissingCwdChoice = if value < choices.len() { choices[value].0 } else { .Cancel }
+    if choice is .Cancel { return app.notice("resume cancelled") }
+    let result = try x.session.replace_manager(x.engine, { mut current =>
+        // A fork like `--fork`, so that the next resume does not ask again.
+        if choice is .Fork { return try current.fork_like(path, cwd) }
+        let opened = try coding.SessionManager.open_in(path, current.session_dir().to_owned(), .Hold)
+        match move opened {
+            .Ok(m) => {
+                m.continue_in(cwd)
+                .Ok(m)
+            }
+            .Err(error) => .Err(error)
+        }
+    })
+    match result {
+        .Ok(_) => {
+            app.adopt_session(x, true)
+            let id = x.session.manager.with { mut m => m.session_id().to_owned() }
+            app.notice(if choice is .Fork { "forked into a new session $id" } else { "resumed session $id in the current directory" })
+        }
+        .Err(error) => app.error("could not resume session: ${error.full()}")
+    }
+}
+
+/// The first path of a command argument, quoted or not, with `~` expanded.
+pub fn path_argument(env: ai.Environment, value: str) -> Option<str> {
+    let text = trim_start(value)
+    if text.is_empty() { return .None }
+    let quote = text.byte(0)
+    if quote is '"' | '\'' {
+        let rest = text[1..].clone()
+        let end = rest.find(if quote == '"' { "\"" } else { "'" }) ?? return .None
+        return .Some(env.expand_home(rest[..end].clone()))
+    }
+    .Some(env.expand_home(words_of(text)[0]))
+}
+
+/// `/import FILE` asks first.
+priv fn App.import_command(mut app: App, x: Ctx, rest: str) {
+    let .Some(path) = path_argument(x.engine.client.env, rest) else { return app.notice("usage: /import <file.jsonl>") }
+    let items = [row("Import into a new Kiss session", .Some(path.clone()), 0), row("Cancel", .None, 1)]
+    app.show_rows(.ImportConfirm(path), "Confirm session import", move items, 10)
+}
+
+priv fn App.import_session(mut app: App, x: Ctx, source: str) needs { Ui } {
+    let env: view ai.Environment = x.engine.client.env
+    let cwd = session_cwd(x.session)
+    let opened = (try coding.SessionManager.open(env, source, .Page)).ok()
+    let stored = if opened is .Some(m) { m.header().cwd.clone() } else { "" }
+    if (try std.sys.Fs.stat(stored)).ok() is .Some(st) && st.kind is .Dir { cwd = stored } else { app.notice("the imported working directory is unavailable. Using the current project") }
+    match try x.session.replace_manager(x.engine, { mut current => try current.fork_like(source, cwd) }) {
+        .Ok(_) => {
+            app.adopt_session(x, true)
+            app.notice("imported ${env.abbreviate_home(source)} into a new Kiss session")
+        }
+        .Err(error) => app.error("could not import session: ${error.full()}")
+    }
+}
+
+/// `/export [FILE]`
+priv fn App.export_session(mut app: App, x: Ctx, rest: str) needs { Ui } {
+    let system = x.session.system_context()
+    let given = path_argument(x.engine.client.env, rest)
+    let result: Result<str, str> = x.session.manager.with { mut m =>
+        let target = given ?? "session-${m.session_id()}.html"
+        match try m.export(target, .Some(system)) {
+            .Ok(_) => .Ok(target)
+            .Err(error) => .Err(error.full())
+        }
+    }
+    match result {
+        .Ok(target) => app.notice("exported to $target")
+        .Err(error) => app.error("export failed: $error")
+    }
+}
+
+/// `/session`
+priv fn App.session_info(mut app: App, x: Ctx) {
+    let model = x.session.model()
+    let totals = x.session.totals()
+    let level = x.session.thinking_level().as_str()
+    let text = x.session.manager.with { mut m =>
+        let user: u64 = 0
+        let assistant: u64 = 0
+        let tools: u64 = 0
+        let shell: u64 = 0
+        let compactions: u64 = 0
+        for i in 0..m.entry_count() {
+            let info = m.info(i)
+            if info.kind is .Compaction { compactions += 1 }
+            let .Some(role) = info.role else { continue }
+            match role {
+                .User => user += 1
+                .Assistant => assistant += 1
+                .ToolResult => tools += 1
+                .BashExecution => shell += 1
+                _ => {}
+            }
+        }
+        let file = m.session_file() ?? "(in-memory)"
+        let name = m.session_name() ?? "(unnamed)"
+        "Session ${m.session_id()}\n  name: $name\n  cwd: ${m.cwd()}\n  file: $file\n  entries: ${m.entry_count()} (user $user, assistant $assistant, tools $tools, shell $shell, compactions $compactions)\n  model: ${model.provider}/${model.id} · thinking $level\n  tokens: input ${totals.input} · output ${totals.output} · cache read ${totals.cache_read} · cache write ${totals.cache_write} · total ${totals.total_tokens}\n  cost: $$${fixed(totals.cost.total, 4)}"
+    }
+    app.notice(text)
+}
+
+/// `/name [NAME]`
+priv fn App.name_session(mut app: App, x: Ctx, name: str) needs { Ui } {
+    if name.is_empty() {
+        let current = x.session.manager.with { mut m => m.session_name() }
+        return app.notice(if current is .Some(n) { "session name: $n" } else { "usage: /name <session name>" })
+    }
+    x.session.manager.with { mut m => { let _ = m.append_session_info(name) } }
+    app.set_title(.Some(name.clone()))
+    app.notice("session named: $name")
+}
+
+// ----- sharing ---------------------------------------------------------------
+
+/// `/share` writes the page beside the other temporary files, and the desk uploads it.
+priv fn App.share(mut app: App, x: Ctx) needs { Ui } {
+    // A busy slot must leave no file behind.
+    if app.command_blocks("sharing session") { return }
+    let env: view ai.Environment = x.engine.client.env
+    let system = x.session.system_context()
+    let page = coding.join(agent.Place.new(env, x.cwd.to_owned()).temp, "kiss-session-${std.os.current_pid()}-${ai.now_ms()}.html")
+    let prepared: Result<(str, str), ai.Error> = x.session.manager.with { mut m =>
+        try {
+            let jsonl = m.to_jsonl()?
+            m.export(page, .Some(system))?
+            (m.session_id().to_owned(), move jsonl)
+        }
+    }
+    match move prepared {
+        .Err(error) => app.error("could not prepare session share: ${error.full()}")
+        .Ok(pair) => {
+            let (id, jsonl) = move pair
+            let _ = app.begin(x, "sharing session", .Cancellable, .Share { id, jsonl, page, destination: x.session.settings().session_share_destination })
+        }
+    }
+}
+
+/// Uploads a session to Radius when the user is signed in there, or else as a secret GitHub gist,
+/// and answers its address.
+priv fn share_session(c: ai.Client, id: str, jsonl: str, page: str, destination: coding.SessionShareDestination, cancel: core.Cancel) -> Result<str, str> needs { Work } {
+    let result: Result<str, ai.Error> = .Err(ai.Error.new("share cancelled"))
+    cancel.run() { result = try upload_session(c, id, jsonl, page, destination) }
+    if cancel.is_cancelled() { return .Err("session share failed: share cancelled") }
+    match result {
+        .Ok(url) => .Ok("shared session: $url")
+        .Err(error) => .Err("session share failed: ${error.full()}")
+    }
+}
+
+priv fn upload_session(c: ai.Client, id: str, jsonl: str, page: str, destination: coding.SessionShareDestination) -> str needs { Work } fails { ai.Error } {
+    let login: Option<ai.Credential> = if destination is .Gist { .None } else { c.resolve_credential("radius", ai.Dict.new<str>())? }
+    if login is .None && destination is .Radius {
+        fail ai.Error.new("sessionShareDestination is \"radius\", but you are not signed in to Radius. Run /login radius, or set sessionShareDestination to \"auto\" or \"gist\"")
+    }
+    if login is .Some(l) { return upload_to_radius(c, l.secret, jsonl)? }
+    let gh = std.sys.command("gh")
+    for a in ["gist", "create", "--filename", "kiss-session.html", "--desc", "Kiss session $id", page.clone()] { gh.arg(a) }
+    let done = std.sys.run_bytes(gh, 0) catch { e => fail ai.Error { text: "run GitHub CLI", cause: ai.io_text(e) } }
+    if !(done.exit is .Code(0)) {
+        let why = ai.trim(std.text.from_utf8_lossy(done.stderr))
+        fail ai.Error.new(if why.is_empty() { "GitHub gist sharing failed" } else { "GitHub gist sharing failed: $why" })
+    }
+    let url = ai.trim(std.text.from_utf8_lossy(done.stdout)).to_owned()
+    if url.is_empty() { fail ai.Error.new("GitHub CLI returned no gist URL") }
+    url
+}
+
+priv fn upload_to_radius(c: ai.Client, token: str, jsonl: str) -> str needs { Work } fails { ai.Error } {
+    let gateway: str = (c.env.vars.get_view("RADIUS_GATEWAY") ?? "https://radius.pi.dev").to_owned()
+    while gateway.ends_with("/") { gateway = gateway[..gateway.len() - 1].clone() }
+    let (status, body) = request_json(c, "$gateway/v1/artifacts?visibility=organization&title=Kiss+session", .Some(token.clone()), .Some((jsonl.clone(), "application/x-ndjson")))?
+    if status < 200 || status >= 300 { fail ai.Error.new("Radius artifact upload returned HTTP ${ai.status_text(status)}: ${body.get_str("error") ?? "unknown error"}") }
+    if body.get("artifact") is .Some(artifact) && artifact.get_str("canonical_url") is .Some(url) { return url.to_owned() }
+    fail ai.Error.new("Radius artifact response has no canonical URL")
+}

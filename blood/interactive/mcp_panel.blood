@@ -1,0 +1,185 @@
+/// `/mcp`: the servers of the Model Context Protocol, their state, and what can be done with them.
+/// The connections themselves are in `mcp_seam.blood`.
+namespace interactive
+
+pub enum McpState {
+    Checking
+    Connected
+    NeedsAuthentication(str)
+    Failed(str)
+    Disabled
+    /// Enabled in the configuration, but this session loaded it disabled, so it connects after
+    /// /reload.
+    EnabledAfterReload
+}
+
+pub struct McpTool { pub name: str, pub description: Option<str> }
+
+/// A server as the panel shows it.
+pub struct McpServer {
+    pub name: str
+    pub url: Option<str> = .None
+    /// The program of a server on standard input and output, with its arguments.
+    pub command: Option<str> = .None
+    pub uses_oauth: bool = false
+    pub state: McpState = .Checking
+    pub tools: Vec<McpTool> = []
+    pub authenticated: bool = false
+    /// The files that define it.
+    pub source: str = ""
+    /// Which file kiss edits for it: the one of the project, or the user's own.
+    pub in_project: bool = false
+}
+
+pub struct McpPanel { pub servers: Vec<McpServer> = [] }
+
+pub fn McpPanel.server(p: McpPanel, name: str) -> Option<view McpServer> {
+    for i in 0..p.servers.len() { if p.servers[i].name == name { return .Some(p.servers[i]) } }
+    .None
+}
+
+priv fn mcp_state_label(s: McpState) -> str {
+    match s {
+        .Checking => "◌ checking"
+        .Connected => "✔ connected"
+        .NeedsAuthentication(_) => "△ needs authentication"
+        .Failed(_) => "✗ failed"
+        .Disabled => "◯ disabled"
+        .EnabledAfterReload => "◌ enabled after /reload"
+    }
+}
+
+priv fn McpServer.can_authenticate(s: McpServer) -> bool { s.uses_oauth || s.state is .NeedsAuthentication(_) }
+
+/// What the panel tells about a server above its actions.
+priv fn mcp_intro(t: tui.Theme, s: McpServer, width: u64) -> Vec<str> {
+    let rows: Vec<str> = [t.fg("accent", t.bold(tui.truncate_to_width("${s.name} MCP Server", width)))]
+    rows.push("Status:  ${mcp_state_label(s.state)}")
+    if s.can_authenticate() || s.authenticated { rows.push("Auth:    ${if s.authenticated { "✔ authenticated" } else { "not authenticated" }}") }
+    if s.url is .Some(url) {
+        rows.push(tui.truncate_to_width("URL:     ${redact_url(url)}", width))
+    } else if s.command is .Some(command) {
+        rows.push(tui.truncate_to_width("Command: $command", width))
+    }
+    rows.push(tui.truncate_to_width("Config:  ${s.source}", width))
+    if !s.tools.is_empty() {
+        rows.push("Capabilities: tools")
+        rows.push("Tools:   ${s.tools.len()} tools")
+    }
+    if s.state is .NeedsAuthentication(error) | .Failed(error) { rows.push(t.fg("error", tui.truncate_to_width("Error:   $error", width))) }
+    rows
+}
+
+priv fn App.show_mcp_servers(mut app: App) {
+    let items: Vec<tui.SelectItem> = []
+    for s in app.mcp.servers {
+        let state = mcp_state_label(s.state)
+        items.push(row(s.name, .Some(if s.tools.is_empty() { state } else { "$state · ${s.tools.len()} tools" }), items.len()))
+    }
+    let count = items.len()
+    app.show_rows(.McpServers, "Manage MCP servers · $count ${if count == 1 { "server" } else { "servers" }}", move items, 12)
+}
+
+/// `/mcp`
+priv fn App.open_mcp(mut app: App, x: Ctx) needs { Ui } {
+    let cwd = session_cwd(x.session)
+    let loaded = try load_mcp_servers(x.desk.mcp, x.engine.client.env, cwd, modes.project_trusted(x.args, x.engine.client.env, cwd))
+    match move loaded {
+        .Err(error) => app.error(error.full())
+        .Ok(servers) => {
+            if servers.is_empty() { return app.notice("no MCP servers are configured. Use `kiss mcp add --help` to add one") }
+            app.mcp.servers = move servers
+            app.show_mcp_servers()
+            for s in app.mcp.servers { if !(s.state is .Disabled) { let _ = x.desk.start(.CheckMcp { server: s.clone(), reconnect: false }) } }
+        }
+    }
+}
+
+priv fn App.take_mcp_check(mut app: App, x: Ctx, move server: McpServer) {
+    // A check that ran when the user disabled the server must not bring it back.
+    for i in 0..app.mcp.servers.len() {
+        if app.mcp.servers[i].name == server.name && !(app.mcp.servers[i].state is .Disabled) { app.mcp.servers[i] = server.clone() }
+    }
+    if app.picker is .Some(p) && p.kind is .McpServers { app.show_mcp_servers() }
+}
+
+priv fn App.open_mcp_actions(mut app: App, value: u64) {
+    if value >= app.mcp.servers.len() { return }
+    let s = app.mcp.servers[value].clone()
+    let actions: Vec<McpAction> = []
+    if !s.tools.is_empty() { actions.push(.ViewTools) }
+    if s.can_authenticate() {
+        actions.push(.Authenticate)
+        if s.authenticated { actions.push(.ClearAuthentication) }
+    }
+    if !(s.state is .Disabled) { actions.push(.Reconnect) }
+    actions.push(.ToggleDisabled)
+    let items: Vec<tui.SelectItem> = []
+    for action in actions {
+        let label = match action {
+            .ViewTools => "View tools"
+            .Authenticate => if s.authenticated { "Re-authenticate" } else { "Authenticate" }
+            .ClearAuthentication => "Clear authentication"
+            .Reconnect => "Reconnect"
+            .ToggleDisabled => if s.state is .Disabled { "Enable" } else { "Disable" }
+        }
+        items.push(row(label, .None, items.len()))
+    }
+    app.show_rows(.McpActions { server: s.name.clone(), actions }, "Actions", move items, 10)
+}
+
+priv fn App.open_mcp_tools(mut app: App, name: str) {
+    let items: Vec<tui.SelectItem> = []
+    if app.mcp.server(name) is .Some(s) { for tool in s.tools { items.push(row(tool.name, tool.description, items.len())) } } else { return }
+    app.show_rows(.McpTools(name.clone()), "$name tools", move items, 10)
+}
+
+priv fn App.run_mcp_action(mut app: App, x: Ctx, name: str, action: McpAction) needs { Ui } {
+    let server = if app.mcp.server(name) is .Some(s) { s.clone() } else { return }
+    match action {
+        .ViewTools => app.open_mcp_tools(name)
+        .Authenticate => {
+            // The list closes, because the browser has the next step.
+            if app.begin(x, "authenticating MCP server $name", .Cancellable, .LogInMcp(server)) { app.picker = .None }
+        }
+        .ClearAuthentication => {
+            let .Some(url) = server.url else { return }
+            if app.begin(x, "clearing authentication for MCP server $name", .Uncancellable, .LogOutMcp { name: name.clone(), url: url.clone() }) { app.picker = .None }
+        }
+        .Reconnect => {
+            if app.command_blocks("reconnecting MCP server $name") { return }
+            server.state = .Checking
+            for i in 0..app.mcp.servers.len() { if app.mcp.servers[i].name == name { app.mcp.servers[i].state = .Checking } }
+            app.show_mcp_servers()
+            let _ = app.begin(x, "reconnecting MCP server $name", .Uncancellable, .CheckMcp { server, reconnect: true })
+        }
+        .ToggleDisabled => app.toggle_mcp(x, server)
+    }
+}
+
+priv fn App.toggle_mcp(mut app: App, x: Ctx, server: McpServer) needs { Ui } {
+    let disable = !(server.state is .Disabled)
+    match try set_mcp_disabled(x.desk.mcp, server, disable) {
+        .Err(error) => app.error("could not ${if disable { "disable" } else { "enable" }} MCP server ${server.name}: ${error.full()}")
+        .Ok(_) => {
+            for i in 0..app.mcp.servers.len() { if app.mcp.servers[i].name == server.name { app.mcp.servers[i].state = if disable { .Disabled } else { .EnabledAfterReload } } }
+            app.notice("${if disable { "disabled" } else { "enabled" }} MCP server ${server.name}. Run /reload to apply the tool change")
+            app.show_mcp_servers()
+        }
+    }
+}
+
+/// Whether the text of an error means that the server wants a login.
+priv fn needs_login(error: str) -> bool {
+    let lower = std.text.ascii_lower_str(error)
+    for word in ["401", "unauthorized", "oauth", "authentication", "access token"] { if lower.contains(word) { return true } }
+    false
+}
+
+/// The first line of an error, at most 180 characters, without what a URL keeps secret.
+priv fn short_mcp_error(error: str, url: Option<str>) -> str {
+    let lines = lines_of(error)
+    let text = ai.trim(if lines.is_empty() { error.clone() } else { lines[0].to_owned() }).to_owned()
+    if url is .Some(address) { text = text.replace(address, redact_url(address)) }
+    first_chars(text, 180)
+}

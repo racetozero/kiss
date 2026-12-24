@@ -1,0 +1,211 @@
+/// Lists to select from, and the one-line prompts: opening them, their keys, and what a selection
+/// does. Each group of lists has its own file.
+namespace interactive
+
+/// A row whose value is its position.
+priv fn row(label: view str, detail: Option<str>, value: u64) -> tui.SelectItem { tui.SelectItem { label: label.to_owned(), detail: detail.clone(), value } }
+
+/// Opens a list. A question about a workflow that waits must be answered first.
+priv fn App.show(mut app: App, move kind: PickerKind, move list: tui.SelectList) {
+    if app.picker is .Some(p) && p.kind is .Approval { .. } {
+        app.notice("answer the workflow approval first, then try again")
+        return
+    }
+    app.picker = .Some(Picker { kind, list })
+}
+
+/// [[App.show]] for rows that show up to `rows` at once.
+priv fn App.show_rows(mut app: App, move kind: PickerKind, title: str, move items: Vec<tui.SelectItem>, rows: u64) {
+    let list = tui.SelectList.new(title, move items, app.theme.clone())
+    list.max_visible = rows
+    app.show(move kind, move list)
+}
+
+/// Closes the list without a selection. A workflow that waited for it does not run.
+priv fn App.close_picker(mut app: App, x: Ctx) {
+    if app.picker is .Some(p) && p.kind is .Approval { ask, .. } { x.desk.answer(ask, .Cancel) }
+    app.picker = .None
+}
+
+priv fn App.picker_key(mut app: App, x: Ctx, key: tui.KeyEvent) -> Flow needs { Ui } {
+    let leaves = key.key is .Escape || key == CTRL_C
+    let open = std.mem.replace(mut app.picker, .None)
+    let .Some(p) = move open else { return .Continue }
+
+    // No session was chosen yet at startup, so a cancel there ends the program.
+    if p.kind is .MissingCwd { cwd, startup: true, .. } && (leaves || key.key is .Enter && p.value() == .Some(cancel_choice(x, cwd))) { return .Quit }
+    if key.key is .Escape && p.kind is .McpActions { .. } | .McpTools(_) {
+        app.show_mcp_servers()
+        return .Continue
+    }
+    if leaves && p.kind is .LoginProviders(_) | .LoginMethods { .. } { app.cancel_account_add(x) }
+    if leaves {
+        app.picker = .Some(move p)
+        app.close_picker(x)
+        return .Continue
+    }
+    if p.kind is .Tree && key.ctrl && key == tui.KeyEvent.with_ctrl('y') {
+        if p.value() is .Some(at) { app.copy_entry(x, at) }
+        app.picker = .Some(move p)
+        return .Continue
+    }
+    if p.kind is .Tree && key == tui.KeyEvent.with_ctrl('l') {
+        if p.value() is .Some(at) && app.label_entry(x, at) { return .Continue }
+        app.picker = .Some(move p)
+        return .Continue
+    }
+    let toggles_setting = p.kind is .Settings && p.list.filter().is_empty() && key.key == .Char(' ') && !key.ctrl && !key.alt
+    let saves_default = p.kind is .Model(_) | .Thinking && app.keys.action_for(key) == .Some(.SaveDefault)
+    if key.key is .Enter || toggles_setting || saves_default {
+        if p.value() is .Some(value) {
+            let filter = p.list.filter().to_owned()
+            let Picker { kind, .. } = move p
+            app.choose(x, move kind, value, filter, key.shift || saves_default)
+        } else {
+            app.picker = .Some(move p)
+            app.close_picker(x)
+        }
+        return .Continue
+    }
+    match key.key {
+        .Up => p.list.move_selection(-1)
+        .Down => p.list.move_selection(1)
+        _ => { let _ = p.list.edit_filter(key) }
+    }
+    app.picker = .Some(move p)
+    .Continue
+}
+
+/// The value of the selected row.
+priv fn Picker.value(mut p: Picker) -> Option<u64> { if p.list.current() is .Some(item) { .Some(item.value) } else { .None } }
+
+/// Does what the selected row stands for. `filter` is what the user typed, for the lists that open
+/// again; `save_default` also keeps a model or a level for later sessions.
+priv fn App.choose(mut app: App, x: Ctx, move kind: PickerKind, value: u64, filter: str, save_default: bool) needs { Ui } {
+    match move kind {
+        .Model(models) => if value < models.len() { app.choose_model(x, models[value], save_default) }
+        .Advisor(models) => app.set_advisor(x, if value < models.len() { .Some(coding.Advisor { model: models[value].clone(), thinking: .High }) } else { .None })
+        .Thinking => if value < ai.THINKING_LEVELS.len() { app.choose_thinking(x, ai.THINKING_LEVELS[value], save_default) }
+        .ScopedModels => app.toggle_scoped_model(x, value, filter)
+        .Tree => app.choose_entry(x, value)
+        .TreeSummary(target) => match value {
+            0 => app.move_in_tree(x, target, false, .None)
+            1 => app.move_in_tree(x, target, true, .None)
+            2 => app.prompt = .Some(Prompt { kind: .BranchSummary(target) })
+            _ => {}
+        }
+        .Fork => app.fork_at(x, value)
+        .LoginProviders(providers) => if value < providers.len() { app.open_login_methods(x, providers[value]) }
+        .AccountProviders { providers, action } => if value < providers.len() {
+            if action is .Add { app.start_account_add(x, providers[value], .None) } else { app.open_accounts(x, providers[value], action) }
+        }
+        .Accounts { provider, action } => {
+            if value == ADD_ACCOUNT {
+                app.start_account_add(x, provider, .None)
+            } else if action is .Manage {
+                app.open_account_actions(x, provider, value)
+            } else {
+                app.change_account(x, provider, value, action is .Use)
+            }
+        }
+        .AccountActions { provider, index } => {
+            if value < 2 { app.change_account(x, provider, index, value == 0) }
+            app.open_accounts(x, provider, .Manage)
+        }
+        .LoginMethods { provider, choices } => if value < choices.len() {
+            match choices[value] {
+                .Method(method) => app.start_login(x, provider, method)
+                .External(source) => app.import_login(x, provider, source)
+            }
+        }
+        .Logout(providers) => if value < providers.len() { app.log_out(x, providers[value]) }
+        .Settings => {
+            app.change_setting(x, value)
+            app.open_settings(x, filter, .Some(value))
+        }
+        .Trust => {
+            let trusted = value == 0
+            match try coding.save_decision(x.engine.client.env, session_cwd(x.session), trusted) {
+                .Ok(_) => app.notice("saved project trust as ${if trusted { "trusted" } else { "untrusted" }}. Run /reload to apply it")
+                .Err(error) => app.error("could not save project trust: ${error.full()}")
+            }
+        }
+        .MissingCwd { path, cwd, .. } => app.resume_elsewhere(x, path, cwd, value)
+        .ImportConfirm(path) => if value == 0 { app.import_session(x, path) } else { app.notice("session import cancelled") }
+        .Llama(models) => if value < models.len() { app.change_llama(x, models[value]) }
+        .McpServers => app.open_mcp_actions(value)
+        .McpActions { server, actions } => if value < actions.len() { app.run_mcp_action(x, server, actions[value]) }
+        .McpTools(server) => app.open_mcp_tools(server)
+        .Approval { plan, ask } => match value {
+            0 => {
+                x.desk.answer(ask, .Approve)
+                app.notice("running workflow ${plan.name} · /workflows opens the progress view")
+            }
+            1 => {
+                // The user reads the script and decides then.
+                app.notice("workflow script\n\n${plan.source}")
+                app.open_approval(x, move plan, ask)
+            }
+            _ => {
+                x.desk.answer(ask, .Cancel)
+                app.notice("workflow cancelled")
+            }
+        }
+        .WorkflowRuns(ids) => if value < ids.len() { app.open_workflow(x.session, .Some(ids[value])) }
+        .SaveLocation(run) => {
+            let locations: [coding.SaveLocation; 2] = [.Project, .Personal]
+            if value >= 2 { return }
+            let name = ""
+            let found = x.session.workflows.get(run)
+            if move found is .Some(record) {
+                name = record.with { r => r.name.clone() }
+                coding.release_run(move record)
+            }
+            app.prompt = .Some(Prompt { kind: .WorkflowName { run, location: locations[value] }, value: name })
+        }
+    }
+}
+
+// ----- one-line prompts ------------------------------------------------------
+
+priv fn App.prompt_key(mut app: App, x: Ctx, key: tui.KeyEvent) -> Flow needs { Ui } {
+    let open = std.mem.replace(mut app.prompt, .None)
+    let .Some(p) = move open else { return .Continue }
+    match key.key {
+        .Escape => app.notice(if p.kind.is_login() { "login cancelled" } else { "input cancelled" })
+        .Enter => {
+            let text = ai.trim(p.value).to_owned()
+            let Prompt { kind, .. } = move p
+            if text.is_empty() && !(kind is .GitHubDomain | .TreeLabel(_)) {
+                app.error(match kind {
+                    .BranchSummary(_) => "summary instructions cannot be empty"
+                    .WorkflowName { .. } => "workflow name cannot be empty"
+                    _ => "authentication input cannot be empty"
+                })
+            } else {
+                app.submit_prompt(x, move kind, text)
+            }
+        }
+        _ => {
+            let _ = tui.edit_single_line(mut p.value, key)
+            app.prompt = .Some(move p)
+        }
+    }
+    // An account add waits only while its login goes on: a prompt is still open, or a login works.
+    // Any other way out of the prompt, such as input that was refused, ends the add.
+    if app.prompt is .None && !(app.command is .Some(c) && c.control is .LoggingIn) { app.cancel_account_add(x) }
+    .Continue
+}
+
+priv fn App.submit_prompt(mut app: App, x: Ctx, move kind: PromptKind, text: str) needs { Ui } {
+    match move kind {
+        .TreeLabel(target) => {
+            let label: Option<str> = if text.is_empty() { .None } else { .Some(text.clone()) }
+            let _ = x.session.manager.with { mut m => m.append_label(target, label) }
+            app.notice(if text.is_empty() { "cleared tree entry label" } else { "labeled tree entry: $text" })
+        }
+        .BranchSummary(target) => app.move_in_tree(x, target, true, .Some(text.clone()))
+        .WorkflowName { run, location } => app.save_workflow(x, run, location, text)
+        other => app.submit_login(x, move other, text)
+    }
+}

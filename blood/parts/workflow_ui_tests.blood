@@ -36,7 +36,7 @@ test "the filter key cycles back to showing everything" {
 }
 
 test "a plan summary states the agent count and the phases" {
-    let plan = WorkflowPlan { name: "audit-routes", description: "Audit every route", phases: ["Discover", "Audit"], estimated_agents: .Some(4), source: "" }
+    let plan = coding.WorkflowPlan { name: "audit-routes", description: "Audit every route", phases: ["Discover", "Audit"], estimated_agents: .Some(4), source: "" }
     let summary = plan_summary(plan)
     assert summary.contains("audit-routes")
     assert summary.contains("Will start 4 agents.")
