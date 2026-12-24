@@ -115,7 +115,9 @@ priv fn expect_message(fd: std.os.Fd, mut codec: WsCodec, mut rx: std.bytes.Byte
         match next {
             .Some(.Text(text)) => return .Some(text.clone())
             .Some(.Close { .. }) => return .None
-            _ => {}
+            // The text can have come together with a binary message.
+            .Some(_) => continue
+            .None => {}
         }
         if rx.len() == 0 && std.sys.Net.recv(fd, mut rx)? == 0 { return .None }
         codec.feed(rx)
