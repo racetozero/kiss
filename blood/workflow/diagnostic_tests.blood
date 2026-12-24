@@ -1,0 +1,26 @@
+namespace workflow
+
+test "render points at the offending column" {
+    let source = "const a = 1\nfor (let i = 0; i < 3; i++) {}\n"
+    let rendered = Diagnostic {
+        line: 2, column: 6, message: "counted for-loops are not supported"
+        help: .Some("use `for (const item of list)`")
+    }.render(source)
+    assert rendered.contains("line 2, column 6")
+    assert rendered.contains("for (let i = 0")
+    assert rendered.contains("help: use `for (const item of list)`")
+    let caret = ""
+    for line in rendered.lines() { if line.trim() == "^" { caret = line.clone() } }
+    // The caret sits under column 6 of the source line, past the gutter.
+    assert caret.find("^")? == "   2 | ".len() + 5
+}
+
+test "render survives an out of range line" {
+    let rendered = Diagnostic { line: 99, column: 1, message: "unexpected end of script" }.render("const a = 1\n")
+    assert rendered.contains("unexpected end of script")
+}
+
+test "render drops the carriage return of a source line" {
+    let rendered = Diagnostic { line: 1, column: 1, message: "x" }.render("ab\r\ncd")
+    assert rendered == "workflow script error at line 1, column 1\n\n   1 | ab\n       ^\nx"
+}
