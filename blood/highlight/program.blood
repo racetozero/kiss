@@ -96,7 +96,7 @@ const NO_BRANCH: u32 = std.u32.MAX
 /// `max` of a loop over one set when it has no limit.
 const NO_LIMIT: u16 = std.u16.MAX
 
-/// The entry of a branch table for the character at `at`.
+/// The entry of a branch table for the character that starts at `at`.
 @inline
 fn table_column(text: [u8], at: u64) -> u64 {
     if at >= text.len() { return 192 }
@@ -253,7 +253,10 @@ fn Programs.emit(mut g: Programs, p: Pattern, id: u32, follow: First) {
         }
         .Choice { from, len } => g.choice(p, from.to_u64(), len.to_u64(), follow)
         .Repeat { body, min, max, greed } => g.repeat(p, body, min, max, greed, follow)
-        .Group { body, number } => g.group(p, body, number, follow)
+        .Group { body, number } => {
+            // Oniguruma calls such a group where it is defined, too, and that call counts.
+            if g.called_place(number) is .Some(_) { g.call(number) } else { g.group(p, body, number, follow) }
+        }
         .Atomic(body) => {
             let _ = g.op(.Open)
             g.emit(p, body, ANYTHING)
@@ -267,11 +270,14 @@ fn Programs.emit(mut g: Programs, p: Pattern, id: u32, follow: First) {
         .Again { number, folded } => {
             let _ = g.op(.Again { slot: number * 2, folded })
         }
-        .Call(number) => {
-            let place = g.op(.Fail)
-            g.calls.push((place, number))
-        }
+        .Call(number) => g.call(number)
     }
+}
+
+/// Appends a call that `compile` completes.
+fn Programs.call(mut g: Programs, number: u32) {
+    let place = g.op(.Fail)
+    g.calls.push((place, number))
 }
 
 fn Programs.choice(mut g: Programs, p: Pattern, from: u64, len: u64, follow: First) {
@@ -314,6 +320,34 @@ fn Programs.fill_table(mut g: Programs, p: Pattern, from: u64, starts: Vec<u32>,
     for i in 0..starts.len() { firsts.push(p.first(p.kids[from + i], follow)) }
     let base = table.to_u64() * TABLE_SIZE
     let own = g.lists.len()
+    let all = IMPOSSIBLE
+    let distinct = true
+    for f in firsts {
+        distinct = distinct && f.leads == 0 && !f.end && !f.overlaps(all)
+        all = all.or(f)
+    }
+    if distinct {
+        // The usual case, a list of words: at most one branch for each character.
+        g.lists.push(if all.fails > 10_000 { 10_000 } else { all.fails })
+        g.lists.push(NO_BRANCH)
+        for column in 0..TABLE_SIZE { g.tables[base + column] = own.to_u32() }
+        for i in 0..starts.len() {
+            let f = firsts[i]
+            let place = g.lists.len().to_u32()
+            while f.lo != 0 {
+                g.tables[base + f.lo.trailing_zeros()] = place
+                f.lo &= f.lo - 1
+            }
+            while f.hi != 0 {
+                g.tables[base + 64 + f.hi.trailing_zeros()] = place
+                f.hi &= f.hi - 1
+            }
+            g.lists.push(if all.fails > 10_000 { 10_000 } else { all.fails - f.fails })
+            g.lists.push(starts[i])
+            g.lists.push(NO_BRANCH)
+        }
+        return
+    }
     for column in 0..TABLE_SIZE {
         let start = g.lists.len()
         g.lists.push(0)

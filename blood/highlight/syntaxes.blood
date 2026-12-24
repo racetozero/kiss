@@ -96,6 +96,7 @@ fn syntax_for(language: str) -> Option<u32> {
 }
 
 /// Reads the numbers of a record.
+@derive(Copy)
 struct Reader {
     at: u64
 }
@@ -145,8 +146,14 @@ fn Syntaxes.load(mut s: Syntaxes, syntax: u64) {
     let options = std.compress.deflate.Options {
         max_out: place.1.to_u64(), size_hint: place.1.to_u64(), ..std.compress.deflate.Options.default()
     }
-    // The data is part of the program, so a failure here is a broken build.
-    let record: Vec<u8> = try { std.compress.deflate.inflate(RECORDS[place.0.to_u64()..end], options)? } catch { _ => [] }
+    // The data is part of the program, so a failure here is a broken build, and the assertion says so.
+    let inflated: Result<Vec<u8>, std.compress.deflate.Error> = try {
+        std.compress.deflate.inflate(RECORDS[place.0.to_u64()..end], options)?
+    }
+    let record: Vec<u8> = match move inflated {
+        .Ok(bytes) => bytes
+        .Err(_) => []
+    }
     assert record.len() == place.1.to_u64()
     let own = syntax.to_u32()
     let r = Reader { at: 0 }

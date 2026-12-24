@@ -134,17 +134,13 @@ fn Styles.push(mut s: Styles, scopes: Vec<Scope>, parent: u32, scope: u32) -> u3
     while i < s.paths.len() {
         // The scopes of the selector must occur in this order, each at its first chance.
         let score: f64 = 0.0
-        let matched = false
-        for depth in 0..stack.len() {
+        let matched = for depth in 0..stack.len() {
             let part = s.paths[i]
             if !scopes[stack[depth].to_u64()].is_within(part.scope) { continue }
             score += weight(part.scope.len, depth.to_u32())
-            if part.last {
-                matched = true
-                break
-            }
+            if part.last { break true }
             i += 1
-        }
+        } else { false }
         while !s.paths[i].last { i += 1 }
         let rule = s.paths[i]
         i += 1

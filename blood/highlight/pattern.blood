@@ -43,7 +43,6 @@ priv const NEEDS_LINE_START: u8 = 2
 
 /// What is known about a node. If it takes text, that text starts within `eat`; if it takes none,
 /// the text that follows starts within `pass`.
-@derive(Copy)
 struct Facts {
     eat: First
     pass: First
@@ -138,7 +137,7 @@ fn Pattern.facts_of(p: Pattern, sets: Sets, n: Node) -> Facts {
             out
         }
         .Choice { from, len } => {
-            let out = p.facts[p.kids[from.to_u64()].to_u64()]
+            let out = p.facts[p.kids[from.to_u64()].to_u64()].clone()
             for i in from + 1..from + len {
                 let next = p.facts[p.kids[i.to_u64()].to_u64()]
                 out = Facts {
@@ -155,13 +154,13 @@ fn Pattern.facts_of(p: Pattern, sets: Sets, n: Node) -> Facts {
             let inner = p.facts[body.to_u64()]
             if min == 0 {
                 Facts { eat: inner.eat, fails: if inner.eat.is_exact() { 0 } else { inner.fails }, ..free }
-            } else { inner }
+            } else { inner.clone() }
         }
-        .Group { body, .. } | .Atomic(body) => p.facts[body.to_u64()]
+        .Group { body, .. } | .Atomic(body) => p.facts[body.to_u64()].clone()
         .Look { body, side } => {
             let inner = p.facts[body.to_u64()]
             match side {
-                .Ahead => Facts { eat: IMPOSSIBLE, pass: inner.eat.or(inner.pass), ..inner }
+                .Ahead => Facts { eat: IMPOSSIBLE, pass: inner.eat.or(inner.pass), ..inner.clone() }
                 _ => free
             }
         }
@@ -298,6 +297,11 @@ fn Pattern.ligatures(mut p: Pattern, mut sets: Sets, mut parts: Vec<u32>, letter
         let end = i
         let j = i
         while j <= end && j < letters.len() {
+            // All of them start with one of these two letters.
+            if letters[j] != 's' && letters[j] != 'f' {
+                j += 1
+                continue
+            }
             for l in LIGATURES {
                 if spells(letters, j, l.0) && j + l.0.len() > end { end = j + l.0.len() }
             }
@@ -831,14 +835,12 @@ fn Pattern.posix(mut p: Pattern, text: [u8], mut sets: Sets) -> Option<CharSet> 
 /// character become one set, so that a list of a thousand words costs one step per letter.
 fn Pattern.one_of(mut p: Pattern, mut sets: Sets, branches: Vec<u32>) -> u32 {
     let singles = NO_CHARS
-    let all_single = true
     for b in branches {
-        if p.single(mut sets, b) is .Some(set) { singles = sets.union(singles, set) } else {
-            all_single = false
-            break
-        }
+        let .Some(set) = p.single(mut sets, b) else { break }
+        singles = sets.union(singles, set)
+    } else {
+        return p.node(sets, .One(sets.id(singles)))
     }
-    if all_single { return p.node(sets, .One(sets.id(singles))) }
     let out: Vec<u32> = []
     let from: u64 = 0
     while from < branches.len() {

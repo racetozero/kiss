@@ -100,18 +100,16 @@ struct Found {
     loops: bool
 }
 
-/// The result of an earlier search in the same line: where the match was, or nothing.
+/// The result of an earlier search in the same line: the places of the groups, or nothing.
 struct Searched {
     groups: Vec<u32>
 }
-
-enum Step { Match { found: Found }, End, Again }
 
 /// syntect stops to push contexts at this height.
 priv const HIGHEST: u64 = 100
 /// Stands for a pattern that cannot be compiled, and so never matches.
 priv const BROKEN: u32 = std.u32.MAX - 1
-/// `\G`, or a full stack, needs the slower search.
+/// Forget the resolved colors when code has brought about more stacks of scopes than this.
 priv const MOST_PATHS: u64 = 100_000
 
 pub fn Engine.new() -> Engine {
@@ -270,7 +268,7 @@ priv fn Engine.scan(mut e: Engine, plan: u32, text: [u8], from: u64, may_loop: b
             return .Some(found)
         }
         if looping is .Some(_) { return looping }
-        at += 1
+        at += if at < text.len() { width(text[at]) } else { 1 }
     }
     .None
 }
@@ -428,7 +426,7 @@ priv fn Engine.collect(mut e: Engine, mut plan: Plan, context: u32, saved: u32, 
 }
 
 /// The compiled pattern of `rule`, with the texts `saved` put in for its back-references.
-priv fn Engine.regex_for(mut e: Engine, rule: u32, saved: u32) -> u32 {
+fn Engine.regex_for(mut e: Engine, rule: u32, saved: u32) -> u32 {
     let r = e.syntaxes.rules[rule.to_u64()]
     let from = r.text.from.to_u64()
     let end = from + r.text.len.to_u64()
@@ -688,18 +686,23 @@ priv fn Engine.save(mut e: Engine, text: [u8], rule: Rule, f: Found) -> u32 {
         }
     }
     let texts: Vec<str> = []
-    let key: str = ""
     for g in 0..(if r.groups < 20 { r.groups / 2 } else { 10 }).to_u64() {
         let from = e.matcher.slots[g * 2]
         let to = e.matcher.slots[g * 2 + 1]
-        let part: str = if from == NOWHERE || to == NOWHERE { "" } else {
+        texts.push(if from == NOWHERE || to == NOWHERE { "" } else {
             std.text.from_utf8_lossy(text[from.to_u64()..to.to_u64()])
-        }
-        key.push("${part.len()}:")
-        key.push(part)
-        texts.push(part)
+        })
     }
     e.matcher.reset(r)
+    e.save_texts(texts)
+}
+
+fn Engine.save_texts(mut e: Engine, move texts: Vec<str>) -> u32 {
+    let key: str = ""
+    for t in texts {
+        key.push("${t.len()}:")
+        key.push(t)
+    }
     if e.saved_ids.lookup(key) is .Some(id) { return id }
     let id = e.saved.len().to_u32()
     e.saved.push(texts)

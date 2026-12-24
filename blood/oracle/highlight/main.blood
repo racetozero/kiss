@@ -7,7 +7,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
     let args = std.os.args()
     let out = std.bytes.Bytes.new()
     if args[0] == "--bench" {
-        bench(std.sys.Fs.read_text(args[1])?, args[2], mut out)
+        bench(std.sys.Fs.read_text(args[1])?, args[2], if args.len() > 3 { 801 } else { 21 }, mut out)
         std.sys.Stdio.write_out(out)?
         return
     }
@@ -41,7 +41,14 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
     std.sys.Stdio.write_out(out)?
 }
 
-fn bench(code: str, language: str, mut out: std.bytes.Bytes) {
+fn bench(code: str, language: str, engines: u64, mut out: std.bytes.Bytes) {
+    let firsts: Vec<u64> = []
+    for _i in 0..engines {
+        let started = std.perf.now_ns()
+        let _ = highlight.highlight_block(code, language, .CatppuccinMocha)
+        firsts.push(std.perf.now_ns() - started)
+    }
+    firsts.sort()
     let times: Vec<u64> = []
     let count: u64 = 0
     let e = highlight.Engine.new()
@@ -51,9 +58,8 @@ fn bench(code: str, language: str, mut out: std.bytes.Bytes) {
         times.push(std.perf.now_ns() - started)
         count = lines.len()
     }
-    let first = times[0]
     times.sort()
-    out.push_str("blood: $count lines, first ${ms(first)} ms, median ${ms(times[10])} ms, best ${ms(times[0])} ms\n")
+    out.push_str("blood: $count lines, new engine ${ms(firsts[engines / 2])} ms, median ${ms(times[10])} ms, best ${ms(times[0])} ms\n")
 }
 
 fn ms(ns: u64) -> str {
