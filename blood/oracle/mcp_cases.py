@@ -321,6 +321,20 @@ def http_auth(w: World) -> list:
     return [call("echo", server=name) for name in "abcdefghijk"]
 
 
+@case
+def http_provider(w: World) -> list:
+    """The token of a KISS login. The credentials here are made up."""
+    w.file("home/.kiss/agent/auth.json", {"xai": {"type": "api_key", "key": "file-key"}, "openai": {"type": "api_key", "key": "$MADE_UP"}})
+    w.env = {"GROQ_API_KEY": "env-key", "MADE_UP": "from-variable"}
+    w.http(tool_server(sessions=True), "a", auth={"provider": "xai"})
+    w.http(name="b", auth={"provider": "groq"})
+    w.http(name="c", auth={"provider": "openai"})
+    w.http(name="d", auth={"provider": "no-such"})
+    w.http(http_failure("401 Unauthorized", {"WWW-Authenticate": "Bearer"}, ""), "e", auth={"provider": "groq"})
+    w.unordered = True
+    return [call("echo", server=name) for name in "abcde"] + [{"op": "disconnect", "server": "a"}]
+
+
 def http_failure(status: str, headers: dict, body, only: str = ""):
     """Every message, or only the call, gets this answer."""
     usual = tool_server()
