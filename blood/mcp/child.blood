@@ -68,7 +68,7 @@ priv fn start_child(env: ai.Environment, server: ServerEntry) -> Child needs { S
         paths.push(program)?
     } else {
         let search = if own.get("PATH") is .Some(found) { found.to_owned() } else { "/usr/bin:/bin" }
-        for dir in search.split(":") { paths.push(if dir.is_empty() { program.clone() } else { "$dir/$program" })? }
+        for dir in search.split(":") { if dir.is_empty() { paths.push(program)? } else { paths.push("$dir/$program")? } }
     }
     let cwd = if server.cwd is .Some(dir) { env.expand_home(expand_env(env, dir)) } else { "" }
     let fds: [i32; 2] = [-1, -1]

@@ -306,7 +306,8 @@ priv fn Pool.send_once(p: Pool, mut req: Request) -> Exchange needs { Io } fails
     let x = Exchange { conn: move conn, url: req.url.clone(), body: move body, events: [], status: 0, headers: Headers.new() }
     errdefer x.close()
     let lines = "Expect:"
-    for h in req.headers.list { lines.push("\n${h.0}: ${h.1}") }
+    // curl drops a header without a value, unless a semicolon ends its name.
+    for h in req.headers.list { lines.push(if h.1.is_empty() { "\n${h.0};" } else { "\n${h.0}: ${h.1}" }) }
     let opts = KcOpts {
         connect_ms: req.connect_ms.to_i64(), total_ms: req.total_ms.to_i64(),
         http1: if req.http1 { 1 } else { 0 }, http2_only: if req.http2_only { 1 } else { 0 }, websocket: 0,

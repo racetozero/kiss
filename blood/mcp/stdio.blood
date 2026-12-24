@@ -29,7 +29,7 @@ priv linear struct Pipe {
     scanned: u64
     /// The rest of a line that is too long is thrown away. Its start waits here.
     skipped: Option<std.bytes.Bytes>
-    tx: Vec<Outgoing>
+    tx: std.VecDeque<Outgoing>
     /// How much of the first line in `tx` is written.
     written: u64
     /// The poller reports room in the server's input.
@@ -52,7 +52,7 @@ priv fn pipe_new(s: Slot, move child: Child) -> Result<Pipe, str> needs { std.sy
         return .Err("no poll descriptor")
     }
     let p = Pipe {
-        child: move child, poller: move poller, events: [], rx: std.bytes.Bytes.new(), scanned: 0, skipped: .None, tx: [], written: 0, wants_room: false,
+        child: move child, poller: move poller, events: [], rx: std.bytes.Bytes.new(), scanned: 0, skipped: .None, tx: std.VecDeque.new(), written: 0, wants_room: false,
     }
     let is_ready = try {
         std.sys.Poll.register(mut p.poller, p.child.output, std.sys.Token { raw: p.child.output.to_u64() }, std.sys.Interest.of(.Readable))?
@@ -68,18 +68,20 @@ priv fn pipe_send(mut p: Pipe, id: Option<u64>, message: core.Json) {
     let line = std.bytes.Bytes.new()
     message.dump_into(mut line)
     line.push_byte('\n')
-    p.tx.push(Outgoing { id, line: move line })
+    p.tx.push_back(Outgoing { id, line: move line })
 }
 
 /// Writes what fits now. Answers the reason when the server's input is closed.
 priv fn pipe_flush(mut p: Pipe) -> Option<str> needs { std.sys.Poll, Sys } {
     let is_full = false
-    while p.tx.len() > 0 && !is_full {
-        let n = Sys.write(p.child.input, p.tx[0].line.view_range(p.written, p.tx[0].line.len()))
+    while !is_full {
+        let .Some(first) = p.tx.front() else { break }
+        let size = first.line.len()
+        let n = Sys.write(p.child.input, first.line.view_range(p.written, size))
         if n < 0 { return .Some(ai.io_text(std.sys.io_of((0 - n).to_i32(), ""))) }
         p.written += n.to_u64()
-        if p.written == p.tx[0].line.len() {
-            let _ = try p.tx.remove(0)
+        if p.written == size {
+            let _ = p.tx.pop_front()
             p.written = 0
         } else if n == 0 { is_full = true }
     }
@@ -269,8 +271,7 @@ priv fn serve_stdio(s: Slot, mut p: Pipe) needs { std.sys.Poll, Sys } {
             .Ended => return
             .Broken(why) => {
                 let text = "Transport [$STDIO_NAME] error: $why"
-                for lost in p.tx { if lost.id is .Some(id) { settle(s, id, .NotSent(SendFault { text: "$text: $text: $why" })) } }
-                p.tx.clear()
+                while p.tx.pop_front() is .Some(lost) { if lost.id is .Some(id) { settle(s, id, .NotSent(SendFault { text: "$text: $text: $why" })) } }
                 p.written = 0
             }
         }

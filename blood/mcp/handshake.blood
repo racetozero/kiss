@@ -9,6 +9,7 @@ namespace mcp
 @derive(Copy, Eq)
 priv enum Mode { Initialize, Discover }
 
+@derive(Copy)
 priv struct Handshake {
     mode: Mode
     /// The id of the request whose answer decides, and also how many requests went out before it.

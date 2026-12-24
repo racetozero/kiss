@@ -367,7 +367,7 @@ pub fn edit_server(paths: ConfigPaths, scope: Scope, name: str, merged: Option<S
 pub fn validate_server_name(name: str) fails { ai.Error } {
     let b: [u8] = name
     let good = b.len() > 0
-    for c in b { if !(is_alnum(c) || c == '.' || c == '_' || c == '-') { good = false } }
+    for c in b { if !(core.is_alnum(c) || c == '.' || c == '_' || c == '-') { good = false } }
     if !good { fail ai.Error { text: "MCP server name must use letters, numbers, dot, underscore, or hyphen" } }
 }
 

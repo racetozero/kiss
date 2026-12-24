@@ -78,22 +78,10 @@ priv fn required_text(args: core.Json, key: str) -> str fails { ai.Error } {
     text
 }
 
-priv fn json_result(v: core.Json) -> agent.ToolResult {
-    let shown = v.clone()
-    if v.get("messages") is .Some(.Array(messages)) {
-        shown.set("messages", .Array([with_short_content(x) for x in messages]))
-    }
-    agent.ToolResult { content: [limited(shown.dump_pretty())], details: v.clone() }
-}
+priv fn json_result(v: core.Json) -> agent.ToolResult { agent.ToolResult { content: [limited(v.dump_pretty())], details: v.clone() } }
 
-priv fn with_short_content(message: core.Json) -> core.Json {
-    let out = message.clone()
-    if message.get("content") is .Some(block) { out.set("content", with_short_priority(block.to_owned())) }
-    out
-}
-
-/// `block` with the priority in as few digits as an `f32` needs. `rmcp` writes text from its `f32`,
-/// but the details of a result from an `f64`.
+/// `block` with the priority in as few digits as an `f32` needs. The Rust build writes the text of a
+/// resource from its `f32`, but everything else from an `f64`.
 priv fn with_short_priority(block: core.Json) -> core.Json {
     let out = block.clone()
     if block.get("annotations") is .Some(notes) && notes.get("priority") is .Some(.Float(n)) {

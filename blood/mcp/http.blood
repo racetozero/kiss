@@ -182,7 +182,7 @@ priv fn read_limited(client: ai.Client, move x: net.Exchange, limit: u64, cut: b
     .Some(out)
 }
 
-priv fn drop_reply(client: ai.Client, move x: net.Exchange) needs { Io } { let _ = try read_limited(client, move x, 4096, false) }
+priv fn drop_reply(client: ai.Client, move x: net.Exchange) needs { Io } { let _ = read_limited(client, move x, 4096, false) ?? .None }
 
 priv fn read_post(client: ai.Client, call: HttpCall, move x: net.Exchange) -> Reached needs { Io } fails { HttpFault } {
     let status = x.status

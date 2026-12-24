@@ -113,7 +113,7 @@ priv fn discovery_get(client: ai.Client, base: std.url.Url, url: str) -> OAuthRe
         if reply.status >= 500 && reply.status < 600 || reply.status is 408 | 425 | 429 { fail discovery_error(url, ai.Error { text: "unexpected HTTP status ${status_text(reply.status)}" }) }
         if reply.status < 300 || reply.status > 399 { return reply }
         let .Some(to) = reply.headers.get("location") else { return reply }
-        let next = std.url.resolve(at, to.to_owned()) ?? { fail discovery_error(url, ai.Error { text: url_fault(to.to_owned()) }) }
+        let next = std.url.resolve(at, to.to_owned()) ?? { fail discovery_error(url, ai.Error { text: core.url_fault(to.to_owned()) }) }
         let is_near = next.scheme is "http" | "https" && is_same_origin(parse_url(at)?, next)
         if !is_near { fail discovery_error(url, ai.Error { text: "OAuth discovery redirect to non-same-origin URL rejected: ${next.text}" }) }
         at = next.href()

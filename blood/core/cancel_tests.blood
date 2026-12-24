@@ -33,3 +33,37 @@ test "run returns at once when nothing cancels it" {
         assert !c.is_cancelled()
     }
 }
+
+priv fn wait_as(s: Stops, number: u64, ended: Mutex<Vec<u64>>) needs { std.tasks.Tasks } {
+    s.run(number) {
+        // The long wait ends only when the task is stopped.
+        let is_stopped = (try std.tasks.sleep(std.time.millis(if number == 2 { 60 } else { 20_000 }))).is_err()
+        ended.with { mut list => list.push(if is_stopped { number } else { number + 10 }) }
+    }
+}
+
+test "one task ends while its neighbours go on" {
+    provide { std.tasks.PoolTasks } {
+        let s = Stops.new()
+        let ended: Mutex<Vec<u64>> = Mutex.new([])
+        let started = std.perf.now_ns()
+        scope {
+            for number in 1u64..=3 { s.add(number) }
+            // The third is stopped before it starts.
+            s.stop(3)
+            let a = fork { wait_as(s, 1, ended) }
+            let b = fork { wait_as(s, 2, ended) }
+            let c = fork { wait_as(s, 3, ended) }
+            s.stop(1)
+            a.join_ok()
+            b.join_ok()
+            c.join_ok()
+        }
+        s.stop(1)
+        s.release()
+        let list = Mutex.into_inner(move ended)
+        list.sort()
+        assert list == [1, 3, 12]
+        assert std.perf.now_ns() - started < 5_000_000_000
+    }
+}

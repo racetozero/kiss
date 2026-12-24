@@ -1,0 +1,339 @@
+/// The bridge as its callers see it, and the state that they share with the task of the connection.
+///
+/// The program forks [[Bridge.run]] once. It owns the connection to the browser, so nothing of it
+/// outlives the scope. The other functions can be called from any task, and end when the scope of
+/// the caller is cancelled.
+namespace webmcp
+
+/// The time that the browser has to answer one command.
+priv const REQUEST_NS: u64 = 10_000_000_000
+/// The time that a page has to answer a call.
+priv const CALL_NS: u64 = 60_000_000_000
+priv const CANCELLED: str = "Chrome connection setup was cancelled. Run /webmcp to connect again."
+
+@derive(Copy)
+pub struct Summary { pub origins: u64, pub tools: u64 }
+
+pub fn Summary.to_json(s: Summary) -> core.Json {
+    let v = core.Json.object()
+    v.set("origins", core.Json.from_u64(s.origins))
+    v.set("tools", core.Json.from_u64(s.tools))
+    v
+}
+
+@derive(Eq, Copy)
+priv enum Phase { Idle, Connecting, Open }
+
+priv enum Reply {
+    Answer(core.Json)
+    Refused(str)
+}
+
+/// A call of a page tool that waits.
+priv linear struct Caller {
+    id: u64
+    session: str
+    /// The name that the browser gave to the call.
+    invocation: Option<str>
+    /// Results of pages that came before the browser named the call.
+    early: Vec<core.Json>
+    /// The caller stopped before the browser named the call, so the call must be cancelled then.
+    is_gone: bool
+    /// It gets the answer of the browser, and then the result of the page.
+    sink: std.sync.Sink<Reply>
+}
+
+priv struct State {
+    phase: Phase = .Idle
+    /// Counts connections, so that an old one cannot touch the next one.
+    epoch: u64 = 0
+    /// Where the caller of [[Bridge.connect]] waits.
+    attempt: Option<std.sync.Sink<Result<Summary, ai.Error>>> = .None
+    next_id: u64 = 1
+    /// Messages that the task of the connection still has to send.
+    out: Vec<str> = []
+    callers: Vec<Caller>
+    tools: Vec<ToolRecord> = []
+    waker: Option<std.sys.Waker> = .None
+}
+
+@derive(Copy)
+priv enum Job {
+    Start(u64)
+    Stop(u64)
+    Done(u64)
+}
+
+pub struct Bridge {
+    pub config: Config
+    priv jobs: std.sync.Channel<Job>
+    priv state: Mutex<State>
+    /// Ends the task of a connection, by its epoch.
+    priv stops: core.Stops
+}
+
+pub fn Bridge.new(config: Config) -> Bridge {
+    Bridge { config: config.clone(), jobs: std.sync.Channel.new<Job>(0), state: Mutex.new(State { callers: Vec.new_linear<Caller>() }), stops: core.Stops.new() }
+}
+
+/// Call it after [[Bridge.run]] has returned.
+pub fn Bridge.release(move b: Bridge) {
+    b.state.with { mut st => reset(mut st, CANCELLED) }
+    let Bridge { jobs, state, stops, .. } = move b
+    stops.release()
+    std.sync.Channel.release(move jobs)
+    let State { callers, attempt, waker, .. } = Mutex.into_inner(move state)
+    drop_callers(move callers)
+    if move attempt is .Some(sink) { std.sync.Sink.release(move sink) }
+    if move waker is .Some(w) { std.sys.Waker.release(move w) }
+}
+
+priv linear struct Worker {
+    epoch: u64
+    task: std.tasks.Task<(), std.tasks.NoError>
+}
+
+/// Serves connections until [[Bridge.close]] or until its scope is cancelled.
+pub fn Bridge.run(b: Bridge, client: ai.Client) needs { ai.Io } {
+    scope {
+        let workers = Vec.new_linear<Worker>()
+        while (try b.jobs.recv()).ok() is .Some(job) {
+            match job {
+                .Start(epoch) => {
+                    b.stops.add(epoch)
+                    workers.push_linear(Worker { epoch, task: fork { connection(b, client, epoch) } })
+                }
+                .Stop(epoch) => b.stops.stop(epoch)
+                .Done(epoch) => {
+                    let at = workers.find_index { w => w.epoch == epoch }
+                    if at is .Some(i) && move (try workers.remove(i)) is .Ok(w) { end_worker(b, move w) }
+                }
+            }
+        }
+        Vec.drain_with(move workers) { move w => end_worker(b, move w) }
+    }
+}
+
+priv fn end_worker(b: Bridge, move w: Worker) needs { std.tasks.Tasks } {
+    let Worker { epoch, task } = move w
+    b.stops.stop(epoch)
+    task.join_ok()
+}
+
+/// Ends the connection, and lets [[Bridge.run]] return. Later connects fail.
+pub fn Bridge.close(b: Bridge) {
+    b.disconnect()
+    std.sync.Channel.close(b.jobs)
+}
+
+/// Forgets the connection. Everyone who waits for it learns that it is gone.
+priv fn reset(mut st: State, why: str) {
+    st.phase = .Idle
+    st.epoch += 1
+    st.next_id = 1
+    st.out.clear()
+    st.tools.clear()
+    settle_attempt(mut st, .Err(ai.Error.new(why)))
+    let waker = std.mem.replace(mut st.waker, .None)
+    if move waker is .Some(w) { std.sys.Waker.release(move w) }
+    drop_callers(std.mem.replace(mut st.callers, Vec.new_linear<Caller>()))
+}
+
+priv fn drop_callers(move list: Vec<Caller>) {
+    Vec.drain_with(move list) { move c =>
+        let Caller { invocation, sink, .. } = move c
+        if invocation is .None { let _ = sink.try_send(.Refused("Chrome rejected WebMCP.invokeTool: Chrome connection closed")) }
+        std.sync.Sink.release(move sink)
+    }
+}
+
+priv fn settle_attempt(mut st: State, move result: Result<Summary, ai.Error>) {
+    let attempt = std.mem.replace(mut st.attempt, .None)
+    if move attempt is .Some(sink) {
+        let _ = sink.try_send(move result)
+        std.sync.Sink.release(move sink)
+    }
+}
+
+/// Queues a command for the browser and answers its id. `session` names a page.
+priv fn queue(mut st: State, method: str, params: core.Json, session: str) -> u64 {
+    let id = st.next_id
+    st.next_id += 1
+    let v = core.Json.object()
+    v.set("id", core.Json.from_u64(id))
+    v.set_str("method", method)
+    v.set("params", params.clone())
+    if !session.is_empty() { v.set_str("sessionId", session) }
+    st.out.push(v.dump())
+    id
+}
+
+priv fn member(name: str, value: str) -> core.Json {
+    let v = core.Json.object()
+    v.set_str(name, value)
+    v
+}
+
+priv fn ring(st: State) { if st.waker is .Some(w) { w.wake() } }
+
+/// Connects to the browser and attaches to its pages. A connection that exists ends first. The
+/// tools of the pages may come a little later.
+pub fn Bridge.connect(b: Bridge) -> Summary fails { ai.Error } {
+    let inbox = std.sync.Channel.new<Result<Summary, ai.Error>>(1)
+    let (old, epoch) = b.state.with { mut st =>
+        let old = st.epoch
+        reset(mut st, CANCELLED)
+        st.phase = .Connecting
+        let none = std.mem.replace(mut st.attempt, .Some(inbox.sink()))
+        if move none is .Some(sink) { std.sync.Sink.release(move sink) }
+        (old, st.epoch)
+    }
+    let _ = b.jobs.try_send(.Stop(old))
+    let is_running = b.jobs.try_send(.Start(epoch)).is_ok()
+    if !is_running { b.stop(epoch) }
+    let got = (try inbox.recv()).ok()
+    std.sync.Channel.release(move inbox)
+    match got {
+        .Some(.Ok(s)) => Summary { origins: s.origins, tools: s.tools }
+        .Some(.Err(e)) => fail e.clone()
+        .None => {
+            b.stop(epoch)
+            fail ai.Error.new(CANCELLED)
+        }
+    }
+}
+
+/// Ends the connection `epoch`, if it is still the current one.
+priv fn Bridge.stop(b: Bridge, epoch: u64) {
+    b.state.with { mut st => if st.epoch == epoch { reset(mut st, CANCELLED) } }
+    let _ = b.jobs.try_send(.Stop(epoch))
+}
+
+pub fn Bridge.disconnect(b: Bridge) { b.stop(b.state.with { mut st => st.epoch }) }
+
+pub fn Bridge.is_connected(b: Bridge) -> bool { b.state.with { mut st => st.phase == .Open } }
+
+/// The tools of the open pages, by origin and name. There are none without a connection.
+pub fn Bridge.tools(b: Bridge) -> Vec<ToolInfo> {
+    let out: Vec<ToolInfo> = b.state.with { mut st => if st.phase == .Open { infos(st) } else { [] } }
+    out
+}
+
+priv fn infos(st: State) -> Vec<ToolInfo> {
+    let out: Vec<ToolInfo> = [t.info.clone() for t in st.tools]
+    out.sort_by { a, b => if a.origin != b.origin { a.origin.cmp(b.origin) } else { a.name.cmp(b.name) } }
+    out
+}
+
+/// The place of a tool in the list, or why there is not exactly one.
+priv fn find_tool(st: State, origin: str, name: str) -> u64 fails { ai.Error } {
+    if st.phase != .Open { fail ai.Error.new("WebMCP is not connected. Run /webmcp before you use page tools.") }
+    let found: Option<u64> = .None
+    for i in 0..st.tools.len() {
+        if st.tools[i].info.origin != origin || st.tools[i].info.name != name { continue }
+        if found is .Some(_) { fail ai.Error.new("WebMCP tool is ambiguous: $name at $origin") }
+        found = .Some(i)
+    }
+    found ?? { fail ai.Error.new("WebMCP tool not found: $name at $origin. Run webmcp list") }
+}
+
+pub fn Bridge.describe(b: Bridge, origin: str, name: str) -> ToolInfo fails { ai.Error } {
+    let got = b.state.with { mut st =>
+        let at = try find_tool(st, origin, name)
+        match at {
+            .Ok(i) => Result<ToolInfo, ai.Error>.Ok(st.tools[i].info.clone())
+            .Err(e) => Result<ToolInfo, ai.Error>.Err(e.clone())
+        }
+    }
+    got?
+}
+
+/// Calls a page tool with an object, and answers the whole response of the browser. A caller that
+/// stops waiting has the call cancelled in the page.
+pub fn Bridge.call(b: Bridge, origin: str, name: str, arguments: core.Json) -> core.Json fails { ai.Error } {
+    if !arguments.is_object() { fail ai.Error.new("WebMCP call arguments must be a JSON object") }
+    if std.tasks.scope_cancelled() { fail ai.Error.new("WebMCP call cancelled") }
+    let inbox = std.sync.Channel.new<Reply>(2)
+    let begun = b.state.with { mut st =>
+        let at = try find_tool(st, origin, name)
+        match at {
+            .Ok(i) => {
+                let params = member("frameId", st.tools[i].frame)
+                params.set_str("toolName", name)
+                params.set("input", arguments.clone())
+                let session = st.tools[i].session.clone()
+                let id = queue(mut st, "WebMCP.invokeTool", params, session)
+                st.callers.push_linear(Caller { id, session, invocation: .None, early: [], is_gone: false, sink: inbox.sink() })
+                ring(st)
+                Result<u64, ai.Error>.Ok(id)
+            }
+            .Err(e) => Result<u64, ai.Error>.Err(e.clone())
+        }
+    }
+    let got = match begun {
+        .Ok(id) => try await_result(b, id, inbox)
+        .Err(e) => Result<core.Json, ai.Error>.Err(e.clone())
+    }
+    std.sync.Channel.release(move inbox)
+    let v = got?
+    match v.get_str("status") {
+        .Some("Completed") => v
+        .Some("Canceled") => fail ai.Error.new("WebMCP page tool was cancelled")
+        .Some("Error") => fail ai.Error.new("WebMCP page tool failed: ${v.get_str("errorText") ?? "unknown error"}")
+        .Some(status) => fail ai.Error.new("Chrome returned unknown WebMCP status `$status`")
+        .None => fail ai.Error.new("Chrome returned a WebMCP response without a status")
+    }
+}
+
+priv fn await_result(b: Bridge, id: u64, inbox: std.sync.Channel<Reply>) -> core.Json fails { ai.Error } {
+    match inbox.recv_timeout(REQUEST_NS) {
+        .Ok(.Answer(v)) => if v.get_str("invocationId") is .None { fail ai.Error.new("Chrome did not return a WebMCP invocation id") }
+        .Ok(.Refused(why)) => fail ai.Error.new(why)
+        .Err(why) => {
+            let is_stopped = std.tasks.scope_cancelled()
+            leave(b, id, is_stopped)
+            if is_stopped { fail ai.Error.new("WebMCP call cancelled") }
+            fail ai.Error.new(if why is .Timeout { "Chrome did not answer WebMCP.invokeTool within 10 seconds" } else { "Chrome connection closed during WebMCP.invokeTool" })
+        }
+    }
+    match inbox.recv_timeout(CALL_NS) {
+        .Ok(.Answer(v)) => v.clone()
+        .Ok(.Refused(why)) => fail ai.Error.new(why)
+        .Err(why) => {
+            let is_stopped = std.tasks.scope_cancelled()
+            leave(b, id, is_stopped || why is .Timeout)
+            if is_stopped { fail ai.Error.new("WebMCP call cancelled") }
+            if why is .Timeout { fail ai.Error.new("WebMCP page did not answer within 60 seconds") }
+            fail ai.Error.new("Chrome disconnected during the WebMCP call. Connect to Chrome again before you retry.")
+        }
+    }
+}
+
+/// The caller of `id` stops waiting. With `must_cancel` the page learns it.
+priv fn leave(b: Bridge, id: u64, must_cancel: bool) {
+    b.state.with { mut st =>
+        let at = st.callers.find_index { c => c.id == id }
+        if at is .Some(i) {
+            if must_cancel && st.callers[i].invocation is .None { st.callers[i].is_gone = true } else {
+                if must_cancel { cancel_call(mut st, i) }
+                drop_caller(mut st, i)
+            }
+        }
+    }
+}
+
+/// Asks the page of caller `i` to stop its call.
+priv fn cancel_call(mut st: State, i: u64) {
+    let session = st.callers[i].session.clone()
+    let name = if st.callers[i].invocation is .Some(own) { own.clone() } else { "" }
+    let _ = queue(mut st, "WebMCP.cancelInvocation", member("invocationId", name), session)
+    ring(st)
+}
+
+priv fn drop_caller(mut st: State, i: u64) {
+    let found = (try st.callers.remove(i)).ok()
+    if move found is .Some(c) {
+        let Caller { sink, .. } = move c
+        std.sync.Sink.release(move sink)
+    }
+}

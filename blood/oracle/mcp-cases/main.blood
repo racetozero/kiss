@@ -1,0 +1,333 @@
+namespace oracle.mcp
+
+/// What every step can use.
+struct World {
+    client: ai.Client
+    cwd: str
+    trusted: bool
+    steps: Vec<core.Json>
+}
+
+fn text(v: core.Json, key: str) -> str { (v.get_str(key) ?? "").to_owned() }
+fn op_of(w: World, i: u64) -> str { text(w.steps[i], "op") }
+
+fn member(v: core.Json, key: str) -> core.Json { if v.get(key) is .Some(x) { x.to_owned() } else { .Null } }
+
+fn texts(v: core.Json, key: str) -> Option<Vec<str>> {
+    let .Some(.Array(items)) = v.get(key) else { return .None }
+    let out: Vec<str> = []
+    for x in items { if x is .Str(s) { out.push(s.clone()) } }
+    .Some(out)
+}
+
+fn text_array(list: Vec<str>) -> core.Json { .Array([core.Json.str(x) for x in list]) }
+
+fn shown(r: Result<core.Json, ai.Error>) -> str {
+    match r {
+        .Ok(v) => "ok ${v.dump()}"
+        .Err(e) => "error ${e.full()}"
+    }
+}
+
+fn say(op: str, r: Result<core.Json, ai.Error>) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$op ${shown(r)}\n") ?? () }
+
+fn tool_json(r: agent.ToolResult) -> core.Json {
+    let out = std.bytes.Bytes.new()
+    ai.write_blocks(r.content, mut out)
+    let v = core.Json.object()
+    v.set("content", core.parse_json(out.into_str_lossy()) ?? .Null)
+    v.set("details", r.details.clone())
+    v.set("is_error", .Bool(r.is_error))
+    v
+}
+
+fn cancel_later(c: core.Cancel, ms: u64) needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(ms.to_i64())) ?? { return }
+    c.cancel()
+}
+
+/// Runs `call` with a handle that is cancelled after `cancel_ms` or `drop_ms`. The caller of a call
+/// that is dropped sees no result.
+fn bounded(step: core.Json, call: core.Cancel -> Result<agent.ToolResult, ai.Error>) -> core.Json needs { std.tasks.Tasks } fails { ai.Error } {
+    let c = core.Cancel.new()
+    let got: Result<agent.ToolResult, ai.Error> = .Err(ai.Error.new("no result"))
+    let ms = step.get_u64("cancel_ms") ?? step.get_u64("drop_ms") ?? 0
+    if ms > 0 {
+        scope {
+            let t = fork { cancel_later(c, ms) }
+            got = call(c)
+            std.tasks.Task.cancel(move t)
+        }
+        if step.get_u64("drop_ms") is .Some(_) && c.is_cancelled() { got = .Err(ai.Error.new("dropped")) }
+    } else { got = call(c) }
+    c.release()
+    tool_json(got?)
+}
+
+fn mcp_tool(m: mcp.Manager, client: ai.Client, step: core.Json) -> core.Json needs { mcp.Io } fails { ai.Error } {
+    let args = member(step, "args")
+    bounded(step) { c => mcp_call(m, client, args, c) }?
+}
+
+fn mcp_call(m: mcp.Manager, client: ai.Client, args: core.Json, cancel: core.Cancel) -> Result<agent.ToolResult, ai.Error> needs { mcp.Io } {
+    provide { agent.Tools.None, mcp.Tools(m, client) } { try agent.Tools.execute(agent.Call { id: "id", name: "mcp", args, cancel }, { _ => () }) }
+}
+
+fn web_call(b: webmcp.Bridge, args: core.Json, cancel: core.Cancel) -> Result<agent.ToolResult, ai.Error> needs { std.tasks.Tasks } {
+    provide { agent.Tools.None, webmcp.Tools(b) } { try agent.Tools.execute(agent.Call { id: "id", name: "webmcp", args, cancel }, { _ => () }) }
+}
+
+fn web_tool(b: webmcp.Bridge, step: core.Json) -> core.Json needs { std.tasks.Tasks } fails { ai.Error } {
+    let args = member(step, "args")
+    bounded(step) { c => web_call(b, args, c) }?
+}
+
+fn needs_manager(op: str) -> bool { op is "parallel" | "tool" | "description" | "schema" | "cached" | "disconnect" | "disconnect_all" }
+
+fn load(w: World) -> mcp.LoadedConfig needs { std.sys.Fs } fails { ai.Error } { mcp.load_config(w.client.env, w.cwd, w.trusted)? }
+
+fn server_of(w: World, step: core.Json) -> mcp.ServerEntry needs { std.sys.Fs } fails { ai.Error } {
+    let name = text(step, "server")
+    let loaded = load(w)?
+    if loaded.config.servers.get(name) is .Some(s) { return s.to_owned() }
+    fail ai.Error.new("no server $name")
+}
+
+fn scope_of(step: core.Json) -> mcp.Scope { if text(step, "scope") == "project" { .Project } else { .User } }
+
+fn pause(step: core.Json) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis((step.get_u64("ms") ?? 0).to_i64())) ?? () }
+
+fn parallel_line(w: World, m: mcp.Manager, step: core.Json) -> str needs { mcp.Io } {
+    if text(step, "op") == "sleep" {
+        pause(step)
+        return "ok null"
+    }
+    shown(try mcp_tool(m, w.client, step))
+}
+
+fn parallel(w: World, m: mcp.Manager, step: core.Json) -> core.Json needs { mcp.Io } {
+    let .Some(.Array(steps)) = step.get("steps") else { return .Array([]) }
+    let own = steps.clone()
+    let lines: Vec<str> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<str, std.tasks.NoError>>()
+        for i in 0..own.len() { tasks.push_linear(fork { parallel_line(w, m, own[i]) }) }
+        Vec.drain_with(move tasks) { move t => lines.push(t.join_ok()) }
+    }
+    text_array(lines)
+}
+
+/// A step that needs the manager of the servers.
+fn manager_step(w: World, m: mcp.Manager, op: str, step: core.Json) -> core.Json needs { mcp.Io } fails { ai.Error } {
+    match op {
+        "parallel" => parallel(w, m, step)
+        "tool" => mcp_tool(m, w.client, step)?
+        "description" => core.Json.str(m.spec().def.description)
+        "schema" => .Array([m.spec().def.parameters.clone(), webmcp.spec().def.parameters.clone(), core.Json.str(webmcp.spec().def.description)])
+        "cached" => .Array([t.to_json() for t in m.cached_tools()])
+        "disconnect" => .Bool(m.disconnect(text(step, "server"))?)
+        _ => {
+            m.disconnect_all()
+            .Null
+        }
+    }
+}
+
+fn login_step(w: World, step: core.Json) -> core.Json needs { mcp.Io } fails { ai.Error } {
+    let server = server_of(w, step)?
+    let name = text(step, "server")
+    let .Some(url) = server.url else { fail ai.Error.new("no url") }
+    let none = mcp.OAuthConfig {}
+    let oauth = if server.oauth is .Some(o) { o.clone() } else { none }
+    let challenge: Option<str> = if step.get_bool("probe") == .Some(true) { mcp.probe_oauth_challenge(w.client, server)? } else if step.get_str("challenge") is .Some(c) { .Some(c.to_owned()) } else { .None }
+    let pending = mcp.begin_login(w.client, name, url, oauth, challenge)?
+    let u = std.url.parse(pending.authorization_url) ?? { fail ai.Error.new("no authorization URL") }
+    let state = ""
+    let hash = ""
+    for pair in (u.query ?? "").split("&") {
+        if pair.starts_with("state=") { state = pair[6..].clone() }
+        if pair.starts_with("code_challenge=") { hash = pair[15..].clone() }
+    }
+    let redirect = pending.redirect_uri.clone()
+    let out: Vec<core.Json> = [
+        core.Json.str(pending.authorization_url.replace(state, "STATE").replace(hash, "CHALLENGE"))
+        .Array([core.Json.from_u64(state.len()), core.Json.from_u64(hash.len()), core.Json.str(redirect)])
+    ]
+    if step.get_str("callback") is .Some(c) {
+        let done = try mcp.finish_login(w.client, move pending, c.to_owned().replace("{redirect}", redirect).replace("{state}", state))
+        out.push(core.Json.str(match done { .Ok(_) => "saved", .Err(e) => e.full() }))
+    }
+    .Array(move out)
+}
+
+fn auth_text(s: mcp.ServerEntry) -> str {
+    let mode = if s.auth_mode() is .Some(m) { if m == .OAuth { "Some(OAuth)" } else { "Some(Bearer)" } } else { "None" }
+    let provider = if s.auth_provider() is .Some(p) { "Some(${core.Json.str(p).dump()})" } else { "None" }
+    "$mode $provider"
+}
+
+fn config_step(w: World) -> core.Json needs { std.sys.Fs } fails { ai.Error } {
+    let loaded = load(w)?
+    let servers: Vec<core.Json> = []
+    for pair in loaded.config.servers.entries {
+        let v = core.Json.object()
+        v.set_str("name", pair.0)
+        v.set("entry", pair.1.to_json())
+        v.set("redacted", pair.1.redacted().to_json())
+        v.set_str("auth", auth_text(pair.1))
+        v.set_str("scope", if loaded.writable_scope(pair.0) is .Some(s) { if s == .User { "Some(User)" } else { "Some(Project)" } } else { "None" })
+        v.set("sources", text_array(loaded.source_labels(pair.0)))
+        servers.push(move v)
+    }
+    let extra = core.Json.object()
+    for pair in loaded.config.extra.entries { extra.set(pair.0, pair.1.clone()) }
+    let out = core.Json.object()
+    out.set("enabled", core.Json.from_u64(loaded.enabled_server_count()))
+    out.set("extra", move extra)
+    out.set("servers", .Array(move servers))
+    out
+}
+
+/// A step that needs no server that runs.
+fn plain_step(w: World, op: str, step: core.Json) -> core.Json needs { mcp.Io } fails { ai.Error } {
+    let name = text(step, "server")
+    match op {
+        "sleep" => {
+            pause(step)
+            .Null
+        }
+        "reload" => .Null
+        "probe" => if mcp.probe_oauth_challenge(w.client, server_of(w, step)?)? is .Some(c) { core.Json.str(c) } else { .Null }
+        "login" => login_step(w, step)?
+        "client_credentials" => {
+            let server = server_of(w, step)?
+            let none = mcp.OAuthConfig {}
+            mcp.login_client_credentials(w.client, name, server.url.clone() ?? "", if server.oauth is .Some(o) { o } else { none })?
+            core.Json.str("saved")
+        }
+        "has_credentials" => .Bool(mcp.has_credentials(w.client, name, text(step, "url"))?)
+        "logout" => .Bool(mcp.logout(w.client, name, text(step, "url"))?)
+        "config" => config_step(w)?
+        "add" => {
+            mcp.add_server(load(w)?.paths, scope_of(step), name, mcp.ServerEntry.from_json(member(step, "entry"))?)?
+            .Null
+        }
+        "remove" => .Bool(mcp.remove_server(load(w)?.paths, scope_of(step), name)?)
+        "disable" => {
+            let loaded = load(w)?
+            let merged: Option<mcp.ServerEntry> = if loaded.config.servers.get(name) is .Some(s) { .Some(s.to_owned()) } else { .None }
+            let value = step.get_bool("value") ?? false
+            mcp.edit_server(loaded.paths, scope_of(step), name, merged) { mut e => e.disabled = value }?
+            .Null
+        }
+        "validate" => {
+            let s = mcp.ServerEntry.from_json(member(step, "entry"))?
+            s.validate(name)?
+            s.to_json()
+        }
+        "redact_url" => core.Json.str(mcp.redact_url(text(step, "url")))
+        "pairs" => {
+            let v = core.Json.object()
+            for pair in mcp.parse_pairs(texts(step, "values") ?? [], "--env")?.entries { v.set_str(pair.0, pair.1) }
+            v
+        }
+        "file" => core.Json.str(std.sys.Fs.read_text("${w.client.env.home ?? ""}/${text(step, "path")}") ?? { fail ai.Error.new("No such file or directory (os error 2)") })
+        "web_connect" | "web_disconnect" | "web_connected" | "web_tool" => fail ai.Error.new("no web")
+        _ => fail ai.Error.new("unknown op $op")
+    }
+}
+
+/// Runs steps with one manager, until `reload` or the end. Answers the next step.
+fn manager_steps(w: World, m: mcp.Manager, from: u64) -> u64 needs { mcp.Io, std.sys.Stdio } {
+    let i = from
+    scope {
+        let t = fork { m.run(w.client) }
+        while i < w.steps.len() {
+            let op = op_of(w, i)
+            if op is "reload" | "web" { break }
+            say(op, if needs_manager(op) { try manager_step(w, m, op, w.steps[i]) } else { try plain_step(w, op, w.steps[i]) })
+            i += 1
+        }
+        m.disconnect_all()
+        m.close()
+        t.join_ok()
+    }
+    i
+}
+
+/// Runs steps with one bridge to a browser, until the next `web` or the end.
+fn web_steps(w: World, b: webmcp.Bridge, from: u64) -> u64 needs { mcp.Io, std.sys.Stdio } {
+    let i = from
+    scope {
+        let t = fork { b.run(w.client) }
+        while i < w.steps.len() {
+            let op = op_of(w, i)
+            if op == "web" { break }
+            say(op, match op {
+                "web_connect" => match try b.connect() { .Ok(s) => .Ok(s.to_json()), .Err(e) => .Err(e.clone()) }
+                "web_disconnect" => {
+                    b.disconnect()
+                    .Ok(.Null)
+                }
+                "web_connected" => .Ok(.Bool(b.is_connected()))
+                "web_tool" => try web_tool(b, w.steps[i])
+                _ => try plain_step(w, op, w.steps[i])
+            })
+            i += 1
+        }
+        b.close()
+        t.join_ok()
+    }
+    i
+}
+
+fn run_case(w: World) needs { mcp.Io, std.sys.Stdio } {
+    let i: u64 = 0
+    while i < w.steps.len() {
+        let op = op_of(w, i)
+        if op == "web" {
+            let step = w.steps[i].clone()
+            let cdp: Option<core.Json> = if step.get("cdp") is .Some(x) { .Some(x.to_owned()) } else { .None }
+            let b = webmcp.Bridge.new(webmcp.Config { allowed_origins: texts(step, "allowed"), disallowed_origins: texts(step, "disallowed") ?? [], cdp })
+            say(op, .Ok(.Null))
+            i = web_steps(w, b, i + 1)
+            b.release()
+        } else if needs_manager(op) {
+            let made = try { mcp.Manager.new(w.client.env, load(w)?)? }
+            match move made {
+                .Ok(m) => {
+                    i = manager_steps(w, m, i)
+                    m.release()
+                }
+                .Err(e) => {
+                    say(op, .Err(e.clone()))
+                    i += 1
+                }
+            }
+        } else {
+            say(op, try plain_step(w, op, w.steps[i]))
+            i += 1
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { mcp.Io, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let args = std.os.args()
+        if args.len() != 1 {
+            std.sys.Stdio.eprintln("mcp-cases: ${args.len()} arguments were given. Pass one: the path of a case file.")
+            return 1
+        }
+        let case = core.parse_json(std.sys.Fs.read_text(args[0]) ?? "") ?? .Null
+        if !case.is_object() {
+            std.sys.Stdio.eprintln("mcp-cases: ${args[0]} is not a JSON object. Pass a case that mcp_cases.py wrote.")
+            return 1
+        }
+        let steps: Vec<core.Json> = if case.get("steps") is .Some(.Array(list)) { list.clone() } else { [] }
+        let w = World { client: ai.Client.new(ai.Environment.read()), cwd: text(case, "cwd"), trusted: case.get_bool("trusted") ?? false, steps }
+        run_case(w)
+        let World { client, .. } = move w
+        client.release()
+        0
+    }
+}

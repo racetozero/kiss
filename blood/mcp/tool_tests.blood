@@ -37,7 +37,7 @@ test "a heading line is skipped in the server summary" {
 }
 
 /// Runs one call through the layer, as the agent loop does.
-priv fn use_tool(m: Manager, client: ai.Client, cancel: core.Cancel, name: str, args: core.Json) -> str needs { Io, agent.Files, agent.Proc } {
+priv fn use_tool(m: Manager, client: ai.Client, cancel: core.Cancel, name: str, args: core.Json) -> str needs { Io } {
     provide { agent.Tools.None, Tools(m, client) } {
         let got = try agent.Tools.execute(agent.Call { id: "1", name, args, cancel }, { _ => () })
         match got {
@@ -48,7 +48,7 @@ priv fn use_tool(m: Manager, client: ai.Client, cancel: core.Cancel, name: str, 
 }
 
 test "the layer runs its own tool and passes others on" {
-    provide { Io, std.sys.Env.Snapshot, agent.Files.Live, agent.Proc } {
+    provide { Io, std.sys.Env.Snapshot } {
         let got = with_server({ dir => script(echo_script(), ["hi", "$dir/log"]) }) { m, dir =>
             let client = ai.Client.new(ai.Environment.empty(dir))
             let cancel = core.Cancel.new()

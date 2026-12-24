@@ -1,0 +1,386 @@
+/// The task of one connection to the browser, in Chrome's DevTools protocol.
+///
+/// It sends a command and goes on. [[Then]] says what the reply of each command leads to, so
+/// attaching to several pages and the calls of page tools go on side by side in one task.
+namespace webmcp
+
+priv const CONNECT_MS: u64 = 75_000
+/// Nothing listens at the address. Connections to this computer have no other cause to fail.
+priv const REFUSED: str = "Connection refused (os error 61)"
+
+/// What follows the reply to a command.
+priv enum Then {
+    ListTargets
+    ReadTargets
+    /// The browser attached to a target. `setup` counts it for [[Bridge.connect]].
+    EnablePage { target: Target, setup: bool }
+    EnableTools { session: str, setup: bool }
+    Ready { session: str, setup: bool }
+    Nothing
+}
+
+priv struct Step { id: u64, method: str, end: u64, then: Then }
+
+priv struct Work {
+    epoch: u64
+    steps: Vec<Step> = []
+    /// Pages that [[Bridge.connect]] still has to attach to, one after the other.
+    waiting: std.VecDeque<Target> = std.VecDeque.new()
+    pages: u64 = 0
+    enabled: u64 = 0
+    is_ready: bool = false
+    /// The page of each session.
+    targets: Vec<(str, Target)> = []
+    attached: Vec<str> = []
+    /// Why the connection cannot be used.
+    fault: Option<str> = .None
+}
+
+priv fn connection(b: Bridge, client: ai.Client, epoch: u64) needs { ai.Io } {
+    b.stops.run(epoch) { talk(b, client, epoch) }
+    let _ = b.jobs.try_send(.Done(epoch))
+}
+
+priv fn talk(b: Bridge, client: ai.Client, epoch: u64) needs { ai.Io } {
+    let opened = try open_socket(b.config, client)
+    match move opened {
+        .Ok(made) => {
+            let ws = move made
+            let why = serve(b, epoch, mut ws)
+            finish(b, epoch, ai.Error.new(why))
+            ws.close()
+        }
+        .Err(e) => finish(b, epoch, e.clone())
+    }
+}
+
+priv fn finish(b: Bridge, epoch: u64, why: ai.Error) {
+    b.state.with { mut st =>
+        if st.epoch == epoch {
+            settle_attempt(mut st, .Err(why.clone()))
+            reset(mut st, CANCELLED)
+        }
+    }
+}
+
+/// Moves messages until one side ends the connection, and answers what a setup that is not done
+/// gets as its error.
+priv fn serve(b: Bridge, epoch: u64, mut ws: net.Ws) -> str needs { ai.Io } {
+    let waker = ws.waker() ?? { return "no wake channel" }
+    let refused = b.state.with { mut st =>
+        if st.epoch != epoch { Option<std.sys.Waker>.Some(move waker) } else { std.mem.replace(mut st.waker, .Some(move waker)) }
+    }
+    if move refused is .Some(w) { std.sys.Waker.release(move w) }
+    let w = Work { epoch }
+    let ask = core.Json.object()
+    ask.set("discover", .Bool(true))
+    send(b, mut w, "Target.setDiscoverTargets", ask, "", .ListTargets)
+    while w.fault is .None {
+        let is_current = b.state.with { mut st => st.epoch == epoch }
+        if !is_current { break }
+        for text in b.state.with({ mut st => std.mem.replace(mut st.out, []) }) {
+            let is_sent = (try ws.send(.Text(text.clone()))).is_ok()
+            if !is_sent { return lost(w) }
+        }
+        let limit: Option<u64> = .None
+        let now = std.perf.now_ns()
+        for s in w.steps { limit = .Some(std.num.min(limit ?? s.end - std.num.min(s.end, now), s.end - std.num.min(s.end, now))) }
+        let got = try ws.next(limit)
+        match move got {
+            .Ok(.Message(.Text(text))) => on_message(b, mut w, core.parse_json(text) ?? .Null)
+            .Ok(.Message(.Binary(raw))) => on_message(b, mut w, core.parse_json_bytes(raw) ?? .Null)
+            .Ok(.Woken | .TimedOut) => {}
+            _ => return lost(w)
+        }
+        expire(b, mut w)
+    }
+    w.fault ?? CANCELLED
+}
+
+/// What a connection that ends during the setup means for it.
+priv fn lost(w: Work) -> str {
+    for s in w.steps { if s.then is .ListTargets | .ReadTargets { return "Chrome rejected ${s.method}: Chrome connection closed" } }
+    if w.enabled == 0 { return "Chrome has page tabs, but WebMCP could not be enabled. Check the WebMCP Chrome flags" }
+    "Chrome connection setup ended before it could be used. Run /webmcp to connect again."
+}
+
+priv fn send(b: Bridge, mut w: Work, method: str, params: core.Json, session: str, move then: Then) {
+    let id = b.state.with { mut st => if st.epoch == w.epoch { queue(mut st, method, params, session) } else { 0 } }
+    if id > 0 { w.steps.push(Step { id, method: method.clone(), end: std.perf.now_ns() + REQUEST_NS, then: move then }) }
+}
+
+priv fn expire(b: Bridge, mut w: Work) {
+    let now = std.perf.now_ns()
+    while w.steps.find_index({ s => s.end <= now }) is .Some(at) {
+        let id = w.steps[at].id
+        let why = "Chrome did not answer ${w.steps[at].method} within 10 seconds"
+        advance(b, mut w, id, .Err(why))
+    }
+}
+
+priv fn on_message(b: Bridge, mut w: Work, v: core.Json) {
+    if v.get_u64("id") is .Some(id) {
+        let refusal: Option<str> = if v.get("error") is .Some(e) { .Some(e.dump()) } else { .None }
+        let value: core.Json = if v.get("result") is .Some(x) { x.to_owned() } else { .Null }
+        let is_mine = w.steps.find_index({ s => s.id == id }) is .Some(_)
+        if !is_mine {
+            b.state.with { mut st => if st.epoch == w.epoch { on_call_answer(mut st, id, value, refusal) } }
+            return
+        }
+        advance(b, mut w, id, if refusal is .Some(why) { .Err(why.clone()) } else { .Ok(value) })
+        return
+    }
+    let .Some(method) = v.get_str("method") else { return }
+    let params: core.Json = if v.get("params") is .Some(p) { p.to_owned() } else { core.Json.object() }
+    let session = (v.get_str("sessionId") ?? "").to_owned()
+    let has_session = v.get_str("sessionId") is .Some(_)
+    match method {
+        "Target.targetCreated" | "Target.targetInfoChanged" => {
+            if params.get("targetInfo") is .Some(info) && target_from_json(info.to_owned()) is .Some(t) { let _ = attach(b, mut w, t, false) }
+        }
+        "Target.detachedFromTarget" => if params.get_str("sessionId") is .Some(id) { remove_session(b, mut w, id.to_owned()) }
+        "Page.frameNavigated" => {
+            let is_top = if params.get("frame") is .Some(frame) { frame.get("parentId") is .None } else { true }
+            if is_top && has_session {
+                clear_session(b, w, session)
+                send(b, mut w, "WebMCP.enable", core.Json.object(), session, .Nothing)
+            }
+        }
+        "WebMCP.toolsAdded" => if has_session { add_tools(b, w, session, params) }
+        "WebMCP.toolsRemoved" => if has_session { remove_tools(b, w, session, params) }
+        "WebMCP.toolResponded" => if has_session { b.state.with { mut st => if st.epoch == w.epoch { on_call_result(mut st, session, params) } } }
+        _ => {}
+    }
+}
+
+// The setup and the pages.
+
+/// Goes on after the reply to the command `id`.
+priv fn advance(b: Bridge, mut w: Work, id: u64, result: Result<core.Json, str>) {
+    let .Some(at) = w.steps.find_index { s => s.id == id } else { return }
+    let step = w.steps[at].clone()
+    let _ = (try w.steps.remove(at)).ok()
+    match step.then {
+        .ListTargets => match result {
+            .Ok(_) => send(b, mut w, "Target.getTargets", core.Json.object(), "", .ReadTargets)
+            .Err(why) => { w.fault = .Some(refused_text(step.method, why)) }
+        }
+        .ReadTargets => match result {
+            .Ok(v) => {
+                if v.get("targetInfos") is .Some(.Array(infos)) {
+                    for x in infos { if target_from_json(x) is .Some(t) && is_page(t) { w.waiting.push_back(t.clone()) } }
+                }
+                w.pages = w.waiting.len()
+                attach_next(b, mut w)
+            }
+            .Err(why) => { w.fault = .Some(refused_text(step.method, why)) }
+        }
+        .EnablePage { target, setup } => {
+            let session = if result is .Ok(v) { (v.get_str("sessionId") ?? "").to_owned() } else { "" }
+            if session.is_empty() {
+                w.attached.retain { x => x != target.id }
+                if setup { attach_next(b, mut w) }
+                return
+            }
+            w.targets.push((session.clone(), target.clone()))
+            send(b, mut w, "Page.enable", core.Json.object(), session, .EnableTools { session: session.clone(), setup })
+        }
+        .EnableTools { session, setup } => {
+            if result is .Ok(_) { send(b, mut w, "WebMCP.enable", core.Json.object(), session, .Ready { session: session.clone(), setup }) } else {
+                remove_session(b, mut w, session)
+                if setup { attach_next(b, mut w) }
+            }
+        }
+        .Ready { session, setup } => {
+            if result is .Ok(_) { if setup { w.enabled += 1 } } else { remove_session(b, mut w, session) }
+            if setup { attach_next(b, mut w) }
+        }
+        .Nothing => {}
+    }
+}
+
+priv fn refused_text(method: str, why: str) -> str { if why.starts_with("Chrome did not") { why.clone() } else { "Chrome rejected $method: $why" } }
+
+/// Attaches to a page, and answers whether that began. A page that has a debugger is left alone.
+priv fn attach(b: Bridge, mut w: Work, t: Target, setup: bool) -> bool {
+    if !is_page(t) || t.is_attached || w.attached.contains(t.id) { return false }
+    w.attached.push(t.id.clone())
+    let params = member("targetId", t.id)
+    params.set("flatten", .Bool(true))
+    send(b, mut w, "Target.attachToTarget", params, "", .EnablePage { target: t.clone(), setup })
+    true
+}
+
+/// Attaches to the next page of the setup, or ends the setup.
+priv fn attach_next(b: Bridge, mut w: Work) {
+    while w.waiting.pop_front() is .Some(t) {
+        if attach(b, mut w, t, true) { return }
+        w.enabled += 1
+    }
+    if w.is_ready { return }
+    w.is_ready = true
+    if w.pages > 0 && w.enabled == 0 {
+        w.fault = .Some("Chrome has page tabs, but WebMCP could not be enabled. Check the WebMCP Chrome flags")
+        return
+    }
+    b.state.with { mut st =>
+        if st.epoch == w.epoch {
+            st.phase = .Open
+            let origins: Vec<str> = []
+            for t in st.tools { if !origins.contains(t.info.origin) { origins.push(t.info.origin.clone()) } }
+            settle_attempt(mut st, .Ok(Summary { origins: origins.len(), tools: st.tools.len() }))
+        }
+    }
+}
+
+/// Drops the tools of a page.
+priv fn clear_session(b: Bridge, w: Work, session: str) {
+    b.state.with { mut st => if st.epoch == w.epoch { st.tools.retain { t => t.session != session } } }
+}
+
+priv fn remove_session(b: Bridge, mut w: Work, session: str) {
+    clear_session(b, w, session)
+    for pair in w.targets.clone() { if pair.0 == session { w.attached.retain { x => x != pair.1.id } } }
+    w.targets.retain { pair => pair.0 != session }
+}
+
+priv fn add_tools(b: Bridge, w: Work, session: str, params: core.Json) {
+    let .Some(at) = w.targets.find_index { pair => pair.0 == session } else { return }
+    let page = w.targets[at].1.clone()
+    let .Some(o) = origin_of(page.url) else { return }
+    if !is_origin_allowed(b.config, o) { return }
+    let .Some(.Array(tools)) = params.get("tools") else { return }
+    for v in tools {
+        let .Some(name) = v.get_str("name") else { continue }
+        let .Some(frame) = v.get_str("frameId") else { continue }
+        if !is_tool_name(name.to_owned()) { continue }
+        let info = ToolInfo { origin: origin_text(o), title: page.title.clone(), url: page.url.clone(), name: name.to_owned() }
+        if v.get_str("description") is .Some(x) { info.description = .Some(x.to_owned()) }
+        if v.get("inputSchema") is .Some(x) { info.input_schema = .Some(x.to_owned()) }
+        if v.get("outputSchema") is .Some(x) { info.output_schema = .Some(x.to_owned()) }
+        if v.get("annotations") is .Some(x) { info.annotations = .Some(x.to_owned()) }
+        let record = ToolRecord { info, session: session.clone(), frame: frame.to_owned() }
+        b.state.with { mut st =>
+            if st.epoch == w.epoch {
+                st.tools.retain { t => !(t.session == record.session && t.frame == record.frame && t.info.name == record.info.name) }
+                st.tools.push(record.clone())
+            }
+        }
+    }
+}
+
+priv fn remove_tools(b: Bridge, w: Work, session: str, params: core.Json) {
+    let .Some(.Array(tools)) = params.get("tools") else { return }
+    for v in tools {
+        let .Some(name) = v.get_str("name") else { continue }
+        let .Some(frame) = v.get_str("frameId") else { continue }
+        b.state.with { mut st => if st.epoch == w.epoch { st.tools.retain { t => !(t.session == session && t.frame == frame && t.info.name == name) } } }
+    }
+}
+
+// The calls of page tools.
+
+/// Gives the answer of the browser to the caller of the command `id`.
+priv fn on_call_answer(mut st: State, id: u64, value: core.Json, refusal: Option<str>) {
+    let .Some(i) = st.callers.find_index { c => c.id == id } else { return }
+    if refusal is .Some(why) {
+        let _ = st.callers[i].sink.try_send(.Refused("Chrome rejected WebMCP.invokeTool: $why"))
+        drop_caller(mut st, i)
+        return
+    }
+    let name = value.get_str("invocationId")
+    if name is .Some(own) { st.callers[i].invocation = .Some(own.to_owned()) }
+    if st.callers[i].is_gone {
+        if name is .Some(_) { cancel_call(mut st, i) }
+        drop_caller(mut st, i)
+        return
+    }
+    let _ = st.callers[i].sink.try_send(.Answer(value.clone()))
+    if name is .None {
+        drop_caller(mut st, i)
+        return
+    }
+    let session = st.callers[i].session.clone()
+    for params in st.callers[i].early.clone() { on_call_result(mut st, session, params) }
+}
+
+/// Gives the result of a page to its caller.
+priv fn on_call_result(mut st: State, session: str, params: core.Json) {
+    let i: u64 = 0
+    while i < st.callers.len() {
+        let is_near = st.callers[i].session == session
+        if is_near && st.callers[i].invocation is .None { st.callers[i].early.push(params.clone()) }
+        let is_named = if st.callers[i].invocation is .Some(own) { params.get_str("invocationId") == .Some(own) } else { false }
+        if is_near && is_named {
+            let _ = st.callers[i].sink.try_send(.Answer(params.clone()))
+            drop_caller(mut st, i)
+        } else { i += 1 }
+    }
+}
+
+// The address of the browser.
+
+priv fn open_socket(config: Config, client: ai.Client) -> net.Ws needs { ai.Io } fails { ai.Error } {
+    let url = socket_url(config, client)?
+    // The browser is on this computer or named by the user, so no proxy goes between.
+    try { net.Ws.connect(net.Route.from_env(std.sys.EnvMap.empty()), url, net.Headers.new(), CONNECT_MS)? } catch {
+        net.Error { kind: .Connect, .. } => fail ai.Error { text: "connect to Chrome at $url", cause: "IO error: $REFUSED: $REFUSED" }
+        net.Error { detail, .. } => fail ai.Error { text: "connect to Chrome at $url", cause: detail }
+        net.UpgradeRefused { status, .. } => fail ai.Error { text: "connect to Chrome at $url", cause: "HTTP error: ${ai.status_text(status)}" }
+    }
+}
+
+priv fn is_loopback(host: str) -> bool {
+    if host.eq_ignore_ascii_case("localhost") { return true }
+    let _ = std.sys.IpAddr.parse(host) ?? { return false }
+    host.starts_with("127.")
+}
+
+priv fn socket_url(config: Config, client: ai.Client) -> str needs { ai.Io } fails { ai.Error } {
+    match config.cdp {
+        .Some(.Str(text)) => {
+            let u = std.url.parse(text) ?? { fail ai.Error { text: "webmcp.cdp must be a valid WebSocket URL", cause: core.url_fault(text) } }
+            if !(u.scheme is "ws" | "wss") { fail ai.Error.new("webmcp.cdp URL must use ws:// or wss://") }
+            if u.scheme == "ws" && !is_loopback(u.host) { fail ai.Error.new("plain ws:// WebMCP connections must use a loopback address") }
+            u.href()
+        }
+        .Some(x) => {
+            if !(x is .Int(_) | .Float(_)) { fail ai.Error.new("webmcp.cdp must be a port number or WebSocket URL") }
+            let port = x.as_u64() ?? 65536
+            if port > 65535 { fail ai.Error.new("webmcp.cdp port must be between 0 and 65535") }
+            url_from_port(client, port)?
+        }
+        .None => url_from_port(client, 9222)?
+    }
+}
+
+/// Asks the browser for the address of its WebSocket.
+priv fn url_from_port(client: ai.Client, port: u64) -> str needs { ai.Io } fails { ai.Error } {
+    let at = "http://127.0.0.1:$port/json/version"
+    let req = net.Request.get(at)
+    req.total_ms = 5_000
+    let body = std.bytes.Bytes.new()
+    let status: u16 = 0
+    try {
+        let x = client.pool.open(move req)?
+        errdefer x.close()
+        status = x.status
+        while x.read(mut body)? {}
+        client.pool.finish(move x)
+    } catch { net.Error { kind, url, detail } => {
+        let why = if kind is .Connect { "client error (Connect): tcp connect error: $REFUSED" } else { detail }
+        fail ai.Error { text: "connect to Chrome remote debugging at $at", cause: "${net.Error { kind, url, detail: why }}" }
+    } }
+    if status >= 400 {
+        let whose = if status < 500 { "client" } else { "server" }
+        fail ai.Error { text: "Chrome remote debugging returned an error", cause: "HTTP status $whose error (${ai.status_text(status)}) for url ($at)" }
+    }
+    let v = core.parse_json_bytes(body) ?? .Null
+    let .Some(text) = v.get_str("webSocketDebuggerUrl") else {
+        fail ai.Error { text: "read Chrome remote debugging version data", cause: "error decoding response body for url ($at): missing field `webSocketDebuggerUrl` at line 1 column ${body.len()}" }
+    }
+    let own = text.to_owned()
+    let u = std.url.parse(own) ?? { fail ai.Error { text: "Chrome returned an invalid browser WebSocket URL", cause: core.url_fault(own) } }
+    if u.scheme != "ws" || !is_loopback(u.host) { fail ai.Error.new("Chrome returned a non-loopback browser WebSocket URL") }
+    u.href()
+}

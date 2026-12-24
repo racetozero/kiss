@@ -158,5 +158,6 @@ priv fn save_cache(path: str, cache: ai.Dict<ServerCache>) needs { std.sys.Fs } 
     let v = core.Json.object()
     v.set("version", core.Json.from_u64(CACHE_VERSION))
     v.set("servers", move servers)
-    let _ = try ai.with_lock(path) { ai.write_private_json(path, v)? }
+    // Without the file, the next start only asks the servers again.
+    ai.with_lock(path) { ai.write_private_json(path, v)? } ?? ()
 }
