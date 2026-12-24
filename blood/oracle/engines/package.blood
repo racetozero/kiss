@@ -3,5 +3,5 @@ Package {
     name: "oracle.engines"
     entry: "oracle.engines.main"
     caps: [.Stdio]
-    deps: [Dep { name: "core" }, Dep { name: "textdiff" }]
+    deps: [Dep { name: "core" }, Dep { name: "rx" }, Dep { name: "textdiff" }]
 }

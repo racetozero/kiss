@@ -5,6 +5,7 @@
 //! The Blood program `oracle/engines` answers the same requests, and `diff` compares the two.
 
 mod generate;
+mod regexes;
 
 use grep_matcher::Matcher;
 use kiss_agent::tool::AgentTool;

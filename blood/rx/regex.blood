@@ -1,0 +1,566 @@
+/// Compiled patterns and the search for matches and matching lines.
+///
+/// A [[Regex]] never changes and can be shared between workers. Each worker has its own
+/// [[Matcher]], which holds the deterministic states that its searches have needed so far.
+namespace rx
+
+@derive(Copy)
+pub struct Options {
+    ignore_case: bool = false
+    /// The pattern is plain text.
+    literal: bool = false
+    /// Refuse patterns that can match a part of a character, as Rust's `Regex` for `str` does.
+    utf8: bool = false
+    /// Most memory for the automaton, in the bytes that the Rust crate counts.
+    size_limit: u64 = 104_857_600
+}
+
+pub struct Regex {
+    priv program: Program
+    /// The class of each byte; bytes in one class are never told apart.
+    priv class_of: Vec<u8>
+    /// One byte of each class.
+    priv sample: Vec<u8>
+    /// One bit for each [[Look]] in the pattern.
+    priv looks: u32
+    /// `\w`, when the pattern needs it to find Unicode word boundaries.
+    priv words: Vec<(u32, u32)>
+    /// Whether matches stay inside a line and need no look at its ends, so that a whole buffer can
+    /// be scanned at once.
+    priv is_line_free: bool
+    priv needed: Option<Vec<u8>>
+    priv is_only_text: bool
+}
+
+priv const UNICODE_LOOKS: u32 = 0b111111_000000_000000
+priv const ASCII_WORD_LOOKS: u32 = 0b111111_000000
+priv const EDGE_LOOKS: u32 = 0b111111
+
+fn Look.bit(l: Look) -> u32 {
+    match l {
+        .Start => 1
+        .End => 1 << 1
+        .StartLf => 1 << 2
+        .EndLf => 1 << 3
+        .StartCrlf => 1 << 4
+        .EndCrlf => 1 << 5
+        .WordAscii => 1 << 6
+        .NotWordAscii => 1 << 7
+        .WordStartAscii => 1 << 8
+        .WordEndAscii => 1 << 9
+        .WordStartHalfAscii => 1 << 10
+        .WordEndHalfAscii => 1 << 11
+        .Word => 1 << 12
+        .NotWord => 1 << 13
+        .WordStart => 1 << 14
+        .WordEnd => 1 << 15
+        .WordStartHalf => 1 << 16
+        .WordEndHalf => 1 << 17
+    }
+}
+
+/// Compiles `pattern` as `grep-regex` does.
+pub fn Regex.compile(pattern: str, options: Options) -> Regex fails { Error } {
+    let is_plain = options.literal && !options.ignore_case
+    let source = if options.literal && !is_plain { escape(pattern) } else { pattern.clone() }
+    let trees = Trees { nodes: [], is_blank: [] }
+    let root: u32 = 0
+    if is_plain {
+        root = trees.add(if pattern.is_empty() { .Empty } else { .Literal(std.bytes.of_str(pattern)) })
+    } else {
+        // The crate parses the pattern in a group of its own, and its error text shows that.
+        let whole = "(?:$source)"
+        try {
+            let (ast, top) = parse(whole)?
+            let mode = Mode { fold: options.ignore_case, multi_line: false, dot_all: false, unicode: true, crlf: false }
+            let (all, first) = translate(ast, top, mode, options.utf8)?
+            trees = move all
+            root = first
+        } catch {
+            f => fail Error { message: f.message(whole) }
+        }
+    }
+    let program = build_program(trees, root, options.size_limit) catch {
+        TooBig {} => fail Error { message: "compiled regex exceeds size limit of ${options.size_limit}" }
+    }
+    Regex.of(move program, trees, root)
+}
+
+/// `text` with every character that has a meaning in a pattern escaped.
+pub fn escape(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(text) {
+        if "\\.+*?()|[]{}^$#&-~".contains(std.text.from_scalar(c.to_u32())) { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.into_str_lossy()
+}
+
+priv fn Regex.of(move program: Program, trees: Trees, root: u32) -> Regex {
+    let looks: u32 = 0
+    for s in program.states {
+        if s is .Look { look, .. } { looks |= look.bit() }
+    }
+    // A class ends before byte `b` when `cuts[b]` is set.
+    let cuts: Vec<bool> = Vec.filled(257, false)
+    let has_line_feed = false
+    for e in program.edges {
+        cuts[e.lo.to_u64()] = true
+        cuts[e.hi.to_u64() + 1] = true
+        if e.lo <= '\n' && e.hi >= '\n' { has_line_feed = true }
+    }
+    if looks != 0 {
+        for c in [10u64, 11, 13, 14, 48, 58, 65, 91, 95, 96, 97, 123, 128] { cuts[c] = true }
+    }
+    // A line feed must not share a class, because a scan over lines has to notice it.
+    cuts[10] = true
+    cuts[11] = true
+    let class_of: Vec<u8> = Vec.with_capacity(256)
+    let sample: Vec<u8> = [0]
+    for b in 0u64..256 {
+        if b > 0 && cuts[b] { sample.push(b.to_u8()) }
+        class_of.push(sample.len().to_u8().wrapping_sub(1))
+    }
+    Regex {
+        program
+        class_of
+        sample
+        looks
+        words: if looks & UNICODE_LOOKS != 0 { word_class().ranges } else { [] }
+        is_line_free: !has_line_feed && looks & EDGE_LOOKS == 0
+        needed: needed_text(trees, root)
+        is_only_text: is_only_text(trees, root)
+    }
+}
+
+/// Whether a line matches the same with and without its line feed.
+pub fn Regex.is_line_free(re: Regex) -> bool { re.is_line_free }
+
+/// What lies before a place, as far as conditions care.
+@derive(Copy, Eq)
+priv enum Before {
+    TextStart
+    LineFeed
+    Return
+    WordByte
+    Other
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn before_of(b: u8) -> Before {
+    if b == '\n' { return .LineFeed }
+    if b == '\r' { return .Return }
+    if is_word_byte(b) { .WordByte } else { .Other }
+}
+
+/// The conditions that hold between `before` and the byte `next`, for ASCII neighbours. `.None` is
+/// the end of the text.
+priv fn truths(before: Before, next: Option<u8>) -> u32 {
+    let word_before = before == .WordByte
+    let word_after = if next is .Some(b) { is_word_byte(b) } else { false }
+    let is_end = next is .None
+    let out: u32 = 0
+    if before == .TextStart { out |= 1 }
+    if is_end { out |= 1 << 1 }
+    if before == .TextStart || before == .LineFeed { out |= 1 << 2 }
+    if is_end || next == .Some('\n') { out |= 1 << 3 }
+    if before == .TextStart || before == .LineFeed || (before == .Return && next != .Some('\n')) { out |= 1 << 4 }
+    if is_end || next == .Some('\r') || (next == .Some('\n') && before != .Return) { out |= 1 << 5 }
+    let words = word_truths(word_before, word_after)
+    out | words << 6 | words << 12
+}
+
+/// The six word conditions, lowest bit first in the order of [[Look]].
+priv fn word_truths(before: bool, after: bool) -> u32 {
+    let out: u32 = 0
+    if before != after { out |= 1 }
+    if before == after { out |= 1 << 1 }
+    if !before && after { out |= 1 << 2 }
+    if before && !after { out |= 1 << 3 }
+    if !before { out |= 1 << 4 }
+    if !after { out |= 1 << 5 }
+    out
+}
+
+priv const UNKNOWN: u32 = 0
+priv const DEAD: u32 = 1
+priv const FOUND: u32 = 2
+/// A byte above 127 beside a Unicode word condition: the slow search must decide.
+priv const QUIT: u32 = 3
+/// The first row that is a state.
+priv const FIRST_ROW: u64 = 4
+priv const MAX_CELLS: u64 = 1 << 20
+
+/// The search state of one worker.
+pub struct Matcher {
+    /// Rows of next states, by class and then the end of the text. A state is named by where its
+    /// row starts.
+    priv cells: Vec<u32>
+    priv width: u64
+    /// The automaton states of each row are `items[row_from[r]..row_from[r + 1]]`.
+    priv items: Vec<u32>
+    priv row_from: Vec<u32>
+    priv row_before: Vec<Before>
+    /// Finds a row by its content: one more than the row's number, open addressing.
+    priv slots: Vec<u32>
+    priv start: u32
+    priv visited: Vec<u32>
+    priv stamp: u32
+    priv stack: Vec<u32>
+    /// The result of the last closure.
+    priv found: Vec<u32>
+    /// Counts how often the rows were thrown away.
+    priv resets: u64
+    /// Whether a match can start after the start of the text. `^a` has no such match.
+    priv restarts: bool
+}
+
+pub fn Regex.matcher(re: Regex) -> Matcher {
+    let m = Matcher {
+        cells: []
+        width: re.sample.len() + 1
+        items: []
+        row_from: []
+        row_before: []
+        slots: []
+        start: UNKNOWN
+        visited: Vec.filled(re.program.states.len(), 0u32)
+        stamp: 0
+        stack: []
+        found: []
+        resets: 0
+        restarts: false
+    }
+    for before in [Before.LineFeed, .Return, .WordByte, .Other] {
+        let (holds, open) = split_truths(before)
+        m.begin()
+        if m.close_over(re, re.program.start, holds, open) || !m.found.is_empty() { m.restarts = true }
+    }
+    m.reset()
+    m
+}
+
+priv fn Matcher.reset(mut m: Matcher) {
+    m.cells.clear()
+    for _ in 0..FIRST_ROW * m.width { m.cells.push(UNKNOWN) }
+    m.items.clear()
+    m.row_from = Vec.filled(FIRST_ROW + 1, 0u32)
+    m.row_before = Vec.filled(FIRST_ROW, Before.Other)
+    m.slots = Vec.filled(256, 0u32)
+    m.start = UNKNOWN
+    m.resets += 1
+}
+
+priv fn Matcher.begin(mut m: Matcher) {
+    m.found.clear()
+    m.stamp = m.stamp.wrapping_add(1)
+    if m.stamp == 0 {
+        for v in mut m.visited { v = 0 }
+        m.stamp = 1
+    }
+}
+
+/// Follows every step that takes no byte from `from`. Conditions in `holds` pass, those in `open`
+/// are kept in `found` for later, and the others block. Answers whether a match is reached.
+priv fn Matcher.close_over(mut m: Matcher, re: Regex, from: u32, holds: u32, open: u32) -> bool {
+    m.stack.push(from)
+    while m.stack.try_pop() is .Some(s) {
+        if m.visited[s.to_u64()] == m.stamp { continue }
+        m.visited[s.to_u64()] = m.stamp
+        match re.program.states[s.to_u64()] {
+            .Match => {
+                m.stack.clear()
+                return true
+            }
+            .Split { a, b } => {
+                m.stack.push(b)
+                m.stack.push(a)
+            }
+            .Look { look, next } => {
+                if look.bit() & holds != 0 {
+                    m.stack.push(next)
+                } else if look.bit() & open != 0 {
+                    m.found.push(s)
+                }
+            }
+            .Bytes { from: first, to } => if to > first { m.found.push(s) }
+        }
+    }
+    false
+}
+
+/// The row for the automaton states in `found`, which follow `before`.
+priv fn Matcher.row(mut m: Matcher, re: Regex, before: Before) -> u32 {
+    if m.found.is_empty() && !m.restarts { return DEAD }
+    m.found.sort_unstable()
+    // What lies before matters only to a state that still waits for a condition.
+    let key: Before = .Other
+    for s in m.found {
+        if re.program.states[s.to_u64()] is .Look { .. } {
+            key = before
+            break
+        }
+    }
+    let n = m.found.len()
+    let hash = m.found.view_of().hash()
+    let mask = m.slots.len() - 1
+    let at = hash & mask
+    while m.slots[at] != 0 {
+        let r = m.slots[at].to_u64() - 1
+        let from = m.row_from[r].to_u64()
+        let to = m.row_from[r + 1].to_u64()
+        if to - from == n && m.row_before[r] == key && m.items.view_of()[from..to].eq(m.found.view_of()) {
+            return (r * m.width).to_u32()
+        }
+        at = (at + 1) & mask
+    }
+    if m.cells.len() + m.width > MAX_CELLS || m.items.len() + n > MAX_CELLS * 4 {
+        m.reset()
+        at = hash & (m.slots.len() - 1)
+    }
+    let r = m.row_before.len()
+    m.row_before.push(key)
+    for s in m.found { m.items.push(s) }
+    m.row_from.push(m.items.len().to_u32())
+    for c in 0..m.width {
+        let quits = re.looks & UNICODE_LOOKS != 0 && c < re.sample.len() && re.sample[c] > 127
+        m.cells.push(if quits { QUIT } else { UNKNOWN })
+    }
+    m.slots[at] = r.to_u32() + 1
+    if (r + 1) * 2 > m.slots.len() { m.grow_slots() }
+    (r * m.width).to_u32()
+}
+
+priv fn Matcher.grow_slots(mut m: Matcher) {
+    let size = m.slots.len() * 4
+    m.slots = Vec.filled(size, 0u32)
+    for r in FIRST_ROW..m.row_before.len() {
+        let from = m.row_from[r].to_u64()
+        let to = m.row_from[r + 1].to_u64()
+        let at = m.items.view_of()[from..to].hash() & (size - 1)
+        while m.slots[at] != 0 { at = (at + 1) & (size - 1) }
+        m.slots[at] = r.to_u32() + 1
+    }
+}
+
+/// The conditions that `before` alone decides, and those that need the next byte.
+priv fn split_truths(before: Before) -> (u32, u32) {
+    // A condition is decided when no next byte changes it.
+    let always: u32 = 0xFFFF_FFFF
+    let ever: u32 = 0
+    for next in [Option<u8>.None, .Some('\n'), .Some('\r'), .Some('a'), .Some(' ')] {
+        let t = truths(before, next)
+        always &= t
+        ever |= t
+    }
+    (always, ever & ~always)
+}
+
+/// The state after some bytes: `found` is filled by the caller's steps through `targets`.
+priv fn Matcher.enter(mut m: Matcher, re: Regex, targets: Vec<u32>, before: Before) -> u32 {
+    let (holds, open) = split_truths(before)
+    m.begin()
+    for t in targets {
+        if m.close_over(re, t, holds, open) { return FOUND }
+    }
+    // A match can start anywhere, so the start is always among the states.
+    if m.close_over(re, re.program.start, holds, open) { return FOUND }
+    m.row(re, before)
+}
+
+priv fn Matcher.start_row(mut m: Matcher, re: Regex) -> u32 {
+    if m.start == UNKNOWN { m.start = m.enter(re, [], .TextStart) }
+    m.start
+}
+
+/// Computes and stores the cell for `row` and class `c`; the class after the last is the end.
+@inline(never)
+priv fn Matcher.fill(mut m: Matcher, re: Regex, row: u32, c: u64) -> u32 {
+    let r = row.to_u64() / m.width
+    let next: Option<u8> = if c < re.sample.len() { .Some(re.sample[c]) } else { .None }
+    let holds = truths(m.row_before[r], next)
+    m.begin()
+    let to: u32 = UNKNOWN
+    for i in m.row_from[r].to_u64()..m.row_from[r + 1].to_u64() {
+        if m.close_over(re, m.items[i], holds, 0) {
+            to = FOUND
+            break
+        }
+    }
+    if to == UNKNOWN {
+        if next is .Some(b) {
+            let targets: Vec<u32> = []
+            for s in m.found {
+                if step(re.program, s, b) is .Some(t) { targets.push(t) }
+            }
+            let resets = m.resets
+            to = m.enter(re, targets, before_of(b))
+            // The row is gone when the table was thrown away.
+            if m.resets != resets { return to }
+        } else {
+            to = DEAD
+        }
+    }
+    m.cells[row.to_u64() + c] = to
+    to
+}
+
+priv fn step(p: Program, s: u32, b: u8) -> Option<u32> {
+    let .Bytes { from, to } = p.states[s.to_u64()] else { return .None }
+    let lo = from.to_u64()
+    let hi = to.to_u64()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let e = p.edges[mid]
+        if b < e.lo {
+            hi = mid
+        } else if b > e.hi {
+            lo = mid + 1
+        } else {
+            return .Some(e.to)
+        }
+    }
+    .None
+}
+
+/// Whether the pattern matches anywhere in `text`.
+pub fn Matcher.is_match(mut m: Matcher, re: Regex, text: [u8]) -> bool {
+    if re.needed is .Some(needle) {
+        if std.bytes.find(text, 0, text.len(), needle) == text.len() { return false }
+        if re.is_only_text { return true }
+    }
+    let row = m.start_row(re)
+    for b in text {
+        if row <= FOUND { return row == FOUND }
+        let c = re.class_of[b.to_u64()].to_u64()
+        let to = m.cells[row.to_u64() + c]
+        if to == UNKNOWN { to = m.fill(re, row, c) }
+        if to == QUIT { return m.is_match_slowly(re, text) }
+        row = to
+    }
+    if row <= FOUND { return row == FOUND }
+    let end = m.cells[row.to_u64() + re.sample.len()]
+    if end == UNKNOWN { end = m.fill(re, row, re.sample.len()) }
+    end == FOUND
+}
+
+/// The next line at or after `from` that matches, with its line feed. `from` must be the start of
+/// a line. A line matches when its text without the line feed does.
+pub fn Matcher.next_line(mut m: Matcher, re: Regex, text: [u8], from: u64) -> Option<(u64, u64)> {
+    let n = text.len()
+    let at = from
+    if re.needed is .Some(needle) {
+        while at < n {
+            let hit = std.bytes.find(text, at, n, needle)
+            if hit == n { return .None }
+            let start: u64 = if text[at..hit].rfind_byte('\n') is .Some(i) { at + i + 1 } else { at }
+            let end = std.bytes.find_byte(text, hit, n, '\n')
+            let next = std.num.min(end + 1, n)
+            if (re.is_only_text && re.is_line_free) || m.is_match(re, text[start..end]) { return .Some((start, next)) }
+            at = next
+        }
+        return .None
+    }
+    if re.is_line_free { return m.scan_lines(re, text, from) }
+    while at < n {
+        let end = std.bytes.find_byte(text, at, n, '\n')
+        let next = std.num.min(end + 1, n)
+        if m.is_match(re, text[at..end]) { return .Some((at, next)) }
+        at = next
+    }
+    .None
+}
+
+/// [[Matcher.next_line]] in one pass over the bytes, for a pattern that cannot reach over a line
+/// feed.
+priv fn Matcher.scan_lines(mut m: Matcher, re: Regex, text: [u8], from: u64) -> Option<(u64, u64)> {
+    let n = text.len()
+    if from >= n { return .None }
+    let row = m.start_row(re)
+    if row == DEAD { return .None }
+    let i = from
+    while true {
+        let hit = row == FOUND
+        if !hit {
+            let c = if i < n { re.class_of[text[i].to_u64()].to_u64() } else { re.sample.len() }
+            let to = m.cells[row.to_u64() + c]
+            if to == UNKNOWN { to = m.fill(re, row, c) }
+            if to > QUIT {
+                row = to
+                i += 1
+                continue
+            }
+            if to == QUIT {
+                let start: u64 = if text[from..i].rfind_byte('\n') is .Some(k) { from + k + 1 } else { from }
+                let end = std.bytes.find_byte(text, i, n, '\n')
+                let next = std.num.min(end + 1, n)
+                if m.is_match_slowly(re, text[start..end]) { return .Some((start, next)) }
+                if next >= n { return .None }
+                i = next
+                row = m.start_row(re)
+                continue
+            }
+            if to == DEAD { return .None }
+        }
+        // The match ends at or before byte `i`, and the end of the text has no line of its own
+        // after a last line feed.
+        let end = std.num.min(i, n - 1)
+        if i >= n && text[n - 1] == '\n' { return .None }
+        let start: u64 = if text[from..end].rfind_byte('\n') is .Some(k) { from + k + 1 } else { from }
+        return .Some((start, std.num.min(std.bytes.find_byte(text, end, n, '\n') + 1, n)))
+    }
+    .None
+}
+
+/// Runs the automaton state by state and decodes the characters beside each place. Only this
+/// search knows Unicode word boundaries.
+priv fn Matcher.is_match_slowly(mut m: Matcher, re: Regex, text: [u8]) -> bool {
+    let targets: Vec<u32> = []
+    for i in 0..text.len() + 1 {
+        let before: Before = if i == 0 { .TextStart } else { before_of(text[i - 1]) }
+        let next: Option<u8> = if i < text.len() { .Some(text[i]) } else { .None }
+        let holds = truths(before, next) & ~UNICODE_LOOKS
+        if re.looks & UNICODE_LOOKS != 0 { holds |= unicode_truths(re, text, i) }
+        m.begin()
+        for t in targets {
+            if m.close_over(re, t, holds, 0) { return true }
+        }
+        if m.close_over(re, re.program.start, holds, 0) { return true }
+        targets.clear()
+        let .Some(b) = next else { break }
+        for s in m.found {
+            if step(re.program, s, b) is .Some(t) { targets.push(t) }
+        }
+    }
+    false
+}
+
+/// The Unicode word conditions at `at`. Beside broken UTF-8, the conditions that need a character
+/// on that side do not hold, as in `regex-automata`.
+priv fn unicode_truths(re: Regex, text: [u8], at: u64) -> u32 {
+    let before: Option<bool> = if at == 0 { .Some(false) } else { char_before(re, text, at) }
+    let after: Option<bool> = if at == text.len() { .Some(false) } else { char_at(re, text, at) }
+    let out = word_truths(before ?? false, after ?? false)
+    if before is .None { out &= ~(1 << 1 | 1 << 4) }
+    if after is .None { out &= ~(1 << 1 | 1 << 5) }
+    out << 12
+}
+
+/// Whether the character at `at` is a word character, or `.None` for broken UTF-8.
+priv fn char_at(re: Regex, text: [u8], at: u64) -> Option<bool> {
+    if text[at] < 128 { return .Some(is_word_byte(text[at])) }
+    let d = std.bytes.decode_utf8_at(text, at) ?? return .None
+    let c: u32 = d.c
+    let i = re.words.view_of().partition_point { r => r.1 < c }
+    .Some(i < re.words.len() && re.words[i].0 <= c)
+}
+
+priv fn char_before(re: Regex, text: [u8], at: u64) -> Option<bool> {
+    let start = at - 1
+    let limit = at.saturating_sub(4)
+    while start > limit && text[start] & 0xC0 == 0x80 { start -= 1 }
+    char_at(re, text[..at], start)
+}

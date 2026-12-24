@@ -1,0 +1,926 @@
+/// The pattern parser: a port of `regex-syntax`'s `ast::parse`, so that a wrong pattern is refused
+/// at the same place and for the same reason. Nodes live in vectors and name each other by index.
+namespace rx
+
+priv const NEST_LIMIT: u32 = 250
+
+@derive(Copy, Eq)
+priv enum Assert {
+    StartLine
+    EndLine
+    StartText
+    EndText
+    Word
+    NotWord
+    WordStart
+    WordEnd
+    WordStartHalf
+    WordEndHalf
+}
+
+@derive(Copy, Eq)
+priv enum Perl {
+    Digit
+    Space
+    Word
+}
+
+@derive(Copy, Eq)
+priv enum SetOp {
+    And
+    Minus
+    Xor
+}
+
+/// The flags of a group, each set, cleared or left alone.
+@derive(Copy)
+priv struct Flags {
+    fold: Option<bool> = .None
+    multi_line: Option<bool> = .None
+    dot_all: Option<bool> = .None
+    swap_greed: Option<bool> = .None
+    unicode: Option<bool> = .None
+    crlf: Option<bool> = .None
+    spaced: Option<bool> = .None
+}
+
+/// A character in the pattern. `is_byte` marks `\xNN`, which names a byte outside Unicode mode.
+@derive(Copy)
+priv struct Scalar {
+    c: u32
+    is_byte: bool = false
+    span: Span
+}
+
+/// `\p{..}`. Without a value, `name` is a property, a category or a script.
+priv struct Property {
+    name: str
+    value: Option<str> = .None
+    negated: bool
+    span: Span
+}
+
+@derive(Copy)
+priv struct PerlClass {
+    kind: Perl
+    negated: bool
+    span: Span
+}
+
+/// A part of a bracketed class.
+priv enum Item {
+    Empty
+    Char(Scalar)
+    Range { from: Scalar, to: Scalar }
+    Ascii { name: str, negated: bool }
+    Prop(Property)
+    Perl(PerlClass)
+    Class { negated: bool, body: u32 }
+    Union(Vec<u32>)
+    Op { op: SetOp, lhs: u32, rhs: u32 }
+}
+
+priv enum Node {
+    Empty
+    Flags(Flags)
+    Char(Scalar)
+    Dot
+    Assert(Assert)
+    Perl(PerlClass)
+    Prop(Property)
+    Class { negated: bool, body: u32 }
+    Repeat { min: u32, max: Option<u32>, body: u32 }
+    /// `flags` belongs to `(?flags:..)`. Captures and plain groups look the same.
+    Group { flags: Option<Flags>, body: u32 }
+    Alt(Vec<u32>)
+    Concat(Vec<u32>)
+}
+
+priv struct Ast {
+    nodes: Vec<Node>
+    spans: Vec<Span>
+    items: Vec<Item>
+    item_spans: Vec<Span>
+}
+
+/// Expressions side by side, before they become a node.
+priv struct Run {
+    span: Span
+    parts: Vec<u32>
+}
+
+priv enum Open {
+    Group { before: Run, span: Span, flags: Option<Flags>, was_spaced: bool }
+    Alt(Run)
+}
+
+priv enum OpenClass {
+    Class { before: Run, span: Span, negated: bool }
+    Op { op: SetOp, lhs: u32 }
+}
+
+priv struct Parser {
+    text: view str
+    pos: Pos
+    /// The character at `pos`, or 0 at the end, and its length in bytes.
+    c: u32
+    width: u64
+    spaced: bool
+    ast: Ast
+    groups: Vec<Open>
+    classes: Vec<OpenClass>
+    names: Vec<(str, Span)>
+}
+
+priv fn fault(why: str, span: Span) -> Fault { Fault { why: why.clone(), span, other: .None } }
+
+priv fn Parser.is_end(p: Parser) -> bool { p.pos.at == p.text.len() }
+
+priv fn Parser.seek(mut p: Parser, pos: Pos) {
+    p.pos = pos
+    p.c = 0
+    p.width = 0
+    if pos.at < p.text.len() {
+        let d = p.text.decode_char(pos.at)
+        let c: u32 = d.c
+        p.c = c
+        p.width = d.len
+    }
+}
+
+/// Steps over one character and answers whether another one follows.
+priv fn Parser.bump(mut p: Parser) -> bool {
+    if p.is_end() { return false }
+    p.seek(p.after())
+    !p.is_end()
+}
+
+/// The place after the current character.
+priv fn Parser.after(p: Parser) -> Pos {
+    if p.c == '\n' {
+        Pos { at: p.pos.at + p.width, line: p.pos.line + 1, column: 1 }
+    } else {
+        Pos { at: p.pos.at + p.width, line: p.pos.line, column: p.pos.column + 1 }
+    }
+}
+
+priv fn Parser.bump_if(mut p: Parser, prefix: str) -> bool {
+    if !p.text.matches_at(p.pos.at, prefix) { return false }
+    for _ in 0..prefix.len() { let _ = p.bump() }
+    true
+}
+
+/// In `x` mode, steps over white space and comments.
+priv fn Parser.bump_space(mut p: Parser) {
+    if !p.spaced { return }
+    while !p.is_end() {
+        if std.text.is_whitespace(std.text.Char(p.c)) {
+            let _ = p.bump()
+        } else if p.c == '#' {
+            while !p.is_end() && p.c != '\n' { let _ = p.bump() }
+            let _ = p.bump()
+        } else {
+            break
+        }
+    }
+}
+
+priv fn Parser.bump_and_space(mut p: Parser) -> bool {
+    if !p.bump() { return false }
+    p.bump_space()
+    !p.is_end()
+}
+
+priv fn Parser.char_at(p: Parser, at: u64) -> u32 {
+    if at < p.text.len() { p.text.decode_char(at).c } else { 0 }
+}
+
+/// The character after the current one. In `x` mode it skips white space and the `#` of a comment,
+/// but not the comment itself, as in the crate.
+priv fn Parser.peek_space(p: Parser) -> u32 {
+    let start = p.pos.at + p.width
+    if !p.spaced || p.is_end() { return p.char_at(start) }
+    let in_comment = false
+    let at = start
+    while at < p.text.len() {
+        let d = p.text.decode_char(at)
+        if !in_comment && d.c == '#' {
+            in_comment = true
+        } else if !std.text.is_whitespace(d.c) {
+            return d.c
+        }
+        at += d.len
+    }
+    p.char_at(start)
+}
+
+priv fn Parser.here(p: Parser) -> Span { Span { from: p.pos, to: p.pos } }
+priv fn Parser.char_span(p: Parser) -> Span { Span { from: p.pos, to: p.after() } }
+priv fn Parser.since(p: Parser, from: Pos) -> Span { Span { from, to: p.pos } }
+
+priv fn Parser.node(mut p: Parser, move n: Node, span: Span) -> u32 {
+    p.ast.nodes.push(move n)
+    p.ast.spans.push(span)
+    p.ast.nodes.len().to_u32() - 1
+}
+
+priv fn Parser.item(mut p: Parser, move n: Item, span: Span) -> u32 {
+    p.ast.items.push(move n)
+    p.ast.item_spans.push(span)
+    p.ast.items.len().to_u32() - 1
+}
+
+priv fn Parser.new_run(p: Parser) -> Run { Run { span: p.here(), parts: [] } }
+
+/// One expression stands for itself; several become a sequence.
+priv fn Parser.finish_run(mut p: Parser, move r: Run) -> u32 {
+    let Run { span, parts } = move r
+    if parts.len() == 1 { return parts[0] }
+    if parts.is_empty() { p.node(.Empty, span) } else { p.node(.Concat(move parts), span) }
+}
+
+priv fn parse(pattern: str) -> (Ast, u32) fails { Fault } {
+    let p = Parser {
+        text: pattern
+        pos: Pos { at: 0, line: 1, column: 1 }
+        c: 0
+        width: 0
+        spaced: false
+        ast: Ast { nodes: [], spans: [], items: [], item_spans: [] }
+        groups: []
+        classes: []
+        names: []
+    }
+    p.seek(Pos { at: 0, line: 1, column: 1 })
+    let run = p.new_run()
+    while true {
+        p.bump_space()
+        if p.is_end() { break }
+        match p.c {
+            '(' => run = p.open_group(move run)?
+            ')' => run = p.close_group(move run)?
+            '|' => {
+                run.span.to = p.pos
+                p.add_branch(move run)
+                let _ = p.bump()
+                run = p.new_run()
+            }
+            '[' => {
+                let start = p.pos
+                let (negated, body) = p.parse_class()?
+                run.parts.push(p.node(.Class { negated, body }, p.since(start)))
+            }
+            '?' => p.parse_repeat(mut run, 0, .Some(1))?
+            '*' => p.parse_repeat(mut run, 0, .None)?
+            '+' => p.parse_repeat(mut run, 1, .None)?
+            '{' => p.parse_counted(mut run)?
+            _ => {
+                let n = p.parse_primitive()?
+                run.parts.push(n)
+            }
+        }
+    }
+    run.span.to = p.pos
+    let root = p.close_all(move run)?
+    check_nesting(p.ast, root, 0)?
+    (move p.ast, root)
+}
+
+priv fn Parser.add_branch(mut p: Parser, move run: Run) {
+    let start = run.span.from
+    let branch = p.finish_run(move run)
+    let last = p.groups.len()
+    if last > 0 && p.groups[last - 1] is .Alt(_) {
+        let .Some(top) = p.groups.try_pop() else { return }
+        match move top {
+            .Alt(alt) => {
+                let more = move alt
+                more.parts.push(branch)
+                p.groups.push(.Alt(move more))
+            }
+            .Group { .. } => {}
+        }
+        return
+    }
+    p.groups.push(.Alt(Run { span: p.since(start), parts: [branch] }))
+}
+
+/// Ends the alternation on top of the stack with `run`, or returns `run` as it is.
+priv fn Parser.finish_branches(mut p: Parser, move run: Run) -> u32 {
+    let last = p.groups.len()
+    if last == 0 || !(p.groups[last - 1] is .Alt(_)) { return p.finish_run(move run) }
+    let end = run.span.to
+    let branch = p.finish_run(move run)
+    let .Some(top) = p.groups.try_pop() else { return branch }
+    match move top {
+        .Alt(alt) => {
+            let all = move alt
+            all.parts.push(branch)
+            all.span.to = end
+            let span = all.span
+            p.node(.Alt(move all.parts), span)
+        }
+        .Group { .. } => branch
+    }
+}
+
+priv fn Parser.open_group(mut p: Parser, move run: Run) -> Run fails { Fault } {
+    let open = p.char_span()
+    let _ = p.bump()
+    p.bump_space()
+    if p.bump_if("?=") || p.bump_if("?!") || p.bump_if("?<=") || p.bump_if("?<!") {
+        fail fault("look-around, including look-ahead and look-behind, is not supported", p.since(open.from))
+    }
+    let inner = p.here()
+    let flags: Option<Flags> = .None
+    if p.bump_if("?P<") || p.bump_if("?<") {
+        p.parse_name()?
+    } else if p.bump_if("?") {
+        if p.is_end() { fail fault("unclosed group", open) }
+        let from = p.pos
+        let set = p.parse_flags()?
+        let end = p.c
+        let is_empty = p.pos == from
+        let _ = p.bump()
+        if end == ')' {
+            if is_empty { fail fault("repetition operator missing expression", inner) }
+            if set.spaced is .Some(on) { p.spaced = on }
+            let out = move run
+            out.parts.push(p.node(.Flags(set), p.since(open.from)))
+            return out
+        }
+        flags = .Some(set)
+    }
+    let was_spaced = p.spaced
+    if flags is .Some(f) && f.spaced is .Some(on) { p.spaced = on }
+    p.groups.push(.Group { before: move run, span: open, flags, was_spaced })
+    p.new_run()
+}
+
+priv fn Parser.close_group(mut p: Parser, move run: Run) -> Run fails { Fault } {
+    run.span.to = p.pos
+    let closing = p.char_span()
+    let body = p.finish_branches(move run)
+    let .Some(top) = p.groups.try_pop() else { fail fault("unopened group", closing) }
+    match move top {
+        .Group { before, span, flags, was_spaced } => {
+            p.spaced = was_spaced
+            let _ = p.bump()
+            let out = move before
+            out.parts.push(p.node(.Group { flags, body }, p.since(span.from)))
+            out
+        }
+        .Alt(_) => fail fault("unopened group", closing)
+    }
+}
+
+priv fn Parser.close_all(mut p: Parser, move run: Run) -> u32 fails { Fault } {
+    let root = p.finish_branches(move run)
+    let last = p.groups.len()
+    if last > 0 {
+        let span = match p.groups[last - 1] {
+            .Group { span, .. } => span
+            .Alt(alt) => alt.span
+        }
+        fail fault("unclosed group", span)
+    }
+    root
+}
+
+priv fn is_name_char(c: u32, is_first: bool) -> bool {
+    if is_first { return c == '_' || std.text.is_alphabetic(std.text.Char(c)) }
+    c == '_' || c == '.' || c == '[' || c == ']' || std.text.is_alphanumeric(std.text.Char(c))
+}
+
+priv fn Parser.parse_name(mut p: Parser) fails { Fault } {
+    if p.is_end() { fail fault("unclosed capture group name", p.here()) }
+    let start = p.pos
+    while p.c != '>' {
+        if !is_name_char(p.c, p.pos == start) { fail fault("invalid capture group character", p.char_span()) }
+        if !p.bump() { break }
+    }
+    let end = p.pos
+    if p.is_end() { fail fault("unclosed capture group name", p.here()) }
+    let _ = p.bump()
+    let name = p.text[start.at..end.at].clone()
+    let span = Span { from: start, to: end }
+    if name.is_empty() { fail fault("empty capture group name", Span { from: start, to: start }) }
+    for known in p.names {
+        if known.0 == name {
+            fail Fault { why: "duplicate capture group name", span, other: .Some(known.1) }
+        }
+    }
+    p.names.push((move name, span))
+}
+
+priv fn Parser.parse_flags(mut p: Parser) -> Flags fails { Fault } {
+    let flags = Flags {}
+    let seen: Vec<(u32, Span)> = []
+    let on = true
+    let dangling: Option<Span> = .None
+    while p.c != ':' && p.c != ')' {
+        let span = p.char_span()
+        let c = p.c
+        match c {
+            '-' => {}
+            'i' | 'm' | 's' | 'U' | 'u' | 'R' | 'x' => {}
+            _ => fail fault("unrecognized flag", span)
+        }
+        for s in seen {
+            if s.0 == c {
+                let why = if c == '-' { "flag negation operator repeated" } else { "duplicate flag" }
+                fail Fault { why, span, other: .Some(s.1) }
+            }
+        }
+        seen.push((c, span))
+        dangling = .None
+        match c {
+            '-' => {
+                on = false
+                dangling = .Some(span)
+            }
+            'i' => flags.fold = .Some(on)
+            'm' => flags.multi_line = .Some(on)
+            's' => flags.dot_all = .Some(on)
+            'U' => flags.swap_greed = .Some(on)
+            'u' => flags.unicode = .Some(on)
+            'R' => flags.crlf = .Some(on)
+            _ => flags.spaced = .Some(on)
+        }
+        if !p.bump() { fail fault("expected flag but got end of regex", p.here()) }
+    }
+    if dangling is .Some(span) { fail fault("dangling flag negation operator", span) }
+    flags
+}
+
+/// Takes the expression that a repetition operator applies to.
+priv fn Parser.take_operand(mut p: Parser, mut run: Run) -> u32 fails { Fault } {
+    let .Some(body) = run.parts.try_pop() else {
+        fail fault("repetition operator missing expression", p.here())
+    }
+    if p.ast.nodes[body.to_u64()] is .Empty | .Flags(_) {
+        fail fault("repetition operator missing expression", p.here())
+    }
+    body
+}
+
+priv fn Parser.push_repeat(mut p: Parser, mut run: Run, min: u32, max: Option<u32>, body: u32) {
+    let from = p.ast.spans[body.to_u64()].from
+    run.parts.push(p.node(.Repeat { min, max, body }, p.since(from)))
+}
+
+priv fn Parser.parse_repeat(mut p: Parser, mut run: Run, min: u32, max: Option<u32>) fails { Fault } {
+    let body = p.take_operand(mut run)?
+    if p.bump() && p.c == '?' { let _ = p.bump() }
+    p.push_repeat(mut run, min, max, body)
+}
+
+priv fn Parser.parse_counted(mut p: Parser, mut run: Run) fails { Fault } {
+    let start = p.pos
+    let body = p.take_operand(mut run)?
+    let unclosed = "unclosed counted repetition"
+    if !p.bump_and_space() { fail fault(unclosed, p.since(start)) }
+    let low = try p.parse_decimal()
+    if p.is_end() { fail fault(unclosed, p.since(start)) }
+    let min: u32 = 0
+    let max: Option<u32> = .None
+    if p.c == ',' {
+        if !p.bump_and_space() { fail fault(unclosed, p.since(start)) }
+        min = low?
+        if p.c != '}' { max = .Some(p.parse_decimal()?) }
+    } else {
+        min = low?
+        max = .Some(min)
+    }
+    if p.is_end() || p.c != '}' { fail fault(unclosed, p.since(start)) }
+    if p.bump_and_space() && p.c == '?' { let _ = p.bump() }
+    if max is .Some(m) && min > m {
+        fail fault("invalid repetition count range, the start must be <= the end", p.since(start))
+    }
+    p.push_repeat(mut run, min, max, body)
+}
+
+priv fn Parser.parse_decimal(mut p: Parser) -> u32 fails { Fault } {
+    while !p.is_end() && std.text.is_whitespace(std.text.Char(p.c)) { let _ = p.bump() }
+    let start = p.pos
+    let digits: u64 = 0
+    let value: u64 = 0
+    while !p.is_end() && p.c >= '0' && p.c <= '9' {
+        digits += 1
+        value = std.num.min(value * 10 + (p.c - '0').to_u64(), 4_294_967_296)
+        let _ = p.bump_and_space()
+    }
+    let span = p.since(start)
+    while !p.is_end() && std.text.is_whitespace(std.text.Char(p.c)) { let _ = p.bump_and_space() }
+    if digits == 0 { fail fault("repetition quantifier expects a valid decimal", span) }
+    if value > 4_294_967_295 { fail fault("decimal literal invalid", span) }
+    value.to_u32()
+}
+
+priv fn Parser.parse_primitive(mut p: Parser) -> u32 fails { Fault } {
+    if p.c == '\\' {
+        return match p.parse_escape()? {
+            .Char(s) => p.node(.Char(s), s.span)
+            .Assert(a, span) => p.node(.Assert(a), span)
+            .Perl(c) => p.node(.Perl(c), c.span)
+            .Prop(c) => {
+                let span = c.span
+                p.node(.Prop(c.clone()), span)
+            }
+        }
+    }
+    let span = p.char_span()
+    let c = p.c
+    let _ = p.bump()
+    match c {
+        '.' => p.node(.Dot, span)
+        '^' => p.node(.Assert(.StartLine), span)
+        '$' => p.node(.Assert(.EndLine), span)
+        _ => p.node(.Char(Scalar { c, span }), span)
+    }
+}
+
+/// What a backslash sequence stands for.
+priv enum Escape {
+    Char(Scalar)
+    Assert(Assert, Span)
+    Perl(PerlClass)
+    Prop(Property)
+}
+
+priv fn Escape.span(e: Escape) -> Span {
+    match e {
+        .Char(s) => s.span
+        .Assert(_, span) => span
+        .Perl(c) => c.span
+        .Prop(c) => c.span
+    }
+}
+
+priv fn Parser.parse_escape(mut p: Parser) -> Escape fails { Fault } {
+    let start = p.pos
+    if !p.bump() {
+        fail fault("incomplete escape sequence, reached end of pattern prematurely", p.since(start))
+    }
+    let c = p.c
+    if c >= '0' && c <= '9' {
+        fail fault("backreferences are not supported", Span { from: start, to: p.after() })
+    }
+    match c {
+        'x' | 'u' | 'U' => {
+            let s = p.parse_hex()?
+            s.span.from = start
+            return .Char(s)
+        }
+        'p' | 'P' => {
+            let property = p.parse_property()?
+            property.span.from = start
+            return .Prop(move property)
+        }
+        'd' | 's' | 'w' | 'D' | 'S' | 'W' => {
+            let _ = p.bump()
+            let kind: Perl = match c {
+                'd' | 'D' => .Digit
+                's' | 'S' => .Space
+                _ => .Word
+            }
+            return .Perl(PerlClass { kind, negated: c < 'a', span: p.since(start) })
+        }
+        _ => {}
+    }
+    let _ = p.bump()
+    let span = p.since(start)
+    let is_letter = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+    if c < 128 && !is_letter && c != '<' && c != '>' { return .Char(Scalar { c, span }) }
+    match c {
+        'a' => .Char(Scalar { c: 7, span })
+        'f' => .Char(Scalar { c: 12, span })
+        't' => .Char(Scalar { c: 9, span })
+        'n' => .Char(Scalar { c: 10, span })
+        'r' => .Char(Scalar { c: 13, span })
+        'v' => .Char(Scalar { c: 11, span })
+        'A' => .Assert(.StartText, span)
+        'z' => .Assert(.EndText, span)
+        'b' => {
+            let kind: Assert = .Word
+            if p.c == '{' && p.parse_boundary(start)? is .Some(k) { kind = k }
+            .Assert(kind, p.since(start))
+        }
+        'B' => .Assert(.NotWord, span)
+        '<' => .Assert(.WordStart, span)
+        '>' => .Assert(.WordEnd, span)
+        _ => fail fault("unrecognized escape sequence", span)
+    }
+}
+
+/// `\b{start}` and its kind. Anything that cannot be one stays for the counted repetition.
+priv fn Parser.parse_boundary(mut p: Parser, from: Pos) -> Option<Assert> fails { Fault } {
+    let start = p.pos
+    if !p.bump_and_space() {
+        fail fault("found either the beginning of a special word boundary or a bounded repetition on a \\b with an opening brace, but no closing brace", p.since(from))
+    }
+    let inner = p.pos
+    if !is_boundary_char(p.c) {
+        p.seek(start)
+        return .None
+    }
+    let name = ""
+    while !p.is_end() && is_boundary_char(p.c) {
+        name.push_scalar(p.c)
+        let _ = p.bump_and_space()
+    }
+    if p.is_end() || p.c != '}' {
+        fail fault("special word boundary assertion is either unclosed or contains an invalid character", p.since(start))
+    }
+    let end = p.pos
+    let _ = p.bump()
+    match name {
+        "start" => .Some(.WordStart)
+        "end" => .Some(.WordEnd)
+        "start-half" => .Some(.WordStartHalf)
+        "end-half" => .Some(.WordEndHalf)
+        _ => fail fault("unrecognized special word boundary assertion, valid choices are: start, end, start-half or end-half", Span { from: inner, to: end })
+    }
+}
+
+priv fn is_boundary_char(c: u32) -> bool { (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '-' }
+
+priv fn hex_value(c: u32) -> Option<u32> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10) }
+    .None
+}
+
+/// `None` for a surrogate or a value above U+10FFFF.
+priv fn as_scalar(value: u64) -> Option<u32> {
+    if value > 0x10FFFF || (value >= 0xD800 && value < 0xE000) { .None } else { .Some(value.to_u32()) }
+}
+
+priv fn Parser.parse_hex(mut p: Parser) -> Scalar fails { Fault } {
+    let digits: u64 = match p.c {
+        'x' => 2
+        'u' => 4
+        _ => 8
+    }
+    let is_byte = p.c == 'x'
+    let eof = "incomplete escape sequence, reached end of pattern prematurely"
+    if !p.bump_and_space() { fail fault(eof, p.here()) }
+    let value: u64 = 0
+    if p.c != '{' {
+        let start = p.pos
+        for i in 0..digits {
+            if i > 0 && !p.bump_and_space() { fail fault(eof, p.here()) }
+            let digit = hex_value(p.c) ?? fail fault("invalid hexadecimal digit", p.char_span())
+            value = value * 16 + digit.to_u64()
+        }
+        let _ = p.bump_and_space()
+        let span = p.since(start)
+        let c = as_scalar(value) ?? fail fault("hexadecimal literal is not a Unicode scalar value", span)
+        return Scalar { c, is_byte, span }
+    }
+    let brace = p.pos
+    let start = p.after()
+    let count: u64 = 0
+    while p.bump_and_space() && p.c != '}' {
+        let digit = hex_value(p.c) ?? fail fault("invalid hexadecimal digit", p.char_span())
+        value = std.num.min(value * 16 + digit.to_u64(), 0x1_0000_0000)
+        count += 1
+    }
+    if p.is_end() { fail fault(eof, p.since(brace)) }
+    let end = p.pos
+    let _ = p.bump_and_space()
+    if count == 0 { fail fault("hexadecimal literal empty", p.since(brace)) }
+    let c = as_scalar(value) ?? fail fault("hexadecimal literal is not a Unicode scalar value", Span { from: start, to: end })
+    Scalar { c, span: p.since(start) }
+}
+
+priv fn Parser.parse_property(mut p: Parser) -> Property fails { Fault } {
+    let negated = p.c == 'P'
+    let eof = "incomplete escape sequence, reached end of pattern prematurely"
+    if !p.bump_and_space() { fail fault(eof, p.here()) }
+    let name = ""
+    if p.c != '{' {
+        let start = p.pos
+        if p.c == '\\' { fail fault("invalid Unicode character class", p.char_span()) }
+        name.push_scalar(p.c)
+        let _ = p.bump_and_space()
+        return Property { name: move name, negated, span: p.since(start) }
+    }
+    let start = p.after()
+    while p.bump_and_space() && p.c != '}' { name.push_scalar(p.c) }
+    if p.is_end() { fail fault(eof, p.here()) }
+    let _ = p.bump()
+    let span = p.since(start)
+    for mark in ["!=", ":", "="] {
+        if (try name.find(mark)) is .Ok(at) {
+            let value = name[at + mark.len()..].clone()
+            let before = name[..at].clone()
+            return Property { name: move before, value: .Some(move value), negated: negated != (mark == "!="), span }
+        }
+    }
+    Property { name: move name, negated, span }
+}
+
+/// Parses `[..]` and answers whether it is negated, and its body.
+priv fn Parser.parse_class(mut p: Parser) -> (bool, u32) fails { Fault } {
+    let run = p.new_run()
+    while true {
+        p.bump_space()
+        if p.is_end() { fail p.unclosed_class() }
+        if p.c == '[' {
+            if !p.classes.is_empty() && p.parse_ascii_class(mut run) { continue }
+            run = p.open_class(move run)?
+        } else if p.c == ']' {
+            let last = p.finish_union(move run)
+            let body = p.finish_op(last)
+            let .Some(top) = p.classes.try_pop() else { return (false, body) }
+            let _ = p.bump()
+            match move top {
+                .Class { before, span, negated } => {
+                    if p.classes.is_empty() { return (negated, body) }
+                    run = move before
+                    let whole = p.since(span.from)
+                    let nested = p.item(.Class { negated, body }, whole)
+                    p.push_item(mut run, nested)
+                }
+                .Op { .. } => return (false, body)
+            }
+        } else if p.bump_if("&&") {
+            run = p.push_op(.And, move run)
+        } else if p.bump_if("--") {
+            run = p.push_op(.Minus, move run)
+        } else if p.bump_if("~~") {
+            run = p.push_op(.Xor, move run)
+        } else {
+            let item = p.parse_range()?
+            p.push_item(mut run, item)
+        }
+    }
+    (false, 0)
+}
+
+priv fn Parser.push_item(mut p: Parser, mut run: Run, item: u32) {
+    let span = p.ast.item_spans[item.to_u64()]
+    if run.parts.is_empty() { run.span.from = span.from }
+    run.span.to = span.to
+    run.parts.push(item)
+}
+
+priv fn Parser.finish_union(mut p: Parser, move run: Run) -> u32 {
+    let Run { span, parts } = move run
+    if parts.len() == 1 { return parts[0] }
+    if parts.is_empty() { p.item(.Empty, span) } else { p.item(.Union(move parts), span) }
+}
+
+priv fn Parser.finish_op(mut p: Parser, rhs: u32) -> u32 {
+    let last = p.classes.len()
+    if last == 0 { return rhs }
+    if p.classes[last - 1] is .Op { op, lhs } {
+        let _ = p.classes.try_pop()
+        let span = Span { from: p.ast.item_spans[lhs.to_u64()].from, to: p.ast.item_spans[rhs.to_u64()].to }
+        return p.item(.Op { op, lhs, rhs }, span)
+    }
+    rhs
+}
+
+priv fn Parser.push_op(mut p: Parser, op: SetOp, move run: Run) -> Run {
+    let rhs = p.finish_union(move run)
+    let lhs = p.finish_op(rhs)
+    p.classes.push(.Op { op, lhs })
+    p.new_run()
+}
+
+priv fn Parser.unclosed_class(p: Parser) -> Fault {
+    let i = p.classes.len()
+    while i > 0 {
+        i -= 1
+        if p.classes[i] is .Class { span, .. } { return fault("unclosed character class", span) }
+    }
+    fault("unclosed character class", p.here())
+}
+
+priv fn Parser.open_class(mut p: Parser, move before: Run) -> Run fails { Fault } {
+    let start = p.pos
+    let unclosed = "unclosed character class"
+    if !p.bump_and_space() { fail fault(unclosed, p.since(start)) }
+    let negated = p.c == '^'
+    if negated && !p.bump_and_space() { fail fault(unclosed, p.since(start)) }
+    let run = p.new_run()
+    while p.c == '-' {
+        let span = p.char_span()
+        let item = p.item(.Char(Scalar { c: '-', span }), span)
+        p.push_item(mut run, item)
+        if !p.bump_and_space() { fail fault(unclosed, Span { from: start, to: start }) }
+    }
+    if run.parts.is_empty() && p.c == ']' {
+        let span = p.char_span()
+        let item = p.item(.Char(Scalar { c: ']', span }), span)
+        p.push_item(mut run, item)
+        if !p.bump_and_space() { fail fault(unclosed, p.since(start)) }
+    }
+    p.classes.push(.Class { before: move before, span: p.since(start), negated })
+    run
+}
+
+/// `[:name:]` inside a class. Answers `false`, and moves nothing, when it is not one.
+priv fn Parser.parse_ascii_class(mut p: Parser, mut run: Run) -> bool {
+    let start = p.pos
+    if p.text.matches_at(start.at, "[:") {
+        let _ = p.bump()
+        let _ = p.bump()
+        let negated = p.c == '^'
+        if negated { let _ = p.bump() }
+        let from = p.pos.at
+        while !p.is_end() && p.c != ':' { let _ = p.bump() }
+        let name = p.text[from..p.pos.at].clone()
+        if ascii_ranges(name) is .Some(_) && p.bump_if(":]") {
+            let item = p.item(.Ascii { name: move name, negated }, p.since(start))
+            p.push_item(mut run, item)
+            return true
+        }
+    }
+    p.seek(start)
+    false
+}
+
+priv fn Parser.parse_range(mut p: Parser) -> u32 fails { Fault } {
+    let first = p.parse_member()?
+    p.bump_space()
+    if p.is_end() { fail p.unclosed_class() }
+    if p.c != '-' || p.peek_space() == ']' || p.peek_space() == '-' {
+        let span = first.span()
+        return match first {
+            .Char(s) => p.item(.Char(s), span)
+            .Perl(c) => p.item(.Perl(c), span)
+            .Prop(c) => p.item(.Prop(c.clone()), span)
+            .Assert(_, _) => fail fault("invalid escape sequence found in character class", span)
+        }
+    }
+    if !p.bump_and_space() { fail p.unclosed_class() }
+    let last = p.parse_member()?
+    let .Char(from) = first else {
+        fail fault("invalid range boundary, must be a literal", first.span())
+    }
+    let .Char(to) = last else {
+        fail fault("invalid range boundary, must be a literal", last.span())
+    }
+    let span = Span { from: from.span.from, to: to.span.to }
+    if from.c > to.c { fail fault("invalid character class range, the start must be <= the end", span) }
+    p.item(.Range { from, to }, span)
+}
+
+priv fn Parser.parse_member(mut p: Parser) -> Escape fails { Fault } {
+    if p.c == '\\' { return p.parse_escape()? }
+    let span = p.char_span()
+    let c = p.c
+    let _ = p.bump()
+    .Char(Scalar { c, span })
+}
+
+/// Refuses nesting past the limit at the first node that goes too deep, in reading order. The
+/// recursion ends there, so its own depth is bounded.
+priv fn check_nesting(ast: Ast, at: u32, depth: u32) fails { Fault } {
+    let i = at.to_u64()
+    match ast.nodes[i] {
+        .Class { body, .. } => {
+            let d = deeper(ast.spans[i], depth)?
+            check_item_nesting(ast, body, d)?
+        }
+        .Repeat { body, .. } => check_nesting(ast, body, deeper(ast.spans[i], depth)?)?
+        .Group { body, .. } => check_nesting(ast, body, deeper(ast.spans[i], depth)?)?
+        .Alt(parts) => {
+            let d = deeper(ast.spans[i], depth)?
+            for x in parts { check_nesting(ast, x, d)? }
+        }
+        .Concat(parts) => {
+            let d = deeper(ast.spans[i], depth)?
+            for x in parts { check_nesting(ast, x, d)? }
+        }
+        _ => {}
+    }
+}
+
+priv fn check_item_nesting(ast: Ast, at: u32, depth: u32) fails { Fault } {
+    let i = at.to_u64()
+    match ast.items[i] {
+        .Class { body, .. } => check_item_nesting(ast, body, deeper(ast.item_spans[i], depth)?)?
+        .Union(parts) => {
+            let d = deeper(ast.item_spans[i], depth)?
+            for x in parts { check_item_nesting(ast, x, d)? }
+        }
+        .Op { lhs, rhs, .. } => {
+            let d = deeper(ast.item_spans[i], depth)?
+            check_item_nesting(ast, lhs, d)?
+            check_item_nesting(ast, rhs, d)?
+        }
+        _ => {}
+    }
+}
+
+priv fn deeper(span: Span, depth: u32) -> u32 fails { Fault } {
+    if depth >= NEST_LIMIT {
+        fail fault("exceed the maximum number of nested parentheses/brackets ($NEST_LIMIT)", span)
+    }
+    depth + 1
+}

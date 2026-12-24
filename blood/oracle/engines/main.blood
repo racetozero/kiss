@@ -42,10 +42,36 @@ priv fn edit(request: core.Json) -> core.Json {
     }
 }
 
+priv fn regex(request: core.Json) -> core.Json {
+    let options = rx.Options {
+        ignore_case: request.get_bool("ignoreCase") ?? false
+        literal: request.get_bool("literal") ?? false
+    }
+    try {
+        let re = rx.Regex.compile(request.get_str("pattern") ?? "", options)?
+        let m = re.matcher()
+        let matches = core.Json.array()
+        if request.get("hay") is .Some(hay) {
+            for i in 0..hay.count() {
+                let .Some(x) = hay.at(i) else { continue }
+                let bytes = std.bytes.Bytes.new()
+                let _ = bytes.push_hex_decoded(x.text()) ?? 0
+                matches.push(.Bool(m.is_match(re, bytes)))
+            }
+        }
+        let v = core.Json.object()
+        v.set("matches", move matches)
+        v
+    } catch {
+        e => failed(e.message)
+    }
+}
+
 priv fn answer(request: core.Json) -> core.Json {
     match request.get_str("op") ?? "" {
         "diff" => diff(request)
         "edit" => edit(request)
+        "regex" => regex(request)
         _ => failed("unknown op")
     }
 }

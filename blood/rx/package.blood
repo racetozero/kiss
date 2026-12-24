@@ -1,0 +1,10 @@
+/// Rust's `regex` dialect: the parser of `regex-syntax` 0.8.12 with its error texts, its Unicode
+/// tables, and a matcher that answers whether a pattern matches.
+///
+/// The error texts reach the model when it sends a wrong pattern, and the class rules decide what
+/// a search finds, so both follow the crate exactly. There are no match positions: no caller needs
+/// them.
+Package {
+    name: "rx"
+    caps: []
+}

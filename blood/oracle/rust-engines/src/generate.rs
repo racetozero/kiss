@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 
-pub struct Rng(u64);
+pub struct Rng(pub u64);
 
 impl Rng {
     pub fn below(&mut self, bound: usize) -> usize {
@@ -22,6 +22,7 @@ pub fn requests(kind: &str) -> Vec<Value> {
         "diff" => diffs(),
         "edit" => edits(),
         "truncate" => truncations(),
+        "regex" => crate::regexes::requests(),
         other => panic!("unknown kind {other}"),
     }
 }
