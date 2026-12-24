@@ -32,6 +32,7 @@ priv fn first_app(x: Ctx, first: FirstState, move editor: tui.Editor, move notif
         title: x.session.manager.with { mut m => m.session_name() }
     }
     if first.settings.markdown.code_block_indent is .Some(indent) { app.md.code_indent = indent.clone() }
+    app.md.max_links = MAX_GRAPH_LINKS
     // A Gantt chart without a start begins today.
     if (try std.time.local(std.time.Timestamp { ns: std.time.wall_ns() })) is .Ok(today) { app.md.today = .Some(std.time.days_from_civil(today.date)) }
 

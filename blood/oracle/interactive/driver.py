@@ -71,7 +71,8 @@ class Steps(Reply):
 
 
 class Provider:
-    """The model of a case. The request for a title comes at any time, so it has an answer of its own."""
+    """The model of a case. The request for a title comes at any time, so it has an answer of its own,
+    which comes after a quick answer to the prompt: the order of the two is part of the session."""
 
     def __init__(self, replies: list[Reply]) -> None:
         self.replies = replies
@@ -91,7 +92,7 @@ class Provider:
                     is_title = TITLE_PROMPT in body
                     reply = text("Say hello") if is_title else provider.replies[min(len(provider.requests), len(provider.replies) - 1)]
                     (provider.titles if is_title else provider.requests).append(body)
-                provider.stopped.wait(reply.delay)
+                provider.stopped.wait(0.3 if is_title else reply.delay)
                 try:
                     self.send_response(reply.status)
                     self.send_header("content-type", "text/event-stream" if reply.status == 200 else "application/json")

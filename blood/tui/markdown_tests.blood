@@ -305,6 +305,20 @@ test "incremental markdown reloads late link definitions" {
     assert same
 }
 
+test "a flowchart with too many links keeps its source" {
+    let r = dark()
+    r.max_links = 4
+    let graph = "```mermaid\ngraph LR\n  A --> B\n  B -.-> C\n  C ==> D\n```\n"
+    let drawn = std.text.join(r.render_with_state(graph, 80, false, .Streaming), "\n")
+    assert !drawn.contains("==>")
+    // Half as many are the limit while the answer still arrives.
+    assert std.text.join(r.render_with_state(graph, 80, true, .Streaming), "\n").contains("==>")
+    r.max_links = 2
+    let refused = std.text.join(r.render_with_state(graph, 80, false, .Streaming), "\n")
+    assert refused.contains("==>")
+    assert refused.contains("it has 3 links, and more than 2")
+}
+
 test "a growing document reads only its last blocks again" {
     let r = dark()
     let cache = StreamingMarkdownCache.new()

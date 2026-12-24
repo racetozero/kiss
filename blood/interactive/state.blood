@@ -169,6 +169,10 @@ pub struct OpenRun { pub run: u64, pub view_: parts.WorkflowView }
 /// `/accounts add` on the way: the next login for the provider becomes a new account.
 pub struct PendingAccount { pub provider: str, pub label: Option<str> }
 
+/// The largest flowchart that is drawn. The layout runs in the UI task, and one of 50 links takes a
+/// third of a second.
+priv const MAX_GRAPH_LINKS: u64 = 60
+
 /// The name of the session on its active branch, as the footer shows it. An older branch can lack the
 /// name that the window title has. It is read again only when the branch changed.
 pub struct BranchName {
@@ -316,6 +320,7 @@ pub fn App.apply_theme(mut app: App, move theme: tui.Theme) {
     app.md = tui.MarkdownRenderer.new(theme)
     app.md.code_indent = move indent
     app.md.today = today
+    app.md.max_links = MAX_GRAPH_LINKS
     app.editor.set_theme(theme.clone())
     app.theme = move theme
     app.cells.clear_rows()
