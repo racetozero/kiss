@@ -19,11 +19,16 @@ priv impl tui.Lines for Rows {
     fn line(r: Self, i: u64) -> view str { if i < r.live.len() { r.live[i] } else { r.tail[i - r.live.len()] } }
 }
 
-/// Draws a frame and appends the bytes for the terminal to `out`. When the terminal does not take
-/// them all, call [[tui.DiffRenderer.invalidate]].
-pub fn App.paint(mut app: App, mut r: tui.DiffRenderer, x: Ctx, width: u64, height: u64, mut out: std.bytes.Bytes) needs { coding.Io } {
+/// Draws a frame. The bytes for the terminal are the [[tui.DiffRenderer.output]]; when they are
+/// written, call [[App.painted]].
+pub fn App.paint(mut app: App, mut r: tui.DiffRenderer, x: Ctx, width: u64, height: u64) needs { coding.Io } {
     let tail = app.draw(x, width, Viewport.of(r))
-    out.push_bytes(r.render_frozen_frame(app.cells, app.cells.epoch(), Rows { live: app.cells.live_rows(), tail }, width, height))
+    let _ = r.render_frozen_frame(app.cells, app.cells.epoch(), Rows { live: app.cells.live_rows(), tail }, width, height)
+}
+
+/// Packs what has scrolled away with the last frame.
+pub fn App.painted(mut app: App, mut r: tui.DiffRenderer, width: u64) {
+    r.release_storage()
     app.cells.freeze(mut r, width)
 }
 

@@ -160,6 +160,9 @@ class Session:
         self.failures: list[str] = []
         self.status: int | None = None
         self.raw = bytearray()
+        self.pending = b""
+        # A measurement needs no screen.
+        self.paints = True
         self.started = time.monotonic()
         env = {
             "HOME": str(root / "home"), "PATH": "/usr/bin:/bin", "TMPDIR": str(root / "tmp"), "KISS_MODELS_FILE": str(root / "models.json"),
@@ -196,7 +199,9 @@ class Session:
                 self.status = os.waitpid(self.pid, 0)[1]
             return False
         self.raw += data
-        self.pending = getattr(self, "pending", b"") + data
+        if not self.paints:
+            return True
+        self.pending += data
         # A character can be cut at the end of a read.
         decoded = self.pending.decode(errors="ignore")
         keep = len(self.pending) - len(decoded.encode()) if len(self.pending) - len(decoded.encode()) < 4 else 0

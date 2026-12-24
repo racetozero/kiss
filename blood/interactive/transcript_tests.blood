@@ -42,6 +42,7 @@ test "a restored cell without its entry says so" {
 }
 
 /// xorshift64
+@derive(Copy)
 priv struct Dice { seed: u64 }
 
 pub fn Dice.next(mut d: Dice, bound: u64) -> u64 {
