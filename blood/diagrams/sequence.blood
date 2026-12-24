@@ -107,7 +107,7 @@ priv fn parse_sequence(source: str) -> Sequence fails { Refusal } {
     let s = Sequence { names: Map.new() }
     let open: Vec<Block> = []
     let team: Option<Team> = .None
-    let active: Map<str, Vec<(u64, u64)>> = Map.new()
+    let changes: Vec<ActiveChange> = []
     for raw in lines(source) {
         let line = trim(without_comment(raw))
         if line.is_empty() { continue }
@@ -132,14 +132,12 @@ priv fn parse_sequence(source: str) -> Sequence fails { Refusal } {
         }
         if after_keyword(line, "activate") is .Some(person) {
             if person.is_empty() { fail .Broken("`activate` directive missing participant") }
-            let starts = active.lookup(person) ?? []
-            starts.push((count, s.notes.len()))
-            active.insert(person.to_owned(), starts)
+            changes.push(ActiveChange { person: person.to_owned(), starts: true, at: count, note: s.notes.len() })
             continue
         }
         if after_keyword(line, "deactivate") is .Some(person) {
             if person.is_empty() { fail .Broken("`deactivate` directive missing participant") }
-            close_activation(mut s, mut active, person, less(count, 1))?
+            changes.push(ActiveChange { person: person.to_owned(), starts: false, at: less(count, 1) })
             continue
         }
         let head = first_word(lower)
@@ -206,21 +204,44 @@ priv fn parse_sequence(source: str) -> Sequence fails { Refusal } {
         let to = s.person(found.to)
         if to == NONE { to = s.add_person(found.to.clone(), found.to.clone()) }
         s.messages.push(Message { from, to, text: found.text.clone(), dashed: found.dashed, arrow: found.arrow })
-        if found.marker == '+' {
-            let starts = active.lookup(found.to) ?? []
-            starts.push((count, NONE))
-            active.insert(found.to.clone(), starts)
-        }
-        if found.marker == '-' { close_activation(mut s, mut active, found.from, count)? }
+        if found.marker == '+' { changes.push(ActiveChange { person: found.to.clone(), starts: true, at: count }) }
+        if found.marker == '-' { changes.push(ActiveChange { person: found.from.clone(), starts: false, at: count }) }
     }
     if !open.is_empty() {
         let kinds = [std.text.lower(block_name(b.kind)) for b in open]
         fail .Broken("unclosed block(s) at end of input: ${std.text.join(kinds, ", ")} (missing `end`)")
     }
-    let last = less(s.messages.len(), 1)
-    let names = active.keys_view().to_vec()
-    for name in names { while close_activation_if_open(mut s, mut active, name, last) {} }
+    pair_activations(mut s, changes)?
     s
+}
+
+/// An `activate` or `deactivate` statement, or the mark for one in a message.
+priv struct ActiveChange {
+    person: str
+    starts: bool
+    /// The message it belongs to.
+    at: u64
+    note: u64 = NONE
+}
+
+/// Joins each end with the last open start of the same participant. Starts that never end last until
+/// the last message.
+priv fn pair_activations(mut s: Sequence, changes: Vec<ActiveChange>) fails { Refusal } {
+    let open: Vec<ActiveChange> = []
+    for change in changes {
+        if change.starts {
+            open.push(change.clone())
+            continue
+        }
+        let at = open.len()
+        while at > 0 && open[at - 1].person != change.person { at -= 1 }
+        if at == 0 { fail .Broken("deactivate `${change.person}` with no matching activate") }
+        let start = open.remove(at - 1) ?? change.clone()
+        s.activations.push(Activation { person: start.person, start: start.at, note: start.note, end: change.at })
+    }
+    while open.try_pop() is .Some(start) {
+        s.activations.push(Activation { person: start.person.clone(), start: start.at, note: start.note, end: less(s.messages.len(), 1) })
+    }
 }
 
 /// The block's name in messages: that of the crate's Rust type.
@@ -234,18 +255,6 @@ priv fn block_name(kind: str) -> str {
         "break" => "Break"
         _ => kind.clone()
     }
-}
-
-priv fn close_activation(mut s: Sequence, mut active: Map<str, Vec<(u64, u64)>>, person: view str, end: u64) fails { Refusal } {
-    if !close_activation_if_open(mut s, mut active, person, end) { fail .Broken("deactivate `$person` with no matching activate") }
-}
-
-priv fn close_activation_if_open(mut s: Sequence, mut active: Map<str, Vec<(u64, u64)>>, person: view str, end: u64) -> bool {
-    let starts = active.lookup(person) ?? []
-    let .Some(start) = starts.try_pop() else { return false }
-    active.insert(person.to_owned(), starts)
-    s.activations.push(Activation { person: person.to_owned(), start: start.0, note: start.1, end })
-    true
 }
 
 /// `left of X: text`, `right of X: text`, `over X: text` or `over X,Y: text`.
@@ -483,10 +492,12 @@ priv fn active_widths(s: Sequence, depths: Vec<u64>) -> Vec<Vec<(u64, u64)>> {
     let out: Vec<Vec<(u64, u64)>> = []
     for list in mut events {
         list.sort()
-        let open: Vec<u64> = []
+        // How many bars are open at each depth.
+        let deepest: u64 = 0
+        for event in list { deepest = std.num.max(deepest, event.1) }
+        let open: Vec<u64> = Vec.filled(deepest + 1, 0)
         let changes: Vec<(u64, u64)> = []
         for (message, depth, opens) in list {
-            while open.len() <= depth { open.push(0) }
             if opens == 1 { open[depth] += 1 } else if open[depth] > 0 { open[depth] -= 1 }
             let width: u64 = 0
             for d in 0..open.len() { if open[d] > 0 { width = d * BAR_STEP + BAR } }

@@ -195,7 +195,7 @@ priv fn parse_days(s: view str, task: str) -> i64 fails { Refusal } {
         fail .Broken("gantt: task $task duration $shown is not an integer + unit")
     }
     if n <= 0 { fail .Broken("gantt: task $task duration must be > 0, got $n") }
-    if n > LAST_DAY { fail .Broken("gantt: task $task ends after the last day of the calendar; shorten it") }
+    n = std.num.min(n, LAST_DAY + 1)
     if s.ends_with("w") { n * 7 } else if s.ends_with("h") { (n + 23) / 24 } else { n }
 }
 

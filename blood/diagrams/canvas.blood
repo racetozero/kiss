@@ -89,27 +89,36 @@ fn Canvas.line(mut c: Canvas, row: u64, left: u64, right: u64, start: u32, end: 
     c.put(row, right, end)
 }
 
+/// Appends a row without the white space at its end.
+fn Canvas.push_row(c: Canvas, mut out: std.bytes.Bytes, row: u64) {
+    let from = row * c.width
+    let end = from + c.width
+    while end > from && is_blank(c.cells[end - 1]) && !(c.marks.contains(end - 1)) { end -= 1 }
+    for at in from..end {
+        let glyph = c.cells[at]
+        if glyph == CONTINUATION { continue }
+        if glyph < 128 { out.push_byte(glyph.to_u8()) } else { out.push_scalar(glyph) }
+        if !c.marks.is_empty() {
+            if c.marks.get_view(at) is .Some(marks) { out.push_str(marks) }
+        }
+    }
+}
+
+priv fn is_blank(glyph: u32) -> bool {
+    glyph <= ' ' && (glyph == CONTINUATION || glyph == ' ' || glyph >= 9 && glyph <= 13) || glyph > 127 && std.text.is_whitespace(std.text.Char(glyph))
+}
+
 /// The text without white space at the end of its lines and without empty lines at its end.
 fn Canvas.text(c: Canvas) -> str {
     let out = std.bytes.Bytes.with_capacity(c.cells.len() + c.height)
-    let ends: u64 = 0
+    let end: u64 = 0
     for row in 0..c.height {
-        let line = ""
-        for at in row * c.width..(row + 1) * c.width {
-            if c.cells[at] == CONTINUATION { continue }
-            line.push_scalar(c.cells[at])
-            if !c.marks.is_empty() {
-                if c.marks.get_view(at) is .Some(marks) { line.push(marks) }
-            }
-        }
-        let shown = trim_end(line)
-        if !shown.is_empty() {
-            for _ in 0..ends { out.push_byte('\n') }
-            ends = 0
-            out.push_str(shown)
-        }
-        ends += 1
+        if row > 0 { out.push_byte('\n') }
+        let before = out.len()
+        c.push_row(mut out, row)
+        if out.len() > before { end = out.len() }
     }
+    out.truncate(end)
     out.to_str() ?? ""
 }
 

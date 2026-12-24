@@ -61,10 +61,10 @@ priv fn parse_architecture(source: str) -> Graph fails { Refusal } {
     for (from, to) in edges {
         let ends: [u64; 2] = [NONE, NONE]
         for i in 0u64..2 {
-            let id = if i == 0 { from.clone() } else { to.clone() }
-            if places.lookup(id) is .Some(node) {
+            let node = places.lookup(if i == 0 { from } else { to }) ?? NONE
+            if node != NONE {
                 ends[i] = node
-            } else if names.lookup(id) is .Some(group) && !g.subgraphs[group].nodes.is_empty() {
+            } else if names.lookup(if i == 0 { from } else { to }) is .Some(group) && !g.subgraphs[group].nodes.is_empty() {
                 ends[i] = g.nodes.len() + group
             }
         }

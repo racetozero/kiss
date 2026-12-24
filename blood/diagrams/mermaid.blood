@@ -26,7 +26,7 @@ pub fn mermaid(source: str, width: u64) -> Option<str> {
 /// the local date in days from 1970-01-01, at which a `gantt` task without a start date starts.
 pub fn draw_mermaid(source: str, width: u64, complete: bool, today: Option<i64>) -> Drawing {
     try {
-        draw_kind(trim(source), width, complete, today)?
+        draw_kind(trim(source), std.num.min(width, MAX_WIDTH), complete, today)?
     } catch {
         Refusal.Empty => .Failed("empty or blank input")
         Refusal.Unknown(kind) => .Failed("unsupported diagram type: '$kind'")
@@ -80,6 +80,9 @@ priv fn finished(text: str) -> str {
 
 /// Space between levels and between the nodes of a level, widest first.
 priv const GAPS: [(u64, u64); 4] = [(6, 2), (4, 2), (2, 1), (1, 0)]
+
+/// Wider than any terminal. Some kinds fill the width they get.
+priv const MAX_WIDTH: u64 = 10_000
 
 priv const TOO_LARGE: str = "the diagram is too large to draw; split it into smaller diagrams"
 

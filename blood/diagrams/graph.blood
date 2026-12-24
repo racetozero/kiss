@@ -175,8 +175,8 @@ priv fn parallel_label_extra(g: Graph, groups: Vec<Vec<u64>>, sg: Subgraph) -> (
 
 /// How deep subgraphs may nest, and how often they may be visited from the outside in. A text can
 /// name one subgraph again inside itself or many times inside others; the crate never finishes then.
-priv const MAX_DEPTH: u64 = 200
-priv const MAX_VISITS: u64 = 20_000
+priv const MAX_DEPTH: u64 = 100
+priv const MAX_VISITS: u64 = 6000
 
 /// Whether the subgraphs form a tree, or something close enough to one to be walked as one.
 priv fn nesting_is_sound(g: Graph) -> bool {

@@ -401,7 +401,7 @@ priv fn pop_step(mut heap: Vec<Step>) -> Option<Step> {
 
 /// Draws the cheapest line between two cells. Turns, other lines and, for `back` edges, the area
 /// between the nodes cost more. `.None` when there is nothing to draw.
-fn Grid.route(mut g: Grid, from: Cell, to: Cell, across_first: bool, tip: u32, back: bool) -> Option<Vec<Cell>> {
+priv fn route_edge(mut g: Grid, from: Cell, to: Cell, across_first: bool, tip: u32, back: bool) -> Option<Vec<Cell>> {
     let start = g.at(from.col, from.row)
     let goal = g.at(to.col, to.row)
     if start == goal || start == NONE || goal == NONE { return .None }

@@ -24,10 +24,26 @@ RUST = "oracle/rust-diagrams/target/release/diagrams-oracle"
 BLOOD = "build/diagrams-oracle"
 
 
-def run(program, records):
+def run(program, records, limit=3600):
     data = "".join(records).encode()
-    done = subprocess.run([program], input=data, capture_output=True, timeout=3600, env={**os.environ, "TODAY": str((datetime.date.today() - datetime.date(1970, 1, 1)).days)})
+    done = subprocess.run([program], input=data, capture_output=True, timeout=limit, env={**os.environ, "TODAY": str((datetime.date.today() - datetime.date(1970, 1, 1)).days)})
     return done.returncode, done.stderr.decode(errors="replace"), done.stdout.decode().split("\0")[:-1]
+
+
+def run_rust_part(part):
+    """Results for some records. Where the crate never finishes or overflows the stack, `panic`."""
+    if not part:
+        return []
+    try:
+        code, _, results = run(RUST, part, 20 if len(part) == 1 else 60)
+        if code == 0:
+            return results
+    except subprocess.TimeoutExpired:
+        pass
+    if len(part) == 1:
+        return ["panic"]
+    half = len(part) // 2
+    return run_rust_part(part[:half]) + run_rust_part(part[half:])
 
 
 def run_rust(records):
@@ -35,9 +51,9 @@ def run_rust(records):
     path = "build/rust-oracle.pickle"
     known = pickle.load(open(path, "rb")) if os.path.exists(path) else {}
     missing = list(dict.fromkeys(r for r in records if r not in known))
-    parts = [missing[i :: os.cpu_count()] for i in range(os.cpu_count())]
-    with concurrent.futures.ThreadPoolExecutor() as pool:
-        for part, (_, _, results) in zip(parts, pool.map(lambda part: run(RUST, part), parts)):
+    parts = [missing[i : i + 20] for i in range(0, len(missing), 20)]
+    with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
+        for part, results in zip(parts, pool.map(run_rust_part, parts)):
             assert len(part) == len(results)
             known.update(zip(part, results))
     pickle.dump(known, open(path, "wb"))
@@ -97,4 +113,5 @@ def main():
     sys.exit(bool(bad))
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -7,10 +7,33 @@
 //! picture. `diagrams-oracle bench N` renders every case N times and prints the time instead.
 
 use mermaid_text::{Error, RenderOptions, detect::DiagramKind};
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Ends the program before a layout that never finishes has taken all memory.
+struct Limited;
+
+static USED: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Limited {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if USED.fetch_add(layout.size(), Ordering::Relaxed) > 3 << 30 {
+            std::process::exit(77);
+        }
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        USED.fetch_sub(layout.size(), Ordering::Relaxed);
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Limited = Limited;
 
 fn main() {
     match std::env::args().nth(1).as_deref() {

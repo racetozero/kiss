@@ -5,10 +5,11 @@
 namespace diagrams
 
 /// The math has no Unicode form: it is malformed, or uses TeX that the renderer does not know.
+@derive(Copy)
 priv struct NoForm {}
 
 /// Groups inside groups. Deeper input is refused, so hostile text cannot exhaust the stack.
-priv const MAX_MATH_DEPTH: u64 = 500
+priv const MAX_MATH_DEPTH: u64 = 200
 
 priv struct Symbol {
     name: str

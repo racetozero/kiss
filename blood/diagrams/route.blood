@@ -29,16 +29,16 @@ priv fn route_edges(mut g: Grid, direction: Direction, ends: Vec<Ends>, tips: Ve
     for (_, e) in order {
         let (from, to) = (ends[e].from, ends[e].to)
         let path = if back[e] {
-            g.route(from, to, across, tips[e], true)
+            route_edge(mut g, from, to, across, tips[e], true)
         } else if straight_is_free(g, from, to) {
-            g.route(from, to, across, tips[e], false)
+            route_edge(mut g, from, to, across, tips[e], false)
         } else {
             match better_elbow(g, from, to, across) {
-                .Some(first) => g.route(from, to, first, tips[e], false)
+                .Some(first) => route_edge(mut g, from, to, first, tips[e], false)
                 .None => {
                     let detour = path_below(g, from, to)
                     if detour.is_empty() {
-                        g.route(from, to, across, tips[e], false)
+                        route_edge(mut g, from, to, across, tips[e], false)
                     } else {
                         g.draw_path(detour, tips[e])
                         Option.Some(detour)

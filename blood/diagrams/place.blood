@@ -11,6 +11,7 @@ priv struct Plan {
     layers: Vec<Placed>
 }
 
+@derive(Copy)
 priv struct Bounds {
     subgraph: u64
     col: u64

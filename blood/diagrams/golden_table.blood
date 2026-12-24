@@ -1,0 +1,3879 @@
+/// Written by `oracle/diagrams/golden.py`; do not edit.
+namespace diagrams
+
+/// Sources and drawings at 80 columns.
+priv const GOLDEN: str = r###"erDiagram
+    CUSTOMER ||--o{ ORDER : places
+    ORDER ||--|{ LINE-ITEM : contains
+    CUSTOMER {
+        string name
+        string email PK
+    }
+    ORDER {
+        int    orderNumber   PK
+        date   orderDate
+        string customerEmail FK
+    }
+    LINE-ITEM {
+        string productCode
+        int    quantity
+        float  unitPrice
+    }
+
+=====
+ok
+                         places
+┌───────────────────┐              ┌───────────────────────────┐
+│     CUSTOMER      ┤1────────────*├           ORDER           ┤1┐
+├───────────────────┤              ├───────────────────────────┤ │
+│  string name      │              │  int    orderNumber   PK  │ │
+│  string email PK  │              │  date   orderDate         │ │
+└───────────────────┘              │  string customerEmail FK  │ │
+                                   └───────────────────────────┘ │
+                                                        contains │
+                                                                 │
+                                                                 │
+┌───────────────────────┐                                        │
+│       LINE-ITEM       ├+───────────────────────────────────────┘
+├───────────────────────┤
+│  string productCode   │
+│  int    quantity      │
+│  float  unitPrice     │
+└───────────────────────┘
+#####
+erDiagram
+    CUSTOMER ||--o{ ORDER : places
+    ORDER ||--|{ ITEM : contains
+    PRODUCT ||--o{ ITEM : describes
+    CATEGORY ||--o{ PRODUCT : groups
+    ACCOUNT ||--|| CUSTOMER : owns
+    INVOICE ||--|{ ORDER : bills
+    CUSTOMER { int id PK  string name }
+    ORDER    { int id PK  int customerId FK }
+    PRODUCT  { int id PK  string name  int categoryId FK }
+    CATEGORY { int id PK  string label }
+    ACCOUNT  { int id PK }
+    INVOICE  { int id PK }
+    ITEM     { int orderId FK  int productId FK }
+
+=====
+wide 95
+#####
+erDiagram
+    PARENT ||..o{ CHILD : optional
+    PARENT {
+        int id PK
+    }
+    CHILD {
+        int id PK
+        int parentId FK
+    }
+
+=====
+ok
+                 optional
+┌─────────────┐            ┌───────────────────┐
+│   PARENT    │1┄┄┄┄┄┄┄┄┄┄*│       CHILD       │
+├─────────────┤            ├───────────────────┤
+│  int id PK  │            │  int id       PK  │
+└─────────────┘            │  int parentId FK  │
+                           └───────────────────┘
+#####
+graph LR
+    A-->B
+    A-.->C
+    A==>D
+    A---E
+    A<-->F
+    A--oG
+    A--xH
+
+=====
+ok
+       ┌───┐
+    ┌─▸│ B │
+    │  └───┘
+    │
+    │
+    │
+    │  ┌───┐
+    │┌▸│ C │
+    │┆ └───┘
+    │┆
+    │┆
+    │┆
+    │┆ ┌───┐
+    │┆▸│ D │
+    │┆┃└───┘
+    │┆┃
+    └┤┃
+     ┆┃
+┌───┐┗┛┌───┐
+│ A │──│ E │
+└───┘◂┐└───┘
+    ┌┤│
+    │││
+    │││
+    │││┌───┐
+    ││▸│ F │
+    ││ └───┘
+    ││
+    ││
+    ││
+    ││ ┌───┐
+    │└○│ G │
+    │  └───┘
+    │
+    │
+    │
+    │  ┌───┐
+    └─×│ H │
+       └───┘
+#####
+graph LR
+    A[Square]
+    B(Round)
+    C((Circle))
+    D{Rhombus}
+    E[[Subroutine]]
+    F[(Database)]
+    G{{Hexagon}}
+    H[/Parallelogram/]
+    I[\BackSlash\]
+    J[/Trapezoid\]
+    K[\InvTrapezoid/]
+    L([Stadium])
+    M>Asymmetric]
+
+=====
+ok
+┌────────┐
+│ Square │
+└────────┘
+
+
+
+╭───────╮
+│ Round │
+╰───────╯
+
+
+
+╭──────────╮
+(  Circle  )
+╰──────────╯
+
+
+
+╱─────────╲
+│ Rhombus │
+╲─────────╱
+
+
+
+┌──────────────┐
+││ Subroutine ││
+└──────────────┘
+
+
+
+╭──────────╮
+│ ──────── │
+│ Database │
+╰──────────╯
+
+
+
+╱───────────╲
+<  Hexagon  >
+╲───────────╱
+
+
+
+╱─────────────────╱
+│  Parallelogram  │
+╱─────────────────╱
+
+
+
+╲─────────────╲
+│  BackSlash  │
+╲─────────────╲
+
+
+
+╱─────────────╲
+│  Trapezoid  │
+└─────────────┘
+
+
+
+╲────────────────╱
+│  InvTrapezoid  │
+└────────────────┘
+
+
+
+╭───────────╮
+(  Stadium  )
+╰───────────╯
+
+
+
+┌──────────────┐
+│  Asymmetric  ⟩
+└──────────────┘
+#####
+graph LR
+    App --> DB[(PostgreSQL)]
+    App --> Cache[(Redis)]
+    App --> Queue[(RabbitMQ)]
+    Queue --> Worker[Worker]
+    Worker --> DB
+
+=====
+ok
+         ╭───────╮
+         │ ───── │
+        ▸│ Redis │
+        │╰───────╯
+        │
+        │
+        │                          ╭────────────╮
+┌─────┐─┘╭──────────╮  ┌────────┐ ▸│ ────────── │
+│ App │─┐│ ──────── │ ▸│ Worker │─▸│ PostgreSQL │
+└─────┘─▸│ RabbitMQ │─┘└────────┘ │╰────────────╯
+        │╰──────────╯             │
+        └─────────────────────────┘
+#####
+graph LR; A-->B-->C; C-->A
+
+=====
+ok
+┌───┐         ┌───┐
+│ A │─┐┌───┐ ▸│ C │
+└─▴─┘ ▸│ B │─┘└─┬─┘
+  │    └───┘    ┘
+  └─────────────┘
+#####
+graph TD
+    Idle -->|event| Running
+    Running -->|done| Done
+    Running -->|error| Failed
+    Failed -->|retry| Idle
+
+=====
+ok
+              ┌──────┐
+              │ Idle │◂────┐
+              └──────┘     │
+                  │        │
+                  │event   │
+                  │        │
+                ┌─┘        │
+           ┌────▾────┐     │
+           │ Running │     │retry
+           └─────────┘     │
+          ┌────┘ └────┐    │
+     done │           │error
+          │           │    │
+          │           │    │
+      ┌───▾──┐   ┌────▾───┐│
+      │ Done │   │ Failed ├┘
+      └──────┘   └────────┘
+#####
+flowchart LR
+    A[Start] --> B{Decision}
+    B -->|yes| C[Build]
+    B -->|no| D[Skip]
+    C --> E[Deploy]
+    D --> E
+
+=====
+ok
+                             ┌───────┐
+                            ▸│ Build │───┐
+                          yes└───────┘   │
+┌───────┐    ╱──────────╲───┘            ▸┌────────┐
+│ Start │───▸│ Decision │ no              │ Deploy │
+└───────┘    ╲──────────╱───┐            ▸└────────┘
+                            │┌──────┐    │
+                            ▸│ Skip │────┘
+                             └──────┘
+#####
+graph LR
+subgraph CI
+    L[Lint] ==> B[Build] ==> T[Test]
+end
+T ==>|pass| D[Deploy]
+T -.->|skip| D
+
+=====
+ok
+ ╭─CI────────────────────────────────╮
+ │                                   │   pass
+ │ ┌──────┐    ┌───────┐    ┌──────┐━┼━━━━━━━━━▸┌────────┐
+ │ │ Lint │━━━▸│ Build │━━━▸│ Test │ │   skip   │ Deploy │
+ │ └──────┘    └───────┘    └──────┘┄┼┄┄┄┄┄┄┄┄┄▸└────────┘
+ │                                   │
+ ╰───────────────────────────────────╯
+#####
+flowchart LR
+    classDef hot fill:#f33,stroke:#900,color:#fff
+    classDef cold fill:#39f,stroke:#039,color:#fff
+    A[input] --> B[transform]:::hot
+    B --> C[cache]:::cold
+    C --> D[output]
+
+=====
+ok
+┌───────┐  ┌───────────┐  ┌───────┐  ┌────────┐
+│ input │─▸│ transform │─▸│ cache │─▸│ output │
+└───────┘  └───────────┘  └───────┘  └────────┘
+#####
+graph LR
+subgraph SG[Group]
+  A --> B
+end
+B -->|"not wired to"| C
+
+=====
+ok
+ ╭─Group──────────╮
+ │                │not wired to
+ │ ┌───┐    ┌───┐ │    ┌───┐
+ │ │ A │───▸│ B │─┼───▸│ C │
+ │ └───┘    └───┘ │    └───┘
+ │                │
+ ╰────────────────╯
+#####
+graph LR
+    A-->C
+    B-->D
+    A-->D
+    B-->C
+
+=====
+ok
+┌───┐──▸┌───┐
+│ A │   │ C │
+└───┘─┬▸└───┘
+     ┌┘│
+     │ │
+     │ │
+┌───┐│ ▸┌───┐
+│ B │   │ D │
+└───┘──▸└───┘
+#####
+graph LR
+    A[App]-->DB[(Database)]-->B[Cache]-->C[Output]
+
+=====
+ok
+┌─────┐  ╭──────────╮  ┌───────┐  ┌────────┐
+│ App │─┐│ ──────── │ ▸│ Cache │─▸│ Output │
+└─────┘ ▸│ Database │─┘└───────┘  └────────┘
+         ╰──────────╯
+#####
+graph TD
+    A[Start]-->B{Ok?}
+    B-->|Yes|C[Go]
+    B-->|No|D[Stop]
+
+=====
+ok
+          ┌───────┐
+          │ Start │
+          └───────┘
+              │
+              │
+              │
+              │
+           ╱──▾──╲
+           │ Ok? │
+           ╲─────╱
+         ┌───┘ └───┐
+     Yes │         │No
+         │         │
+         │         │
+      ┌──▾─┐   ┌───▾──┐
+      │ Go │   │ Stop │
+      └────┘   └──────┘
+#####
+graph LR
+    subgraph Infra
+        DB[(Postgres)]
+        Cache[(Redis)]
+    end
+    subgraph Services
+        API[API Server]
+        Worker[Worker]
+    end
+    API-->DB
+    API-->Cache
+    Worker-->DB
+    Worker-->Cache
+    LB[Load Balancer]-->API
+    LB-->Worker
+
+=====
+ok
+                    ╭─Services───────╮    ╭─Infra────────╮
+                    │                │    │              │
+                    │ ┌────────────┐─┼────┼┐╭──────────╮ │
+                    │▸│ API Server │ │    │▸│ ──────── │ │
+                    ││└────────────┘─┼────┼┐│ Postgres │ │
+┌───────────────┐───┼┘               │    ├▸╰──────────╯ │
+│ Load Balancer │   │                │    ││             │
+└───────────────┘───┼┐               │    ││             │
+                    ││┌────────┐─────┼────┤│             │
+                    │▸│ Worker │     │    ││╭───────╮    │
+                    │ └────────┘│    │    │▸│ ───── │    │
+                    │           │    │    │ │ Redis │    │
+                    ╰────────────────╯────┼▸╰───────╯    │
+                                          │              │
+                                          ╰──────────────╯
+#####
+graph LR
+subgraph SG[Supervisor]
+  A-->B
+  B-->|panics|A
+  C-->|creates|B
+end
+
+=====
+ok
+ ╭─Supervisor─────╮
+ │                │
+ │ ┌───┐          │
+ │ │ A │───┐      │
+ │ └─▴─┘   │      │
+ │┌──┘     ▸┌───┐ │
+ ││         │ B │ │
+ ││        ▸└─┬─┘ │
+ ││┌───┐ creates  │
+ │││ C │───┘  │   │
+ ││└───┘   panics │
+ │└───────────┘   │
+ ╰────────────────╯
+#####
+flowchart LR
+    A --> B
+    A -.-> C
+    A ==> D
+    A -- "labelled" --> E
+    A -. "dashed label" .-> F
+    A == "thick label" ==> G
+
+=====
+ok
+         ┌───┐
+       ┌▸│ B │
+       │ └───┘
+       │
+       │
+       │
+       │ ┌───┐
+     ┌┄┼▸│ C │
+     ┆ │ └───┘
+     ┆ │
+     ┆ │
+     ┆ │
+     ┆ │ ┌───┐
+     ┆ │▸│ D │
+     ┆ │┃└───┘
+┌───┐└─┘┃
+│ A │┏━━┛
+└───┘┣┄┄┐
+labelled┆┌───┐
+     ┣──▸│ E │
+     ┃  ┆└───┘
+     ┃  ┆
+dashed label
+     ┃  ┆
+     ┃  ┆┌───┐
+     ┃  ▸│ F │
+     ┃   └───┘
+     ┃
+     ┃
+thick label
+     ┃   ┌───┐
+     ┗━━▸│ G │
+         └───┘
+#####
+graph LR
+    A -- "solid quoted" --> B
+    A -. "dashed quoted" .-> C
+    A == "thick quoted" ==> D
+
+=====
+ok
+         ┌───┐
+        ▸│ B │
+        │└───┘
+        │
+        │
+        │solid quoted
+┌───┐───┘┌───┐
+│ A │┄┄┄▸│ C │
+└───┘━━━┓└───┘
+      dashed quoted
+        ┃
+thick quoted
+        ┃┌───┐
+        ▸│ D │
+         └───┘
+#####
+graph LR
+    A[Source] -- "edge label" --> B[Dest]
+    A --> G1[Gate1]
+    G1 --> B
+    G1 --> G2[Gate2]
+    G2 --> B
+
+=====
+ok
+                           ┌───────┐
+┌────────┐───┐┌───────┐───▸│ Gate2 │────▸┌──────┐
+│ Source │   ▸│ Gate1 │    └───────┘    ▸│ Dest │
+└────────┘─┐  └───────┘──edge label─────▸└──────┘
+           └────────────────────────────┘
+#####
+graph LR
+    A[Square Rect] -- Link text --> B((Circle))
+    A --> C(Round Rect)
+    B --> D{Rhombus}
+    C --> D
+
+=====
+ok
+                   ╭──────────╮
+                  ▸(  Circle  )─────┐
+                  │╰──────────╯     │
+┌─────────────┐───┘                 ▸╱─────────╲
+│ Square Rect │ Link text            │ Rhombus │
+└─────────────┘───┐                 ▸╲─────────╱
+                  │╭────────────╮   │
+                  ▸│ Round Rect │───┘
+                   ╰────────────╯
+#####
+graph TD
+    A["Line one<br/>Line two<br/>Line three"]-->B[End]
+
+=====
+ok
+  ┌────────────┐
+  │  Line one  │
+  │  Line two  │
+  │ Line three │
+  └────────────┘
+         │
+        ┌┘
+     ┌──▾──┐
+     │ End │
+     └─────┘
+#####
+graph TD
+    subgraph Outer
+        subgraph Inner
+            A-->B
+        end
+        B-->C
+    end
+    C-->D
+
+=====
+ok
+╭─Outer─────╮
+│           │
+│ ╭─Inner─╮ │
+│ │       │ │
+│ │ ┌───┐ │ │
+│ │ │ A │ │ │
+│ │ └───┘ │ │
+│ │   │   │ │
+│ │   │   │ │
+│ │ ┌─▾─┐ │ │
+│ │ │ B │ │ │
+│ │ └───┘ │ │
+│ │   │   │ │
+│ ╰───────╯ │
+│     │     │
+│     │     │
+│   ┌─▾─┐   │
+│   │ C │   │
+│   └───┘   │
+│     │     │
+╰───────────╯
+      │
+      │
+    ┌─▾─┐
+    │ D │
+    └───┘
+#####
+graph LR
+    subgraph Sub
+        direction TD
+        X-->Y-->Z
+    end
+    A-->Sub
+
+=====
+ok
+   ┌───┐    ┌─────┐
+   │ A │───▸│ Sub │
+ ╭─└ub─┘─╮  └─────┘
+ │       │
+ │ ┌───┐ │
+ │ │ X │ │
+ │ └───┘ │
+ │   │   │
+ │   │   │
+ │ ┌─▾─┐ │
+ │ │ Y │ │
+ │ └───┘ │
+ │   │   │
+ │   │   │
+ │ ┌─▾─┐ │
+ │ │ Z │ │
+ │ └───┘ │
+ │       │
+ ╰───────╯
+#####
+graph LR; A-->B-->C
+
+=====
+ok
+┌───┐  ┌───┐  ┌───┐
+│ A │─▸│ B │─▸│ C │
+└───┘  └───┘  └───┘
+#####
+graph TD; A-->B-->C
+
+=====
+ok
+  ┌───┐
+  │ A │
+  └───┘
+    │
+    │
+  ┌─▾─┐
+  │ B │
+  └───┘
+    │
+    │
+  ┌─▾─┐
+  │ C │
+  └───┘
+#####
+graph LR
+    subgraph SG[My Group]
+        A-->B
+    end
+    B-->C
+
+=====
+ok
+ ╭─My Group─────╮
+ │              │
+ │ ┌───┐  ┌───┐ │  ┌───┐
+ │ │ A │─▸│ B │─┼─▸│ C │
+ │ └───┘  └───┘ │  └───┘
+ │              │
+ ╰──────────────╯
+#####
+flowchart TB
+    subgraph frontend [Frontend]
+        UI[Browser UI]
+        SW[Service Worker]
+    end
+    subgraph backend [Backend]
+        API[REST API]
+        DB[(Postgres)]
+    end
+    UI --> API
+    SW --> API
+    API --> DB
+
+=====
+ok
+        ╭─Frontend────────────────────────────╮
+        │                                     │
+        │ ┌────────────┐   ┌────────────────┐ │
+        │ │ Browser UI │   │ Service Worker │ │
+        │ └────────────┘   └────────────────┘ │
+        │        └─────┐ ┌──────────┘         │
+        ╰─────────────────────────────────────╯
+                       │ │
+                       │ │
+                       │ │
+                ╭─Backend──────╮
+                │      │ │     │
+                │ ┌────▾─▾───┐ │
+                │ │ REST API │ │
+                │ └──────────┘ │
+                │       │      │
+                │       │      │
+                │ ╭─────▾────╮ │
+                │ │ ──────── │ │
+                │ │ Postgres │ │
+                │ ╰──────────╯ │
+                │              │
+                ╰──────────────╯
+#####
+graph LR
+subgraph Supervisor
+    direction TB
+    F[Factory] -->|creates| W[Worker]
+    W -->|panics| F
+end
+W -->|beat| HB[Heartbeat]
+HB --> WD[Watchdog]
+
+=====
+ok
+ ╭─Supervisor───────────╮
+ │                      │
+ │ ┌─────────┐          │
+ │ │ Factory │◂         │
+ │ └─────────┘│         │
+ │      │creates        │
+ │      │     │panics   │
+ │ ┌────▾───┐ │         │
+ │ │ Worker ├┌┘  beat   │    ┌───────────┐    ┌──────────┐
+ │ └────────┘└──────────┼───▸│ Heartbeat │───▸│ Watchdog │
+ │                      │    └───────────┘    └──────────┘
+ ╰──────────────────────╯
+#####
+flowchart TB
+    subgraph Alpha
+        A1[Short]
+        A2[A very wide label that forces the subgraph border to be wide]
+        A3[Short]
+        A1 --> A2 --> A3
+    end
+    subgraph Beta
+        B1[Short]
+        B2[Short]
+        B3[Short]
+        B1 --> B2 --> B3
+    end
+
+=====
+ok
+╭─Alpha─────────────────────────────────╮ ╭─Beta──────╮
+│                                       │ │           │
+│               ┌───────┐               │ │ ┌───────┐ │
+│               │ Short │               │ │ │ Short │ │
+│               └───────┘               │ │ └───────┘ │
+│                   │                   │ │     │     │
+│                   │                   │ │     │     │
+│ ┌─────────────────▾─────────────────┐ │ │ ┌───▾───┐ │
+│ │ A very wide label that forces the │ │ │ │ Short │ │
+│ │    subgraph border to be wide     │ │ │ └───────┘ │
+│ └───────────────────────────────────┘ │ │     │     │
+│                   │                   │ │     │     │
+│                   │                   │ │     │     │
+│               ┌───▾───┐               │ │ ┌───▾───┐ │
+│               │ Short │               │ │ │ Short │ │
+│               └───────┘               │ │ └───────┘ │
+│                                       │ │           │
+╰───────────────────────────────────────╯ ╰───────────╯
+#####
+graph LR
+    subgraph Alpha
+        A1-->A2
+    end
+    subgraph Beta
+        B1-->B2
+    end
+    subgraph Gamma
+        G1-->G2
+    end
+    A2-->B1
+    B2-->G1
+
+=====
+ok
+ ╭─Alpha──────────╮   ╭─Beta───────────╮   ╭─Gamma──────────╮
+ │                │   │                │   │                │
+ │ ┌────┐  ┌────┐ │   │ ┌────┐  ┌────┐ │   │ ┌────┐  ┌────┐ │
+ │ │ A1 │─▸│ A2 │─┼───┼▸│ B1 │─▸│ B2 │─┼───┼▸│ G1 │─▸│ G2 │ │
+ │ └────┘  └────┘ │   │ └────┘  └────┘ │   │ └────┘  └────┘ │
+ │                │   │                │   │                │
+ ╰────────────────╯   ╰────────────────╯   ╰────────────────╯
+#####
+graph LR
+    A[Alpha]-->B[Bravo]-->C[Charlie]-->D[Delta]-->E[Echo]
+
+=====
+ok
+┌───────┐  ┌───────┐  ┌─────────┐  ┌───────┐  ┌──────┐
+│ Alpha │─▸│ Bravo │─▸│ Charlie │─▸│ Delta │─▸│ Echo │
+└───────┘  └───────┘  └─────────┘  └───────┘  └──────┘
+#####
+graph LR
+subgraph SG[Group]
+  A -->|"emitOutboxEvent<br/>(fire-and-forget)"| B
+end
+C --> D
+
+=====
+ok
+ ╭─Group──────────╮
+ │                │
+ │ ┌───┐    ┌───┐ │
+ │ │ A │───▸│ B │ │
+ │ └───┘    └───┘ │
+ │                │
+ ╰────────────────╯
+         emitOutboxEvent
+         (fire-and-forget)
+
+
+
+   ┌───┐    ┌───┐
+   │ C │───▸│ D │
+   └───┘    └───┘
+#####
+gantt
+    title A Gantt Diagram
+    dateFormat YYYY-MM-DD
+    axisFormat %b %d
+    section Section A
+        Design        :a1, 2014-01-01, 30d
+        Implementation:after a1, 20d
+    section Section B
+        Testing       :2014-02-15, 15d
+        Deployment    :3d
+
+=====
+ok
+Gantt: A Gantt Diagram (2014-01-01 → 2014-03-04, 63 days)
+
+                  Jan 01  Jan 15  Jan 29  Feb 12  Feb 
+
+Section A
+  Design          █████████████████░░░░░░░░░░░░░░░░░░░  [Jan 01 → Jan 30, 30d]
+  Implementation  ░░░░░░░░░░░░░░░░░████████████░░░░░░░  [Jan 31 → Feb 19, 20d]
+
+Section B
+  Testing         ░░░░░░░░░░░░░░░░░░░░░░░░░░████████░░  [Feb 15 → Mar 01, 15d]
+  Deployment      ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░██  [Mar 02 → Mar 04, 3d]
+#####
+gantt
+    title Software Release v2
+    dateFormat YYYY-MM-DD
+    axisFormat %m-%d
+    section Design
+      Research       :r1, 2024-01-01, 7d
+      Wireframes     :after r1, 5d
+    section Development
+      Backend        :b1, 2024-01-13, 14d
+      Frontend       :after b1, 10d
+    section QA
+      Testing        :2024-02-06, 7d
+
+=====
+ok
+Gantt: Software Release v2 (2024-01-01 → 2024-02-12, 43 days)
+
+                  01-01   01-11   01-21    01-31   02-
+
+Design
+  Research        ██████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  [01-01 → 01-07, 7d]
+  Wireframes      ░░░░░░████░░░░░░░░░░░░░░░░░░░░░░░░░░  [01-08 → 01-12, 5d]
+
+Development
+  Backend         ░░░░░░░░░░███████████░░░░░░░░░░░░░░░  [01-13 → 01-26, 14d]
+  Frontend        ░░░░░░░░░░░░░░░░░░░░░░████████░░░░░░  [01-27 → 02-05, 10d]
+
+QA
+  Testing         ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░██████  [02-06 → 02-12, 7d]
+#####
+gitGraph
+    commit id: "init"
+    branch hotfix
+    checkout hotfix
+    commit id: "patch"
+    checkout main
+    cherry-pick id: "patch"
+    commit tag: "v1.1"
+
+=====
+ok
+*    init
+╭─╮
+│ *  patch
+C │  c2
+* │  c3 [v1.1]
+main hotfix
+#####
+gitGraph
+    commit
+    commit id: "second"
+    branch develop
+    checkout develop
+    commit
+    commit id: "feature-x"
+    checkout main
+    merge develop
+    commit tag: "v1.0"
+
+=====
+ok
+*    c0
+*    second
+╭─╮
+│ *  c2
+│ *  feature-x
+╰─╯
+M │  c4
+* │  c5 [v1.0]
+main develop
+#####
+stateDiagram-v2
+[*] --> named_cond
+state named_cond <<choice>>
+named_cond --> Pass: ok
+named_cond --> Fail: error
+Fail --> [*]
+Pass --> Done
+Done --> [*]
+[*] --> <<choice>>
+<<choice>> --> Open: start
+<<choice>> --> Closed: stop
+Open --> [*]
+Closed --> [*]
+
+=====
+ok
+                             ╭──────╮
+                            ▸│ Pass │──────┐
+                            │╰──────╯      │
+                            │              │
+                            │              │
+                          ok│              │╭──────╮
+           ╱────────────╲───┘╭──────╮      ▸│ Done │─────┐
+          ▸│ named_cond │   ▸│ Fail ││      ╰──────╯     │
+          │╲────────────╱───┘╰──────╯│                   │╭───────╮
+╭─────╮───┘               error      └───────────────────▸│╭─────╮│
+(  ●  )                                                 ┌▸││  ●  ││
+╰─────╯───┐          start                              │▸│╰─────╯│
+          │╱──╲─────────────┐╭──────╮                   ││╰───────╯
+          ▸│  │      stop   ▸│ Open │───────────────────┘│
+           ╲──╱─────────────┐╰──────╯                    │
+                            │                            │
+                            │                            │
+                            │                            │
+                            │╭────────╮                  │
+                            ▸│ Closed │──────────────────┘
+                             ╰────────╯
+#####
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Running : start
+    Running --> Paused : pause
+    Paused --> Running : resume
+    Running --> Idle : stop
+    Idle --> [*]
+
+=====
+ok
+                        start
+╭─────╮    ╭──────╮──────────┐╭─────────╮     pause  ╭────────╮
+(  ●  )───▸│ Idle │          ▸│ Running │───────────▸│ Paused │
+╰─────╯    ╰───▴──╯│          ╰────▴────╯            ╰────────╯
+               │   │               ┴┐                     ┘────┐
+               │   │               ││                ╭───────╮ │
+               │   │               ││                │╭─────╮│ │
+               │   └───────────────┼┼───────────────▸││  ●  ││ │
+               │                   ││                │╰─────╯│ │
+               │                 stop                ╰───────╯ │
+               └───────────────────┘└──────────────────────────┘
+                                                            resume
+#####
+stateDiagram-v2
+    state route_check <<choice>>
+    [*] --> route_check
+    route_check --> Cached : hit
+    route_check --> Origin : miss
+    Cached --> [*]
+    Origin --> [*]
+
+=====
+ok
+                              ╭────────╮
+                             ▸│ Cached │───┐
+                           hit╰────────╯   │╭───────╮
+╭─────╮    ╱─────────────╲───┘             ▸│╭─────╮│
+(  ●  )───▸│ route_check │ miss             ││  ●  ││
+╰─────╯    ╲─────────────╱───┐             ▸│╰─────╯│
+                             │╭────────╮   │╰───────╯
+                             ▸│ Origin │───┘
+                              ╰────────╯
+#####
+stateDiagram-v2
+    [*] --> CLOSED
+    CLOSED --> OPEN : 5 consecutive failures
+    OPEN --> HALF_OPEN : probe interval elapsed
+    HALF_OPEN --> CLOSED : probe succeeds
+    HALF_OPEN --> OPEN : probe fails (increased backoff)
+
+    CLOSED : All DB calls pass through
+    CLOSED : Counting consecutive failures
+    OPEN : DB calls skipped (sleep for probe interval)
+    OPEN : No writes attempted
+    HALF_OPEN : One probe call allowed through
+
+=====
+wide 82
+#####
+stateDiagram-v2
+direction LR
+[*] --> Active
+state Active {
+Idle --> Working
+Working --> Idle
+}
+Active --> [*]
+
+=====
+ok
+ ╭─Active────────────────╮
+ │                       │
+ │ ╭──────╮  ╭─────────╮ │
+ │ │ Idle │─▸│ Working │ │
+ │ ╰───▴──╯  ╰─────────╯ │
+ │     └──────────┘      │
+ ╰───────────────────────╯
+#####
+stateDiagram-v2
+[*] --> Active
+state Active {
+NumLockOff --> NumLockOn : EvNumLockPressed
+NumLockOn --> NumLockOff : EvNumLockPressed
+CapsLockOff --> CapsLockOn : EvCapsLockPressed
+CapsLockOn --> CapsLockOff : EvCapsLockPressed
+}
+
+=====
+ok
+ ╭─Active───────────────────────────────────────────────╮
+ │┌─────────────────────────EvNumLockPressed───────────┐│
+ ││╭────────────╮                        ╭───────────╮ ││
+ │││ NumLockOff │───────────────────────▸│ NumLockOn │ ││
+ ││╰──────▴─────╯                        ╰───────────╯ ││
+ │└───────┘                                    ┘───────┘│
+ │ EvNumLockPressed                                     │
+ │                          EvCapsLockPressed           │
+ │ ╭─────────────╮                       ╭────────────╮ │
+ │ │ CapsLockOff │──────────────────────▸│ CapsLockOn │ │
+ │ ╰──────▴──────╯                       ╰────────────╯ │
+ │        └─────────────────────────────────────┘       │
+ ╰──────────────────────────────────────────────────────╯
+                                        EvCapsLockPressed
+#####
+stateDiagram-v2
+    [*] --> Active
+    state Active {
+        [*] --> Idle
+        Idle --> Working : task
+        Working --> Idle : done
+    }
+    Active --> [*]
+
+=====
+ok
+            ╭─Active───────────────────────────────────╮
+            │                                 done     │
+╭─────╮     │ ╭─────╮    ╭──────╮    task  ╭─────────╮ │
+(  ●  )─────┼▸(  ●  )───▸│ Idle │─────────▸│ Working │ │
+╰─────╯     │ ╰─────╯    ╰───▴──╯          ╰─────────╯ │
+            │                └──────────────────┘      │
+            ╰──────────────────────────────────────────╯
+#####
+stateDiagram-v2
+[*] --> Decision
+state Decision <<choice>>
+Decision --> Forked : positive
+Decision --> [*] : negative
+state Forked <<fork>>
+Forked --> Branch1
+Forked --> Branch2
+Branch1 --> Sync
+Branch2 --> Sync
+state Sync <<join>>
+Sync --> [*]
+
+=====
+ok
+                                  ╭─────────╮
+                                 ▸│ Branch1 │───┐
+                                 │╰─────────╯   │
+                                 │              │
+                        positive │              │
+                           ███   │              │███    ╭───────╮
+╭─────╮    ╱──────────╲───┐███───┘╭─────────╮   ▸███   ▸│╭─────╮│
+(  ●  )───▸│ Decision │   ▸███   ▸│ Branch2 │───┐███───┤││  ●  ││
+╰─────╯    ╲──────────╱─┐  ███───┘╰─────────╯   ▸███   ▸│╰─────╯│
+                        │  ███                   ███   │╰───────╯
+                        └─────────────────────negative─┘
+#####
+stateDiagram-v2
+direction LR
+[*] --> Active
+Active : Line one
+Active : Line two
+Active : Line three
+
+=====
+ok
+         ╭────────────╮
+╭─────╮  │  Line one  │
+(  ●  )─▸│  Line two  │
+╰─────╯  │ Line three │
+         ╰────────────╯
+#####
+stateDiagram-v2
+state Outer {
+state Inner {
+A --> B
+}
+Other --> Other
+}
+
+=====
+ok
+  ╭─Outer────────────────╮
+  │                      │
+  │ ╭─Inner────────────╮ │
+  │ │                  │ │
+  │ │ ╭───╮      ╭───╮ │ │
+  │ │ │ A │─────▸│ B │ │ │
+  │ │ ╰───╯      ╰───╯ │ │
+  │ │                  │ │
+  │ ╰──────────────────╯ │
+  │                      │
+  │                      │
+  │                      │
+  │                      │
+  │                      │
+  │   ╭───────╮          │
+  │   │ Other │          │
+  │   ╰───▴───╯          │
+  │       │              │
+  ╰──────────────────────╯
+#####
+stateDiagram-v2
+    [*] --> CircuitOpen
+    CircuitOpen --> CircuitClosed : timeout reached
+    CircuitClosed --> CircuitOpen : 5 errors
+    note right of CircuitOpen
+        Open state rejects all
+        traffic for cool-down period.
+    end note
+
+=====
+ok
+                                               ╭───────────────╮
+                                              ▸│ CircuitClosed │
+                                              │╰───────────────╯
+╭─────╮    ╭─────────────╮────────────────────┼────────┘
+(  ●  )───▸│ CircuitOpen │          timeout reached
+╰─────╯    ╰──────▴──────╯┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┼┐
+                  │                          │┆╭───────────────────────────────╮
+                  │                          │┆│    Open state rejects all     │
+                  │                          │└│ traffic for cool-down period. │
+                  │                          │ ╰───────────────────────────────╯
+                  └──────────────────────────┘
+                                         5 errors
+#####
+stateDiagram-v2
+[*] --> pending
+pending --> pending : retry
+pending --> sent
+
+=====
+ok
+╭─────╮    ╭─────────╮    ╭──────╮
+(  ●  )───▸│ pending │───▸│ sent │
+╰─────╯    ╰────▴────╯    ╰──────╯
+                │
+                 retry
+#####
+timeline
+    title History of Social Media
+    section 2002-2004
+        2002 : LinkedIn
+        2003 : MySpace launched
+        2004 : Facebook : Google goes public
+    section 2005-2008
+        2005 : YouTube
+        2006 : Twitter
+        2007 : iPhone : Tumblr
+
+=====
+ok
+Timeline: History of Social Media
+
+── 2002-2004 ─────────────────────────────────────
+  2002 ●── LinkedIn
+  2003 ●── MySpace launched
+  2004 ●── Facebook
+       └── Google goes public
+
+── 2005-2008 ─────────────────────────────────────
+  2005 ●── YouTube
+  2006 ●── Twitter
+  2007 ●── iPhone
+       └── Tumblr
+#####
+timeline
+    title Key Technology Milestones
+    1991 : World Wide Web
+    1993 : Mosaic browser
+    section Late 90s
+        1995 : JavaScript : Java applets
+        1998 : Google founded
+    section 2000s
+        2001 : Wikipedia
+        2004 : Gmail
+        2007 : iPhone
+
+=====
+ok
+Timeline: Key Technology Milestones
+
+  1991 ●── World Wide Web
+  1993 ●── Mosaic browser
+
+── Late 90s ──────────────────────────────────────
+  1995 ●── JavaScript
+       └── Java applets
+  1998 ●── Google founded
+
+── 2000s ─────────────────────────────────────────
+  2001 ●── Wikipedia
+  2004 ●── Gmail
+  2007 ●── iPhone
+#####
+stateDiagram-v2
+[*] --> A
+A --> [*]
+=====
+ok
+                ╭───────╮
+╭─────╮  ╭───╮  │╭─────╮│
+(  ●  )─▸│ A │─▸││  ●  ││
+╰─────╯  ╰───╯  │╰─────╯│
+                ╰───────╯
+#####
+stateDiagram-v2
+[*] --> [*]
+=====
+blank
+#####
+stateDiagram-v2
+=====
+blank
+#####
+stateDiagram-v2
+A --> B
+}
+=====
+error parse error: line 3: unexpected '}' at top level
+#####
+stateDiagram-v2
+state X {
+A --> B
+=====
+error parse error: composite state 'X' is missing its closing `}`
+#####
+stateDiagram-v2
+state {
+}
+=====
+error parse error: line 2: composite header is missing an id
+#####
+stateDiagram-v2
+state "Q" {
+}
+=====
+error parse error: line 2: composite header has a quoted display but no `as <Id>` follows
+#####
+stateDiagram-v2
+what is this
+=====
+error parse error: line 2: unrecognised statement: 'what is this'
+#####
+stateDiagram-v2
+state X {
+[*] --> A
+A --> [*]
+}
+[*] --> X
+X --> [*]
+X --> Y : done
+=====
+ok
+                                                 ╭───────╮
+            ╭─X─────────────────────────────╮    │╭─────╮│
+            │                               │   ▸││  ●  ││
+            │                     ╭───────╮ │   ││╰─────╯│
+╭─────╮     │ ╭─────╮    ╭───╮    │╭─────╮│─┼───┘╰───────╯
+(  ●  )─────┼▸(  ●  )───▸│ A │───▸││  ●  ││ │done
+╰─────╯     │ ╰─────╯    ╰───╯    │╰─────╯│─┼───┐
+            │                     ╰───────╯ │   │
+            │                               │   │╭───╮
+            ╰───────────────────────────────╯   ▸│ Y │
+                                                 ╰───╯
+#####
+stateDiagram-v2
+state X {
+state Y {
+[*] --> A
+}
+}
+X --> Y
+Y --> Z
+=====
+ok
+  ╭─X─────────────────────────────╮
+  │                               │
+  │ ╭─Y─────────────────────────╮ │
+  │ │ ╭───────╮                 │ │
+  │ │ │╭─────╮│  ╭─────╮  ╭───╮ │ │
+  │ │ ││  ●  ││─▸(  ●  )─▸│ A │ │ │
+  │ │ │╰─────╯│  ╰─────╯  ╰───╯ │ │
+  │ │ ╰───────╯                 │ │
+  │ │                           │ │
+  │ │           ┌───────────────┼─│
+  │ │           │               │ │
+  │ │           │               │ │
+  │ │           │               │ │
+  │ │           │               │ │
+  │ │           │╭───╮          │ │
+  │ ╰───────────▸─ Z ───────────╯ │
+  │              ╰───╯            │
+  ╰───────────────────────────────╯
+#####
+stateDiagram-v2
+direction LR
+state f <<fork>>
+A --> f
+f --> B
+f --> C
+state j <<join>>
+B --> j
+C --> j
+j --> [*]
+=====
+ok
+            ╭───╮
+           ▸│ B │─┐
+       ███ │╰───╯ │███  ╭───────╮
+╭───╮  ███─┘      ▸███  │╭─────╮│
+│ A │─▸███         ███─▸││  ●  ││
+╰───╯  ███─┐      ▸███  │╰─────╯│
+       ███ │╭───╮ │███  ╰───────╯
+           ▸│ C │─┘
+            ╰───╯
+#####
+stateDiagram-v2
+A --> B
+note right of A
+first
+second
+end note
+B --> C
+=====
+ok
+       ╭───╮
+      ▸│ B │──────┐
+      │╰───╯      │
+╭───╮─┘           │╭───╮
+│ A │             ▸│ C │
+╰───╯┄┐            ╰───╯
+      ┆╭────────╮
+      ┆│ first  │
+      └│ second │
+       ╰────────╯
+#####
+graph LR
+  A --> B
+=====
+ok
+┌───┐  ┌───┐
+│ A │─▸│ B │
+└───┘  └───┘
+#####
+graph TD
+A
+=====
+ok
+  ┌───┐
+  │ A │
+  └───┘
+#####
+graph
+=====
+blank
+#####
+graph XX
+A-->B
+=====
+error parse error: unknown direction 'XX'
+#####
+graph  LR
+A-->B
+=====
+ok
+  ┌───┐
+  │ A │
+  └───┘
+    │
+    │
+  ┌─▾─┐
+  │ B │
+  └───┘
+#####
+flowchart LR
+  A[/] --> B[\]
+=====
+ok
+┌───┐  ┌───┐
+│ / │─▸│ \ │
+└───┘  └───┘
+#####
+graph LR; A-->B; B-->C
+=====
+ok
+┌───┐  ┌───┐  ┌───┐
+│ A │─▸│ B │─▸│ C │
+└───┘  └───┘  └───┘
+#####
+graph TD
+A-->A
+=====
+ok
+  ┌───┐
+  │ A │
+  └───┘
+#####
+graph LR
+A-->A
+=====
+ok
+┌───┐
+│ A ├┐
+└─▴─┘│
+  └──┘
+#####
+graph RL
+A[x]-->A
+A-->B
+=====
+ok
+┌───┐  ┌───┐
+│ B │◂─│ x │
+└───┘  └─▴─┘
+         │
+#####
+graph BT
+A-->A
+B-->A
+=====
+ok
+  ┌───┐
+  │ A │
+  └─▴─┘
+    │
+    │
+  ┌───┐
+  │ B │
+  └───┘
+#####
+graph LR
+A-->B
+A-->B
+A-->B
+=====
+ok
+┌───┐─▸┌───┐
+│ A │─▸│ B │
+└───┘─▸└───┘
+#####
+graph TD
+A-->|one|B
+A-->|two|B
+B-->|three|A
+=====
+ok
+      ┌───┐
+      │ A │◂
+      └───┘│
+       │ │ │
+       │ │ │
+       │ │ │
+       │ │ │
+       │ │ │
+       │ │ │
+       │ │ │
+       │ │two
+       │one│
+       │ │ │three
+       │ │ │
+       │ │ │
+       │ │ │
+       │ │ │
+       │ │ │
+       │ │ │
+       │ │ │
+       │ │ │
+      ┌▾─▾┐│
+      │ B ├┘
+      └───┘
+#####
+graph LR
+A-->|one|B
+A-->|two|B
+B-->|three|A
+=====
+ok
+             one
+┌───┐─────────────────▸┌───┐
+│ A │        two       │ B │
+└─▴─┘─────────────────▸└─┬─┘
+  └──────────────────────┘
+                       three
+#####
+graph LR
+subgraph A
+x-->y
+end
+A-->z
+=====
+ok
+ ╭─A────────────╮
+ │              │
+ │ ┌───┐  ┌───┐ │
+ │ │ x │─▸│ y │ │
+ │ └───┘  └───┘ │
+ │              │
+ ╰──────────────╯
+
+
+
+
+
+   ┌───┐  ┌───┐
+   │ A │─▸│ z │
+   └───┘  └───┘
+#####
+graph LR
+subgraph one
+direction TB
+a-->|long label|b
+a-->|other|b
+end
+subgraph two
+c-->d
+end
+one-->two
+b-->c
+=====
+ok
+ ╭─one───────────────╮
+ │    long label     │
+ │ ┌───┐             │
+ │ │ a │             │
+ │ └───┘             │
+ │   ┌┐ other        │
+ │   ├┘              │     ╭─two────────────╮
+ │ ┌─▾─┐             │     │                │
+ │ │ b │─────────────┼─────┼┐┌───┐    ┌───┐ │
+ │ └───┘             │     │▸│ c │───▸│ d │ │
+ │                   │     │ └───┘    └───┘ │
+ ╰───────────────────╯     │                │
+                           ╰────────────────╯
+
+
+
+
+
+   ┌─────┐                   ┌─────┐
+   │ one │──────────────────▸│ two │
+   └─────┘                   └─────┘
+#####
+graph TD
+subgraph
+a
+end
+=====
+ok
+╭───────╮
+│       │
+│ ┌───┐ │
+│ │ a │ │
+│ └───┘ │
+│       │
+╰───────╯
+#####
+graph TD
+end
+A-->B
+=====
+blank
+#####
+graph TD
+subgraph X
+A-->B
+=====
+ok
+╭─X─────╮
+│       │
+│ ┌───┐ │
+│ │ A │ │
+│ └───┘ │
+│   │   │
+│   │   │
+│ ┌─▾─┐ │
+│ │ B │ │
+│ └───┘ │
+│       │
+╰───────╯
+#####
+graph LR
+A[a"b] --> B["x;y"]
+=====
+ok
+┌─────┐  ┌─────┐
+│ a"b │─▸│ x;y │
+└─────┘  └─────┘
+#####
+graph LR
+A("open
+B-->C
+=====
+ok
+┌─────────┐
+│ A("open │
+└─────────┘
+             ┌───┐
+            ▸│ C │
+            │└───┘
+┌───┐       │
+│ B │───────┘
+└───┘
+#####
+graph LR
+A-->
+=====
+ok
+┌──────┐
+│ A--> │
+└──────┘
+#####
+graph LR
+-->B
+=====
+ok
+┌──────┐
+│ -->B │
+└──────┘
+#####
+graph LR
+A & B --> C & D
+=====
+ok
+┌───┐──▸┌───┐
+│ A │   │ C │
+└───┘─┬▸└───┘
+     ┌┘│
+     │ │
+     │ │
+┌───┐│ ▸┌───┐
+│ B │   │ D │
+└───┘──▸└───┘
+#####
+graph LR
+A & --> C
+=====
+ok
+┌─────┐  ┌───┐
+│ A & │─▸│ C │
+└─────┘  └───┘
+#####
+graph TD
+%% comment (
+A-->B %% trailing
+=====
+ok
+        ┌───┐
+        │ A │
+        └───┘
+          │
+          │
+  ┌───────▾───────┐
+  │ B %% trailing │
+  └───────────────┘
+#####
+graph LR
+A:::red-->B:::blue:::green
+classDef red fill:#f00
+=====
+ok
+┌───┐  ┌───┐
+│ A │─▸│ B │
+└───┘  └───┘
+#####
+graph LR
+A-->|a|b|c|B
+=====
+ok
+      a|b|c
+┌───┐    ┌───┐
+│ A │───▸│ B │
+└───┘    └───┘
+#####
+graph LR
+A-- text -->B-- more text -->C
+=====
+ok
+      text     more text
+┌───┐    ┌───┐    ┌───┐
+│ A │───▸│ B │───▸│ C │
+└───┘    └───┘    └───┘
+#####
+
+=====
+error empty or blank input
+#####
+   
+
+%% only a comment
+=====
+error empty or blank input
+#####
+this is not mermaid
+=====
+error unsupported diagram type: 'this'
+#####
+GRAPH lr
+A-->B
+=====
+ok
+┌───┐  ┌───┐
+│ A │─▸│ B │
+└───┘  └───┘
+#####
+graph LR
+A0 --> A1
+A1 --> A2
+A2 --> A3
+A3 --> A4
+A4 --> A5
+A5 --> A6
+A6 --> A7
+A7 --> A8
+A8 --> A9
+A9 --> A10
+A10 --> A11
+A11 --> A12
+A12 --> A13
+A13 --> A14
+A14 --> A15
+A15 --> A16
+A16 --> A17
+A17 --> A18
+A18 --> A19
+A19 --> A20
+A20 --> A21
+A21 --> A22
+A22 --> A23
+A23 --> A24
+A24 --> A25
+A25 --> A26
+A26 --> A27
+A27 --> A28
+A28 --> A29
+A29 --> A30
+=====
+wide 267
+#####
+graph TD
+R --> A0
+R --> A1
+R --> A2
+R --> A3
+R --> A4
+R --> A5
+R --> A6
+R --> A7
+R --> A8
+R --> A9
+R --> A10
+R --> A11
+R --> A12
+R --> A13
+R --> A14
+R --> A15
+R --> A16
+R --> A17
+R --> A18
+R --> A19
+=====
+wide 189
+#####
+graph LR
+A0 --> B0
+A0 --> B1
+A0 --> B2
+A0 --> B3
+A0 --> B4
+A1 --> B0
+A1 --> B1
+A1 --> B2
+A1 --> B3
+A1 --> B4
+A2 --> B0
+A2 --> B1
+A2 --> B2
+A2 --> B3
+A2 --> B4
+A3 --> B0
+A3 --> B1
+A3 --> B2
+A3 --> B3
+A3 --> B4
+A4 --> B0
+A4 --> B1
+A4 --> B2
+A4 --> B3
+A4 --> B4
+=====
+ok
+      ┌────────────┐
+      ├───┬────────┼┐
+┌────┐├───┼┐┌────┐ ││
+│ A0 │├───┼▸│ B0 │ ││
+└────┘│┌──┤│└────┘ ││
+      ├┼──┼┼───────┤│
+     ┌┤│  │└──────┬┼┼┐
+     └┤│  │       ││││
+┌────┐├┼──┼┐┌────┐││││
+│ A1 │├┼─┐├▸│ B1 │││││
+└────┘├┼┬┼┤│└────┘││││
+      ├┼┼┼┼┼─────┬┼┼┤│
+     ┌┤├┼┼┼┘     └┤│││
+     └┤││├┼┬──────┤│││
+┌────┐├┼┼┼┘│┌────┐││││
+│ A2 │├┼┼┼─▸│ B2 │││││
+└────┘├┼┼┼┐│└────┘││││
+     ┌┤││├┼┴──────┤│││
+     ││││││       ├┤││
+     └┤│├┤│┌──────┼┤││
+┌────┐├┼┼┼┤│┌────┐││││
+│ A3 │├┼┼┘├▸│ B3 │││││
+└────┘├┼┼─┼┘└────┘││││
+     ┌┤│├─┼───────┼┼┼┘
+     ││││ │       │││
+     └┤│└┐│┌──────┼┼┘
+┌────┐│└─┴┤│┌────┐││
+│ A4 │├───┼▸│ B4 │││
+└────┘├───┼┘└────┘││
+      ├───┘       ││
+      ├───────────┘│
+      └────────────┘
+#####
+graph LR
+A[one two three four five six seven eight nine ten eleven twelve thirteen]-->B[Supercalifragilisticexpialidocious and more]
+B-->C[the end of the line]
+=====
+ok
+┌──────────────────────┐  ┌──────────────────────┐
+│  one two three four  │  │ Supercalifragilistic │  ┌─────────────────────┐
+│ five six seven eight │ ▸│  expialidocious and  │─▸│ the end of the line │
+│   nine ten eleven    │─┘│         more         │  └─────────────────────┘
+│   twelve thirteen    │  └──────────────────────┘
+└──────────────────────┘
+#####
+sequenceDiagram
+=====
+blank
+#####
+sequenceDiagram
+A->>B: hi
+end
+=====
+error parse error: `end` with no matching block opener
+#####
+sequenceDiagram
+A->>B: hi
+loop x
+=====
+error parse error: unclosed block(s) at end of input: loop (missing `end`)
+#####
+sequenceDiagram
+rect rgba(1,2,3,0.5)
+loop x
+A->>B: x
+=====
+error parse error: unclosed block(s) at end of input: rect { rgb: rgb(1, 2, 3), alpha: some(127) }, loop (missing `end`)
+#####
+sequenceDiagram
+loop x
+else y
+end
+=====
+error parse error: `else` not valid inside `Loop` block (expected `end`)
+#####
+sequenceDiagram
+rect rgb(1,2,3)
+else y
+end
+=====
+error parse error: `else` not valid inside `Rect { rgb: Rgb(1, 2, 3), alpha: None }` block (expected `end`)
+#####
+sequenceDiagram
+else y
+=====
+error parse error: `else` continuation keyword outside any block
+#####
+sequenceDiagram
+A->>B: hi
+deactivate B
+=====
+error parse error: deactivate `B` with no matching activate
+#####
+sequenceDiagram
+activate C
+A->>B: hi
+activate B
+B-->>A: x
+deactivate B
+=====
+ok
+ ┌──────┐    ┌──────┐
+ │  A   │    │  B   │
+ └──────┘    └──────┘
+     ┆ hi        ┆
+     ────────────▸
+     ┆ x         ██
+     ◂┄┄┄┄┄┄┄┄┄┄┄██
+     ┆           ┆
+ ┌──────┐    ┌──────┐
+ │  A   │    │  B   │
+ └──────┘    └──────┘
+#####
+sequenceDiagram
+end note
+=====
+error parse error: sequence diagrams use `<br>` for multi-line notes, not `end note` (which is a state-diagram form)
+#####
+sequenceDiagram
+box Team
+A->>B: x
+=====
+error parse error: unexpected line inside `box` group (only `participant`/`actor`/`end` are valid inside a box): "A->>B: x"
+#####
+sequenceDiagram
+participant A as 
+A->>A: self
+=====
+ok
+ ┌────────┐  ┌──────┐
+ │  A as  │  │  A   │
+ └────────┘  └──────┘
+      ┆          ┆
+      ┆          ├──────┐
+      ┆          ┆self  │
+      ┆          ├◂─────┘
+      ┆          ┆
+ ┌────────┐  ┌──────┐
+ │  A as  │  │  A   │
+ └────────┘  └──────┘
+#####
+sequenceDiagram
+A->>+B: a
+B->>+B: b
+B-->>-B: c
+B-->>-A: d
+note over A,Zed: gone
+note left of A: at the left edge of everything
+=====
+ok
+ ┌──────┐   ┌──────┐
+ │  A   │   │  B   │
+ └──────┘   └──────┘
+     ┆ a        ██
+     ──────────▸██
+     ┆          ██ ██
+     ┆          ██ ██├──────┐
+     ┆          ██ ██ b     │
+     ┆          ██ ██├◂─────┘
+     ┆          ██ ██
+     ┆          ██ ██├┄┄┄┄┄┄┐
+     ┆          ██ ██ c     │
+     ┆          ██ ██├◂┄┄┄┄┄┘
+     ┆ d        ██
+     ◂┄┄┄┄┄┄┄┄┄┄██
+     ┆          ┆
+╭──╮ ┆          ┆
+│ at the left edge of everything
+╰──╯ ┆          ┆
+     ┆          ┆
+     ┆          ┆
+     ┆          ┆
+     ┆          ┆
+     ┆          ┆
+ ┌──────┐   ┌──────┐
+ │  A   │   │  B   │
+ └──────┘   └──────┘
+#####
+sequenceDiagram
+web-xhr->>api: x
+A<<-->>B: both
+A-xB: lost
+A-)B: async
+=====
+ok
+ ┌───────────┐  ┌───────┐ ┌──────┐       ┌──────┐
+ │  web-xhr  │  │  api  │ │  A   │       │  B   │
+ └───────────┘  └───────┘ └──────┘       └──────┘
+       ┆ x          ┆         ┆              ┆
+       ─────────────▸         ┆              ┆
+       ┆            ┆         ┆ both         ┆
+       ┆            ┆         ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄▸
+       ┆            ┆         ┆ lost         ┆
+       ┆            ┆         ───────────────▸
+       ┆            ┆         ┆ async        ┆
+       ┆            ┆         ───────────────▸
+       ┆            ┆         ┆              ┆
+ ┌───────────┐  ┌───────┐ ┌──────┐       ┌──────┐
+ │  web-xhr  │  │  api  │ │  A   │       │  B   │
+ └───────────┘  └───────┘ └──────┘       └──────┘
+#####
+sequenceDiagram
+loop empty
+end
+A->>B: x
+opt none
+end
+=====
+ok
+ ┌──────┐   ┌──────┐
+ │  A   │   │  B   │
+ └──────┘   └──────┘
+     ┆          ┆
+╔═[loop]══[empty]════╗
+║░░░░┆░x░░░░░░░░┆░░░░║
+║░░░░───────────▸░░░░║
+║░░░░┆░░░░░░░░░░┆░░░░║
+╚════════════════════╝
+     ┆          ┆
+     ┆          ┆
+     ┆          ┆
+     ┆          ┆
+     ┆          ┆
+ ┌──────┐   ┌──────┐
+ │  A   │   │  B   │
+ └──────┘   └──────┘
+#####
+classDiagram
+=====
+blank
+#####
+classDiagram x
+=====
+error parse error: expected `classDiagram` header, got "classDiagram x"
+#####
+classDiagram
+}
+=====
+error parse error: stray `}` outside any class body
+#####
+classDiagram
+class A {
+=====
+error parse error: unclosed class body for `A` (missing `}`)
+#####
+classDiagram
+class {
+}
+=====
+error parse error: class declaration missing name
+#####
+classDiagram
+A <|-- B
+=====
+ok
+┌─────┐
+│  A  │
+└──△──┘
+   │
+   │
+   │
+   │
+┌──┼──┐
+│  B  │
+└─────┘
+#####
+classDiagram
+direction LR
+=====
+error parse error: classDiagram: `direction` directive not yet supported
+#####
+classDiagram
+note for A
+=====
+error parse error: classDiagram: `note for` not yet supported
+#####
+classDiagram
+link A x
+=====
+error parse error: classDiagram: `link` directive not yet supported
+#####
+classDiagram
+click A x
+=====
+error parse error: classDiagram: `click` directive not yet supported
+#####
+classDiagram
+namespace X {
+=====
+error parse error: classDiagram: `namespace` blocks not yet supported
+#####
+classDiagram
+A : +int x
+=====
+error parse error: classDiagram: colon-shorthand member form not yet supported
+#####
+classDiagram
+A~T~ --> B
+=====
+error parse error: classDiagram: generics not yet supported (got "A~T~" in "A~T~ --> B")
+#####
+classDiagram
+class A~T~
+=====
+error parse error: classDiagram: generics not yet supported (got "A~T~" in "class A~T~")
+#####
+classDiagram
+A -- B
+=====
+ok
+┌─────┐
+│  A  │
+└──┼──┘
+   │
+   │
+   │
+   │
+┌──┼──┐
+│  B  │
+└─────┘
+#####
+classDiagram
+A --- B
+=====
+error parse error: classDiagram: unrecognised relationship marker "---" in "A --- B"
+#####
+classDiagram
+A --> B C
+=====
+error parse error: classDiagram: unrecognised line: "A --> B C"
+#####
+classDiagram
+what é́
+=====
+error parse error: classDiagram: unrecognised line: "what é\u{301}"
+#####
+classDiagram
+A "1"-->"*" B : has "x"
+=====
+ok
+┌─────┐
+│  A  │
+└──┼──┘
+   has "x
+   │
+   │
+   │
+┌──▴──┐
+│  B  │
+└─────┘
+#####
+classDiagram
+A "1" --> "*" B : has
+=====
+error parse error: classDiagram: unrecognised line: "A \"1\" --> \"*\" B : has"
+#####
+classDiagram
+A "1"-- B
+=====
+ok
+┌─────┐
+│  A  │
+└──┼──┘
+   │
+   │
+   │
+   │
+┌──┼──┐
+│  B  │
+└─────┘
+#####
+classDiagram
+<<interface>>
+class A
+<<interface>>
+class B {
+<<my own>>
++x
+<<>>
+}
+=====
+ok
+┌─────────────────┐    ┌──────────────┐
+│  <<interface>>  │    │  <<my own>>  │
+│        A        │    │      B       │
+└─────────────────┘    ├──────────────┤
+                       │  +x          │
+                       │   <<>>       │
+                       └──────────────┘
+#####
+classDiagram
+class A {
++
+}
+=====
+error parse error: member line has only a visibility marker: "+"
+#####
+classDiagram
+class A {
+f(
+}
+=====
+error parse error: method missing closing `)`: "f("
+#####
+classDiagram
+class A {
+)f(
+}
+=====
+error parse error: method closing `)` precedes opening `(`: ")f("
+#####
+classDiagram
+class A {
+(x)
+}
+=====
+error parse error: method line missing name: "(x)"
+#####
+classDiagram
+class A {
+$
+}
+=====
+error parse error: attribute missing tokens: "$"
+#####
+classDiagram
+class A {
++int x$
+x Int*
+#f(a, b) : String$
+~String g()*
+-void h() int
+ name
+日本 éx
+𝐀 𝐁
+x ǅy
+}
+=====
+ok
+┌────────────────────┐
+│         A          │
+├────────────────────┤
+│  +x int$           │
+│   x Int            │
+│  #f(a, b) String$  │
+│  ~g() String*      │
+│  -h() void         │
+│   name             │
+│   éx 日本          │
+│   𝐀 𝐁              │
+│   ǅy x             │
+└────────────────────┘
+#####
+classDiagram
+A --> A : self
+=====
+ok
+┌──self
+│  │  │
+└──▴──┘
+#####
+classDiagram
+A --> B
+B --> C
+C --> A
+=====
+ok
+┌─────┐
+│  B  │
+└──│──┘
+   │
+   │
+   │
+   │
+┌──▴──┐
+│  │  │
+└──┼──┘
+   │
+   │
+   │
+   │
+┌──▴──┐
+│  A  │
+└─────┘
+#####
+classDiagram
+A --> B
+B --> C
+C --> D
+A --> D : long
+A --> C
+=====
+ok
+┌─────┐
+│  A  │
+└──┼──┘
+   │
+   │
+   │
+   │
+┌──│──┐
+│  │  │
+└──┼──┘
+   │ong
+   │
+   │
+   │
+┌──▴──┐
+│  │  │
+└──┼──┘
+   │
+   │
+   │
+   │
+┌──▴──┐
+│  D  │
+└─────┘
+#####
+pie
+=====
+error parse error: pie chart must have at least one slice
+#####
+pie title
+=====
+error parse error: pie chart must have at least one slice
+#####
+pie showData title X
+"a" : 1
+=====
+ok
+                                       X
+
+a  ████████████████████████████████████████████████████████████████  100.0%  (1)
+#####
+pie foo
+=====
+error parse error: unexpected token after `pie` header: "foo"
+#####
+pie
+x
+=====
+error parse error: pie slice must start with a quoted label: "x"
+#####
+pie
+"a
+=====
+error parse error: pie slice label is missing closing quote: "\"a"
+#####
+pie
+"a" 1
+=====
+error parse error: pie slice missing `:` between label and value: "\"a\" 1"
+#####
+pie
+"a" : x
+=====
+error parse error: pie slice value is not numeric: "x" in "\"a\" : x"
+#####
+pie
+"a" : 0
+=====
+error parse error: pie slice value must be a positive finite number: 0 in "\"a\" : 0"
+#####
+pie
+"a" : -0.0000001
+=====
+error parse error: pie slice value must be a positive finite number: -0.0000001 in "\"a\" : -0.0000001"
+#####
+pie
+"a" : -1e22
+=====
+error parse error: pie slice value must be a positive finite number: -10000000000000000000000 in "\"a\" : -1e22"
+#####
+pie
+"a" : inf
+=====
+error parse error: pie slice value must be a positive finite number: inf in "\"a\" : inf"
+#####
+pie
+"a" : -nan
+=====
+error parse error: pie slice value must be a positive finite number: NaN in "\"a\" : -nan"
+#####
+pie showData
+"a" : 1e300
+"b" : 1e-9
+"c" : 123456789012345680
+=====
+wide 328
+#####
+pie showData
+"a" : 49
+"b" : 351
+"c": 0.0000005
+=====
+ok
+a  ████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   12.2%   (49)
+b  ██████████████████████████████████████████████████████░░░░░░░░   87.7%  (351)
+c  ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    0.0%  (0.0)
+#####
+journey
+=====
+blank
+#####
+journey x
+=====
+error parse error: expected `journey` header, got "journey x"
+#####
+journey
+x
+=====
+error parse error: task line missing score: "x"
+#####
+journey
+: 5: Me
+=====
+error parse error: task line missing title: ": 5: Me"
+#####
+journey
+x: y: Me
+=====
+error parse error: task score is not an integer: "y" in "x: y: Me"
+#####
+journey
+x: 6: Me
+=====
+error parse error: task score must be between 1 and 5, got 6 in "x: 6: Me"
+#####
+journey
+x: -2147483648: Me
+=====
+error parse error: task score must be between 1 and 5, got -2147483648 in "x: -2147483648: Me"
+#####
+journey
+x: -2147483649: Me
+=====
+error parse error: task score is not an integer: "-2147483649" in "x: -2147483649: Me"
+#####
+journey
+x: +3
+=====
+error parse error: task line missing actors: "x: +3"
+#####
+journey
+x: 3:
+=====
+error parse error: task line has no actors: "x: 3:"
+#####
+journey
+x: 3: , ,
+=====
+error parse error: task line has no actors: "x: 3: , ,"
+#####
+journey
+x: 3: a:b, c
+=====
+ok
+
+   └─ x    [★★★☆☆] (3/5) — a:b, c
+#####
+journey
+section One
+title Late
+section Two
+x: 1: a
+=====
+ok
+Journey: Late
+
+  One
+
+  Two
+   └─ x    [★☆☆☆☆] (1/5) — a
+#####
+timeline
+=====
+blank
+#####
+timeline x
+=====
+error parse error: expected `timeline` header, got "timeline x"
+#####
+timeline
+: x
+=====
+blank
+#####
+timeline
+2001
+=====
+blank
+#####
+timeline
+2001 :
+=====
+ok
+
+  2001 ●── 
+#####
+timeline
+title T
+section S
+accTitle: x
+2001 : a : b :: c
+=====
+ok
+Timeline: T
+
+── S ─────────────────────────────────────────────
+  2001 ●── a
+       └── b
+       └── c
+#####
+timeline
+section S
+section long long long long long long long long long long long long long long long long long long long long 
+=====
+wide 107
+#####
+mindmap
+=====
+error parse error: mindmap has no nodes (at least a root node is required)
+#####
+mindmap x
+=====
+error parse error: expected `mindmap` header, got "mindmap x"
+#####
+mindmap
+ a b(c)
+=====
+ok
+╭────────╮
+│ a b(c) │
+╰────┬───╯
+     │
+#####
+mindmap
+()
+=====
+ok
+╭──╮
+│  │
+╰─┬╯
+#####
+mindmap
+root((R))
+  A
+ B
+   C
+other
+  D
+=====
+ok
+╭───╮
+│ R │
+╰─┬─╯
+  │
+  ├── A
+  └── B
+      └── C
+#####
+mindmap
+r
+ x1
+  x2
+   x3
+    x4
+     x5
+      x6
+       x7
+        x8
+         x9
+          x10
+           x11
+            x12
+             x13
+              x14
+               x15
+                x16
+                 x17
+                  x18
+                   x19
+                    x20
+                     x21
+                      x22
+                       x23
+                        x24
+                         x25
+                          x26
+                           x27
+                            x28
+                             x29
+                              x30
+                               x31
+                                x32
+                                 x33
+                                  x34
+                                   x35
+                                    x36
+                                     x37
+                                      x38
+                                       x39
+=====
+wide 159
+#####
+gantt
+=====
+ok
+Gantt (no tasks)
+#####
+gantt x
+=====
+error parse error: expected `gantt` header, got "gantt x"
+#####
+gantt
+title T
+=====
+ok
+Gantt: T (no tasks)
+#####
+gantt
+title T
+section S
+=====
+ok
+Gantt: T (no tasks)
+#####
+gantt
+x
+=====
+error parse error: gantt: task line has no colon separator: "x"
+#####
+gantt
+: 3d
+=====
+error parse error: gantt: task line has an empty name: ": 3d"
+#####
+gantt
+x:
+=====
+error parse error: gantt: task "x" has no spec fields (duration required)
+#####
+gantt
+x: done
+=====
+error parse error: gantt: task "x" has no spec fields (duration required)
+#####
+gantt
+x: 3
+=====
+error parse error: gantt: task "x" duration "3" has no unit suffix (expected d/w/h)
+#####
+gantt
+x: ad
+=====
+error parse error: gantt: task "x" duration "ad" is not an integer + unit
+#####
+gantt
+x: 0d
+=====
+error parse error: gantt: task "x" duration must be > 0, got 0
+#####
+gantt
+x: 9223372036854775808d
+=====
+error parse error: gantt: task "x" duration "9223372036854775808d" is not an integer + unit
+#####
+gantt
+x: a b, 3d
+=====
+error parse error: gantt: task "x" id "a b" contains invalid characters (alphanumeric + _ only)
+#####
+gantt
+x: 2024-02-30, 3d
+=====
+error parse error: gantt: task "x" date "2024-02-30" is not a valid YYYY-MM-DD date
+#####
+gantt
+x: a-b, 2024-02-30, 3d
+=====
+error parse error: gantt: task "x" id "a-b" contains invalid characters (alphanumeric + _ only)
+#####
+gantt
+x: a, 2024-02-30, 3d
+=====
+error parse error: gantt: task "x" date "2024-02-30" is not a valid YYYY-MM-DD date
+#####
+gantt
+x: a, b, 3d
+=====
+error parse error: gantt: task "x" spec field "b" is not a date, `after X`, or duration
+#####
+gantt
+x: a, b, c, 3d
+=====
+error parse error: gantt: task "x" has too many spec fields: ["a", "b", "c"]
+#####
+gantt
+x: after q, 3d
+=====
+error parse error: gantt: `after q` references unknown or unresolved task id
+#####
+gantt
+x: a, 2024-01-01, 3d
+y: a, 2w
+=====
+error parse error: gantt: duplicate task id "a"
+#####
+gantt
+dateFormat DD-MM
+=====
+error parse error: gantt: only YYYY-MM-DD dateFormat is supported, got "DD-MM"
+#####
+gantt
+axisFormat %b %d
+x: 0000-01-01, 1d
+y: 9999-12-31, 9d
+=====
+ok
+Gantt (0000-01-01 → +10000-01-08, 3652433 days)
+
+                  OAJAJNSJMFDOAJMJNSJAFDOJMMJOAJAFNSJM
+
+  x               █░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░  [Jan 01 → Jan 01, 1d]
+  y               ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░█  [Dec 31 → Jan 08, 9d]
+#####
+gantt
+x: 2024-01-01, +5d
+y: crit, After x, 1d
+=====
+error parse error: gantt: `after x` references unknown or unresolved task id
+#####
+gitGraph
+=====
+ok
+main
+#####
+gitGraph LR:
+commit
+=====
+ok
+*  c0
+main
+#####
+gitgraph
+commit
+=====
+error parse error: expected `gitGraph` header, got "gitgraph"
+#####
+gitGraph
+branch
+=====
+error parse error: branch: missing branch name
+#####
+gitGraph
+checkout
+=====
+error parse error: checkout: missing branch name
+#####
+gitGraph
+merge
+=====
+error parse error: merge: missing branch name
+#####
+gitGraph
+checkout x
+=====
+error parse error: checkout: branch "x" does not exist
+#####
+gitGraph
+merge x
+=====
+error parse error: merge: branch "x" does not exist
+#####
+gitGraph
+branch dev
+checkout main
+merge dev
+=====
+error parse error: merge: branch "dev" has no commits to merge
+#####
+gitGraph
+cherry-pick
+=====
+error parse error: cherry-pick: missing id attribute
+#####
+gitGraph
+commit id: "a"
+cherry-pick id: "b"
+=====
+error parse error: cherry-pick: commit id "b" not found
+#####
+gitGraph
+commit id: "a" tag: "v1"
+branch dev
+commit
+branch dev
+cherry-pick id:"a"
+merge main
+merge dev
+=====
+ok
+*    a [v1]
+╭─╮
+│ *  c1
+│ C  c2
+╯─╰
+│ M  c3
+│ M  c4
+main dev
+#####
+gitGraph
+branch a
+branch b
+branch c
+commit
+checkout main
+merge c
+checkout b
+merge c
+=====
+ok
+╭─╮    
+╭───╮  
+╭─────╮
+│ │ │ *  c0
+╰─────╯
+M │ │ │  c1
+│ │ ╰─╯
+│ │ M │  c2
+main a b c
+#####
+quadrantChart
+=====
+ok
+                                        ^
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+────────────────────────────────────────┼───────────────────────────────────────
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        v
+#####
+quadrantChart x
+=====
+error parse error: expected `quadrantChart` header, got "quadrantChart x"
+#####
+quadrantChart
+x-axis  --> High
+y-axis Low -->
+=====
+ok
+                                     Low -->
+                                        ^
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+────────────────────────────────────────┼───────────────────────────────────High
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        v
+                                        
+#####
+quadrantChart
+: [0.1, 0.2]
+=====
+error parse error: point name is empty in ": [0.1, 0.2]"
+#####
+quadrantChart
+a: [0.1, 0.2
+=====
+error parse error: malformed point syntax — missing `]` in "a: [0.1, 0.2"
+#####
+quadrantChart
+a: [0.1 0.2]
+=====
+error parse error: malformed point syntax — expected `x, y` inside brackets in "a: [0.1 0.2]"
+#####
+quadrantChart
+a: [x , 0.2]
+=====
+error parse error: invalid x coordinate "x " in "a: [x , 0.2]"
+#####
+quadrantChart
+a: [0.1,  y]
+=====
+error parse error: invalid y coordinate "  y" in "a: [0.1,  y]"
+#####
+quadrantChart
+a: [1.1, 0]
+=====
+error parse error: x coordinate 1.1 is outside [0, 1] in "a: [1.1, 0]"
+#####
+quadrantChart
+a: [NaN, 0]
+=====
+error parse error: x coordinate NaN is outside [0, 1] in "a: [NaN, 0]"
+#####
+quadrantChart
+a: [0, -inf]
+=====
+error parse error: y coordinate -inf is outside [0, 1] in "a: [0, -inf]"
+#####
+quadrantChart
+a: [0, 0]
+b: [1, 1]
+c: [0.5, 0.5]
+d: [0, 1]
+e: [1, 0]
+f: [-0, 0.4999]
+=====
+ok
+                                        ^
+                                        │
+· d (0.00,1.00)                         │                         b (1.00,1.00)·
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │ · c (0.50,0.50)
+                                        │
+────────────────────────────────────────┼───────────────────────────────────────
+· f (-0.00,0.50)                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+· a (0.00,0.00)                         │                         e (1.00,0.00)·
+                                        │
+                                        v
+#####
+quadrantChart
+title T
+x-axis only
+y-axis only
+quadrant-1 long long long long long long long long long long long long 
+quadrant-2 long long long long long long long long long long long long 
+name name name name name name name name name name name name name name name name name name name name : [0.4, 0.4]
+=====
+ok
+                                        T
+
+                                      only
+                                        ^
+long long long long long long long long long long long longng long long long lon
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+────────────────────────────────────────┼───────────────────────────────────only
+                                        │
+                               · name name name name name name name name name n…
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        │
+                                        v
+                                        
+#####
+sankey-beta
+=====
+ok
+(empty sankey diagram)
+#####
+sankey-beta
+a,b
+=====
+error parse error: expected 3 CSV fields (source,target,value), got 2 in "a,b"
+#####
+sankey-beta
+a,b,c
+=====
+error parse error: invalid numeric value "c" in "a,b,c"
+#####
+sankey-beta
+a,b,0
+=====
+error parse error: value must be positive (got 0) in "a,b,0"
+#####
+sankey-beta
+a,b,-1.5e3
+=====
+error parse error: value must be positive (got -1500) in "a,b,-1.5e3"
+#####
+sankey-beta
+a,b,inf
+=====
+error parse error: value must be finite, got inf in "a,b,inf"
+#####
+sankey-beta
+,b,1
+=====
+error parse error: source field is empty in ",b,1"
+#####
+sankey-beta
+a,"",1
+=====
+error parse error: target field is empty in "a,\"\",1"
+#####
+sankey-beta
+"a,%%b" , 'c' ,1 %% x
+"q,1,2
+=====
+error parse error: expected 3 CSV fields (source,target,value), got 1 in "\"q,1,2"
+#####
+sankey-beta
+a,b,1e300
+b,c,0.04
+=====
+wide 311
+#####
+xychart-beta
+=====
+ok
+0 ┤
+  ┤
+  ┤
+  ┤
+  ┤
+0 ┤
+  ┤
+  ┤
+  ┤
+  ┤
+0 ┤
+  ┤
+  ┤
+  ┤
+  ┤
+0 ┤
+  ┤
+  ┤
+  ┤
+  ┤
+0 ┤
+  └
+#####
+xychart-beta horizontal
+bar [1, 2]
+=====
+ok
+0 ┤
+  ┤
+  ┤
+  ┤
+  ┤
+0 ┤
+  ┤
+  ┤
+  ┤
+  ┤
+0 ┤
+  ┤
+  ┤
+  ┤
+  ┤
+0 ┤
+  ┤
+  ┤
+  ┤
+  ┤
+0 ┤
+  └─────────────────────────────────────┬──────────────────────────────────────
+#####
+xychart-beta
+x-axis [a, b]
+bar [1]
+=====
+error parse error: bar series has 1 values but x-axis has 2 labels
+#####
+xychart-beta
+x-axis [a, b]
+line [1]
+=====
+error parse error: line series has 1 values but x-axis has 2 labels
+#####
+xychart-beta
+x-axis a
+=====
+error parse error: expected `<min> --> <max>` in axis definition, got "a"
+#####
+xychart-beta
+x-axis [a
+=====
+error parse error: expected `]` in list "[a"
+#####
+xychart-beta
+x-axis ][
+=====
+error parse error: expected `<min> --> <max>` in axis definition, got "]["
+#####
+xychart-beta
+y-axis "a 1 --> 2
+=====
+error parse error: unclosed quote in axis definition "\"a 1 --> 2"
+#####
+xychart-beta
+y-axis 1 --> x
+=====
+error parse error: invalid axis max value "x"
+#####
+xychart-beta
+y-axis y --> 1
+=====
+error parse error: invalid axis min value "y"
+#####
+xychart-beta
+y-axis 2 --> 1.5
+=====
+error parse error: axis min (2) must be less than max (1.5)
+#####
+xychart-beta
+bar 1
+=====
+error parse error: expected `[` in list "1"
+#####
+xychart-beta
+bar [1, x]
+=====
+error parse error: invalid numeric value at index 1: "x"
+#####
+xychart-beta
+bar []
+line []
+x-axis []
+=====
+ok
+0 ┤
+  ┤
+  ┤
+  ┤
+  ┤
+0 ┤
+  ┤
+  ┤
+  ┤
+  ┤
+0 ┤
+  ┤
+  ┤
+  ┤
+  ┤
+0 ┤
+  ┤
+  ┤
+  ┤
+  ┤
+0 ┤
+  └
+#####
+xychart-beta
+y-axis "" 0 --> 1
+x-axis 5 --> 9.5
+bar [0.5]
+=====
+ok
+
+  1 ┤
+    ┤
+    ┤
+    ┤
+    ┤
+0.8 ┤
+    ┤
+    ┤
+    ┤
+    ┤
+0.5 ┤██████████████████████████████████████████████████████████████████████████
+    ┤██████████████████████████████████████████████████████████████████████████
+    ┤██████████████████████████████████████████████████████████████████████████
+    ┤██████████████████████████████████████████████████████████████████████████
+    ┤██████████████████████████████████████████████████████████████████████████
+0.2 ┤██████████████████████████████████████████████████████████████████████████
+    ┤██████████████████████████████████████████████████████████████████████████
+    ┤██████████████████████████████████████████████████████████████████████████
+    ┤██████████████████████████████████████████████████████████████████████████
+    ┤██████████████████████████████████████████████████████████████████████████
+  0 ┤
+    └───────────────────────────────────────────────────────────────────────────
+                                          5
+#####
+xychart-beta
+y-axis -5 --> 1e18
+bar [1, 2, 1e18, -9, 5e17]
+=====
+ok
+1000000000000000000 ┤                      ██████████
+                    ┤                      ██████████
+                    ┤                      ██████████
+                    ┤                      ██████████
+                    ┤                      ██████████
+ 750000000000000000 ┤                      ██████████
+                    ┤                      ██████████
+                    ┤                      ██████████
+                    ┤                      ██████████
+                    ┤                      ██████████
+ 500000000000000000 ┤                      ██████████            ██████████
+                    ┤                      ██████████            ██████████
+                    ┤                      ██████████            ██████████
+                    ┤                      ██████████            ██████████
+                    ┤                      ██████████            ██████████
+ 250000000000000000 ┤                      ██████████            ██████████
+                    ┤                      ██████████            ██████████
+                    ┤                      ██████████            ██████████
+                    ┤                      ██████████            ██████████
+                    ┤                      ██████████            ██████████
+                 -5 ┤
+                    └──────────┬──────────┬──────────┬──────────┬───────────
+#####
+xychart-beta
+x-axis [a, b, c]
+y-axis 0 --> 3
+line [NaN, inf, -inf]
+=====
+ok
+  3 ┤            ●────────────────────────●────────────────────────╮
+    ┤                                                              │
+    ┤                                                              │
+    ┤                                                              │
+    ┤                                                              │
+2.2 ┤                                                              │
+    ┤                                                              │
+    ┤                                                              │
+    ┤                                                              │
+    ┤                                                              │
+1.5 ┤                                                              │
+    ┤                                                              │
+    ┤                                                              │
+    ┤                                                              │
+    ┤                                                              │
+0.8 ┤                                                              │
+    ┤                                                              │
+    ┤                                                              │
+    ┤                                                              │
+    ┤                                                              │
+  0 ┤                                                              ●
+    └────────────────────────┬────────────────────────┬─────────────────────────
+                 a                        b                        c
+#####
+block-beta
+=====
+blank
+#####
+block-beta
+columns 0
+=====
+error parse error: `columns 0` is invalid — column count must be ≥ 1
+#####
+block-beta
+columns x
+=====
+error parse error: invalid `columns` value "x": must be a positive integer
+#####
+block-beta
+columns 18446744073709551616
+=====
+error parse error: invalid `columns` value "18446744073709551616": must be a positive integer
+#####
+block-beta
+columns 100000
+a b c
+=====
+ok
+┌───┐ ┌───┐ ┌───┐
+│ a │ │ b │ │ c │
+└───┘ └───┘ └───┘
+#####
+block-beta
+a --> b
+=====
+ok
+Edges:
+  a ──► b
+#####
+block-beta
+--> b
+=====
+error parse error: edge has empty source in "--> b"
+#####
+block-beta
+a -->
+=====
+error parse error: edge has empty target in "a -->"
+#####
+block-beta
+a -->|x
+=====
+ok
+Edges:
+  a ──► |x
+#####
+block-beta
+a -->|x| 
+=====
+error parse error: edge has empty target in "a -->|x|"
+#####
+block-beta
+columns 3
+a:2 b
+c:9 d
+block:x
+e
+end
+f["q" r[s]t u:0 :v
+a --> b
+b --> a
+a --> c
+c -->|up| a
+a --> a
+f --> zz
+=====
+ok
+┌───────────┐ ┌───┐
+│     a     │◄│ b │
+└───────────┘ └───┘
+      ▲
+┌───────────────┐
+│       c       │
+└───────────────┘
+
+┌───┐ ┌───────┐ ┌───┐
+│ d │ │ block │ │ x │
+└───┘ └───────┘ └───┘
+
+┌───┐ ┌───────┐ ┌───┐
+│ e │ │   q   │ │ s │
+└───┘ └───────┘ └───┘
+
+┌───┐ ┌───────┐
+│ t │ │   u   │
+└───┘ └───────┘
+
+Edges:
+  a ──► a
+  f ──► zz
+#####
+block-beta
+columns 2
+a[日本語] b
+a --> b
+a c
+b --> c
+=====
+ok
+┌────────┐ ┌───┐
+│ 日本語 │ │ b │
+└────────┘ └───┘
+             ▼
+┌────────┐ ┌───┐
+│   a    │ │ c │
+└────────┘ └───┘
+
+Edges:
+  a ──► b
+#####
+packet-beta
+=====
+ok
+(empty packet diagram)
+#####
+packet-beta
+title X
+=====
+ok
+(empty packet diagram)
+#####
+packet-beta
+0: "a
+=====
+error parse error: unclosed double-quoted label in "0: \"a"
+#####
+packet-beta
+0: 'a
+=====
+error parse error: unclosed single-quoted label in "0: 'a"
+#####
+packet-beta
+0-x: a
+=====
+error parse error: invalid bit range end "x" in "0-x"
+#####
+packet-beta
+0x-4: a
+=====
+error parse error: invalid bit range start "0x" in "0x-4"
+#####
+packet-beta
+0x: a
+=====
+error parse error: invalid bit index "0x"
+#####
+packet-beta
+4294967296: a
+=====
+error parse error: invalid bit index "4294967296"
+#####
+packet-beta
+5-3: a
+=====
+error parse error: end bit 3 is less than start bit 5 in field "a"
+#####
+packet-beta
+0-5: a
+3-9: b
+=====
+error parse error: field "b" (bits 3-9) overlaps with existing field "a" (bits 0-5)
+#####
+packet-beta
++1: a
+100-140: "Late"
+0: 'one'
+=====
+ok
+ 0                                                             31
+┌─┬─────────────────────────────────────────────────────────────┐
+│…│                                                             │
+ 32                                                            63
+├───────────────────────────────────────────────────────────────┤
+│                                                               │
+ 64                                                            95
+├───────────────────────────────────────────────────────────────┤
+│                                                               │
+ 96                                                            12
+├───────┼───────────────────────────────────────────────────────┤
+│       │                         Late                          │
+ 128                                                           15
+├─────────────────────────┼─────────────────────────────────────┤
+│                         │                                     │
+└─────────────────────────┴─────────────────────────────────────┘
+#####
+erDiagram
+=====
+blank
+#####
+erDiagram x
+=====
+error parse error: expected `erDiagram` header, got "erDiagram x"
+#####
+erDiagram
+A
+=====
+error parse error: relationship line missing `--` or `..` connector: "A"
+#####
+erDiagram
+}
+=====
+error parse error: stray `}` outside any entity block
+#####
+erDiagram
+ {
+=====
+error parse error: entity block opener missing entity name
+#####
+erDiagram
+A {
+=====
+error parse error: unclosed entity block for `A` (missing `}`)
+#####
+erDiagram
+A B {
+=====
+error parse error: relationship line missing `--` or `..` connector: "A B {"
+#####
+erDiagram
+A {
+int
+}
+=====
+error parse error: attribute row missing name: "int"
+#####
+erDiagram
+A {
+"x"
+}
+=====
+error parse error: attribute row missing type: "\"x\""
+#####
+erDiagram
+A {
+int id XX
+}
+=====
+error parse error: unknown attribute key "XX" (expected PK / FK / UK) in "int id XX"
+#####
+erDiagram
+A {
+int id PK,FK, UK "a comment"
+string é日 "
+}
+=====
+error parse error: unknown attribute key "\"" (expected PK / FK / UK) in "string e\u{301}日 \""
+#####
+erDiagram
+A { int id PK "c" string name "x"y FK float }
+A {int z}
+=====
+ok
+┌─────────────────────────┐
+│            A            │
+├─────────────────────────┤
+│  int           id   PK  │
+│  string        name     │
+│  __COMMENT1__y FK       │
+│  int           z        │
+└─────────────────────────┘
+#####
+erDiagram
+A ||--|| B
+=====
+ok
+┌─────┐      ┌─────┐
+│  A  ┤1────1├  B  │
+└─────┘      └─────┘
+#####
+erDiagram
+||--|| B
+=====
+error parse error: left side missing entity name + cardinality: "||--|| B"
+#####
+erDiagram
+A ||-- B
+=====
+error parse error: right side missing cardinality + entity name: "A ||-- B"
+#####
+erDiagram
+A |x--|| B
+=====
+error parse error: invalid left-side cardinality "|x" (expected ||, |o, }|, or }o) in "A |x--|| B"
+#####
+erDiagram
+A ||--x| B
+=====
+error parse error: invalid right-side cardinality "x|" (expected ||, o|, |{, or o{) in "A ||--x| B"
+#####
+erDiagram
+A B |o..o{ C D : "x"
+=====
+ok
+           x
+┌───────┐      ┌───────┐
+│  A B  │?┄┄┄┄*│  C D  │
+└───────┘      └───────┘
+#####
+erDiagram
+A ||--|| A : self
+B }|--|{ C :
+=====
+ok
+
+┌─────┐    ┌─────┐      ┌─────┐
+│  A  │    │  B  ┤+────+├  C  │
+└─────┘    └─────┘      └─────┘
+#####
+requirementDiagram
+=====
+blank
+#####
+requirementDiagram x
+=====
+error parse error: expected `requirementDiagram` header, got "requirementDiagram x"
+#####
+requirementDiagram
+requirement a {
+id: 1
+}
+=====
+error parse error: requirement "a" is missing required `text:` field
+#####
+requirementDiagram
+requirement a {
+text: 1
+}
+=====
+error parse error: requirement "a" is missing required `id:` field
+#####
+requirementDiagram
+element a b {
+docref: 1
+}
+=====
+error parse error: element "a b" is missing required `type:` field
+#####
+requirementDiagram
+requirement a {
+id: 1
+text: x
+=====
+blank
+#####
+requirementDiagram
+requirement {
+id: 1
+=====
+blank
+#####
+requirementDiagram
+foo bar {
+a - satisfies -> b
+a - x -> b
+=====
+error parse error: unknown relationship kind "x" in "a - x -> b"
+#####
+requirementDiagram
+a - b
+=====
+error parse error: malformed relationship — expected `source - kind -> target`, got "a - b"
+#####
+requirementDiagram
+ - copies -> b
+=====
+blank
+#####
+requirementDiagram
+a - COPIES -> b
+nothing
+=====
+ok
+Relationships:
+  a --[copies]--> b
+#####
+requirementDiagram
+requirement exactly_twenty_cells {
+id:
+text:
+risk: HIGH
+verifymethod: Test
+id: 2
+}
+=====
+ok
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                               <<requirement>>                                │
+│                             exactly_twenty_cells                             │
+├──────────────────────────────────────────────────────────────────────────────┤
+│ id:           2                                                              │
+│ text:                                                                        │
+│ risk:         high                                                           │
+│ verifymethod: test                                                           │
+└──────────────────────────────────────────────────────────────────────────────┘
+#####
+architecture-beta
+=====
+blank
+#####
+architecture-beta
+what
+=====
+error parse error: unrecognised architecture-beta line: "what"
+#####
+architecture-beta
+group
+=====
+error parse error: missing identifier in: ""
+#####
+architecture-beta
+group g(cloud)[G]
+=====
+blank
+#####
+architecture-beta
+service a
+service b
+a -- b
+a --> b
+=====
+ok
+  ┌───┐
+  │ a │
+  └───┘
+   │ │
+   │ │
+  ┌───┐
+  │ b │
+  └───┘
+#####
+architecture-beta
+service a
+:R -- L:a
+=====
+error parse error: empty source in port edge: ":R -- L:a"
+#####
+architecture-beta
+service a
+a:R -- L:
+=====
+error parse error: empty target in port edge: "a:R -- L:"
+#####
+architecture-beta
+service a
+a:x -- L:a
+=====
+error parse error: malformed source in port edge "a:x -- L:a": unknown port "X": must be L, R, T, or B
+#####
+architecture-beta
+service a
+a:L -- q:a
+=====
+error parse error: malformed target in port edge "a:L -- q:a": unknown port "Q": must be L, R, T, or B
+#####
+architecture-beta
+service a
+--> a
+=====
+error parse error: empty source in simple edge: "--> a"
+#####
+architecture-beta
+service a
+a -->
+=====
+error parse error: empty target in simple edge: "a -->"
+#####
+architecture-beta
+group g
+service a in g
+service b
+service c in nowhere
+junction j
+a:R -- L:j
+b:R -- L:a
+c:R -- L:b
+g:T -- B:b
+b:T -- B:g
+=====
+ok
+  ┌───┐
+  │ b │──┐
+  └───┘  │
+   │ │   │
+   │ │   │
+   │ │   │
+╭─g─│───╮│
+│  └┐   ││
+│ ┌───┐ ││
+│ │ a │ ├┘
+│ └───┘ │
+│       │
+╰───────╯
+#####
+architecture-beta
+group g[One]
+group g[Two and longer]
+service a[x] in g
+service a[longer label] in g
+service b in g
+a:R -- L:b
+=====
+ok
+╭─One an╮ longer─╮
+│       │        │
+│ ┌─────│────────┐
+│ │ longer label │
+│ └─────│────────┘
+│   ┌───┼─┘      │
+│   │   │        │
+│ ┌───┐ │        │
+│ │ b │ │        │
+│ └───┘ │        │
+│       │        │
+╰───────╯────────╯
+#####
+architecture-beta
+service __start__g
+group g
+service x in g
+__start__g --> x
+=====
+ok
+┌────────────┐
+│ __start__g │
+└────────────┘
+       │
+       │
+       │
+   ╭─g─────╮
+   │   │   │
+   │ ┌───┐ │
+   │ │ x │ │
+   │ └───┘ │
+   │       │
+   ╰───────╯"###
+
+priv const GOLDEN_COUNT: u64 = 331

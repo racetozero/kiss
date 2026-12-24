@@ -47,6 +47,7 @@ priv const NEXT_KHMER: u32 = 0x3C07
 
 priv const LIGATURE_TRANSPARENT: u32 = 0x2000
 
+@derive(Copy)
 priv struct Cells {
     add: i64
     next: u32
@@ -55,14 +56,8 @@ priv struct Cells {
 /// The cells `s` takes on a terminal line.
 pub fn str_width(s: str) -> u64 {
     let b: [u8] = s
-    let ascii = true
-    for x in b {
-        if x < 32 || x > 126 {
-            ascii = false
-            break
-        }
-    }
-    if ascii { return b.len() }
+    let plain = for x in b { if x < 32 || x > 126 { break false } } else { true }
+    if plain { return b.len() }
     let sum: i64 = 0
     let next = NEXT_DEFAULT
     let end = b.len()

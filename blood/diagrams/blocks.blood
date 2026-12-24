@@ -205,16 +205,19 @@ priv fn push_tile_row(mut out: str, middle: str, links: Vec<TileLink>, named: Ma
 }
 
 priv fn push_arrows_below(mut out: str, links: Vec<TileLink>, named: Map<str, TilePlace>, centers: Map<u64, u64>, row: u64) {
-    let glyphs: Vec<u32> = []
+    let heads: Vec<(u64, u32)> = []
+    let end: u64 = 0
     for l in links {
         let kind = tile_neighbor(named, l)
         if kind != .Below && kind != .Above { continue }
         let upper = named.lookup(if kind == .Below { l.from } else { l.to }) ?? TilePlace { row: NONE, start: 0, end: 0 }
         if upper.row != row { continue }
         let at = centers.lookup(upper.start) ?? 0
-        while glyphs.len() <= at { glyphs.push(' ') }
-        glyphs[at] = if kind == .Below { 0x25BC } else { 0x25B2 }
+        heads.push((at, if kind == .Below { 0x25BC } else { 0x25B2 }))
+        end = std.num.max(end, at + 1)
     }
+    let glyphs: Vec<u32> = Vec.filled(end, ' ')
+    for (at, glyph) in heads { glyphs[at] = glyph }
     for g in glyphs { out.push_scalar(g) }
 }
 

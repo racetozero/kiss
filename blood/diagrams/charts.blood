@@ -347,14 +347,15 @@ priv fn draw_xy_chart(source: str, budget: u64) -> str fails { Refusal } {
     let out = ""
     if title is .Some(text) { out.push("$text\n\n") }
     if labeled { out.push("${y.label}\n") }
+    let plot = std.bytes.Bytes.new()
     for row in 0..=CHART_ROWS {
         let tick = if row % 5 == 0 { ticks[row / 5].clone() } else { "" }
         push_spaces(mut out, tick_cells - tick.len())
         out.push(tick)
         out.push(" ┤")
-        let line = ""
-        for col in 0..c.width { line.push_scalar(c.get(row, col)) }
-        out.push(trim_end(line))
+        plot.clear()
+        c.push_row(mut plot, row)
+        out.push(plot.to_str() ?? "")
         out.push("\n")
     }
     push_spaces(mut out, tick_cells + 1)

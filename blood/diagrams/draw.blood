@@ -470,6 +470,7 @@ priv fn join_exactly(mut grid: Grid, from: Cell, sideways: bool, through: u8) {
 }
 
 /// An edge label that needs a place.
+@derive(Copy)
 priv struct LabelSpot {
     path: view Vec<Cell>
     width: u64
