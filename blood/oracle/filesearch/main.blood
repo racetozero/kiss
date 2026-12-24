@@ -4,7 +4,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.s
     let args = std.os.args()
     let command = args.get_cloned(0) ?? ""
     let root = args.get_cloned(1) ?? ""
-    let git = filesearch.GitConfig.from_env(std.sys.Env.snapshot(), std.sys.cwd()?)
+    let git = search.GitEnv.read(std.sys.cwd()?)
     let out = std.bytes.Bytes.new()
     provide { std.tasks.PoolTasks } {
         match command {
@@ -45,7 +45,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.os.Libc, std.s
     std.sys.Stdio.write_out(out)?
 }
 
-priv fn index_of(root: str, git: filesearch.GitConfig, size: filesearch.IndexSize) -> filesearch.FileIndex needs { std.os.Libc, std.sys.Fs } {
+priv fn index_of(root: str, git: search.GitEnv, size: filesearch.IndexSize) -> filesearch.FileIndex needs { std.os.Libc, std.sys.Fs } {
     filesearch.build_index(root, git, size, { => false }) ?? filesearch.FileIndex.from_paths([], false)
 }
 

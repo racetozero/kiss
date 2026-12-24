@@ -1,0 +1,207 @@
+/// The walk behind the file index: every entry below a directory that git's ignore rules allow, in
+/// the order the system lists them. It gives what Rust's `ignore` 0.4.35 gives for
+/// `WalkBuilder::standard_filters(true).hidden(false)` without `.git` entries.
+///
+/// The rules of one ignore file belong to `search`. The walk of grep and find there differs from
+/// this one: it skips hidden files, needs no repository, and does not keep the order.
+namespace filesearch
+
+priv fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } { (try std.sys.Fs.read(path)).ok() }
+
+@derive(Copy, Eq)
+priv enum Source { Ignore, Gitignore, Exclude }
+
+/// The rules of one file, and how much of the current path lies above its directory.
+priv struct Layer { rules: search.Rules, source: Source, skip: u64, level: u64 }
+
+/// One directory being listed.
+@derive(Copy)
+priv struct Frame {
+    /// The entries it still has, as a range of `Walk.items`.
+    next: u64
+    end: u64
+    /// What the walk goes back to when the directory ends.
+    names: u64
+    path: u64
+    layers: u64
+    repository: Option<u64>
+}
+
+@derive(Copy)
+priv struct Item { at: u32, len: u32, is_directory: bool }
+
+priv struct Walk {
+    /// The path of the current entry: the canonical root, then the part below it.
+    path: std.bytes.Bytes
+    /// The same with the root as the caller spelled it, which is what gets opened.
+    given: std.bytes.Bytes
+    root_len: u64
+    given_len: u64
+    layers: Vec<Layer> = []
+    /// The level of the innermost directory with a repository, counted from the file system's root.
+    repository: Option<u64> = .None
+    level: u64 = 0
+    frames: Vec<Frame> = []
+    items: Vec<Item> = []
+    names: std.bytes.Bytes = std.bytes.Bytes.new()
+    chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    global: search.GlobalRules
+}
+
+priv fn read_at(dir: std.os.DirFd, name: str) -> Option<std.bytes.Bytes> needs { std.os.Libc, std.sys.Fs } {
+    let fd = dir.open_at_bytes(std.bytes.of_str(name), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) ?? return .None
+    let out = std.bytes.Bytes.new()
+    let good = (try { while out.read_from_fd(fd, 4096)? > 0 {} }).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    if good || out.len() > 0 { .Some(out) } else { .None }
+}
+
+/// Whether something of this name is there, after links.
+priv fn kind_at(dir: std.os.DirFd, name: str) -> Option<std.sys.FileKind> needs { std.os.Libc } {
+    let st = dir.fstatat_bytes(std.bytes.of_str(name), 0) ?? return .None
+    .Some(std.sys.stat_meta(st).kind)
+}
+
+/// Adds the rules that hold in the directory `below`, a path in `dir` that is empty or ends in `/`.
+/// Its own part of the walked path ends at `skip`. The flags say which files a listing has shown;
+/// without a listing all are tried.
+priv fn Walk.enter(mut w: Walk, dir: std.os.DirFd, below: str, skip: u64, ignore: bool, gitignore: bool, git: bool, jj: bool) needs { std.os.Libc, std.sys.Fs } {
+    let level = w.level
+    w.level += 1
+    if ignore && read_at(dir, "$below.ignore") is .Some(text) { w.add_layer(text, .Ignore, skip, level) }
+    if gitignore && read_at(dir, "$below.gitignore") is .Some(text) { w.add_layer(text, .Gitignore, skip, level) }
+    let kind: Option<std.sys.FileKind> = if git { kind_at(dir, "$below.git") } else { .None }
+    if kind is .Some(k) {
+        w.repository = .Some(level)
+        let text = if k == .File { read_linked_exclude(dir, below) } else { read_at(dir, "$below.git/info/exclude") }
+        if text is .Some(t) { w.add_layer(t, .Exclude, skip, level) }
+    } else if jj && kind_at(dir, "$below.jj") is .Some(_) { w.repository = .Some(level) }
+}
+
+priv fn Walk.add_layer(mut w: Walk, text: [u8], source: Source, skip: u64, level: u64) {
+    let rules = search.Rules.parse(text)
+    if !rules.is_empty() { w.layers.push(Layer { rules: move rules, source, skip, level }) }
+}
+
+/// The exclude file of a linked worktree or submodule, whose `.git` is a file that names the real
+/// place. Like the `ignore` crate, this takes a relative place from the working directory.
+priv fn read_linked_exclude(dir: std.os.DirFd, below: str) -> Option<std.bytes.Bytes> needs { std.os.Libc, std.sys.Fs } {
+    let pointer = first_line(read_at(dir, "$below.git")?)?
+    if !pointer.starts_with("gitdir: ") { return .None }
+    let place = pointer[8..].clone()
+    let common = first_line(std.bytes.Bytes.from_vec(read_file(std.path.join(place, "commondir"))?))?
+    let shared = if common.starts_with(".") { std.path.join(place, common) } else { common }
+    .Some(std.bytes.Bytes.from_vec(read_file(std.path.join(shared, "info/exclude"))?))
+}
+
+priv fn first_line(text: [u8]) -> Option<str> {
+    if text.len() == 0 { return .None }
+    let end = std.bytes.find_byte(text, 0, text.len(), '\n')
+    let stop = if end < text.len() && end > 0 && text[end - 1] == '\r' { end - 1 } else { end }
+    (try std.text.from_utf8_slice(text[..stop])).ok()
+}
+
+/// Whether the ignore rules drop the entry at the end of `path`.
+priv fn Walk.drops(w: Walk, name_len: u64, is_directory: bool) -> bool {
+    let path = w.path.view_of()
+    for source in [Source.Ignore, Source.Gitignore, Source.Exclude] {
+        if source != .Ignore && w.repository.is_none() { return false }
+        let i = w.layers.len()
+        while i > 0 {
+            i -= 1
+            let layer: view Layer = w.layers[i]
+            if layer.source != source { continue }
+            // Git's own files stop at the innermost repository.
+            if source != .Ignore && layer.level < (w.repository ?? 0) { break }
+            let verdict = layer.rules.verdict(path[layer.skip..], path.len() - layer.skip - name_len, is_directory)
+            if verdict != .None { return verdict == .Ignore }
+        }
+    }
+    w.repository.is_some() && w.global.verdict(w.given, is_directory) == .Ignore
+}
+
+/// Lists the directory at the end of the path and makes it the current one. One that cannot be read
+/// has no entries.
+priv fn Walk.open(mut w: Walk) needs { std.os.Libc, std.sys.Fs } {
+    let frame = Frame { next: w.items.len(), end: 0, names: w.names.len(), path: w.path.len(), layers: w.layers.len(), repository: w.repository }
+    let (ignore, gitignore, git, jj) = (false, false, false, false)
+    try {
+        let dir = std.os.DirFd.open_dir_bytes(w.given.view_of())?
+        let cursor = std.os.DirCursor.new()
+        let more = true
+        while more {
+            let entry = cursor.next(dir, mut w.chunk, 32_768) catch { std.os.Errno { .. } => .None }
+            if entry is .Some(e) {
+                let name = w.chunk.view_of()[e.name_off..e.name_off + e.name_len]
+                if name[0] == '.' {
+                    if name == b".ignore" { ignore = true } else if name == b".gitignore" { gitignore = true }
+                    else if name == b".git" { git = true } else if name == b".jj" { jj = true }
+                }
+                let is_directory = e.dtype == 4
+                if e.dtype == 0 { is_directory = std.sys.stat_meta(dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) ?? std.sys.zero_stat()).kind == .Dir }
+                w.items.push(Item { at: w.names.len().to_u32(), len: e.name_len.to_u32(), is_directory })
+                w.names.push_bytes(name)
+            } else { more = false }
+        }
+        w.enter(dir, "", w.path.len() + 1, ignore, gitignore, git, jj)
+        std.os.DirFd.close_quiet(move dir)
+    } catch { std.os.Errno { .. } => w.level += 1 }
+    frame.end = w.items.len()
+    w.frames.push(frame)
+}
+
+/// Calls `visit` with the path below `root` of every entry, a directory before what it holds, until
+/// `visit` answers false. Links are not followed, except for `root` itself. Entries that cannot be
+/// read are left out.
+pub fn walk(root: str, git: search.GitEnv, visit: ([u8], bool) -> bool) needs { std.os.Libc, std.sys.Fs } {
+    let canonical = std.path.resolve(root) ?? return
+    // The global rules hold relative to the working directory. Without one they are off.
+    let global = if git.cwd.is_empty() { search.GlobalRules.none() } else { search.GlobalRules.load(git) }
+    let w = Walk { path: std.bytes.Bytes.new(), given: std.bytes.Bytes.new(), root_len: 0, given_len: 0, global }
+    // The rules above the root come from every directory on its real path.
+    let above = canonical.clone()
+    let parents: Vec<str> = []
+    while (try std.path.parent(above)).ok() is .Some(p) && p.len() < above.len() {
+        parents.push(p.clone())
+        above = p
+    }
+    parents.reverse()
+    // They are read from the top, because one of them may forbid to list it.
+    let top_dir = std.os.DirFd.open_dir("/") ?? return
+    for p in parents {
+        w.enter(top_dir, if p == "/" { "" } else { "${p[1..]}/" }, if p == "/" { 1 } else { p.len() + 1 }, true, true, true, true)
+    }
+    std.os.DirFd.close_quiet(move top_dir)
+    // Without the separator of `/`, so that every entry adds one.
+    w.path.push_str(if canonical == "/" { "" } else { canonical })
+    w.given.push_str(if root == "/" { "" } else { root })
+    w.root_len = w.path.len()
+    w.given_len = w.given.len()
+    w.open()
+    while w.frames.len() > 0 {
+        let top = w.frames.len() - 1
+        let f: Frame = w.frames[top]
+        w.path.truncate(f.path)
+        w.given.truncate(w.given_len + f.path - w.root_len)
+        if f.next == f.end {
+            w.names.truncate(f.names)
+            w.items.truncate(if top > 0 { w.frames[top - 1].end } else { 0 })
+            w.layers.truncate(f.layers)
+            w.repository = f.repository
+            w.level -= 1
+            w.frames.truncate(top)
+            continue
+        }
+        w.frames[top].next = f.next + 1
+        let item: Item = w.items[f.next]
+        let from = item.at.to_u64()
+        let len = item.len.to_u64()
+        w.path.push_byte('/')
+        w.path.push_bytes(w.names.view_of()[from..from + len])
+        w.given.push_byte('/')
+        w.given.push_bytes(w.names.view_of()[from..from + len])
+        if w.drops(len, item.is_directory) || std.bytes.ends_with(w.path, b"/.git") { continue }
+        if !visit(w.path.view_of()[w.root_len + 1..], item.is_directory) { return }
+        if item.is_directory { w.open() }
+    }
+}

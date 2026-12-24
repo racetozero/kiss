@@ -39,7 +39,7 @@ test "prepared query is case insensitive without candidate allocation" {
 test "ascii fast path matches unicode path scores" {
     for query in ["sm", "MAIN", "42", "src.rs", ""] {
         let prepared = PreparedFuzzyQuery.new(query)
-        let unicode_only = PreparedFuzzyQuery { ascii: false, ..prepared.clone() }
+        let unicode_only = PreparedFuzzyQuery { is_ascii: false, ..prepared.clone() }
         for candidate in ["src/main.rs", "some_file-42.rs", "README.md", ""] {
             assert prepared.score(candidate) == unicode_only.score(candidate)
         }

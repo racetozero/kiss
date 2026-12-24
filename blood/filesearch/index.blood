@@ -113,7 +113,7 @@ priv fn FileIndex.push(mut x: FileIndex, path: [u8], is_directory: bool) {
     }
     if plain && !backslash { x.paths.push_bytes(path) } else { x.paths.push_str(std.text.from_utf8_lossy(path).replace("\\", "/")) }
     x.ends.push(x.paths.len().to_u32())
-    x.masks.push(ascii_mask(x.paths.view_of()[from..]) | extra | (if plain { 0u64 } else { NOT_ASCII }))
+    x.masks.push(tui.ascii_mask(x.paths.view_of()[from..]) | extra | (if plain { 0u64 } else { NOT_ASCII }))
 }
 
 /// Ranks for the empty query once all paths are in.
@@ -143,7 +143,7 @@ pub fn FileIndex.from_paths(paths: [(str, bool)], limited: bool) -> FileIndex {
 
 /// Walks `root`. `expected` is the size of its last index, if it had one. `cancelled` is asked now
 /// and then; its yes gives `.None`.
-pub fn build_index(root: str, git: GitConfig, expected: IndexSize, cancelled: () -> bool) -> Option<FileIndex> needs { std.os.Libc, std.sys.Fs } {
+pub fn build_index(root: str, git: search.GitEnv, expected: IndexSize, cancelled: () -> bool) -> Option<FileIndex> needs { std.os.Libc, std.sys.Fs } {
     if cancelled() { return .None }
     let x = FileIndex.with_room(expected)
     let stopped = false
@@ -215,9 +215,9 @@ priv fn is_stale(t: Ticket) -> bool { t.live.with({ a => a.load(.Relaxed) }) != 
 priv struct Chunk { top: Top, matched: Vec<u32>, stale: bool }
 
 /// Ranks the candidates from `from` to `to`: positions in `candidates`, or entries without it.
-priv fn FileIndex.rank_chunk(x: FileIndex, q: FuzzyQuery, candidates: Option<[u32]>, from: u64, to: u64, ticket: Ticket) -> Chunk {
+priv fn FileIndex.rank_chunk(x: FileIndex, q: tui.PreparedFuzzyQuery, candidates: Option<[u32]>, from: u64, to: u64, ticket: Ticket) -> Chunk {
     let out = Chunk { top: Top.new(), matched: [], stale: false }
-    let need = if q.is_ascii { q.mask } else { 0 }
+    let need = q.required_ascii_mask() ?? 0
     let paths = x.paths.view_of()
     let ends = x.ends.view_of()
     let masks = x.masks.view_of()
@@ -232,7 +232,7 @@ priv fn FileIndex.rank_chunk(x: FileIndex, q: FuzzyQuery, candidates: Option<[u3
         if plain && mask & need != need { continue }
         let begin = if i > 0 { ends[i - 1].to_u64() } else { 0 }
         let path = paths[begin..ends[i].to_u64()]
-        let found: Option<i64> = if plain && q.is_ascii { score_ascii(q, path) } else { score_chars(q, lowered(std.text.from_utf8_lossy(path))) }
+        let found: Option<i64> = if plain && q.is_ascii { q.score_ascii(path) } else { q.score(std.text.from_utf8_lossy(path)) }
         let Some(score) = found else { continue }
         out.matched.push(i.to_u32())
         out.top.offer(Ranked.new(score, mask & IS_DIRECTORY != 0, path.len(), i))
@@ -244,7 +244,7 @@ priv fn FileIndex.rank_chunk(x: FileIndex, q: FuzzyQuery, candidates: Option<[u3
 /// this one stale. `candidates` are the matches of a shorter query that this one extends.
 priv fn search_index(x: FileIndex, query: FileSearchQuery, candidates: Option<[u32]>, ticket: Ticket) -> Option<(Vec<FileSearchMatch>, Vec<u32>)> needs { std.tasks.Tasks } {
     if query.query.len() == 0 { return .Some((x.matches(query, x.default_order), [])) }
-    let q = FuzzyQuery.new(query.query)
+    let q = tui.PreparedFuzzyQuery.new(query.query)
     let count = if candidates is .Some(list) { list.len() } else { x.len() }
     if count < PARALLEL_FROM || std.tasks.Tasks.width() < 2 {
         let Chunk { top, matched, stale } = x.rank_chunk(q, candidates, 0, count, ticket)

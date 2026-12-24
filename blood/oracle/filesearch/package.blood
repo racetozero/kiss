@@ -4,6 +4,9 @@ Package {
     name: "oracle.filesearch"
     entry: "oracle.files.main"
     caps: [.Stdio, .Env, .Fs, .Scheduler, .Clock]
-    deps: [Dep { name: "filesearch", caps: [.Env, .Fs, .Scheduler, .Clock], allow_ffi: true }]
+    deps: [
+        Dep { name: "filesearch", caps: [.Env, .Fs, .Scheduler, .Clock, .Stdio], allow_ffi: true }
+        Dep { name: "search", caps: [.Fs, .Env, .Scheduler], allow_ffi: true }
+    ]
     ffi: Ffi { symbols: [] }
 }

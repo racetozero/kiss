@@ -6,25 +6,6 @@ pub const VERSION: str = "0.0.51"
 @derive(Copy, Eq, Show)
 pub enum McpScope { User, Project }
 
-/// Owned by the `ai` layer: replace it with `ai`'s provider configuration at the merge.
-@derive(Copy, Eq, Show)
-pub enum ProviderApi { ChatCompletions, Responses, Codex }
-
-/// Owned by the `ai` layer.
-pub fn ProviderApi.parse(value: str) -> Option<ProviderApi> {
-    match value {
-        "chat-completions" | "completions" | "openai-completions" => .Some(.ChatCompletions)
-        "responses" | "openai-responses" => .Some(.Responses)
-        "codex" | "openai-codex-responses" => .Some(.Codex)
-        _ => .None
-    }
-}
-
-/// Owned by the `ai` layer (`registry`): the current id of a provider that Pi renamed.
-priv fn canonical_provider_id(id: str) -> str {
-    if id == "azure-openai-responses" { "azure" } else { id.clone() }
-}
-
 pub struct McpServerArgs {
     pub url: Option<str>
     pub env: Vec<str>
@@ -64,7 +45,7 @@ pub enum McpCommand {
 pub struct AddProvider {
     pub id: str
     pub base_url: str
-    pub api: ProviderApi
+    pub api: ai.ProviderApi
     pub model: str
     pub name: Option<str>
     pub model_name: Option<str>
@@ -190,8 +171,10 @@ priv fn number_error(value: str) -> Option<str> {
 }
 
 priv fn api_error(value: str) -> Option<str> {
-    if ProviderApi.parse(value) is .Some(_) { return .None }
-    .Some("unknown provider API '$value' (use chat-completions, responses, or codex)")
+    try {
+        let _ = ai.ProviderApi.parse(value)?
+        .None
+    } catch { e => .Some(e.text.clone()) }
 }
 
 priv fn json_flag() -> Arg { Arg { id: "json", long: "json", action: .SetTrue, min: 0, max: 0 } }
@@ -384,7 +367,7 @@ priv fn kiss() -> Command {
 /// A value the parser guarantees: a required argument, or one with a default.
 priv fn text(m: Matches, id: str) -> str { m.one(id) ?? "" }
 priv fn number(m: Matches, id: str) -> Option<u64> { (try std.num.parse_u64(m.one(id)?.replace("+", ""))).ok() }
-priv fn provider_id(m: Matches, id: str) -> Option<str> { .Some(canonical_provider_id(m.one(id)?)) }
+priv fn provider_id(m: Matches, id: str) -> Option<str> { .Some(ai.canonical_provider_id(m.one(id)?)) }
 priv fn scope_of(m: Matches) -> McpScope { if text(m, "scope") == "project" { .Project } else { .User } }
 
 priv fn args_from(m: Matches) -> Args {
@@ -499,7 +482,7 @@ priv fn provider_from(name: str, m: Matches) -> ProviderCommand {
         "add" => .Add(AddProvider {
             id: text(m, "id")
             base_url: text(m, "base_url")
-            api: ProviderApi.parse(text(m, "api")) ?? .ChatCompletions
+            api: ai.ProviderApi.parse(text(m, "api")) ?? .ChatCompletions
             model: text(m, "model")
             name: m.one("name")
             model_name: m.one("model_name")

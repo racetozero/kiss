@@ -67,10 +67,10 @@ pub struct FileSearch {
     priv live: Shared<Atomic<u64>>
     /// Every answer, in the order the searches end.
     pub results: std.sync.Channel<FileSearchResult>
-    priv git: GitConfig
+    priv git: search.GitEnv
 }
 
-pub fn FileSearch.new(git: GitConfig) -> FileSearch {
+pub fn FileSearch.new(git: search.GitEnv) -> FileSearch {
     FileSearch { state: Shared.new_mutex(State {}), jobs: std.sync.Channel.unbounded(), live: Shared.new_atomic<u64>(0), results: std.sync.Channel.unbounded(), git: git.clone() }
 }
 

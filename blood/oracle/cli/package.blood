@@ -3,7 +3,7 @@
 Package {
     name: "oracle.cli"
     entry: "oracle.cmdline.main"
-    caps: [.Stdio, .Env, .Fs]
-    deps: [Dep { name: "cli", caps: [.Stdio, .Env, .Fs] }]
+    caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio]
+    deps: [Dep { name: "cli", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio], allow_ffi: true }]
     ffi: Ffi { symbols: [] }
 }
