@@ -1,0 +1,5 @@
+/// What the tools need from their caller.
+namespace agent
+
+/// Everything that a run with the basic tools and a provider needs. The program root provides it.
+pub bundle Io = { ai.Io, Files.Live, Proc }

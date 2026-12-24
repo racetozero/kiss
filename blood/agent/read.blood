@@ -1,0 +1,181 @@
+/// The read tool: text files from a line on, cut to the output limits, and images as attachments.
+namespace agent
+
+priv const READ_CHUNK: u64 = 65_536
+
+priv const READ_SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)"},"offset":{"type":"number","description":"Line number to start reading from (1-indexed)"},"limit":{"type":"number","description":"Maximum number of lines to read"}},"required":["path"]}"#
+
+pub fn read_spec() -> ToolSpec {
+    ToolSpec.new("read", "Read the contents of a file. Supports text files and images (jpg, png, gif, webp). Images are sent as attachments. For text files, output is truncated to $DEFAULT_MAX_LINES lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.", READ_SCHEMA)
+}
+
+/// Models send `null` for a member that they mean to leave out.
+priv fn prepare_read_arguments(move args: core.Json) -> core.Json {
+    for name in ["offset", "limit"] {
+        if args.get(name) is .Some(v) && v.is_null() { let _ = args.remove(name) }
+    }
+    args
+}
+
+/// The type of an image file from its first bytes.
+pub fn detect_image_mime(b: [u8]) -> Option<str> {
+    if b.starts_with(b"\x89PNG") { return .Some("image/png") }
+    if b.starts_with(b"\xff\xd8\xff") { return .Some("image/jpeg") }
+    if b.starts_with(b"GIF8") { return .Some("image/gif") }
+    if b.len() > 12 && b.starts_with(b"RIFF") && b[8..12] == b"WEBP" { return .Some("image/webp") }
+    .None
+}
+
+/// A file that is read piece by piece. `buf[at..]` is what the caller has not used yet.
+priv struct Pieces {
+    fd: std.os.Fd
+    buf: std.bytes.Bytes
+    at: u64 = 0
+}
+
+/// Whether there are bytes to use, after reading the next piece when the last one is used up.
+priv fn Pieces.fill(mut p: Pieces) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if p.at < p.buf.len() { return true }
+    p.buf.clear()
+    p.at = 0
+    std.sys.Fs.read_some(p.fd, mut p.buf)? > 0
+}
+
+/// The lines that a call asked for.
+priv struct Picked {
+    text: str = ""
+    lines: u64 = 0
+    /// There are lines after these.
+    has_more: bool = false
+    /// Every line of the file, counted only when the offset is past its end.
+    total: u64 = 0
+}
+
+/// Skips `start` lines, then takes lines until `wanted` lines or one of the output limits is
+/// passed. A file that ends with a line break has an empty last line.
+priv fn pick_lines(mut p: Pieces, start: u64, wanted: u64) -> Picked needs { std.sys.Fs } fails { std.sys.IoError } {
+    let skipped: u64 = 0
+    let is_open_line = false
+    while skipped < start && p.fill()? {
+        let b = p.buf.view_of()
+        let breaks = std.bytes.count_byte(b[p.at..], '\n')
+        if skipped + breaks < start {
+            skipped += breaks
+            is_open_line = b[b.len() - 1] != '\n'
+            p.at = b.len()
+        } else {
+            while skipped < start {
+                p.at = std.bytes.find_byte(b, p.at, b.len(), '\n') + 1
+                skipped += 1
+            }
+        }
+    }
+    let out = Picked { total: if is_open_line { skipped + 1 } else { skipped } }
+    if skipped < start { return out }
+
+    let text = std.bytes.Bytes.new()
+    // The size of the lines with one byte for each line break.
+    let size: u64 = 0
+    let ends_with_break = false
+    while p.fill()? {
+        if out.lines >= wanted || out.lines > DEFAULT_MAX_LINES || size > DEFAULT_MAX_BYTES {
+            out.has_more = true
+            break
+        }
+        if out.lines > 0 { text.push_byte('\n') }
+        let from = text.len()
+        ends_with_break = false
+        while !ends_with_break && p.fill()? {
+            let b = p.buf.view_of()
+            let end = std.bytes.find_byte(b, p.at, b.len(), '\n')
+            text.push_bytes(b[p.at..end])
+            ends_with_break = end < b.len()
+            p.at = end + 1
+        }
+        if ends_with_break && text.len() > from && text.byte(text.len() - 1) == '\r' { text.truncate(text.len() - 1) }
+        size += text.len() - from + 1
+        out.lines += 1
+    }
+    if !out.has_more && ends_with_break {
+        if out.lines >= wanted || out.lines > DEFAULT_MAX_LINES || size > DEFAULT_MAX_BYTES {
+            out.has_more = true
+        } else {
+            text.push_byte('\n')
+            out.lines += 1
+        }
+    }
+    out.text = text.into_str_lossy()
+    out
+}
+
+priv fn read_failure(path: str, e: std.sys.IoError) -> ai.Error { ai.Error.new("Could not read file: $path. ${ai.io_text(e)}") }
+
+pub fn read(place: Place, call: Call) -> ToolResult needs { std.sys.Fs } fails { ai.Error } {
+    let path = (call.args.get_str("path") ?? "").to_owned()
+    let fd = std.sys.Fs.open(place.resolve(path), .Read) catch { e => fail read_failure(path, e) }
+    let p = Pieces { fd: move fd, buf: std.bytes.Bytes.with_capacity(READ_CHUNK) }
+    let done = try read_open(mut p, path, call)
+    let Pieces { fd: used, .. } = move p
+    std.sys.Fs.close_quiet(move used)
+    match move done {
+        .Ok(result) => result
+        .Err(e) => fail e
+    }
+}
+
+priv fn read_open(mut p: Pieces, path: str, call: Call) -> ToolResult needs { std.sys.Fs } fails { ai.Error } {
+    let number: Option<u64> = if call.args.get("offset") is .Some(v) && v.as_f64() is .Some(x) { .Some(x.to_u64()) } else { .None }
+    let limit: Option<u64> = if call.args.get("limit") is .Some(v) && v.as_f64() is .Some(x) { .Some(x.to_u64()) } else { .None }
+    let start = (number ?? 0).saturating_sub(1)
+    let has_bytes = p.fill() catch { e => fail read_failure(path, e) }
+    if !has_bytes {
+        if start > 0 { fail ai.Error.new("Offset ${start + 1} is beyond end of file (0 lines total)") }
+        return ToolResult.text("")
+    }
+    if detect_image_mime(p.buf.view_of()) is .Some(mime) { return read_image(mut p, path, mime)? }
+    if call.cancel.is_cancelled() { fail ai.Error.new("Read cancelled") }
+
+    let picked = pick_lines(mut p, start, limit ?? DEFAULT_MAX_LINES + 1) catch { e => fail ai.Error.new(ai.io_text(e)) }
+    if picked.lines == 0 && !picked.has_more {
+        fail ai.Error.new("Offset ${number ?? 1} is beyond end of file (${picked.total} lines total)")
+    }
+    let first = start + 1
+    let cut = truncate_head(picked.text, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
+    if cut.first_line_exceeds_limit {
+        let size = format_size(picked.text.find("\n") ?? picked.text.len())
+        return ToolResult {
+            details: cut_details(cut)
+            ..ToolResult.text("[Line $first is $size, exceeds ${format_size(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '${first}p' $path | head -c $DEFAULT_MAX_BYTES]")
+        }
+    }
+    let text = cut.content.clone()
+    if cut.is_truncated() {
+        let last = first + cut.output_lines - 1
+        text.push("\n\n[Showing lines $first-$last")
+        if cut.truncated_by is .Some(.Bytes) { text.push(" (${format_size(DEFAULT_MAX_BYTES)} limit)") }
+        text.push(". Use offset=${last + 1} to continue.]")
+        return ToolResult { details: cut_details(cut), ..ToolResult.text(text) }
+    }
+    if limit is .Some(_) && picked.has_more { text.push("\n\n[More lines remain. Use offset=${start + picked.lines + 1} to continue.]") }
+    ToolResult.text(text)
+}
+
+priv fn cut_details(t: Truncation) -> core.Json {
+    let v = core.Json.object()
+    v.set("truncation", t.to_json())
+    v
+}
+
+/// Photos and full-screen screenshots are often over the size that providers accept, so they are
+/// scaled down here.
+priv fn read_image(mut p: Pieces, path: str, mime: str) -> ToolResult needs { std.sys.Fs } fails { ai.Error } {
+    try { while std.sys.Fs.read_some(p.fd, mut p.buf)? > 0 {} } catch { e => fail ai.Error.new(ai.io_text(e)) }
+    let fitted = ai.fit_image(p.buf) catch {
+        e => fail ai.Error.new("Could not read image file: $path. It starts like $mime but could not be decoded (${e.text}). Convert it to a valid PNG or JPEG, or read a different file")
+    }
+    let (data, kind) = match fitted {
+        .Some(f) => (core.base64(f.bytes, .Standard), f.mime_type.clone())
+        .None => (core.base64(p.buf, .Standard), mime.clone())
+    }
+    ToolResult { content: [ai.ContentBlock.text("Read image file $path [$kind]"), .Image(ai.ImageContent { data: move data, mime_type: move kind })] }
+}

@@ -1,0 +1,113 @@
+/// What a run gets from its caller: the context, the settings, and the service with the hooks.
+namespace agent
+
+pub const DEFAULT_MAX_CONCURRENT_TOOLS: u64 = 32
+
+/// The conversation that a run starts from.
+pub struct Context {
+    pub system_prompt: str = ""
+    /// Provider-native input for OpenAI Responses, restored from a compaction.
+    pub openai_responses_input: Option<Vec<core.Json>> = .None
+    pub messages: Vec<AgentMessage> = []
+    pub tools: Vec<ToolSpec> = []
+}
+
+pub struct Config {
+    pub model: ai.Model
+    pub thinking_level: ai.ThinkingLevel = .Off
+    pub temperature: Option<f64> = .None
+    pub max_tokens: Option<u64> = .None
+    pub tool_choice: Option<ai.ToolChoice> = .None
+    pub fast_mode: bool = false
+    pub session_id: Option<str> = .None
+    pub transport: ai.Transport = .Auto
+    /// Run every batch one call after the other.
+    pub sequential_tools: bool = false
+    /// The most calls of one batch that run at the same time. Zero counts as one.
+    pub max_concurrent_tools: u64 = DEFAULT_MAX_CONCURRENT_TOOLS
+}
+
+/// What [[Host.before_tool_call]] decided.
+pub struct BeforeToolCall {
+    pub block: bool = false
+    pub reason: Option<str> = .None
+    pub terminate: bool = false
+}
+
+/// The fields of a result that [[Host.after_tool_call]] replaces.
+pub struct AfterToolCall {
+    pub content: Option<Vec<ai.ContentBlock>> = .None
+    pub details: Option<core.Json> = .None
+    pub is_error: Option<bool> = .None
+    pub usage: Option<ai.Usage> = .None
+    pub terminate: Option<bool> = .None
+}
+
+/// Changes that apply between two requests.
+pub struct TurnUpdate {
+    /// Replaces the whole context, with the messages of this run.
+    pub context: Option<Context> = .None
+    pub model: Option<ai.Model> = .None
+    pub thinking_level: Option<ai.ThinkingLevel> = .None
+    pub fast_mode: Option<bool> = .None
+    /// Ask for a call of [[Host.update_applied]] once the settings are in place.
+    pub notify: bool = false
+}
+
+/// A finished turn, borrowed from the loop.
+@derive(Copy)
+pub struct Turn {
+    pub message: view AgentMessage
+    /// The tool results of the turn. Each one is an `AgentMessage.ToolResult`.
+    pub tool_results: [AgentMessage]
+    /// Every message of this run so far.
+    pub messages: [AgentMessage]
+    /// The tool results need another request.
+    pub will_continue: bool
+}
+
+/// The model and the hooks of one run. No hook can fail the run.
+pub shareable service Host {
+    /// Sends one request, hands every event to `emit`, and returns the finished message, which
+    /// says itself whether it failed. `.None` means that the transport ended without one.
+    ///
+    /// The loop calls this inside [[core.Cancel.run]], so an abort ends every wait in it. The usual
+    /// body is `.Some(ai.stream(client, model, context, options, emit))`.
+    fn stream(model: ai.Model, context: ai.Context, options: ai.StreamOptions, emit: ai.Event -> ()) -> Option<ai.AssistantMessage> from {};
+
+    /// Receives every event of the run. Tools of one batch can call it at the same time.
+    fn event(e: Event);
+
+    /// The credential for a provider. A failure, such as a refused token refresh, ends the turn
+    /// with its text.
+    fn credential(provider: str) -> Option<ai.Credential> from {} fails { ai.Error } { .None }
+
+    /// What the model gets: `before` is the context without the messages of this run, and `added`
+    /// has them. A host that wants to change the conversation for one request does it here.
+    fn convert(before: [AgentMessage], added: [AgentMessage]) -> Vec<ai.Message> from {} { convert_parts(before, added) }
+
+    /// Runs after validation and can block the call. The calls of a batch come one at a time, in
+    /// the order of the message.
+    fn before_tool_call(call: Call) -> Option<BeforeToolCall> from {} { .None }
+
+    /// Runs after the tool, and before its end event. Calls of one batch can come at the same time.
+    fn after_tool_call(call: Call, result: ToolResult) -> Option<AfterToolCall> from {} { .None }
+
+    /// Messages that the user typed while the agent worked. The loop asks after each turn and
+    /// sends them before the next request.
+    fn steering_messages() -> Vec<AgentMessage> { [] }
+
+    /// Messages for after the work. The loop asks only when it would stop.
+    fn follow_up_messages() -> Vec<AgentMessage> { [] }
+
+    /// Runs immediately before each request, the first one too, unless the run is cancelled.
+    fn prepare_generation(level: ai.ThinkingLevel) -> Option<TurnUpdate> { .None }
+
+    /// Runs after each turn, before [[Host.should_stop_after_turn]].
+    fn prepare_next_turn(turn: Turn) -> Option<TurnUpdate> from {} { .None }
+
+    fn should_stop_after_turn(turn: Turn) -> bool { false }
+
+    /// The settings of an update with `notify` are in place, and the request comes next.
+    fn update_applied(model: ai.Model, level: ai.ThinkingLevel) {}
+}

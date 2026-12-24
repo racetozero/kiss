@@ -1,0 +1,270 @@
+/// The messages of a session: what the providers know, and four roles that only kiss knows.
+namespace agent
+
+/// A shell command that the user ran.
+@derive(Eq)
+pub struct BashExecution {
+    pub command: str
+    pub output: str
+    pub exit_code: Option<i32> = .None
+    pub cancelled: bool = false
+    pub truncated: bool = false
+    pub full_output_path: Option<str> = .None
+    /// True for `!!` commands, whose output the model does not see.
+    pub exclude_from_context: bool = false
+    pub timestamp: i64
+}
+
+@derive(Eq)
+pub struct CustomMessage {
+    pub custom_type: str
+    pub content: ai.UserContent
+    pub display: bool
+    pub details: Option<core.Json> = .None
+    pub timestamp: i64
+}
+
+@derive(Eq)
+pub struct BranchSummary {
+    pub summary: str
+    /// The id of the entry that the conversation left.
+    pub from_id: str
+    pub timestamp: i64
+}
+
+@derive(Eq)
+pub struct CompactionSummary {
+    pub summary: str
+    pub tokens_before: u64
+    pub timestamp: i64
+}
+
+/// Every message that kiss stores or shows, tagged by `role` in its JSON form.
+@derive(Eq)
+pub enum AgentMessage {
+    User(ai.UserMessage)
+    Assistant(ai.AssistantMessage)
+    ToolResult(ai.ToolResultMessage)
+    BashExecution(BashExecution)
+    Custom(CustomMessage)
+    BranchSummary(BranchSummary)
+    CompactionSummary(CompactionSummary)
+}
+
+pub fn AgentMessage.role(m: AgentMessage) -> str {
+    match m {
+        .User(_) => "user"
+        .Assistant(_) => "assistant"
+        .ToolResult(_) => "toolResult"
+        .BashExecution(_) => "bashExecution"
+        .Custom(_) => "custom"
+        .BranchSummary(_) => "branchSummary"
+        .CompactionSummary(_) => "compactionSummary"
+    }
+}
+
+pub fn AgentMessage.user(text: str) -> AgentMessage needs { std.sys.Clock } {
+    .User(ai.UserMessage { content: .Text(text.clone()), timestamp: ai.now_ms() })
+}
+
+/// A provider message as a session message.
+pub fn AgentMessage.of(move m: ai.Message) -> AgentMessage {
+    match move m {
+        .User(u) => .User(move u)
+        .Assistant(a) => .Assistant(move a)
+        .ToolResult(r) => .ToolResult(move r)
+    }
+}
+
+pub fn AgentMessage.write_json(m: AgentMessage, mut out: std.bytes.Bytes) {
+    match m {
+        .User(u) => {
+            out.push_str("{\"role\":\"user\",\"content\":")
+            u.content.write_json(mut out)
+            ai.push_timestamp(mut out, u.timestamp)
+        }
+        .Assistant(a) => {
+            out.push_str("{\"role\":\"assistant\",")
+            a.write_members(mut out)
+        }
+        .ToolResult(r) => {
+            out.push_str("{\"role\":\"toolResult\",")
+            r.write_members(mut out)
+        }
+        .BashExecution(b) => {
+            ai.push_text(mut out, "{\"role\":\"bashExecution\",", "command", b.command)
+            ai.push_text(mut out, ",", "output", b.output)
+            if b.exit_code is .Some(code) {
+                out.push_str(",\"exitCode\":")
+                out.push_i64(code.to_i64())
+            }
+            out.push_str(if b.cancelled { ",\"cancelled\":true" } else { ",\"cancelled\":false" })
+            out.push_str(if b.truncated { ",\"truncated\":true" } else { ",\"truncated\":false" })
+            ai.push_opt(mut out, "fullOutputPath", b.full_output_path)
+            if b.exclude_from_context { out.push_str(",\"excludeFromContext\":true") }
+            ai.push_timestamp(mut out, b.timestamp)
+        }
+        .Custom(c) => {
+            ai.push_text(mut out, "{\"role\":\"custom\",", "customType", c.custom_type)
+            out.push_str(",\"content\":")
+            c.content.write_json(mut out)
+            out.push_str(if c.display { ",\"display\":true" } else { ",\"display\":false" })
+            if c.details is .Some(d) {
+                out.push_str(",\"details\":")
+                d.dump_into(mut out)
+            }
+            ai.push_timestamp(mut out, c.timestamp)
+        }
+        .BranchSummary(b) => {
+            ai.push_text(mut out, "{\"role\":\"branchSummary\",", "summary", b.summary)
+            ai.push_text(mut out, ",", "fromId", b.from_id)
+            ai.push_timestamp(mut out, b.timestamp)
+        }
+        .CompactionSummary(c) => {
+            ai.push_text(mut out, "{\"role\":\"compactionSummary\",", "summary", c.summary)
+            out.push_str(",\"tokensBefore\":")
+            out.push_u64(c.tokens_before)
+            ai.push_timestamp(mut out, c.timestamp)
+        }
+    }
+}
+
+/// The compact JSON text of a message.
+pub fn AgentMessage.dump(m: AgentMessage) -> str {
+    let out = std.bytes.Bytes.new()
+    m.write_json(mut out)
+    out.into_str() ?? ""
+}
+
+priv fn opt_i32(v: core.Json, key: str) -> Option<i32> fails { ai.Error } {
+    let .Some(x) = ai.given(v, key) else { return .None }
+    if !(x is .Int(_) | .UInt(_)) { fail ai.wrong_type(x, "i32") }
+    let n = x.as_i64() ?? std.i64.MAX
+    if n < -2_147_483_648 || n > 2_147_483_647 { fail ai.Error.new("invalid value: integer `${x.dump()}`, expected i32") }
+    .Some(n.to_i32())
+}
+
+pub fn AgentMessage.from_json(v: core.Json) -> AgentMessage fails { ai.Error } {
+    let role = ai.need_tag(v, "role", "AgentMessage", 0)?
+    match role {
+        "user" | "assistant" | "toolResult" => AgentMessage.of(ai.Message.from_json(v)?)
+        "bashExecution" => .BashExecution(BashExecution {
+            command: ai.need_text(v, "command")?
+            output: ai.need_text(v, "output")?
+            exit_code: opt_i32(v, "exitCode")?
+            cancelled: ai.as_flag(ai.need(v, "cancelled")?)?
+            truncated: ai.as_flag(ai.need(v, "truncated")?)?
+            full_output_path: ai.opt_text(v, "fullOutputPath")?
+            exclude_from_context: ai.flag(v, "excludeFromContext")?
+            timestamp: ai.need_timestamp(v, "timestamp")?
+        })
+        "custom" => .Custom(CustomMessage {
+            custom_type: ai.need_text(v, "customType")?
+            content: ai.UserContent.from_json(ai.need(v, "content")?)?
+            display: ai.as_flag(ai.need(v, "display")?)?
+            details: if ai.given(v, "details") is .Some(d) { .Some(d.to_owned()) } else { .None }
+            timestamp: ai.need_timestamp(v, "timestamp")?
+        })
+        "branchSummary" => .BranchSummary(BranchSummary {
+            summary: ai.need_text(v, "summary")?
+            from_id: ai.need_text(v, "fromId")?
+            timestamp: ai.need_timestamp(v, "timestamp")?
+        })
+        "compactionSummary" => .CompactionSummary(CompactionSummary {
+            summary: ai.need_text(v, "summary")?
+            tokens_before: ai.need_count(v, "tokensBefore")?
+            timestamp: ai.need_timestamp(v, "timestamp")?
+        })
+        _ => fail ai.Error.new("unknown variant `$role`, expected one of `user`, `assistant`, `toolResult`, `bashExecution`, `custom`, `branchSummary`, `compactionSummary`")
+    }
+}
+
+/// What a provider gets for one session message. The roles of kiss become user messages with a
+/// label, and a message that only the terminal shows gives `.None`.
+priv fn to_llm(m: AgentMessage) -> Option<ai.Message> {
+    let (text, timestamp) = match m {
+        .Assistant(a) => return .Some(.Assistant(a.clone()))
+        .ToolResult(r) => return .Some(.ToolResult(r.clone()))
+        .User(u) => return if is_blank(u.content) { .None } else { .Some(.User(u.clone())) }
+        .Custom(c) => return if is_blank(c.content) { .None } else {
+            .Some(.User(ai.UserMessage { content: c.content.clone(), timestamp: c.timestamp }))
+        }
+        .BashExecution(b) => {
+            if b.exclude_from_context { return .None }
+            let text = "Ran shell command: ${b.command}\nOutput:\n${b.output}"
+            if b.exit_code is .Some(code) && code != 0 { text.push("\nExit code: $code") }
+            (move text, b.timestamp)
+        }
+        .BranchSummary(b) => ("Summary of an abandoned conversation branch:\n\n${b.summary}", b.timestamp)
+        .CompactionSummary(c) => ("The conversation history before this point was compacted into this summary:\n\n${c.summary}", c.timestamp)
+    }
+    .Some(.User(ai.UserMessage { content: .Text(move text), timestamp }))
+}
+
+/// Providers refuse a user turn without content.
+priv fn is_blank(c: ai.UserContent) -> bool {
+    match c {
+        .Text(t) => ai.trim(t).is_empty()
+        .Blocks(blocks) => {
+            for b in blocks {
+                if b is .Image(_) { return false }
+                if b is .Text(t) && !ai.trim(t.text).is_empty() { return false }
+            }
+            true
+        }
+    }
+}
+
+/// The tool calls of the last assistant message that have no result yet, and its time.
+priv struct OpenCalls {
+    calls: Vec<(str, str)> = []
+    timestamp: i64 = 0
+}
+
+/// Turns session messages into provider messages.
+///
+/// A stopped stream or process can leave tool calls without results in a saved history. Each such
+/// call gets a result before the next turn, because providers refuse a call without one. No tool
+/// runs for this.
+pub fn convert_to_llm(messages: [AgentMessage]) -> Vec<ai.Message> { convert_parts(messages, []) }
+
+/// [[convert_to_llm]] for a conversation in two parts, `before` and then `added`.
+pub fn convert_parts(before: [AgentMessage], added: [AgentMessage]) -> Vec<ai.Message> {
+    let out: Vec<ai.Message> = Vec.with_capacity(before.len() + added.len())
+    let open = OpenCalls {}
+    convert_into(mut out, mut open, before)
+    convert_into(mut out, mut open, added)
+    close_calls(mut out, mut open)
+    out
+}
+
+priv fn convert_into(mut out: Vec<ai.Message>, mut open: OpenCalls, messages: [AgentMessage]) {
+    for m in messages {
+        let .Some(converted) = to_llm(m) else { continue }
+        if converted is .ToolResult(r) {
+            open.calls.retain { call => call.0 != r.tool_call_id }
+        } else {
+            close_calls(mut out, mut open)
+            if converted is .Assistant(a) {
+                open.timestamp = a.timestamp
+                for block in a.content {
+                    if block is .ToolCall(call) { open.calls.push((call.id.clone(), call.name.clone())) }
+                }
+            }
+        }
+        out.push(move converted)
+    }
+}
+
+priv fn close_calls(mut out: Vec<ai.Message>, mut open: OpenCalls) {
+    for call in open.calls {
+        out.push(.ToolResult(ai.ToolResultMessage {
+            tool_call_id: call.0.clone()
+            tool_name: call.1.clone()
+            content: [ai.ContentBlock.text("The tool call has no saved result because the previous turn was interrupted. Its execution status is unknown. Check the current state before you repeat the call.")]
+            is_error: true
+            timestamp: open.timestamp
+        }))
+    }
+    open.calls.clear()
+}
