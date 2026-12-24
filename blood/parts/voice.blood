@@ -198,7 +198,7 @@ priv fn stream_audio(r: Recording, mut child: std.sys.IoChild, mut d: Dictation,
 }
 
 /// Reads what the microphone has, or waits a moment for it.
-priv fn read_audio(mut child: std.sys.IoChild, mut d: Dictation) needs { std.sys.Process } fails { ai.Error } {
+priv fn read_audio(mut child: std.sys.IoChild, mut d: Dictation) fails { ai.Error } {
     let got = child.read_stdout_within(mut d.pcm, AUDIO_WAIT_NS) catch { e => {
         if e.kind is .TimedOut { return }
         fail coding.io_error(e).context("reading microphone audio")

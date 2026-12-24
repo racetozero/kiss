@@ -125,7 +125,7 @@ priv fn foreign_metadata(path: str, codex: bool, cwd: Option<str>) -> Option<For
     let title: Option<str> = .None
     let is_wanted = true
     // Text that is no UTF-8 ends the search, and what was found counts.
-    try { each_line(path) { line =>
+    each_line(path) { line =>
         let v = core.parse_json(line) ?? core.Json.Null
         if place is .None && session_place(v, codex) is .Some(found) {
             if cwd is .Some(wanted) && !coding.same_path(found.1, wanted) { is_wanted = false }
@@ -133,7 +133,7 @@ priv fn foreign_metadata(path: str, codex: bool, cwd: Option<str>) -> Option<For
         }
         if title is .None && foreign_message(v, codex) is .Some(.User(user)) { title = .Some(first_chars(user.content.as_text())) }
         is_wanted && !(place is .Some(_) && title is .Some(_))
-    }? } catch { std.sys.IoError { .. } | std.Malformed { .. } => () }
+    } ?? ()
     if !is_wanted { return .None }
     let found = place?
     .Some(ForeignSession { id: found.0.clone(), title: title ?? found.0.clone(), cwd: found.1.clone() })

@@ -67,7 +67,7 @@ priv fn prompt_secret(prompt: str) -> str needs { std.sys.Fs, TtyCalls } fails {
         .Interrupted => {
             std.sys.Fs.write_all(tty, "\n") ?? ()
             // The signal ends the program, so the terminal must be right before it.
-            let _ = try TtyCalls.tcsetattr(raw, std.os.TCSANOW, saved)
+            let _ = TtyCalls.tcsetattr(raw, std.os.TCSANOW, saved) ?? -1
             let _ = TtyCalls.raise(2)
             fail ai.Error.new("interrupted")
         }

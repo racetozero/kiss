@@ -66,11 +66,12 @@ test "notifications are once only private and attention aware" {
     for i in 0u64..3 {
         let n = notifier()
         if i == 2 { n.input(.Focus(true)) }
-        n.prompt_finished(i == 1, i > 0, now)
+        n.prompt_finished(i > 0, now)
+        if i == 1 { n.prompt_cancelled() }
         assert polled(mut n, later) == ""
     }
     let n = notifier()
-    n.prompt_finished(false, true, now)
+    n.prompt_finished(true,now)
     // Unknown focus needs a grace period, and a delivery cannot repeat.
     assert polled(mut n, now) == ""
     assert polled(mut n, later) == finished
@@ -79,12 +80,12 @@ test "notifications are once only private and attention aware" {
     // Input, returning focus, cancellation, disabling, or a new prompt makes a notice obsolete.
     for action in 0u64..6 {
         let waiting = notifier()
-        waiting.prompt_finished(false, true, now)
+        waiting.prompt_finished(true,now)
         match action {
             0 => waiting.input(.Key(tui.KeyEvent.char('x')))
             1 => waiting.input(.Paste("private pasted input"))
             2 => waiting.input(.Focus(true))
-            3 => waiting.prompt_finished(true, true, now)
+            3 => waiting.prompt_cancelled()
             4 => waiting.status(.Done, false, now)
             _ => waiting.started()
         }
@@ -93,9 +94,9 @@ test "notifications are once only private and attention aware" {
     // A question replaces a completion, hides private details, and does not repeat at every turn.
     // Its answer cancels it.
     n = notifier()
-    n.prompt_finished(false, true, now)
+    n.prompt_finished(true,now)
     n.status(blocked, true, now)
-    n.prompt_finished(false, true, now)
+    n.prompt_finished(true,now)
     n.status(blocked, true, later)
     assert polled(mut n, later) == "\x1b]777;notify;KISS;Your input is required.\x07"
     n.status(blocked, true, later)
@@ -107,7 +108,7 @@ test "notifications are once only private and attention aware" {
 
     // Without the focus the notice goes out at once.
     n.input(.Focus(false))
-    n.prompt_finished(false, true, now)
+    n.prompt_finished(true,now)
     assert polled(mut n, now) == finished
 }
 
@@ -115,15 +116,15 @@ test "cmux uses one addressed command and failures stop future delivery" {
     let n = Notifications { route: .Cmux { workspace: "workspace with spaces", surface: "surface-3" } }
     let out = std.bytes.Bytes.new()
     n.input(.Focus(false))
-    n.prompt_finished(false, true, 5)
+    n.prompt_finished(true,5)
     let command = n.poll(5, mut out) ?? std.sys.command("")
     assert command.program == "cmux"
     assert command.args == ["notify", "--workspace", "workspace with spaces", "--surface", "surface-3", "--title", "KISS", "--body", "Your prompt has finished."]
     // Commands cannot overlap, and a failure starts no second route.
-    n.prompt_finished(false, true, 5)
+    n.prompt_finished(true,5)
     assert n.poll(5, mut out) is .None
     n.delivery_finished(false)
-    n.prompt_finished(false, true, 5)
+    n.prompt_finished(true,5)
     assert n.poll(5 + GRACE_NS, mut out) is .None
     assert out.is_empty()
 }

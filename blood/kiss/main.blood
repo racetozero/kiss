@@ -21,7 +21,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.FsS
         let run = Run { args: move args, cwd: move cwd, resume_token }
         try {
             if run.args.command is .Some(command) { return run_command(run, move env, command)? }
-            if run.args.list_models is .Some(search) { return list_models(move env, search)? }
+            if run.args.list_models is .Some(search) { return list_models(move env, search) }
             if run.args.export is .Some(files) { return export(env, files)? }
             run_mode(run, move env)?
         } catch { e => {
@@ -72,7 +72,7 @@ priv fn run_command(run: Run, move env: ai.Environment, command: cmdline.KissCom
     let c = ai.Client.new(move env)
     defer c.release()
     match command {
-        .Doctor(summary) => return doctor(c, summary)?
+        .Doctor(summary) => return doctor(c, summary)
         .Update => {
             std.sys.Stdio.eprintln("Checking for a KISS update...")
             say(parts.update(c, run.cwd, .Terminal)?)
@@ -88,7 +88,7 @@ priv fn run_command(run: Run, move env: ai.Environment, command: cmdline.KissCom
 }
 
 /// `--list-models [SEARCH]`
-priv fn list_models(move env: ai.Environment, search: str) -> u8 needs { ai.Io, std.sys.Stdio } fails { ai.Error } {
+priv fn list_models(move env: ai.Environment, search: str) -> u8 needs { ai.Io, std.sys.Stdio } {
     let c = ai.Client.new(move env)
     defer c.release()
     let registry = ai.Registry.load(c, .None)

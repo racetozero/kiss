@@ -119,9 +119,11 @@ priv fn Notifications.queue(mut n: Notifications, notice: Notice, enabled: bool,
     n.pending = .Some((notice, if n.focused == .Some(false) { now } else { now + GRACE_NS }))
 }
 
-pub fn Notifications.prompt_finished(mut n: Notifications, cancelled: bool, enabled: bool, now: u64) {
-    if cancelled { n.pending = .None } else { n.queue(.Complete, enabled, now) }
-}
+/// The model finished its answer. `enabled` is the setting `desktopNotifications`.
+pub fn Notifications.prompt_finished(mut n: Notifications, enabled: bool, now: u64) { n.queue(.Complete, enabled, now) }
+
+/// The user stopped the answer, so nothing is left to tell.
+pub fn Notifications.prompt_cancelled(mut n: Notifications) { n.pending = .None }
 
 /// The program's status, at every turn of the interface. Only a new question makes a notice.
 pub fn Notifications.status(mut n: Notifications, status: tui.ProgramStatus, enabled: bool, now: u64) {
