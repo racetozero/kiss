@@ -261,10 +261,14 @@ def saved_files(count: int) -> dict[str, str | bytes]:
 
 SLOW = [calls(("c1", "bash", {"command": "sleep 9"})), text("after it")]
 WORK = [
-    calls(("c1", "write", {"path": "new.txt", "content": "one\n"}), ("c2", "ls", {"path": "."})),
+    # Two calls in one answer end in any order, so only a slow one stands beside others.
+    calls(("c1", "write", {"path": "new.txt", "content": "one\n"})),
+    calls(("c2", "ls", {"path": "."})),
     calls(("c3", "edit", {"path": "new.txt", "edits": [{"oldText": "one", "newText": "two"}]})),
     calls(("c4", "bash", {"command": "echo a; sleep 0.2; exit 2"}), ("c5", "read", {"filePath": "/nonexistent"}), ("c6", "teleport", {})),
-    calls(("c7", "grep", {"pattern": "two"}), ("c8", "find", {"pattern": "*.txt"}), ("c9", "write", {"content": "no path"})),
+    calls(("c7", "grep", {"pattern": "two"})),
+    calls(("c8", "find", {"pattern": "*.txt"})),
+    calls(("c9", "write", {"content": "no path"})),
     text("all ", "done"),
 ]
 
