@@ -734,6 +734,9 @@ pub fn StreamingMarkdownCache.new() -> StreamingMarkdownCache { StreamingMarkdow
 
 pub fn StreamingMarkdownCache.clear(mut c: StreamingMarkdownCache) { c = StreamingMarkdownCache.new() }
 
+/// The lines of the last call of [[StreamingMarkdownCache.render]].
+pub fn StreamingMarkdownCache.rows(c: StreamingMarkdownCache) -> [str] { c.lines.view_of() }
+
 /// Renders a growing document and reuses its complete top-level blocks. The lines stay valid until
 /// the next call.
 pub fn StreamingMarkdownCache.render(mut c: StreamingMarkdownCache, mut r: MarkdownRenderer, markdown: str, width: u64, mermaid: MermaidMode) -> [str] {
