@@ -144,13 +144,13 @@ priv fn opt_i32(v: core.Json, key: str) -> Option<i32> fails { ai.Error } {
     .Some(n.to_i32())
 }
 
-pub fn AgentMessage.from_json(v: core.Json) -> AgentMessage fails { ai.Error } {
+pub fn AgentMessage.from_json(move v: core.Json) -> AgentMessage fails { ai.Error } {
     let role = ai.need_tag(v, "role", "AgentMessage", 0)?
     match role {
-        "user" | "assistant" | "toolResult" => AgentMessage.of(ai.Message.from_json(v)?)
+        "user" | "assistant" | "toolResult" => AgentMessage.of(ai.Message.from_json(move v)?)
         "bashExecution" => .BashExecution(BashExecution {
-            command: ai.need_text(v, "command")?
-            output: ai.need_text(v, "output")?
+            command: ai.take_text(mut v, "command")?
+            output: ai.take_text(mut v, "output")?
             exit_code: opt_i32(v, "exitCode")?
             cancelled: ai.as_flag(ai.need(v, "cancelled")?)?
             truncated: ai.as_flag(ai.need(v, "truncated")?)?
@@ -160,18 +160,18 @@ pub fn AgentMessage.from_json(v: core.Json) -> AgentMessage fails { ai.Error } {
         })
         "custom" => .Custom(CustomMessage {
             custom_type: ai.need_text(v, "customType")?
-            content: ai.UserContent.from_json(ai.need(v, "content")?)?
+            content: ai.UserContent.from_json(ai.take(mut v, "content")?)?
             display: ai.as_flag(ai.need(v, "display")?)?
-            details: if ai.given(v, "details") is .Some(d) { .Some(d.to_owned()) } else { .None }
+            details: ai.take_given(mut v, "details")
             timestamp: ai.need_timestamp(v, "timestamp")?
         })
         "branchSummary" => .BranchSummary(BranchSummary {
-            summary: ai.need_text(v, "summary")?
+            summary: ai.take_text(mut v, "summary")?
             from_id: ai.need_text(v, "fromId")?
             timestamp: ai.need_timestamp(v, "timestamp")?
         })
         "compactionSummary" => .CompactionSummary(CompactionSummary {
-            summary: ai.need_text(v, "summary")?
+            summary: ai.take_text(mut v, "summary")?
             tokens_before: ai.need_count(v, "tokensBefore")?
             timestamp: ai.need_timestamp(v, "timestamp")?
         })

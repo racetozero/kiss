@@ -1,8 +1,9 @@
 // The N-API addon for Node.js, Bun and Deno over the C interface in ../../native.
 //
 // JavaScript engines parse JSON in highly optimized native code, so payloads cross this border as
-// strings and ts/index.ts parses them. A function of the library that waits runs on a thread of its
-// own, which hands its reply to the event loop. Everything else here runs on the thread of the loop.
+// strings and ts/index.ts parses them. A function of the library that waits runs on a thread that
+// has no other work, which hands its reply to the event loop. Everything else here runs on the
+// thread of the loop.
 #include <node_api.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -10,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "kiss.h"
 
@@ -29,7 +31,8 @@ typedef enum { OPEN, EXECUTE, PROMPT, WAIT_IDLE, WAIT_EVENTS, MOCK } Kind;
 struct Events;
 
 // A call that waits.
-typedef struct {
+typedef struct Job {
+  struct Job *next;
   Kind kind;
   State *state;
   napi_threadsafe_function finish;
@@ -178,8 +181,8 @@ static bool serve(void *(*run)(void *), uint64_t handle) {
   return false;
 }
 
-static void *run_job(void *argument) {
-  Job *job = argument;
+// Runs a job and hands it to the event loop.
+static void run_job(Job *job) {
   const uint8_t *input = (const uint8_t *)job->input;
   switch (job->kind) {
     case OPEN: job->reply = kiss_session_open(input, job->length); break;
@@ -200,13 +203,90 @@ static void *run_job(void *argument) {
     job->fault = strdup("no thread for the session");
   }
   if (job->kind == MOCK && job->reply.status == DONE) serve(serve_mock, job->reply.number);
-  blood_thread_leave();
   // A process that ends takes no more results. Then nobody waits for this one.
   napi_threadsafe_function finish = job->finish;
   if (napi_call_threadsafe_function(finish, job, napi_tsfn_blocking) == napi_ok) {
     napi_release_threadsafe_function(finish, napi_tsfn_release);
   }
+}
+
+// The threads for jobs. A job can wait for a long time, so none may stand behind another: whenever
+// jobs are in the queue, one more thread is on its way to take the first of them. Most jobs are
+// short, and then few threads do them all. A thread without a job stays for a moment, because a
+// new one costs more than the job.
+enum { IDLE_THREADS = 4, IDLE_SECONDS = 2 };
+
+static struct {
+  pthread_mutex_t lock;
+  pthread_cond_t wake;
+  Job *first, *last;
+  uint32_t idle;
+  // A thread was started or woken and has not looked at the queue yet.
+  bool is_coming;
+} pool = {.lock = PTHREAD_MUTEX_INITIALIZER, .wake = PTHREAD_COND_INITIALIZER};
+
+static void *work(void *argument);
+
+// Sends a thread to the queue, with the lock held. Answers false when the system has none.
+static bool send_thread(void) {
+  if (pool.is_coming) return true;
+  if (pool.idle > 0) {
+    pthread_cond_signal(&pool.wake);
+  } else if (!start_thread(work, NULL)) {
+    return false;
+  }
+  pool.is_coming = true;
+  return true;
+}
+
+static void *work(void *argument) {
+  (void)argument;
+  pthread_mutex_lock(&pool.lock);
+  pool.is_coming = false;
+  for (;;) {
+    if (!pool.first) {
+      if (pool.idle >= IDLE_THREADS) break;
+      struct timespec until;
+      clock_gettime(CLOCK_REALTIME, &until);
+      until.tv_sec += IDLE_SECONDS;
+      pool.idle += 1;
+      int waited = 0;
+      while (!pool.is_coming && waited == 0) waited = pthread_cond_timedwait(&pool.wake, &pool.lock, &until);
+      pool.idle -= 1;
+      if (!pool.is_coming) break;
+      pool.is_coming = false;
+      continue;
+    }
+    Job *job = pool.first;
+    pool.first = job->next;
+    if (pool.first) {
+      // Without another thread these jobs come after this one.
+      send_thread();
+    } else {
+      pool.last = NULL;
+    }
+    pthread_mutex_unlock(&pool.lock);
+    run_job(job);
+    pthread_mutex_lock(&pool.lock);
+  }
+  pthread_mutex_unlock(&pool.lock);
+  blood_thread_leave();
   return NULL;
+}
+
+static bool queue_job(Job *job) {
+  pthread_mutex_lock(&pool.lock);
+  bool is_taken = send_thread();
+  if (is_taken) {
+    if (pool.last) {
+      pool.last->next = job;
+    } else {
+      pool.first = job;
+    }
+    pool.last = job;
+  }
+  pthread_mutex_unlock(&pool.lock);
+  return is_taken;
 }
 
 static void free_job(napi_env env, Job *job) {
@@ -235,10 +315,10 @@ static Job *new_job(napi_env env, Kind kind, napi_value owner, uint64_t handle) 
   return job;
 }
 
-// Starts the thread of a job. The process stays alive until its end.
+// Gives a job to a thread. The process stays alive until its end.
 static bool start_job(napi_env env, Job *job) {
   napi_acquire_threadsafe_function(job->finish);
-  if (!start_thread(run_job, job)) {
+  if (!queue_job(job)) {
     napi_release_threadsafe_function(job->finish, napi_tsfn_release);
     return false;
   }

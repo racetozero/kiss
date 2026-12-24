@@ -3,7 +3,7 @@ namespace oracle.coding
 
 fn read_messages(v: core.Json, key: str) -> Vec<agent.AgentMessage> fails { ai.Error } {
     let out: Vec<agent.AgentMessage> = []
-    for m in ai.need(v, key)?.as_array() ?? [] { out.push(agent.AgentMessage.from_json(m)?) }
+    for m in ai.need(v, key)?.as_array() ?? [] { out.push(agent.AgentMessage.from_json(m.clone())?) }
     out
 }
 
@@ -68,7 +68,7 @@ fn live(path: str) needs { coding.Io, std.sys.Stdio } fails { ai.Error } {
         if index == 0 { say(file.instructions(1234).replace(file.path, "FILE")) }
         index += 1
         for step in case.as_array() ?? [] {
-            if step.get("message") is .Some(v) { let _ = m.append_message(agent.AgentMessage.from_json(v)?) }
+            if step.get("message") is .Some(v) { let _ = m.append_message(agent.AgentMessage.from_json(v.to_owned())?) }
             if step.get_str("write") is .Some(content) {
                 coding.write_file(file.path, content) catch { e => fail coding.io_error(e) }
             }

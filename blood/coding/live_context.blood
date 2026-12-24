@@ -108,7 +108,9 @@ priv fn read_messages(bytes: [u8]) -> Vec<agent.AgentMessage> fails { ai.Error }
             if from >= bytes.len() || bytes[from] == ']' { break }
             at = from
             let v = core.parse_json_prefix(bytes, mut at) ?? break
-            let m = agent.AgentMessage.from_json(v) catch { e => fail ai.Error.new("${e.text}${position_text(bytes, message_fault_at(bytes, from, at, v))}") }
+            let is_object = v.is_object()
+            let role = (v.get_str("role") ?? "").to_owned()
+            let m = agent.AgentMessage.from_json(move v) catch { e => fail ai.Error.new("${e.text}${position_text(bytes, message_fault_at(bytes, from, at, is_object, role))}") }
             out.push(move m)
             at = skip_json_space(bytes, at)
             if at >= bytes.len() || bytes[at] != ',' { break }
@@ -128,9 +130,9 @@ priv fn read_messages(bytes: [u8]) -> Vec<agent.AgentMessage> fails { ai.Error }
 }
 
 /// Where serde points for a wrong message between `from` and `end` in a list.
-priv fn message_fault_at(b: [u8], from: u64, end: u64, v: core.Json) -> u64 {
-    if !v.is_object() { return end }
-    if !has(["user", "assistant", "toolResult", "bashExecution", "custom", "branchSummary", "compactionSummary"], v.get_str("role") ?? "") { return tag_fault_at(b, from, "role") }
+priv fn message_fault_at(b: [u8], from: u64, end: u64, is_object: bool, role: str) -> u64 {
+    if !is_object { return end }
+    if !has(["user", "assistant", "toolResult", "bashExecution", "custom", "branchSummary", "compactionSummary"], role) { return tag_fault_at(b, from, "role") }
     // A fault inside a message shows only after the reader has gone on to the next one.
     let at = skip_json_space(b, end) + 1
     if b[at - 1] == ',' { skip_json_space(b, at) } else { at }

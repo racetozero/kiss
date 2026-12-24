@@ -301,6 +301,64 @@ pub fn SessionManager.append_custom(mut m: SessionManager, custom_type: str, dat
     m.append(.Custom { custom_type: custom_type.clone(), data: data.clone() })
 }
 
+/// The entry with long texts in storage of their size. They stay as long as the session, and the
+/// text of an answer or of a command has grown in steps.
+priv fn trim_entry(move e: SessionEntry) -> SessionEntry {
+    let body = std.mem.replace(mut e.body, .SessionInfo { name: .None })
+    e.body = match move body {
+        .Message(m) => .Message(match move m {
+            .User(u) => {
+                let x = move u
+                let content = std.mem.replace(mut x.content, .Text(""))
+                x.content = match move content {
+                    .Text(t) => .Text(core.exact_text(t) ?? "")
+                    .Blocks(blocks) => .Blocks(trim_blocks(move blocks))
+                }
+                .User(move x)
+            }
+            .Assistant(a) => {
+                let x = move a
+                x.content = trim_blocks(std.mem.take(mut x.content))
+                .Assistant(move x)
+            }
+            .ToolResult(r) => {
+                let x = move r
+                x.content = trim_blocks(std.mem.take(mut x.content))
+                .ToolResult(move x)
+            }
+            .BashExecution(b) => {
+                let x = move b
+                x.output = core.exact_text(x.output) ?? ""
+                .BashExecution(move x)
+            }
+            other => other
+        })
+        other => other
+    }
+    e
+}
+
+priv fn trim_blocks(move blocks: Vec<ai.ContentBlock>) -> Vec<ai.ContentBlock> {
+    let out: Vec<ai.ContentBlock> = Vec.with_capacity(blocks.len())
+    for b in move blocks {
+        let trimmed: ai.ContentBlock = match move b {
+            .Text(t) => {
+                let x = move t
+                x.text = core.exact_text(x.text) ?? ""
+                .Text(move x)
+            }
+            .Thinking(t) => {
+                let x = move t
+                x.thinking = core.exact_text(x.thinking) ?? ""
+                .Thinking(move x)
+            }
+            other => other
+        }
+        out.push(move trimmed)
+    }
+    out
+}
+
 priv fn SessionManager.append_entries(mut m: SessionManager, move entries: Vec<SessionEntry>) needs { Io } {
     let lines = std.bytes.Bytes.new()
     let ends: Vec<u64> = []
@@ -316,7 +374,7 @@ priv fn SessionManager.append_entries(mut m: SessionManager, move entries: Vec<S
         // A usage entry does not move the leaf: a request that ends during a turn must not change
         // the path of the conversation.
         if !(e.body is .Usage(_)) { m.leaf = .Some(e.id.clone()) }
-        session_insert(mut m, move e)
+        session_insert(mut m, trim_entry(move e))
     }
     let written: Result<Option<u64>, ai.Error> = if m.save_error is .Some(_) { try { session_rewrite(mut m)?; .None } } else { try { session_append(mut m, lines)? } }
     match written {

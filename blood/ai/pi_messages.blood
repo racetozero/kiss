@@ -101,7 +101,7 @@ priv fn pi_event(data: [u8], mut b: Builder, mut state: PiState, emit: Event -> 
         "toolcall_delta" => { if v.get_str("delta") is .Some(delta) { b.append_tool_args(at, delta, emit) } }
         "toolcall_end" => {
             let arguments: Option<core.Json> = .None
-            if v.get("toolCall") is .Some(call) && (try ToolCall.from_json(call)).ok() is .Some(whole) { arguments = .Some(whole.arguments.clone()) }
+            if v.get("toolCall") is .Some(call) && (try ToolCall.from_json(call.to_owned())).ok() is .Some(whole) { arguments = .Some(whole.arguments.clone()) }
             b.end_tool_call(at, move arguments, emit)
         }
         "done" => {

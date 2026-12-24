@@ -200,10 +200,6 @@ priv const KINDS: str = "expected one of `message`, `model_change`, `thinking_le
 
 priv fn is_entry_kind(name: str) -> bool { KINDS.contains("`$name`") }
 
-priv fn opt_json(v: core.Json, key: str) -> Option<core.Json> {
-    if ai.given(v, key) is .Some(x) { .Some(x.to_owned()) } else { .None }
-}
-
 priv fn opt_usage(v: core.Json) -> Option<ai.Usage> fails { ai.Error } {
     if ai.given(v, "usage") is .Some(x) { .Some(ai.Usage.from_json(x)?) } else { .None }
 }
@@ -215,13 +211,13 @@ priv fn thinking_level(v: core.Json) -> ai.ThinkingLevel fails { ai.Error } {
     ai.ThinkingLevel.parse(name) ?? fail ai.Error.new("unknown variant `$name`, expected one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`")
 }
 
-pub fn SessionEntry.from_json(v: core.Json) -> SessionEntry fails { ai.Error } {
+pub fn SessionEntry.from_json(move v: core.Json) -> SessionEntry fails { ai.Error } {
     let kind = ai.need_tag(v, "type", "SessionEntry", 0)?
     let extra: Vec<(str, core.Json)> = []
     let body: EntryBody = match kind {
         "message" => {
             extra = take_extra(v, ["type", "id", "parentId", "timestamp", "message"])
-            .Message(agent.AgentMessage.from_json(ai.need(v, "message")?)?)
+            .Message(agent.AgentMessage.from_json(ai.take(mut v, "message")?)?)
         }
         "model_change" => {
             extra = take_extra(v, ["type", "id", "parentId", "timestamp", "provider", "modelId"])
@@ -244,41 +240,46 @@ pub fn SessionEntry.from_json(v: core.Json) -> SessionEntry fails { ai.Error } {
         "compaction" => {
             extra = take_extra(v, ["type", "id", "parentId", "timestamp", "summary", "tokensBefore", "firstKeptEntryId", "retainedTail", "usage", "details"])
             let tail: Option<Vec<agent.AgentMessage>> = .None
-            if ai.given(v, "retainedTail") is .Some(items) {
-                let .Some(list) = items.as_array() else { fail ai.wrong_type(items, "a sequence") }
-                let messages: Vec<agent.AgentMessage> = Vec.with_capacity(list.len())
-                for m in list { messages.push(agent.AgentMessage.from_json(m)?) }
-                tail = .Some(move messages)
+            let taken = ai.take_given(mut v, "retainedTail")
+            if move taken is .Some(items) {
+                match move items {
+                    .Array(list) => {
+                        let messages: Vec<agent.AgentMessage> = Vec.with_capacity(list.len())
+                        for m in move list { messages.push(agent.AgentMessage.from_json(move m)?) }
+                        tail = .Some(move messages)
+                    }
+                    other => fail ai.wrong_type(other, "a sequence")
+                }
             }
             .Compaction(Compaction {
-                summary: ai.need_text(v, "summary")?
+                summary: ai.take_text(mut v, "summary")?
                 tokens_before: ai.need_count(v, "tokensBefore")?
                 first_kept_entry_id: ai.opt_text(v, "firstKeptEntryId")?
                 retained_tail: move tail
                 usage: opt_usage(v)?
-                details: opt_json(v, "details")
+                details: ai.take_given(mut v, "details")
             })
         }
         "branch_summary" => {
             extra = take_extra(v, ["type", "id", "parentId", "timestamp", "fromId", "summary", "usage", "details"])
             .BranchSummary(BranchSummary {
                 from_id: ai.need_text(v, "fromId")?
-                summary: ai.need_text(v, "summary")?
+                summary: ai.take_text(mut v, "summary")?
                 usage: opt_usage(v)?
-                details: opt_json(v, "details")
+                details: ai.take_given(mut v, "details")
             })
         }
         "custom" => {
             extra = take_extra(v, ["type", "id", "parentId", "timestamp", "customType", "data"])
-            .Custom { custom_type: ai.need_text(v, "customType")?, data: opt_json(v, "data") }
+            .Custom { custom_type: ai.need_text(v, "customType")?, data: ai.take_given(mut v, "data") }
         }
         "custom_message" => {
             extra = take_extra(v, ["type", "id", "parentId", "timestamp", "customType", "content", "display", "details"])
             .CustomMessage(CustomMessage {
                 custom_type: ai.need_text(v, "customType")?
-                content: ai.UserContent.from_json(ai.need(v, "content")?)?
+                content: ai.UserContent.from_json(ai.take(mut v, "content")?)?
                 display: ai.as_flag(ai.need(v, "display")?)?
-                details: opt_json(v, "details")
+                details: ai.take_given(mut v, "details")
             })
         }
         "label" => {

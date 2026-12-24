@@ -96,7 +96,7 @@ fn run_case(e: coding.Engine, case: core.Json, index: u64, folder: str, port: st
     let work = "$folder/work"
     let settings = coding.Settings.from_layers(ai.need(case, "settings")?.to_owned(), .None, "settings.json")
     let manager = coding.SessionManager.create(work, "$folder/sessions")
-    for m in ai.need(case, "history")?.as_array() ?? [] { let _ = manager.append_message(agent.AgentMessage.from_json(m)?) }
+    for m in ai.need(case, "history")?.as_array() ?? [] { let _ = manager.append_message(agent.AgentMessage.from_json(m.clone())?) }
     let kit = coding.Toolkit.new(e.client.env, work, work, settings)
     let tools: Vec<coding.SessionTool> = []
     for name in ai.need(case, "tools")?.as_array() ?? [] { if kit.tool(name.text().to_owned()) is .Some(t) { tools.push(t.clone()) } }

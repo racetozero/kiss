@@ -160,6 +160,19 @@ pub fn Json.remove(mut v: Json, key: str) -> Option<Json> {
     move gone
 }
 
+/// Moves the member `key` out and leaves `null` in its place, for a reader that needs the value but
+/// not the object afterwards. `.None` when `v` is not an object or has no such member.
+pub fn Json.take(mut v: Json, key: str) -> Option<Json> {
+    if !v.is_object() { return .None }
+    let o = match move std.mem.replace(mut v, .Null) {
+        .Object(have) => move have
+        _ => JsonObject.new()
+    }
+    let taken: Option<Json> = if o.index_of(key) is .Some(i) { .Some(std.mem.replace(mut o.vals[i], .Null)) } else { .None }
+    v = .Object(move o)
+    move taken
+}
+
 pub fn Json.set_str(mut v: Json, key: str, value: str) { v.set(key, .Str(value.clone())) }
 
 /// Appends to an array and turns a non-array into an array first.
@@ -355,37 +368,76 @@ priv fn dump_pretty_at(v: Json, depth: u64, mut out: std.bytes.Bytes) {
     }
 }
 
-priv const HEX: [u8; 16] = b"0123456789abcdef"
-
 /// Writes `s` as a JSON string with serde_json's escapes: the short forms for `\b \t \n \f \r`,
 /// `\u00XX` for other control bytes, and everything else, DEL included, as it is.
 pub fn push_json_str(mut out: std.bytes.Bytes, s: str) {
     let b: [u8] = s
     out.push_byte('"')
-    let from: u64 = 0
-    while true {
-        let at = std.json.find_escape(b, from)
-        out.push_bytes(b[from..at])
-        if at >= b.len() { break }
-        let c = b[at]
-        match c {
-            '"' => out.push_str("\\\"")
-            '\\' => out.push_str("\\\\")
-            8 => out.push_str("\\b")
-            9 => out.push_str("\\t")
-            10 => out.push_str("\\n")
-            12 => out.push_str("\\f")
-            13 => out.push_str("\\r")
-            _ if c < 32 => {
-                out.push_str("\\u00")
-                out.push_byte(HEX[c >> 4])
-                out.push_byte(HEX[c & 15])
-            }
-            _ => out.push_byte(c)
-        }
-        from = at + 1
-    }
+    let at = std.json.find_escape(b, 0)
+    out.push_bytes(b[..at])
+    if at < b.len() { push_escaped(mut out, b, at) }
     out.push_byte('"')
+}
+
+/// The text of `b` from the escape at `from` on. In a text with escapes the runs between them are
+/// short, so they are collected 16 bytes at once and go to `out` in parts.
+@overflow(wrap)
+priv fn push_escaped(mut out: std.bytes.Bytes, b: [u8], from: u64) {
+    let part: [u8; 256] = [0u8; 256]
+    let len: u64 = 0
+    let at = from
+    while at < b.len() {
+        if len > 232 {
+            out.push_bytes(part[..len])
+            len = 0
+        }
+        let plain: u64 = 0
+        if at + 16 <= b.len() {
+            let x = std.simd.u8x16.load_slice(b, at)
+            std.simd.u8x16.store_slice(x, mut part, len)
+            let special = ((x < std.simd.u8x16.splat(32)) | (x == std.simd.u8x16.splat('"')) | (x == std.simd.u8x16.splat('\\'))).bitmask()
+            if special == 0 {
+                // A long run needs no part.
+                let end = std.json.find_escape(b, at + 16)
+                out.push_bytes(part[..len])
+                len = 0
+                out.push_bytes(b[at..end])
+                at = end
+                continue
+            }
+            plain = special.trailing_zeros().to_u64()
+        }
+        at += plain
+        len += plain
+        let c = b[at]
+        at += 1
+        let short: u8 = match c {
+            '"' | '\\' => c
+            8 => 'b'
+            9 => 't'
+            10 => 'n'
+            12 => 'f'
+            13 => 'r'
+            _ => 0
+        }
+        if short != 0 {
+            part[len] = '\\'
+            part[len + 1] = short
+            len += 2
+        } else if c < 32 {
+            part[len] = '\\'
+            part[len + 1] = 'u'
+            part[len + 2] = '0'
+            part[len + 3] = '0'
+            part[len + 4] = '0' + (c >> 4)
+            part[len + 5] = if c & 15 < 10 { '0' + (c & 15) } else { 'a' + (c & 15) - 10 }
+            len += 6
+        } else {
+            part[len] = c
+            len += 1
+        }
+    }
+    out.push_bytes(part[..len])
 }
 
 /// Shortest digits that read back as `x`, laid out as serde_json does: plain decimals for

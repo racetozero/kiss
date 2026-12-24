@@ -39,7 +39,7 @@ fn pick(v: core.Json, path: str) -> core.Json {
 fn item(v: core.Json, i: u64) -> core.Json { if v.at(i) is .Some(x) { x.to_owned() } else { .Null } }
 
 fn messages_of(v: core.Json) -> Vec<agent.AgentMessage> {
-    [agent.AgentMessage.from_json(m) ?? .User(ai.UserMessage { content: .Text("the case is broken"), timestamp: 0 }) for m in v.as_array() ?? []]
+    [agent.AgentMessage.from_json(m.clone()) ?? .User(ai.UserMessage { content: .Text("the case is broken"), timestamp: 0 }) for m in v.as_array() ?? []]
 }
 
 fn level_of(v: core.Json) -> ai.ThinkingLevel { ai.ThinkingLevel.parse(v.text()) ?? .Off }
@@ -94,7 +94,7 @@ pub layer ScriptTools: agent.Tools needs { agent.Tools, std.tasks.Tasks } {
             "empty" => agent.ToolResult {}
             "typed" => agent.ToolResult.text(call.args.dump())
             "rich" => agent.ToolResult {
-                content: ai.blocks_from_json(pick(call.args, "content"))?
+                content: ai.blocks_from_json(pick(call.args, "content").clone())?
                 details: pick(call.args, "details")
                 is_error: call.args.get_bool("isError") ?? false
                 usage: usage_of(pick(call.args, "usage"))
@@ -197,7 +197,7 @@ layer ScriptHost(s: Script): agent.Host needs { std.sys.Stdio } {
     fn stream(model: ai.Model, context: ai.Context, options: ai.StreamOptions, emit: ai.Event -> ()) -> Option<ai.AssistantMessage> {
         line(request_line(model, context, options))
         let played = item(pick(s.case, "answers"), s.requests.fetch_add(1, .SeqCst))
-        let m = ai.AssistantMessage.from_json(pick(played, "message")) ?? { return .None }
+        let m = ai.AssistantMessage.from_json(pick(played, "message").clone()) ?? { return .None }
         play(played, m, emit)
         if played.get_bool("lost") ?? false { return .None }
         .Some(m)

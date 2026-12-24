@@ -7,6 +7,19 @@ pub fn base64(bytes: [u8], alphabet: std.enc.Base64) -> str {
     out.into_str() ?? ""
 }
 
+/// `std` rounds the storage of a text above this size up to a power of two.
+priv const EXACT_ABOVE: u64 = 4_096
+
+/// The text of `bytes` without spare storage, for a long text that stays in memory.
+pub fn exact_text(bytes: [u8]) -> str fails { std.Malformed } {
+    if bytes.len() <= EXACT_ABOVE { std.text.from_utf8_slice(bytes)? } else { std.bytes.Bytes.from_vec(bytes.to_vec()).into_str()? }
+}
+
+test "an exact text keeps short and long texts" {
+    for n in [0u64, 10, 4_096, 4_097, 70_000] { assert exact_text("é".repeat(n))? == "é".repeat(n) }
+    assert (try exact_text([0xffu8 for _ in 0..5_000])).is_err()
+}
+
 test "base64 pads only in the padded alphabets" {
     assert base64(b"hi", .Standard) == "aGk="
     assert base64(b"\xfb\xff", .UrlNoPad) == "-_8"

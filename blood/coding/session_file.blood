@@ -153,9 +153,10 @@ priv fn read_entry_text(bytes: [u8]) -> SessionEntry fails { ai.Error } {
             move members
         }
     }
-    SessionEntry.from_json(v) catch {
+    let kind = (v.get_str("type") ?? "").to_owned()
+    SessionEntry.from_json(move v) catch {
         // Only a fault of the tag has a place: serde reads the rest from a copy without places.
-        e => fail if is_entry_kind(v.get_str("type") ?? "") { e } else { ai.Error.new("${e.text}${position_text(bytes, tag_fault_at(bytes, 0, "type"))}") }
+        e => fail if is_entry_kind(kind) { e } else { ai.Error.new("${e.text}${position_text(bytes, tag_fault_at(bytes, 0, "type"))}") }
     }
 }
 
@@ -229,7 +230,7 @@ priv fn changed_on_disk(m: SessionManager, id: str) -> str {
 
 priv fn read_entry(mut m: SessionManager, i: u64) -> SessionEntry needs { Io } fails { ai.Error } {
     let v = read_saved(mut m, i)?
-    SessionEntry.from_json(v) ?? { fail ai.Error { text: changed_on_disk(m, m.slots[i].id) } }
+    SessionEntry.from_json(move v) ?? { fail ai.Error { text: changed_on_disk(m, m.slots[i].id) } }
 }
 
 /// The JSON value of the saved entry at `i`. Its line is then in `m.block`; see [[find_line]].

@@ -140,6 +140,27 @@ pub fn opt_text(v: core.Json, key: str) -> Option<str> fails { Error } {
     if given(v, key) is .Some(x) { .Some(as_text(x)?) } else { .None }
 }
 
+/// [[need]] that moves the member out of `v`, so that a long text of a message is not copied.
+pub fn take(mut v: core.Json, key: str) -> core.Json fails { Error } {
+    let taken = v.take(key)
+    let .Some(x) = move taken else { fail Error { text: "missing field `$key`" } }
+    x
+}
+
+/// [[need_text]] that moves the text out of `v`.
+pub fn take_text(mut v: core.Json, key: str) -> str fails { Error } {
+    match move take(mut v, key)? {
+        .Str(s) => s
+        other => fail wrong_type(other, "a string")
+    }
+}
+
+/// The items of the list at `key`, moved out of `v`.
+priv fn take_blocks(mut v: core.Json, key: str) -> Vec<ContentBlock> fails { Error } { blocks_from_json(take(mut v, key)?)? }
+
+/// The member `key` moved out of `v`, or `.None` when it is absent or `null`.
+pub fn take_given(mut v: core.Json, key: str) -> Option<core.Json> { if given(v, key) is .Some(_) { v.take(key) } else { .None } }
+
 /// A flag that defaults to false when it is absent. serde refuses `null` here.
 pub fn flag(v: core.Json, key: str) -> bool fails { Error } {
     if v.get(key) is .Some(x) { as_flag(x)? } else { false }
@@ -190,11 +211,11 @@ priv fn ToolCall.write_members(c: ToolCall, mut out: std.bytes.Bytes) {
     out.push_byte('}')
 }
 
-pub fn ToolCall.from_json(v: core.Json) -> ToolCall fails { Error } {
+pub fn ToolCall.from_json(move v: core.Json) -> ToolCall fails { Error } {
     ToolCall {
-        id: need_text(v, "id")?
-        name: need_text(v, "name")?
-        arguments: need(v, "arguments")?.to_owned()
+        id: take_text(mut v, "id")?
+        name: take_text(mut v, "name")?
+        arguments: take(mut v, "arguments")?
         thought_signature: opt_text(v, "thoughtSignature")?
         arguments_error: opt_text(v, "argumentsError")?
     }
@@ -225,17 +246,17 @@ pub fn ContentBlock.write_json(b: ContentBlock, mut out: std.bytes.Bytes) {
     }
 }
 
-pub fn ContentBlock.from_json(v: core.Json) -> ContentBlock fails { Error } {
+pub fn ContentBlock.from_json(move v: core.Json) -> ContentBlock fails { Error } {
     let kind = need_tag(v, "type", "ContentBlock", 4)?
     match kind {
-        "text" => .Text(TextContent { text: need_text(v, "text")?, signature: opt_text(v, "textSignature")? })
+        "text" => .Text(TextContent { text: take_text(mut v, "text")?, signature: opt_text(v, "textSignature")? })
         "thinking" => .Thinking(ThinkingContent {
-            thinking: need_text(v, "thinking")?
+            thinking: take_text(mut v, "thinking")?
             signature: opt_text(v, "thinkingSignature")?
             redacted: flag(v, "redacted")?
         })
-        "image" => .Image(ImageContent { data: need_text(v, "data")?, mime_type: need_text(v, "mimeType")? })
-        "toolCall" => .ToolCall(ToolCall.from_json(v)?)
+        "image" => .Image(ImageContent { data: take_text(mut v, "data")?, mime_type: take_text(mut v, "mimeType")? })
+        "toolCall" => .ToolCall(ToolCall.from_json(move v)?)
         _ => fail Error { text: "unknown variant `$kind`, expected one of `text`, `thinking`, `image`, `toolCall`" }
     }
 }
@@ -249,11 +270,15 @@ pub fn write_blocks(blocks: Vec<ContentBlock>, mut out: std.bytes.Bytes) {
     out.push_byte(']')
 }
 
-pub fn blocks_from_json(v: core.Json) -> Vec<ContentBlock> fails { Error } {
-    let .Array(items) = v else { fail wrong_type(v, "a sequence") }
-    let blocks: Vec<ContentBlock> = Vec.with_capacity(items.len())
-    for item in items { blocks.push(ContentBlock.from_json(item)?) }
-    blocks
+pub fn blocks_from_json(move v: core.Json) -> Vec<ContentBlock> fails { Error } {
+    match move v {
+        .Array(items) => {
+            let blocks: Vec<ContentBlock> = Vec.with_capacity(items.len())
+            for item in move items { blocks.push(ContentBlock.from_json(move item)?) }
+            blocks
+        }
+        other => fail wrong_type(other, "a sequence")
+    }
 }
 
 pub fn Cost.write_json(c: Cost, mut out: std.bytes.Bytes) {
@@ -344,9 +369,11 @@ pub fn UserContent.write_json(c: UserContent, mut out: std.bytes.Bytes) {
     }
 }
 
-pub fn UserContent.from_json(v: core.Json) -> UserContent fails { Error } {
-    if v is .Str(s) { return .Text(s.clone()) }
-    .Blocks(blocks_from_json(v) ?? fail Error { text: "data did not match any variant of untagged enum UserContent" })
+pub fn UserContent.from_json(move v: core.Json) -> UserContent fails { Error } {
+    match move v {
+        .Str(s) => .Text(move s)
+        other => .Blocks(blocks_from_json(move other) ?? fail Error { text: "data did not match any variant of untagged enum UserContent" })
+    }
 }
 
 pub fn Message.write_json(m: Message, mut out: std.bytes.Bytes) {
@@ -422,9 +449,9 @@ pub fn AssistantMessage.write_members(a: AssistantMessage, mut out: std.bytes.By
     push_timestamp(mut out, a.timestamp)
 }
 
-pub fn AssistantMessage.from_json(v: core.Json) -> AssistantMessage fails { Error } {
+pub fn AssistantMessage.from_json(move v: core.Json) -> AssistantMessage fails { Error } {
     AssistantMessage {
-        content: blocks_from_json(need(v, "content")?)?
+        content: take_blocks(mut v, "content")?
         api: need_text(v, "api")?
         provider: need_text(v, "provider")?
         model: need_text(v, "model")?
@@ -439,19 +466,19 @@ pub fn AssistantMessage.from_json(v: core.Json) -> AssistantMessage fails { Erro
     }
 }
 
-pub fn Message.from_json(v: core.Json) -> Message fails { Error } {
+pub fn Message.from_json(move v: core.Json) -> Message fails { Error } {
     let role = need_tag(v, "role", "Message", 0)?
     match role {
         "user" => .User(UserMessage {
-            content: UserContent.from_json(need(v, "content")?)?
+            content: UserContent.from_json(take(mut v, "content")?)?
             timestamp: need_timestamp(v, "timestamp")?
         })
-        "assistant" => .Assistant(AssistantMessage.from_json(v)?)
+        "assistant" => .Assistant(AssistantMessage.from_json(move v)?)
         "toolResult" => .ToolResult(ToolResultMessage {
-            tool_call_id: need_text(v, "toolCallId")?
-            tool_name: need_text(v, "toolName")?
-            content: blocks_from_json(need(v, "content")?)?
-            details: if given(v, "details") is .Some(d) { .Some(d.to_owned()) } else { .None }
+            tool_call_id: take_text(mut v, "toolCallId")?
+            tool_name: take_text(mut v, "toolName")?
+            content: take_blocks(mut v, "content")?
+            details: take_given(mut v, "details")
             usage: if given(v, "usage") is .Some(u) { .Some(Usage.from_json(u)?) } else { .None }
             is_error: as_flag(need(v, "isError")?)?
             timestamp: need_timestamp(v, "timestamp")?

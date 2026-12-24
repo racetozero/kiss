@@ -99,7 +99,12 @@ priv fn change(mut app: App, choice: u64, index: u64, step: u64, value: str, sav
             2 => app.apply_theme(if index % 8 == 2 { tui.Theme.light() } else { tui.Theme.dark() })
             _ => {}
         }
-        18 => if saved is .Some(cell) { app.cells.push(cell.clone()) } else { app.cells.replace([Cell.of(.User, value), Cell.of(.Answer, value)]) }
+        18 => if saved is .Some(cell) { app.cells.push(cell.clone()) } else if index % 8 == 0 {
+            // A clone of the session has the same rows.
+            let same: Vec<Cell> = [c.clone() for c in app.cells.all()]
+            if index % 16 == 0 { same.push(Cell.of(.Notice, value)) }
+            app.cells.replace(move same)
+        } else { app.cells.replace([Cell.of(.User, value), Cell.of(.Answer, value)]) }
         _ => {}
     }
 }
@@ -118,6 +123,8 @@ priv fn play(b: Bench, seed: u64) -> (str, u64) needs { TestIo } {
     let d = Dice { seed: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 }
     let flat_app = test_app()
     let frozen_app = test_app()
+    // Half of the seeds freeze cells before a frame has them.
+    if seed % 2 == 0 { frozen_app.cells.spare_rows = 0 }
     let flat = tui.DiffRenderer.new()
     let frozen = tui.DiffRenderer.new()
     let width: u64 = 60

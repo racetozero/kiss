@@ -367,7 +367,7 @@ priv fn transcribe_local(env: ai.Environment, pcm: [u8], language: str) -> str n
     let dir = private_dir(env) catch { e => fail coding.io_error(e) }
     defer { std.sys.Fs.remove_tree(dir) ?? () }
     let wav = coding.join(dir, "speech.wav")
-    std.sys.Fs.write(wav, std.bytes.Bytes.into_vec(wav_bytes(pcm))) catch { e => fail coding.io_error(e) }
+    std.sys.Fs.write_atomic(wav, wav_bytes(pcm)) catch { e => fail coding.io_error(e) }
     let argv: Vec<str> = ["whisper-cli", "-m", voice_model(env)?, "-f", wav, "-l", language.clone(), "-nt", "-otxt", "-of", coding.join(dir, "transcript")]
     let done = std.sys.Process.run_status(std.sys.argv_command(argv)) catch { e => fail coding.io_error(e).context("could not start whisper-cli") }
     if !is_success(done.status) { fail ai.Error.new("transcription failed: ${ai.trim(done.stderr)}") }

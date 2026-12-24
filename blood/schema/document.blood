@@ -57,8 +57,12 @@ pub struct BrokenSchema {}
 enum Item {
     Leaf(core.Json)
     List(Vec<u32>)
-    Members { keys: Vec<str>, kids: Vec<u32> }
+    /// `order` has the places of the keys in sorted order, for an object with many members.
+    Members { keys: Vec<str>, kids: Vec<u32>, order: Vec<u32> }
 }
+
+/// Fewer keys than this are looked through one by one.
+priv const MANY_KEYS: u64 = 16
 
 struct Documents { items: Vec<Item> }
 
@@ -78,7 +82,12 @@ fn Documents.add(mut d: Documents, v: core.Json) -> u32 {
                 keys.push(o.key_at(i).to_owned())
                 kids.push(d.add(o.value_at(i)))
             }
-            .Members { keys, kids }
+            let order: Vec<u32> = []
+            if keys.len() >= MANY_KEYS {
+                order = [i.to_u32() for i in 0..keys.len()]
+                order.sort_by { a, b => keys[a.to_u64()].cmp(keys[b.to_u64()]) }
+            }
+            .Members { keys, kids, order }
         }
         _ => .Leaf(v.clone())
     }
@@ -96,7 +105,7 @@ fn Documents.to_json(d: Documents, at: u32, without: Vec<u32>) -> core.Json {
             for k in kids { out.push(d.to_json(k, without)) }
             .Array(move out)
         }
-        .Members { keys, kids } => {
+        .Members { keys, kids, .. } => {
             let out = core.JsonObject.new()
             for i in 0..keys.len() { out.set(keys[i], d.to_json(kids[i], without)) }
             .Object(move out)
@@ -105,9 +114,23 @@ fn Documents.to_json(d: Documents, at: u32, without: Vec<u32>) -> core.Json {
 }
 
 fn Documents.get(d: Documents, at: u32, key: str) -> Option<u32> {
-    let .Members { keys, kids } = d.items[at.to_u64()] else { return .None }
-    for i in 0..keys.len() {
-        if keys[i] == key { return .Some(kids[i]) }
+    let .Members { keys, kids, order } = d.items[at.to_u64()] else { return .None }
+    if order.is_empty() {
+        for i in 0..keys.len() {
+            if keys[i] == key { return .Some(kids[i]) }
+        }
+        return .None
+    }
+    let from: u64 = 0
+    let to = order.len()
+    while from < to {
+        let middle = (from + to) / 2
+        let i = order[middle].to_u64()
+        match keys[i].cmp(key) {
+            .Equal => return .Some(kids[i])
+            .Less => from = middle + 1
+            .Greater => to = middle
+        }
     }
     .None
 }
@@ -168,7 +191,7 @@ priv fn Documents.holds(d: Documents, draft: Draft, key: str, value: u32) -> Hol
 /// The schemas right below the schema at `at`, each with the keyword that holds it.
 fn Documents.schemas_in(d: Documents, at: u32, draft: Draft) -> Vec<(str, u32)> {
     let out: Vec<(str, u32)> = []
-    let .Members { keys, kids } = d.items[at.to_u64()] else { return out }
+    let .Members { keys, kids, .. } = d.items[at.to_u64()] else { return out }
     for i in 0..keys.len() {
         match d.holds(draft, keys[i], kids[i]) {
             .Nothing => {}

@@ -169,15 +169,15 @@ pub fn Console.refresh(mut c: Console, mut app: App, mut pace: Pace, x: Ctx, hos
     c.terminal.push_activity(mut out, is_busy, app.spinner)
     if pace.dirty && !c.resize.is_pending() && (now >= pace.render_at || !is_busy && !has_input) {
         let size = c.resize.accepted
-        app.paint(mut c.renderer, x, size.width, size.height)
-        if c.renderer.output().len() > LARGE_FRAME {
-            // A whole long conversation, which needs no copy.
-            tui.write_terminal(out)?
-            tui.write_terminal(c.renderer.output())?
-            out.clear()
-        } else {
-            out.push_bytes(c.renderer.output())
+        let written: Result<(), tui.TerminalError> = .Ok(())
+        app.paint(mut c.renderer, x, size.width, size.height) { part =>
+            out.push_bytes(part)
+            if out.len() >= LARGE_FRAME && written is .Ok(_) {
+                written = try tui.write_terminal(out)
+                out.clear()
+            }
         }
+        if written is .Err(e) { fail e.clone() }
         app.painted(mut c.renderer, size.width)
         // The history has shown now, so what the context does not need can leave memory.
         x.session.manager.with { mut m => m.release_history() }

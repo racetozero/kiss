@@ -49,7 +49,7 @@ fn play_cursor(c: ai.Client, case: core.Json, base_url: str) needs { ai.Io, std.
     model.base_url = base_url.clone()
     let context = ai.Context {}
     if case.get_str("system") is .Some(system) { context.system_prompt = .Some(system.to_owned()) }
-    if case.get("messages") is .Some(.Array(messages)) { for m in messages { context.messages.push(ai.Message.from_json(m)?) } }
+    if case.get("messages") is .Some(.Array(messages)) { for m in messages { context.messages.push(ai.Message.from_json(m.clone())?) } }
     if case.get("tools") is .Some(.Array(tools)) {
         for t in tools {
             context.tools.push(ai.ToolDef { name: (t.get_str("name") ?? "").to_owned(), description: (t.get_str("description") ?? "").to_owned(), parameters: (t.get("parameters") ?? missing).to_owned() })
@@ -70,7 +70,7 @@ fn play_cursor(c: ai.Client, case: core.Json, base_url: str) needs { ai.Io, std.
         result.set_str("toolCallId", asked.id)
         result.set_str("toolName", asked.name)
         result.set("timestamp", .Int(0))
-        context.messages.push(ai.Message.from_json(result)?)
+        context.messages.push(ai.Message.from_json(result.clone())?)
         turn += 1
     }
 }
