@@ -130,6 +130,7 @@ pub fn Bridge.close(b: Bridge) {
 priv fn reset(mut st: State, why: str) {
     st.phase = .Idle
     st.epoch += 1
+    st.next_id = 1
     st.out.clear()
     st.tools.clear()
     settle_attempt(mut st, .Err(ai.Error.new(why)))

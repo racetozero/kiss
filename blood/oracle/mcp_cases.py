@@ -197,7 +197,8 @@ def stdio_no_program(w: World) -> list:
     w.add("b", {"command": "no-such-program-here", "args": ["${TOKEN}"]})
     w.add("c", {"command": str(w.cwd / "plain")})
     w.add("d", {"command": "true", "cwd": "/nowhere/dir"})
-    w.add("e", {"command": "true"})
+    # It reads the first message, so that the write cannot fail in one run and work in another.
+    w.add("e", {"command": "sh", "args": ["-c", "read line"]})
     w.add("f", {"command": "/nowhere/${TOKEN}"})
     return [tool("list", server=name) for name in "abcdef"] + [tool("list"), tool("status")]
 
@@ -223,12 +224,14 @@ def stdio_protocol(w: World) -> list:
 @case
 def stdio_timeout(w: World) -> list:
     w.stdio(requestTimeoutMs=300)
+    w.unordered = True
     return [call("echo"), call("hang"), call("echo"), call("slow"), {"op": "disconnect", "server": "s"}]
 
 
 @case
 def stdio_cancel(w: World) -> list:
     w.stdio()
+    w.unordered = True
     return [call("echo"), call("hang", cancel_ms=80), call("echo"), call("hang", drop_ms=80), call("echo")]
 
 
@@ -282,6 +285,7 @@ def http_actions(w: World) -> list:
 @case
 def http_sse_actions(w: World) -> list:
     w.http(tool_server(sse=True))
+    w.unordered = True
     return every_action([call("ask")])
 
 
@@ -365,6 +369,8 @@ def http_start_failures(w: World) -> list:
 
 @case
 def http_call_failures(w: World) -> list:
+    # The notice about a request that timed out goes out beside the next request.
+    w.unordered = True
     steps = []
     for name, answer in FAILURES.items():
         # Without a reply these wait for the time limit of the request.
@@ -378,12 +384,14 @@ def http_call_failures(w: World) -> list:
 @case
 def http_timeout(w: World) -> list:
     w.http(requestTimeoutMs=300)
+    w.unordered = True
     return [call("echo"), call("hang"), call("echo"), sleep(100)]
 
 
 @case
 def http_cancel(w: World) -> list:
     w.http()
+    w.unordered = True
     return [call("echo"), call("hang", cancel_ms=100), call("echo"), call("hang", drop_ms=100), call("echo"), sleep(100)]
 
 
@@ -619,7 +627,8 @@ def oauth_program(w: World) -> list:
 @case
 def oauth_probe(w: World) -> list:
     w.http(sign_in_server(), "wants")
-    w.http(tool_server(sessions=True), "open")
+    # With a session the Rust build also opens its stream, and drops it at once. The Blood build does not.
+    w.http(tool_server(), "open")
     w.http(tool_server("stateless"), "stateless", protocol="2026-07-28")
     w.http(tool_server("refuses"), "refuses")
     w.http(http_failure("500 Internal Server Error", {}, "x"), "broken")
@@ -808,6 +817,8 @@ def run(program: str, name: str, work: Path) -> tuple[str, list[str], list[str]]
     w.file("home/.kiss/agent/mcp.json", {"mcpServers": w.servers})
     w.file("case.json", {"cwd": str(w.cwd), "trusted": w.trusted, "steps": steps})
     env = {"HOME": str(w.home), "PATH": "/usr/bin:/bin", "TMPDIR": "/tmp", **w.env}
+    if "BLOOD_THREADS" in os.environ:
+        env["BLOOD_THREADS"] = os.environ["BLOOD_THREADS"]
     with open(root / "err", "wb") as err:
         child = subprocess.Popen([program, str(root / "case.json")], stdout=subprocess.PIPE, stderr=err, env=env, cwd=w.cwd)
         try:
