@@ -1,0 +1,67 @@
+/// Where the tools work, and the rule that two of them never change one file at the same time.
+namespace agent
+
+/// The directories that the tools of one session use.
+pub struct Place {
+    pub cwd: str
+    pub home: Option<str> = .None
+    /// Where `bash` keeps output that is too long to show.
+    pub temp: str
+}
+
+pub fn Place.new(env: ai.Environment, cwd: str) -> Place {
+    Place { cwd: cwd.clone(), home: env.home.clone(), temp: if env.vars.get_view("TMPDIR") is .Some(t) { t.to_owned() } else { "/tmp" } }
+}
+
+/// The file that a tool argument names: relative to the working directory, with a leading `~` as
+/// the home directory.
+pub fn Place.resolve(p: Place, path: view str) -> str {
+    let full = path.to_owned()
+    if (path == "~" || path.starts_with("~/")) && p.home is .Some(home) {
+        let rest: view str = path[1..]
+        while rest.starts_with("/") { rest = rest[1..] }
+        full = "$home/$rest"
+    }
+    if full.starts_with("/") { return full }
+    if p.cwd.ends_with("/") { "${p.cwd}$full" } else { "${p.cwd}/$full" }
+}
+
+/// Who may change which file. The program root provides `Files.Live` once, inside [[Io]], so all
+/// sessions of the process share it.
+pub shareable service Files {
+    /// Waits until no other task holds the gate of `key`. A cancelled run waits too, because the
+    /// wait is as short as one write.
+    fn enter(key: str);
+    fn leave(key: str);
+}
+
+priv fn new_gates() -> Vec<std.sync.Semaphore> { [std.sync.Semaphore.new(1) for _ in 0u64..64] }
+
+/// The gates are shared by all files. Two files with one gate only wait for each other a little,
+/// and a tool holds one gate at a time, so this cannot lock up.
+pub layer Files.Live: Files {
+    let gates: Vec<std.sync.Semaphore> = new_gates()
+    fn enter(key: str) { gates[key.hash() & 63].acquire(1) }
+    fn leave(key: str) { gates[key.hash() & 63].release(1) }
+}
+
+/// The file that a path names, so that one file has one key: its real path through symbolic
+/// links. A file that does not exist yet has the real path of its directory and its name, which is
+/// the same key once it exists.
+priv fn lock_key(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? path.clone() }
+
+/// Runs `body` while no other tool changes the file at `path`.
+priv fn with_file<R>(path: str, body: () -> R fails E) -> R needs { Files, std.sys.Fs } fails { E } {
+    let key = lock_key(path)
+    Files.enter(key)
+    defer Files.leave(key)
+    body()?
+}
+
+/// Replaces the content of a file, or creates it, as `std::fs::write` does: the file stays the
+/// same file, and a new one gets the default permissions.
+priv fn write_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, content)?
+}

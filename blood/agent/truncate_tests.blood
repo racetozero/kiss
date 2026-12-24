@@ -1,0 +1,60 @@
+namespace agent
+
+test "head no truncation" {
+    let r = truncate_head("a\nb\nc", 10, 100)
+    assert !r.is_truncated()
+    assert r.content == "a\nb\nc"
+    assert r.total_lines == 3
+}
+
+test "head line limit" {
+    let r = truncate_head("0\n1\n2\n3\n4\n5\n6\n7\n8\n9", 3, 1000)
+    assert r.truncated_by == .Some(.Lines)
+    assert r.content == "0\n1\n2"
+    assert r.output_lines == 3
+}
+
+test "head byte limit never splits line" {
+    let r = truncate_head("aaaa\nbbbb\ncccc", 10, 9)
+    assert r.truncated_by == .Some(.Bytes)
+    assert r.content == "aaaa\nbbbb"
+}
+
+test "head first line too big" {
+    let r = truncate_head("x".repeat(100), 10, 50)
+    assert r.first_line_exceeds_limit
+    assert r.content == ""
+}
+
+test "tail keeps end" {
+    let r = truncate_tail("0\n1\n2\n3\n4\n5\n6\n7\n8\n9", 3, 1000)
+    assert r.content == "7\n8\n9"
+    assert r.truncated_by == .Some(.Lines)
+}
+
+test "tail partial last line" {
+    let r = truncate_tail("start\n${"y".repeat(100)}", 10, 40)
+    assert r.last_line_partial
+    assert r.content == "y".repeat(40)
+}
+
+test "tail keeps end of long line before blank lines" {
+    let r = truncate_tail("start\n${"y".repeat(100)}\n\n", 10, 40)
+    assert r.last_line_partial
+    assert r.content == "${"y".repeat(38)}\n\n"
+    assert r.output_lines == 3
+}
+
+test "tail utf8 boundary" {
+    let r = truncate_tail("é".repeat(100), 10, 33)
+    assert r.content == "é".repeat(16)
+}
+
+test "sizes and lines are cut as in the rust build" {
+    assert format_size(1023) == "1023B"
+    assert format_size(51_200) == "50.0KB"
+    assert format_size(1_048_576 * 3 / 2) == "1.5MB"
+    assert truncate_line("aébc", 2).0 == "aé…"
+    assert !truncate_line("aé", 2).1
+    assert limit_external_text("é".repeat(60_000), "MCP").ends_with("é\n\n[MCP output was truncated by KISS.]")
+}

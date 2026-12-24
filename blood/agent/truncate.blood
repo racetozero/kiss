@@ -1,0 +1,143 @@
+/// The limits on tool output, 2000 lines or 50 KiB, whichever comes first. A line is never cut,
+/// except the last one of a tail that is over the byte limit by itself.
+namespace agent
+
+pub const DEFAULT_MAX_LINES: u64 = 2000
+pub const DEFAULT_MAX_BYTES: u64 = 51_200
+pub const GREP_MAX_LINE_LENGTH: u64 = 500
+/// Most text that a tool backed by another program (an MCP server, a web page) may put in one
+/// content block.
+pub const EXTERNAL_MAX_BYTES: u64 = 100_000
+
+/// Which limit cut the output.
+@derive(Copy, Eq)
+pub enum TruncatedBy { Lines, Bytes }
+
+/// The limit that applies when `lines` output lines reached `max_lines`.
+priv fn limit_after(lines: u64, max_lines: u64) -> TruncatedBy { if lines >= max_lines { .Lines } else { .Bytes } }
+
+@derive(Eq)
+pub struct Truncation {
+    pub content: str = ""
+    /// Set when the output was cut.
+    pub truncated_by: Option<TruncatedBy> = .None
+    pub total_lines: u64 = 0
+    pub total_bytes: u64 = 0
+    pub output_lines: u64 = 0
+    pub output_bytes: u64 = 0
+    pub last_line_partial: bool = false
+    pub first_line_exceeds_limit: bool = false
+}
+
+pub fn Truncation.is_truncated(t: Truncation) -> bool { t.truncated_by is .Some(_) }
+
+/// The object that tools put into their details.
+pub fn Truncation.to_json(t: Truncation) -> core.Json {
+    let v = core.Json.object()
+    v.set_str("content", t.content)
+    v.set("truncated", .Bool(t.is_truncated()))
+    v.set("truncatedBy", match t.truncated_by {
+        .None => .Null
+        .Some(by) => core.Json.str(if by is .Lines { "lines" } else { "bytes" })
+    })
+    v.set("totalLines", core.Json.from_u64(t.total_lines))
+    v.set("totalBytes", core.Json.from_u64(t.total_bytes))
+    v.set("outputLines", core.Json.from_u64(t.output_lines))
+    v.set("outputBytes", core.Json.from_u64(t.output_bytes))
+    v.set("lastLinePartial", .Bool(t.last_line_partial))
+    v.set("firstLineExceedsLimit", .Bool(t.first_line_exceeds_limit))
+    v
+}
+
+/// Keeps the start of external text on a character boundary, and says which `source` was cut.
+pub fn limit_external_text(move text: str, source: str) -> str {
+    if text.len() <= EXTERNAL_MAX_BYTES { return text }
+    "${text[..text.floor_char_boundary(EXTERNAL_MAX_BYTES)]}\n\n[$source output was truncated by KISS.]"
+}
+
+/// Keeps the head of `content`.
+pub fn truncate_head(content: str, max_lines: u64, max_bytes: u64) -> Truncation {
+    let b: [u8] = content
+    let n = b.len()
+    let total_lines = std.bytes.count_byte(b, '\n') + 1
+    if std.bytes.find_byte(b, 0, n, '\n') > max_bytes {
+        return Truncation { truncated_by: .Some(.Bytes), total_lines, total_bytes: n, first_line_exceeds_limit: true }
+    }
+    let lines: u64 = 0
+    // The kept text is `content[..end]`, and the next line starts at `from`.
+    let end: u64 = 0
+    let from: u64 = 0
+    while lines < total_lines && lines < max_lines {
+        let to = std.bytes.find_byte(b, from, n, '\n')
+        if to > max_bytes { break }
+        end = to
+        from = to + 1
+        lines += 1
+    }
+    Truncation {
+        content: content[..end].clone()
+        truncated_by: if lines == total_lines { .None } else { .Some(limit_after(lines, max_lines)) }
+        total_lines
+        total_bytes: n
+        output_lines: lines
+        output_bytes: end
+    }
+}
+
+/// Keeps the tail of `content`. A line over the byte limit that has nothing or only blank lines
+/// after it keeps its end, so the output is not only the blank lines.
+pub fn truncate_tail(content: str, max_lines: u64, max_bytes: u64) -> Truncation {
+    let b: [u8] = content
+    let n = b.len()
+    let total_lines = std.bytes.count_byte(b, '\n') + 1
+    let lines: u64 = 0
+    // The kept text is `content[from..]`, and the next line up ends at `to`.
+    let from = n
+    let to = n
+    while lines < total_lines && lines < max_lines {
+        let start: u64 = if std.bytes.rfind_byte(b[..to], '\n') is .Some(at) { at + 1 } else { 0 }
+        if n - start > max_bytes {
+            let kept = if lines > 0 { n - to } else { 0 }
+            let is_only_blank_after = ai.trim(content[from..]).is_empty()
+            if kept < max_bytes && is_only_blank_after && (lines == 0 || !ai.trim(content[start..to]).is_empty()) {
+                let cut = to - (max_bytes - kept)
+                while !content.is_char_boundary(cut) { cut += 1 }
+                return Truncation {
+                    content: content[cut..].clone(), truncated_by: .Some(.Bytes), total_lines, total_bytes: n
+                    output_lines: lines + 1, output_bytes: n - cut, last_line_partial: true
+                }
+            }
+            break
+        }
+        lines += 1
+        from = start
+        to = if start > 0 { start - 1 } else { 0 }
+    }
+    Truncation {
+        content: content[from..].clone()
+        truncated_by: if lines == total_lines { .None } else { .Some(limit_after(lines, max_lines)) }
+        total_lines
+        total_bytes: n
+        output_lines: lines
+        output_bytes: n - from
+    }
+}
+
+/// Keeps at most `max_chars` characters of one line. The second value says whether it was cut.
+pub fn truncate_line(line: str, max_chars: u64) -> (str, bool) {
+    // A character has at least one byte, so most lines need no count.
+    if line.len() <= max_chars { return (line.clone(), false) }
+    let seen: u64 = 0
+    for i in 0..line.len() {
+        if !line.is_char_boundary(i) { continue }
+        if seen == max_chars { return ("${line[..i]}…", true) }
+        seen += 1
+    }
+    (line.clone(), false)
+}
+
+pub fn format_size(bytes: u64) -> str {
+    if bytes >= 1_048_576 { return "${std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / 1_048_576.0, 1)}MB" }
+    if bytes >= 1024 { return "${std.text.fmt_f64_fixed_ties_even(bytes.to_f64() / 1024.0, 1)}KB" }
+    "${bytes}B"
+}

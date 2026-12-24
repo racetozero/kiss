@@ -46,6 +46,12 @@ Package {
         Dep { name: "net", caps: [.Clock, .Random, .Net, .Scheduler, .Env], allow_ffi: true }
         Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
     ]
+    // The tests of the read tool make a photo.
+    test_deps: [Dep { name: "image", source: .Blood }]
     caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]
     test_caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]
+    ffi: Ffi {
+        symbols: ["kp_*"]
+        common: Link { c_sources: ["proc.c"] }
+    }
 }
