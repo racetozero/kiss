@@ -157,6 +157,16 @@ int32_t kc_p256_sign(const uint8_t *key, size_t key_len, const uint8_t *text, si
 #define FIELD(type, name, args) type(*name) args;
 struct crypto { FUNCTIONS(FIELD) };
 
+#ifndef __GLIBC__
+/* A static program for musl has OpenSSL inside, because libcurl needs it. */
+#define DECLARE(type, name, args) extern type name args;
+FUNCTIONS(DECLARE)
+static int load(struct crypto *c) {
+#define RESOLVE(type, name, args) c->name = name;
+  FUNCTIONS(RESOLVE)
+  return 1;
+}
+#else
 static int load(struct crypto *c) {
   const char *names[] = {"libcrypto.so.3", "libcrypto.so.4", "libcrypto.so.1.1", "libcrypto.so"};
   void *lib = NULL;
@@ -166,6 +176,7 @@ static int load(struct crypto *c) {
   FUNCTIONS(RESOLVE)
   return 1;
 }
+#endif
 
 int32_t kc_p256_generate(uint8_t *out, size_t n) {
   struct crypto c;

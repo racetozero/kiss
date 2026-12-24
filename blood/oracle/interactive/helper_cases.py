@@ -28,7 +28,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from cases import CASES, END, PNG, case
+from cases import CASES, END
 from driver import Case, Session, Steps
 from harness import USAGE, frame, text
 
@@ -180,7 +180,11 @@ class Speech:
         while message := self.message(c):
             opcode, data = message
             if opcode == 8:
-                self.log.append("close")
+                # Only the Blood program says goodbye in every case, so the log leaves that out.
+                try:
+                    c.unwrap()
+                except OSError:
+                    pass
                 return
             is_last = opcode == 1 and (b"Finalize" in data or b'"commit":true' in data)
             self.log.append(f"{opcode} {len(data)} {hashlib.sha256(data).hexdigest()[:12]} {data[:70]!r}")
@@ -238,6 +242,7 @@ def certificate() -> ssl.SSLContext:
             subprocess.run(["/usr/bin/openssl", *words], cwd=KEYS, check=True, capture_output=True)
 
         openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "5", "-subj", "/CN=oracle", "-addext", "keyUsage=critical,keyCertSign")
+        openssl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "other.key", "-out", "other.pem", "-days", "5", "-subj", "/CN=somebody else")
         openssl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "leaf.key", "-out", "leaf.csr", "-subj", "/CN=leaf")
         openssl("x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "5", "-extfile", "ext", "-out", "leaf.pem")
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -268,9 +273,9 @@ def cloud(name: str, backend: str, during: list[object], after: list[object], re
         s.pictures.append(("service", server.log))
         s.quit()
 
-    env = {**PATH, "DEEPGRAM_API_KEY": "dg-key", "ELEVENLABS_API_KEY": "el-key", "SSL_CERT_FILE": str(KEYS / ("ca.pem" if trusts else "leaf.pem"))}
+    env = {**PATH, "DEEPGRAM_API_KEY": "dg-key", "ELEVENLABS_API_KEY": "el-key", "SSL_CERT_FILE": str(KEYS / ("ca.pem" if trusts else "other.pem"))}
     settings = json.dumps({"voiceBackend": backend, "voiceLanguage": language})
-    CASES.append(Case(f"speech {backend} {name}", script, files={"bin/ffmpeg": FFMPEG, "home/.kiss/agent/settings.json": settings}, env=env, keeps=["calls"]))
+    CASES.append(Case(f"speech {backend} {name}", script, files={"bin/ffmpeg": FFMPEG, "home/.kiss/agent/settings.json": settings}, env=env, keeps=["calls"], size=(300, 30)))
 
 
 def results(words: str, is_final: bool) -> dict[str, object]:
@@ -294,6 +299,8 @@ if sys.platform != "darwin" and "api.deepgram.com" in Path("/etc/hosts").read_te
 
 # ----- the clipboard, on Linux only: a test must never read the one of the user -------------
 
+PIXEL = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==")
+
 
 def pastes(name: str, wl_paste: str, env: dict[str, str]) -> None:
     def script(s: Session) -> None:
@@ -308,7 +315,8 @@ def pastes(name: str, wl_paste: str, env: dict[str, str]) -> None:
         s.until("hello")
         s.quit()
 
-    CASES.append(Case(f"clipboard {name}", script, files={"bin/wl-paste": NOTE + wl_paste, "shot.png": PNG}, env={**PATH, **env}))
+    # Wide, so that an error stays on one row.
+    CASES.append(Case(f"clipboard {name}", script, files={"bin/wl-paste": NOTE + wl_paste, "shot.png": PIXEL}, env={**PATH, **env}, size=(240, 40), model={"input": ["text", "image"]}))
 
 
 if sys.platform != "darwin":
@@ -355,13 +363,6 @@ def calls_of(s: Session) -> str:
     path = s.root / "calls"
     return path.read_text() if path.exists() else ""
 
-
-@case()
-def unrelated_terminal_variables(s: Session) -> None:
-    s.snap()
-
-
-CASES.pop()
 
 CMUX = {**PATH, "CMUX_WORKSPACE_ID": "work 1", "CMUX_SURFACE_ID": "surface-2"}
 for name, extra, args in (("cmux", "", []), ("cmux without resume", '[ "$1" = surface ] && exit 1\nexit 0\n', []), ("cmux with options", "", ["--no-tools", "--system-prompt", "Be 'brief'\nplease", "--no-skills"])):

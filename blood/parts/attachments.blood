@@ -107,7 +107,7 @@ pub fn read_clipboard(env: ai.Environment) -> ClipboardContent needs { Pasteboar
     let content = try { if std.os.target() is .Linux { read_with_tool(env)? } else { read_pasteboard(c"Apple CFPasteboard general")? } }
     match content {
         .Ok(found) => found.clone()
-        .Err(e) => fail ai.Error.new("could not read the clipboard: ${e.text}. Clipboard images work only when kiss runs on the computer that holds the clipboard, not over SSH. On Linux, run kiss in a graphical session, or install wl-clipboard on Wayland. You can also save the image to a file and drop the file onto the terminal")
+        .Err(e) => fail if e.text == BAD_PICTURE { e.clone() } else { ai.Error.new("could not read the clipboard: ${e.text}. Clipboard images work only when kiss runs on the computer that holds the clipboard, not over SSH. On Linux, run kiss in a graphical session, or install wl-clipboard on Wayland. You can also save the image to a file and drop the file onto the terminal") }
     }
 }
 
@@ -144,16 +144,25 @@ priv fn read_with_tool(env: ai.Environment) -> ClipboardContent needs { std.sys.
 
 /// The clipboard's content in one format, which is empty when it has none.
 priv fn clipboard_type(is_wayland: bool, kind: str) -> Vec<u8> needs { std.sys.Process } fails { ai.Error } {
-    let argv: Vec<str> = if is_wayland { ["wl-paste", "--no-newline", "--type", kind.clone()] } else { ["xclip", "-selection", "clipboard", "-o", "-t", kind.clone()] }
-    let done = std.sys.run_bytes(std.sys.argv_command(argv), 0) catch { e => fail ai.Error.new("${argv[0]}: ${ai.io_text(e)}") }
+    printed_by(if is_wayland { ["wl-paste", "--no-newline", "--type", kind.clone()] } else { ["xclip", "-selection", "clipboard", "-o", "-t", kind.clone()] })?
+}
+
+/// What a program writes, or nothing when it fails.
+priv fn printed_by(argv: Vec<str>) -> Vec<u8> needs { std.sys.Process } fails { ai.Error } {
+    let command = std.sys.Command { stdout: .Capture, ..std.sys.argv_command(argv) }
+    let done = std.sys.run_bytes(command, 0) catch { e => fail ai.Error.new("${argv[0]}: ${ai.io_text(e)}") }
     if is_success(done.status) { done.stdout.clone() } else { [] }
 }
 
 /// A PNG file as an attachment that fits the limits of the providers.
 priv fn png_image(png: [u8]) -> tui.EditorImage fails { ai.Error } {
-    let pixels = image.decode(png, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) catch { _ => fail ai.Error.new("the clipboard returned an image that is not a valid PNG") }
+    let pixels = image.decode(png, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) catch { e => fail bad_picture("$e") }
     fit_png(pixels)?
 }
+
+/// The clipboard works and holds something wrong, so advice about the clipboard would mislead.
+priv const BAD_PICTURE: str = "wl-paste returned an image that is not a valid PNG"
+priv fn bad_picture(why: str) -> ai.Error { ai.Error { text: BAD_PICTURE, cause: why.clone() } }
 
 /// Encodes clipboard pixels as a PNG that fits the limits of the providers.
 priv fn fit_png(pixels: image.Image) -> tui.EditorImage fails { ai.Error } {

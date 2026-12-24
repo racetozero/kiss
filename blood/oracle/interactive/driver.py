@@ -147,6 +147,8 @@ class Case:
     size: tuple[int, int] = (100, 30)
     # Whether the case also runs in other sizes and with the light theme.
     varies: bool = False
+    # More members of the first model in the catalog.
+    model: dict[str, object] = field(default_factory=dict)
     # Files below the root that must also be equal afterwards.
     keeps: list[str] = field(default_factory=list)
 
@@ -333,7 +335,7 @@ def run_case(case: Case, program: Path, root: Path) -> Outcome:
         if name.startswith("bin/"):
             path.chmod(0o755)
     provider = Provider(case.replies)
-    (root / "models.json").write_text(catalog(provider.port, {}))
+    (root / "models.json").write_text(catalog(provider.port, case.model))
     session = Session(program, case, root, provider)
     try:
         case.script(session)

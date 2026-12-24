@@ -99,6 +99,15 @@ test "large png files and clipboard images shrink until they fit" {
     }
 }
 
+test "the output of a clipboard program is read whole" {
+    provide { std.sys.Host } {
+        assert printed_by(["sh", "-c", "printf 'a\\0b'; echo note >&2"])? == [97u8, 0, 98]
+        assert printed_by(["sh", "-c", "printf lost; exit 1"])?.is_empty()
+        assert (try printed_by(["no-such-clipboard-program"])) is .Err(e) && e.text.contains("no-such-clipboard-program: ")
+        assert (try png_image(b"no picture")) is .Err(e) && e.text == BAD_PICTURE
+    }
+}
+
 /// Runs a script on a pasteboard of its own, never on the one of the user.
 priv fn fill_pasteboard(name: str, script: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
     let command = std.sys.command("/usr/bin/osascript")

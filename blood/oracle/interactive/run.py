@@ -46,6 +46,11 @@ def normal(line: str, root: str, port: int) -> str:
     def name(match: re.Match[str]) -> str:
         return "#" * len(match.group()) if match.lastgroup == "random" else (match.lastgroup or "").upper()
 
+    # Two libraries name the fault of a picture or of a certificate in their own words.
+    line = re.sub(r"(is not a valid PNG): .*", r"\1", line)
+    line = re.sub(r"(voice: ).*(certificate).*", r"\1\2", line)
+    # They also pack the same pixels in different bytes.
+    line = re.sub(r"iVBORw0KGgo[A-Za-z0-9+/=]{20,}", "PNG", line)
     line = line.replace(root, "ROOT").replace(root.replace("/", "-").strip("-"), "SLUG")
     return PATTERN.sub(name, line.replace(f"127.0.0.1:{port}", "PROVIDER"))
 

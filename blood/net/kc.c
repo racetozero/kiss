@@ -65,10 +65,18 @@ static int loaded;
 static void init(void) {
 #ifdef __APPLE__
   void *so = dlopen("/usr/lib/libcurl.4.dylib", RTLD_LAZY);
+#elif !defined __GLIBC__
+  /* A program for musl is static, so it cannot load a library. `scripts/build_kiss_blood.py` links
+   * libcurl into it. */
+#undef LOAD
+#define LOAD(name) found.name = name;
+  void *so = &lib;
 #else
   void *so = dlopen("libcurl.so.4", RTLD_LAZY);
   /* Debian has this one with GnuTLS wherever Git is installed. */
   if (!so) so = dlopen("libcurl-gnutls.so.4", RTLD_LAZY);
+#endif
+#ifndef __APPLE__
   /* The TLS libraries write to a socket that the server may have closed. macOS has an option of the
    * socket for this. A signal handler of the caller stays. */
   struct sigaction now;
@@ -81,7 +89,11 @@ static void init(void) {
   loaded = 1;
   lib.curl_global_init(CURL_GLOBAL_DEFAULT);
   /* `on_log` needs the frames of HTTP/2. curl 8.3 and later can show them. */
+#if defined __APPLE__ || defined __GLIBC__
   CURLcode (*trace)(const char *) = (CURLcode(*)(const char *))dlsym(so, "curl_global_trace");
+#else
+  CURLcode (*trace)(const char *) = curl_global_trace;
+#endif
   if (trace) trace("http/2");
 }
 

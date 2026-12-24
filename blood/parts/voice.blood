@@ -187,6 +187,8 @@ priv fn stream_audio(r: Recording, mut child: std.sys.IoChild, mut d: Dictation,
         send_audio(mut d, backend, mut socket, false)?
         loop {
             match socket.next(.Some(0)) catch { e => fail ai.Error.new("$e") } {
+                // Nobody listens after a goodbye, so going on would lose what the user says.
+                .Message(.Close { .. }) => fail ai.Error.new("speech service disconnected")
                 .Message(m) => take_message(r, backend, m, mut d)?
                 .Ended => fail ai.Error.new("speech service disconnected")
                 _ => break
