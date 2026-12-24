@@ -402,7 +402,14 @@ priv fn context_for(s: AgentSession, mode: PromptMode, newer: u64) -> (agent.Con
         }
     }
     if newer > 0 { left_out.end = left_out.to }
-    (agent.Context { system_prompt: request_prompt(s, model, mode), openai_responses_input: move history, tools: [t.spec.clone() for t in tools_for(s, mode)] }, left_out)
+    let tools = tools_for(s, mode)
+    let system_prompt = request_prompt(s, model, mode, tools)
+    let specs: Vec<agent.ToolSpec> = Vec.with_capacity(tools.len())
+    for t in move tools {
+        let SessionTool { spec, .. } = move t
+        specs.push(move spec)
+    }
+    (agent.Context { system_prompt: move system_prompt, openai_responses_input: move history, tools: move specs }, left_out)
 }
 
 /// Extends the range by one message. Only failed answers at the end stay in it.
@@ -436,8 +443,8 @@ priv fn conversation(s: AgentSession, left_out: LeftOut) -> Vec<ai.Message> need
     out.finish()
 }
 
-/// The system prompt of a request.
-priv fn request_prompt(s: AgentSession, model: ai.Model, mode: PromptMode) -> str needs { std.tasks.Tasks } {
+/// The system prompt of a request with `tools`.
+priv fn request_prompt(s: AgentSession, model: ai.Model, mode: PromptMode, tools: Vec<SessionTool>) -> str needs { std.tasks.Tasks } {
     let out = std.bytes.Bytes.new()
     out.push_str(base_system_prompt(s))
     // Some models think far less on turns of an agent when the prompt does not name them. Made for
@@ -445,7 +452,6 @@ priv fn request_prompt(s: AgentSession, model: ai.Model, mode: PromptMode) -> st
     out.push_str("\nYou are powered by the model ${model.name} (")
     if model.name != model.id { out.push_str("id: ${model.id}, ") }
     out.push_str("provider: ${model.provider}).")
-    let tools = tools_for(s, mode)
     // Cursor announces its own shell tool, which must use the syntax of the registered shell.
     if model.provider == "cursor" {
         for t in tools {
