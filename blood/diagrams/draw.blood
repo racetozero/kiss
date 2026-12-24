@@ -18,6 +18,21 @@ priv fn draw_graph(g: Graph, plan: Plan, cells: Vec<Cell>, bounds: Vec<Bounds>) 
         spots[node] = Cell { col: bounds[target].col, row: bounds[target].row }
         geoms[node] = Geom { width: bounds[target].width, height: bounds[target].height, text_row: 1 }
     }
+    for node in 0..g.nodes.len() {
+        let labels = g.nodes[node].relabeled
+        if !labels.is_empty() { geoms[node] = node_geom(Node { id: "", label: labels[labels.len() - 1].clone(), shape: g.nodes[node].shape }) }
+    }
+    // Edges can also end at a subgraph.
+    for i in 0..g.subgraphs.len() {
+        spots.push(Cell { col: 0, row: 0 })
+        geoms.push(Geom { width: 0, height: 0, text_row: 0 })
+        for b in bounds {
+            if b.subgraph != i { continue }
+            spots[g.nodes.len() + i] = Cell { col: b.col, row: b.row }
+            geoms[g.nodes.len() + i] = Geom { width: b.width, height: b.height, text_row: 1 }
+            break
+        }
+    }
     let (width, height) = grid_size(g, plan, cells, bounds, spots)
     if width > MAX_CELLS || height > MAX_CELLS || width * height > MAX_CELLS { return .None }
     let grid = new_grid(width, height)
@@ -56,8 +71,8 @@ priv fn draw_graph(g: Graph, plan: Plan, cells: Vec<Cell>, bounds: Vec<Bounds>) 
     for node in g.nodes { if !(node.shape is .Rectangle | .Cylinder) { fan = false } }
     let ends = attach_edges(g, spots, geoms, dirs, back, fan)
 
-    let sent: Vec<u64> = Vec.filled(g.nodes.len(), 0)
-    let returned: Vec<u64> = Vec.filled(g.nodes.len(), 0)
+    let sent: Vec<u64> = Vec.filled(spots.len(), 0)
+    let returned: Vec<u64> = Vec.filled(spots.len(), 0)
     let pairs: Map<(u64, u64), u64> = Map.new()
     for e in 0..n {
         let edge = g.edges[e]
@@ -66,7 +81,7 @@ priv fn draw_graph(g: Graph, plan: Plan, cells: Vec<Cell>, bounds: Vec<Bounds>) 
         pairs.insert(pair, (pairs.lookup(pair) ?? 0) + 1)
     }
     // Back edges that share an end keep their first and last cells, if both nodes are rectangles.
-    let shares_end: Vec<bool> = [returned[e.to] > 1 && is_rectangle(g, e.from) && is_rectangle(g, e.to) for e in g.edges]
+    let shares_end: Vec<bool> = [returned[e.to] > 1 && has_shape(g, e.from, .Rectangle) && has_shape(g, e.to, .Rectangle) for e in g.edges]
     let paths = route_edges(mut grid, direction, ends, tips, back)
     nudge_paths(mut grid, mut paths, back, labeled, boxes, shares_end.contains(true), fan, tips)
 
@@ -110,7 +125,11 @@ priv fn draw_graph(g: Graph, plan: Plan, cells: Vec<Cell>, bounds: Vec<Bounds>) 
         for i in 0..rows.len() { grid.write(at.col, at.row + i, rows[i], true) }
     }
     for node in 0..g.nodes.len() {
-        if !hidden[node] { draw_label(mut grid, g.nodes[node], cells[node], geoms[node]) }
+        if hidden[node] { continue }
+        draw_label(mut grid, g.nodes[node], cells[node], geoms[node])
+        for label in g.nodes[node].relabeled {
+            draw_label(mut grid, Node { id: "", label: label.clone(), shape: g.nodes[node].shape }, cells[node], geoms[node])
+        }
     }
     .Some(grid.text())
 }
@@ -127,7 +146,7 @@ priv fn marker_target(g: Graph, bounds: Vec<Bounds>, id: str) -> u64 {
 }
 
 priv fn only_outside_edges(g: Graph, subgraph: u64, node: u64) -> bool {
-    let inside: Vec<bool> = Vec.filled(g.nodes.len(), false)
+    let inside: Vec<bool> = Vec.filled(g.nodes.len() + g.subgraphs.len(), false)
     mark_inside(g, subgraph, mut inside)
     for e in g.edges {
         if e.from == node && inside[e.to] || e.from != node && e.to == node && inside[e.from] { return false }
@@ -192,11 +211,12 @@ priv fn opposite(dir: Direction) -> Direction {
     }
 }
 
-priv fn is_rectangle(g: Graph, node: u64) -> bool { g.nodes[node].shape == .Rectangle }
+/// Whether an end of an edge is a node with this shape.
+priv fn has_shape(g: Graph, end: u64, shape: Shape) -> bool { end < g.nodes.len() && g.nodes[end].shape == shape }
 
 /// A rectangle in a left to right diagram starts its self loop on the right side.
 priv fn loops_from_side(g: Graph, edge: Edge, dir: Direction) -> bool {
-    edge.from == edge.to && dir == .Right && is_rectangle(g, edge.from)
+    edge.from == edge.to && dir == .Right && has_shape(g, edge.from, .Rectangle)
 }
 
 /// The area between the nodes, where back edges should not run.
@@ -324,7 +344,7 @@ priv fn attach_edges(g: Graph, spots: Vec<Cell>, geoms: Vec<Geom>, dirs: Vec<Dir
             } else {
                 let side = true
                 for e in group {
-                    if !back[e] || !is_rectangle(g, g.edges[e].from) || !is_rectangle(g, g.edges[e].to) { side = false }
+                    if !back[e] || !has_shape(g, g.edges[e].from, .Rectangle) || !has_shape(g, g.edges[e].to, .Rectangle) { side = false }
                 }
                 if side {
                     across = !is_horizontal(dirs[group[0]])
@@ -371,7 +391,7 @@ priv fn finish_edge(mut grid: Grid, g: Graph, edge: Edge, paths: Vec<Vec<Cell>>,
         })
         if edge.end != .Plain {
             grid.protect(tip.col, tip.row)
-        } else if g.nodes[edge.from].shape == .Note || g.nodes[edge.to].shape == .Note {
+        } else if has_shape(g, edge.from, .Note) || has_shape(g, edge.to, .Note) {
             let border = if tip.col < target.col {
                 RIGHT
             } else if tip.col >= target.col + geom.width {
@@ -418,7 +438,7 @@ priv fn join_back_edges_to_nodes(mut grid: Grid, g: Graph, spots: Vec<Cell>, geo
             let (c, m) = (spots[edge.from], geoms[edge.from])
             let beside = if across { Cell { col: c.col + m.width / 2, row: c.row + m.height } } else { Cell { col: c.col + m.width, row: c.row + m.height / 2 } }
             if pass == 0 {
-                let round = g.nodes[edge.from].shape is .Rounded | .Circle | .Stadium | .Note | .DoubleCircle
+                let round = edge.from < g.nodes.len() && g.nodes[edge.from].shape is .Rounded | .Circle | .Stadium | .Note | .DoubleCircle
                 if across && !round { grid.set(beside.col, beside.row - 1, TEE_DOWN) }
                 if !across { grid.set(beside.col - 1, beside.row, TEE_RIGHT) }
             } else if pass == 1 {

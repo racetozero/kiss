@@ -1,0 +1,329 @@
+/// `erDiagram`: entities as tables on a grid, with lines between them. From `parser/er.rs` and
+/// `render/er.rs` of `mermaid-text` 0.58.0.
+namespace diagrams
+
+priv struct Attribute {
+    type_name: str
+    name: str
+    /// `PK`, `FK` and `UK`, joined with commas.
+    keys: str = ""
+}
+
+priv struct Entity {
+    name: str
+    attributes: Vec<Attribute> = []
+}
+
+priv struct Link {
+    from: u64
+    to: u64
+    /// The signs for how many: `1`, `?`, `+` or `*`.
+    from_sign: u32
+    to_sign: u32
+    dashed: bool
+    label: str
+}
+
+priv struct ErDiagram {
+    entities: Vec<Entity> = []
+    names: Map<str, u64>
+    links: Vec<Link> = []
+}
+
+priv fn ErDiagram.entity(mut d: ErDiagram, name: view str) -> u64 {
+    if d.names.lookup(name) is .Some(at) { return at }
+    d.names.insert(name.to_owned(), d.entities.len())
+    d.entities.push(Entity { name: name.to_owned() })
+    d.entities.len() - 1
+}
+
+priv fn is_entity_name(s: str) -> bool {
+    for c in s.chars() { if !std.text.is_alphanumeric(c) && c != '-' && c != '_' { return false } }
+    !s.is_empty()
+}
+
+priv fn parse_er_diagram(source: str) -> ErDiagram fails { Refusal } {
+    let rows = statement_lines(source)
+    if rows.is_empty() { fail .Broken("missing `erDiagram` header line") }
+    if !rows[0].eq_ignore_ascii_case("erdiagram") { fail .Broken("expected `erDiagram` header, got ${debug_text(rows[0])}") }
+    let d = ErDiagram { names: Map.new() }
+    let open = NONE
+    for i in 1..rows.len() {
+        let line: view str = rows[i]
+        if open != NONE {
+            if line == "}" { open = NONE } else { d.entities[open].attributes.push(parse_attribute(line)?) }
+            continue
+        }
+        if line == "}" { fail .Broken("stray `}` outside any entity block") }
+        if !line.contains("--") && !line.contains("..") {
+            if line.ends_with("{") {
+                let name = trim(cut(line, 0, line.len() - 1))
+                if name.is_empty() { fail .Broken("entity block opener missing entity name") }
+                if is_entity_name(name) {
+                    open = d.entity(name)
+                    continue
+                }
+            }
+            let brace = line.find(" {") ?? NONE
+            if brace != NONE && line.ends_with("}") && line.len() > brace + 2 && is_entity_name(trim(cut(line, 0, brace))) {
+                let at = d.entity(trim(cut(line, 0, brace)))
+                for a in parse_attribute_list(trim(cut(line, brace + 2, line.len() - 1))) { d.entities[at].attributes.push(a.clone()) }
+                continue
+            }
+        }
+        read_link(mut d, line)?
+    }
+    if open != NONE { fail .Broken("unclosed entity block for `${d.entities[open].name}` (missing `}`)") }
+    d
+}
+
+/// `type name PK "comment" type name ...` on the line of the entity. Comments are not drawn.
+priv fn parse_attribute_list(list: view str) -> Vec<Attribute> {
+    let out: Vec<Attribute> = []
+    // Each comment becomes a word of its own when white space is around it, and part of a word if not.
+    let plain = ""
+    let count: u64 = 0
+    let from: u64 = 0
+    loop {
+        let open = list.find_from("\"", from) ?? NONE
+        let close = if open == NONE { NONE } else { list.find_from("\"", open + 1) ?? NONE }
+        if close == NONE { break }
+        plain.push(cut(list, from, open))
+        plain.push("__COMMENT${count}__")
+        count += 1
+        from = close + 1
+    }
+    plain.push(cut(list, from, list.len()))
+    let type_name = ""
+    // Whether a name was read for `type_name`; the attribute is then the last of `out`.
+    let named = false
+    for word in words(plain) {
+        if word.starts_with("__COMMENT") && word.len() > 11 && word.ends_with("__") {
+            if parse_uint(cut(word, 9, word.len() - 2), NONE) is .Some(n) && n < count { continue }
+        }
+        if type_name.is_empty() {
+            type_name = word.to_owned()
+        } else if !named {
+            out.push(Attribute { type_name: type_name.clone(), name: word.to_owned() })
+            named = true
+        } else if word is "PK" | "FK" | "UK" {
+            let last = out.len() - 1
+            if !out[last].keys.is_empty() { out[last].keys.push(",") }
+            out[last].keys.push(word)
+        } else {
+            type_name = word.to_owned()
+            named = false
+        }
+    }
+    out
+}
+
+/// `type name PK,FK "comment"`.
+priv fn parse_attribute(line: view str) -> Attribute fails { Refusal } {
+    let shown = debug_text(line)
+    let head: view str = line
+    let close = line.rfind("\"") ?? 0
+    if close > 0 {
+        let open = cut(line, 0, close).rfind("\"") ?? NONE
+        if open != NONE { head = cut(line, 0, open) }
+    }
+    let parts = words(head)
+    if parts.is_empty() { fail .Broken("attribute row missing type: $shown") }
+    if parts.len() == 1 { fail .Broken("attribute row missing name: $shown") }
+    let keys = ""
+    for i in 2..parts.len() {
+        for part in parts_of(parts[i], ',') {
+            let key = trim(part)
+            if key.is_empty() { continue }
+            if !(key is "PK" | "FK" | "UK") { fail .Broken("unknown attribute key ${debug_text(key)} (expected PK / FK / UK) in $shown") }
+            if !keys.is_empty() { keys.push(",") }
+            keys.push(key)
+        }
+    }
+    Attribute { type_name: parts[0].to_owned(), name: parts[1].to_owned(), keys }
+}
+
+/// `CUSTOMER ||--o{ ORDER : places`.
+priv fn read_link(mut d: ErDiagram, line: view str) fails { Refusal } {
+    let shown = debug_text(line)
+    let colon = line.find(":") ?? line.len()
+    let head = trim_end(cut(line, 0, colon))
+    let at: u64 = 0
+    while at + 1 < head.len() && !cut_is(head, at, "--") && !cut_is(head, at, "..") { at += 1 }
+    if at + 1 >= head.len() { fail .Broken("relationship line missing `--` or `..` connector: $shown") }
+    let left = words(cut(head, 0, at))
+    let right = words(cut(head, at + 2, head.len()))
+    if left.len() < 2 { fail .Broken("left side missing entity name + cardinality: $shown") }
+    let from_sign: u32 = match left[left.len() - 1] {
+        "||" => '1'
+        "|o" => '?'
+        "}|" => '+'
+        "}o" => '*'
+        _ => fail .Broken("invalid left-side cardinality ${debug_text(left[left.len() - 1])} (expected ||, |o, }|, or }o) in $shown")
+    }
+    if right.len() < 2 { fail .Broken("right side missing cardinality + entity name: $shown") }
+    let to_sign: u32 = match right[0] {
+        "||" => '1'
+        "o|" => '?'
+        "|{" => '+'
+        "o{" => '*'
+        _ => fail .Broken("invalid right-side cardinality ${debug_text(right[0])} (expected ||, o|, |{, or o{) in $shown")
+    }
+    let block = trim(cut(head, 0, at))
+    let from = d.entity(trim_end(cut(block, 0, block.len() - left[left.len() - 1].len())))
+    let rest = trim(cut(head, at + 2, head.len()))
+    let to = d.entity(trim_start(cut(rest, right[0].len(), rest.len())))
+    let label = if colon < line.len() { trim_quotes(trim(cut(line, colon + 1, line.len()))).to_owned() } else { "" }
+    d.links.push(Link { from, to, from_sign, to_sign, dashed: head.byte(at) == '.', label })
+}
+
+/// Whether `s` has `part` at `at`.
+priv fn cut_is(s: view str, at: u64, part: str) -> bool { std.text.matches_at(s, at, part) }
+
+/// The widths of the three columns of an entity's table.
+priv fn attribute_columns(e: Entity) -> [u64; 3] {
+    let out: [u64; 3] = [0, 0, 0]
+    for a in e.attributes {
+        out[0] = std.num.max(out[0], str_width(a.type_name))
+        out[1] = std.num.max(out[1], str_width(a.name))
+        out[2] = std.num.max(out[2], a.keys.len())
+    }
+    out
+}
+
+/// Rows between two rows of entities.
+priv const ROW_GAP: u64 = 3
+
+priv fn draw_er_diagram(source: str, budget: u64) -> str fails { Refusal } {
+    let d = parse_er_diagram(source)?
+    let n = d.entities.len()
+    if n == 0 { return "" }
+    let boxes: Vec<Rect> = []
+    let single = 4 * (n - 1)
+    for e in d.entities {
+        let columns = attribute_columns(e)
+        let width = str_width(e.name) + 6
+        if !e.attributes.is_empty() { width = std.num.max(width, columns[0] + columns[1] + columns[2] + 8) }
+        boxes.push(Rect { col: 0, row: 0, width, height: if e.attributes.is_empty() { 3 } else { 4 + e.attributes.len() } })
+        single += width
+    }
+    let across = n
+    if n > 1 && single > budget {
+        across = 1
+        while across * across < n { across += 1 }
+    }
+    let down = (n + across - 1) / across
+    let widths: Vec<u64> = Vec.filled(across, 0)
+    let gaps: Vec<u64> = Vec.filled(across * down, 4)
+    for i in 0..n { widths[i % across] = std.num.max(widths[i % across], boxes[i].width) }
+    let (labeled, crossing) = (false, false)
+    for l in d.links {
+        if !l.label.is_empty() { labeled = true }
+        if l.from == l.to { continue }
+        if l.from / across != l.to / across {
+            crossing = true
+            continue
+        }
+        for gap in std.num.min(l.from, l.to)..std.num.max(l.from, l.to) { gaps[gap] = std.num.max(gaps[gap], std.num.max(str_width(l.label), 2) + 4) }
+    }
+    let row: u64 = if labeled { 1 } else { 0 }
+    let columns: u64 = 0
+    for first in 0..down {
+        let (col, height) = (0u64, 0u64)
+        for i in first * across..std.num.min((first + 1) * across, n) {
+            boxes[i].col = col
+            boxes[i].row = row
+            col += widths[i % across] + gaps[i]
+            height = std.num.max(height, boxes[i].height)
+            columns = std.num.max(columns, boxes[i].col + boxes[i].width)
+        }
+        row += height + ROW_GAP
+    }
+    let c = new_canvas(columns + if crossing { 2 } else { 0 }, row - ROW_GAP)?
+    for i in 0..n { draw_entity(mut c, d.entities[i], boxes[i]) }
+    // The columns that labels of links between rows take.
+    let taken: Vec<Rect> = []
+    for l in d.links {
+        if l.from == l.to { continue }
+        if l.from / across == l.to / across {
+            draw_link(mut c, l, boxes[l.from], boxes[l.to])
+        } else {
+            let ends = [i + 1 == n || (i + 1) % across == 0 for i in [l.from, l.to]]
+            draw_outer_link(mut c, l, boxes[l.from], boxes[l.to], ends[0], ends[1], mut taken)
+        }
+    }
+    c.text()
+}
+
+priv fn draw_entity(mut c: Canvas, e: Entity, area: Rect) {
+    let (left, right) = (area.col, area.col + area.width - 1)
+    c.line(area.row, left, right, CORNER_TL, CORNER_TR)
+    c.put(area.row + 1, left, LINE_UPRIGHT)
+    c.write(area.row + 1, left + 1 + less(area.width - 2, str_width(e.name)) / 2, e.name)
+    c.put(area.row + 1, right, LINE_UPRIGHT)
+    if !e.attributes.is_empty() { c.line(area.row + 2, left, right, TEE_RIGHT, TEE_LEFT) }
+    let columns = attribute_columns(e)
+    for i in 0..e.attributes.len() {
+        let a = e.attributes[i]
+        let row = area.row + 3 + i
+        c.put(row, left, LINE_UPRIGHT)
+        c.write(row, left + 3, a.type_name)
+        c.write(row, left + 4 + columns[0], a.name)
+        c.write(row, left + 5 + columns[0] + columns[1], a.keys)
+        c.put(row, right, LINE_UPRIGHT)
+    }
+    c.line(area.row + area.height - 1, left, right, CORNER_BL, CORNER_BR)
+}
+
+/// A link between two entities of one row.
+priv fn draw_link(mut c: Canvas, l: Link, a: Rect, b: Rect) {
+    let forward = a.col + a.width - 1 < b.col
+    let (left, right) = if forward { (a, b) } else { (b, a) }
+    let (low, high) = (left.col + left.width, less(right.col, 1))
+    if high <= low { return }
+    let row = a.row + 1
+    if !l.dashed {
+        c.stamp(row, low - 1, TEE_LEFT)
+        c.stamp(row, right.col, TEE_RIGHT)
+    }
+    for col in low..=high { c.stamp(row, col, if l.dashed { DOTTED_ACROSS } else { LINE_ACROSS }) }
+    c.stamp(row, low, if forward { l.from_sign } else { l.to_sign })
+    c.stamp(row, high, if forward { l.to_sign } else { l.from_sign })
+    if !l.label.is_empty() { c.write(a.row - 1, low + less(high - low + 1, str_width(l.label)) / 2, l.label) }
+}
+
+/// A link between two rows, which runs along the right edge of the canvas. Only the last entity of
+/// a row (`from_last`, `to_last`) gets a line all the way there.
+priv fn draw_outer_link(mut c: Canvas, l: Link, a: Rect, b: Rect, from_last: bool, to_last: bool, mut taken: Vec<Rect>) {
+    let spine = c.width - 1
+    let down = a.row < b.row
+    let upright: u32 = if l.dashed { DOTTED_UPRIGHT } else { LINE_UPRIGHT }
+    draw_outer_end(mut c, l, a, l.from_sign, TEE_LEFT, from_last)
+    c.stamp(a.row + 1, spine, if down { CORNER_TR } else { CORNER_BR })
+    for row in std.num.min(a.row, b.row) + 2..std.num.max(a.row, b.row) + 1 { c.stamp(row, spine, upright) }
+    c.stamp(b.row + 1, spine, if down { CORNER_BR } else { CORNER_TR })
+    draw_outer_end(mut c, l, b, l.to_sign, TEE_RIGHT, to_last)
+    if l.label.is_empty() { return }
+    let upper = if down { a } else { b }
+    let width = str_width(l.label)
+    let col = less(spine, width + 1)
+    let row = upper.row + upper.height
+    // The first of the rows between where the label meets no other one.
+    for k in 0..ROW_GAP {
+        let free = true
+        for t in taken { if t.row == row + k && t.col < col + width && col < t.col + t.width { free = false } }
+        if free {
+            row += k
+            break
+        }
+    }
+    taken.push(Rect { col, row, width, height: 1 })
+    c.write(row, col, l.label)
+}
+
+priv fn draw_outer_end(mut c: Canvas, l: Link, area: Rect, sign: u32, tee: u32, last: bool) {
+    let border = area.col + area.width - 1
+    if !l.dashed { c.stamp(area.row + 1, border, tee) }
+    c.stamp(area.row + 1, border + 1, sign)
+    if last { for col in border + 2..c.width - 1 { c.stamp(area.row + 1, col, if l.dashed { DOTTED_ACROSS } else { LINE_ACROSS }) } }
+}

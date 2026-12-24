@@ -1,0 +1,145 @@
+/// `requirementDiagram`: a box for each requirement and element, then a list of relationships. From
+/// `parser/requirement_diagram.rs` and `render/requirement_diagram.rs` of `mermaid-text` 0.58.0.
+namespace diagrams
+
+/// A box: centered titles over rows of a key and a value.
+priv struct Card {
+    titles: Vec<str>
+    rows: Vec<(str, str)>
+}
+
+priv fn draw_requirements(source: str, width: u64) -> str fails { Refusal } {
+    let rows = statement_lines(source)
+    if rows.is_empty() { fail .Broken("missing `requirementDiagram` header line") }
+    if !rows[0].eq_ignore_ascii_case("requirementDiagram") { fail .Broken("expected `requirementDiagram` header, got ${debug_text(rows[0])}") }
+    let requirements: Vec<Card> = []
+    let elements: Vec<Card> = []
+    let relations: Vec<str> = []
+    // Inside of a block, its kind (`element` or a requirement's) and name.
+    let (kind, name) = ("", "")
+    let body: Vec<view str> = []
+    for i in 1..rows.len() {
+        let line: view str = rows[i]
+        if line.starts_with("accTitle") || line.starts_with("accDescr") { continue }
+        if !kind.is_empty() {
+            if line != "}" {
+                body.push(line)
+                continue
+            }
+            if kind == "element" { elements.push(read_element(name, body)?) } else { requirements.push(read_requirement(kind, name, body)?) }
+            kind = ""
+            body.clear()
+            continue
+        }
+        if line.ends_with("{") {
+            let head = trim(cut(line, 0, line.len() - 1))
+            let word = first_word(head)
+            let rest = trim(cut(head, word.len(), head.len()))
+            let found = match std.text.lower(word) {
+                "requirement" => "requirement"
+                "functionalrequirement" => "functionalRequirement"
+                "interfacerequirement" => "interfaceRequirement"
+                "performancerequirement" => "performanceRequirement"
+                "physicalrequirement" => "physicalRequirement"
+                "designconstraint" => "designConstraint"
+                "element" => "element"
+                _ => ""
+            }
+            if !found.is_empty() && !rest.is_empty() {
+                kind = found
+                name = rest.to_owned()
+                continue
+            }
+        }
+        let dash = line.find(" - ") ?? NONE
+        if dash == NONE { continue }
+        let shown = debug_text(line)
+        let after: view str = cut(line, dash + 3, line.len())
+        let arrow = after.find(" -> ") ?? NONE
+        if arrow == NONE { fail .Broken("malformed relationship — expected `source - kind -> target`, got $shown") }
+        let from = trim(cut(line, 0, dash))
+        let to = trim(cut(after, arrow + 4, after.len()))
+        if from.is_empty() || to.is_empty() { fail .Broken("malformed relationship — source or target is empty in $shown") }
+        let relation = std.text.lower(trim(cut(after, 0, arrow)))
+        if !(relation is "contains" | "copies" | "derives" | "satisfies" | "verifies" | "refines" | "traces") {
+            fail .Broken("unknown relationship kind ${debug_text(relation)} in $shown")
+        }
+        relations.push("  $from --[$relation]--> $to\n")
+    }
+    let inner = std.num.max(less(width, 4), 20)
+    let out = ""
+    for card in requirements { push_card(mut out, card, inner, ["┌", "┐", "└", "┘"]) }
+    for card in elements { push_card(mut out, card, inner, ["╭", "╮", "╰", "╯"]) }
+    if !relations.is_empty() { out.push("Relationships:\n") }
+    for line in relations { out.push(line) }
+    out
+}
+
+/// The last value of each of `keys` in the body of a block, or `.None`.
+priv fn block_values(body: Vec<view str>, keys: [str]) -> Vec<Option<str>> {
+    let out: Vec<Option<str>> = Vec.filled(keys.len(), .None)
+    for line in body {
+        for i in 0..keys.len() {
+            if line.starts_with(keys[i]) {
+                out[i] = .Some(trim(cut(line, keys[i].len(), line.len())).to_owned())
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn read_requirement(kind: str, name: str, body: Vec<view str>) -> Card fails { Refusal } {
+    let values = block_values(body, ["id:", "text:", "risk:", "verifymethod:"])
+    let .Some(id) = values[0].clone() else { fail .Broken("requirement ${debug_text(name)} is missing required `id:` field") }
+    let .Some(text) = values[1].clone() else { fail .Broken("requirement ${debug_text(name)} is missing required `text:` field") }
+    let rows: Vec<(str, str)> = [("id:", id), ("text:", text)]
+    let risk = std.text.lower(values[2].clone() ?? "")
+    if risk is "low" | "medium" | "high" { rows.push(("risk:", risk)) }
+    let method = std.text.lower(values[3].clone() ?? "")
+    if method is "analysis" | "inspection" | "test" | "demonstration" { rows.push(("verifymethod:", method)) }
+    Card { titles: ["<<$kind>>", name.clone()], rows }
+}
+
+priv fn read_element(name: str, body: Vec<view str>) -> Card fails { Refusal } {
+    let values = block_values(body, ["type:", "docref:"])
+    let .Some(kind) = values[0].clone() else { fail .Broken("element ${debug_text(name)} is missing required `type:` field") }
+    let rows: Vec<(str, str)> = [("type:", kind)]
+    if values[1].clone() is .Some(text) { rows.push(("docref:", text.clone())) }
+    Card { titles: [name.clone()], rows }
+}
+
+priv fn push_card(mut out: str, card: Card, inner: u64, corners: [str; 4]) {
+    let line = std.text.repeat("─", inner + 2)
+    out.push("${corners[0]}$line${corners[1]}\n")
+    for title in card.titles {
+        let width = str_width(title)
+        if width < inner {
+            out.push("│ ")
+            push_spaces(mut out, (inner - width) / 2)
+            out.push(title)
+            push_spaces(mut out, inner - width - (inner - width) / 2)
+        } else {
+            // Also a title that fits exactly is cut.
+            out.push("│ ")
+            out.push(padded(ellipsis(title, inner - 1), inner))
+        }
+        out.push(" │\n")
+    }
+    out.push("├$line┤\n")
+    let key: u64 = 0
+    for row in card.rows { key = std.num.max(key, row.0.len()) }
+    for row in card.rows {
+        out.push("│ ")
+        out.push(padded("${padded(row.0, key)} ${shortened(row.1, less(inner, key + 1))}", inner))
+        out.push(" │\n")
+    }
+    out.push("${corners[2]}$line${corners[3]}\n\n")
+}
+
+/// The start of `s` that fits in `width` cells, and `…`.
+priv fn ellipsis(s: view str, width: u64) -> str {
+    let out = fitting(s, width).to_owned()
+    out.push("…")
+    out
+}

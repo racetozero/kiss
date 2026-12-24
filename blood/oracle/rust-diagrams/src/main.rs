@@ -113,7 +113,7 @@ fn latex(source: &str, display: bool) -> String {
 fn every_layout(source: &str, width: usize) -> String {
     let mut seen = BTreeSet::new();
     let mut tries = 0;
-    let mut most = if source.contains("subgraph") || source.contains("state ") || source.to_lowercase().contains("classdiagram") { 40 } else { 4 };
+    let mut most = if source.contains("subgraph") || source.contains("group") || source.contains("state ") || source.to_lowercase().contains("classdiagram") { 40 } else { 4 };
     while tries < most {
         seen.insert(mermaid(source, width));
         tries += 1;

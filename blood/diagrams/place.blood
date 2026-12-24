@@ -60,7 +60,7 @@ priv fn plan_layout(g: Graph) -> Plan {
     let skip: Vec<bool> = Vec.filled(g.edges.len(), false)
     for sg in g.subgraphs { mark_crosswise_edges(g, sg, g.direction, mut skip) }
     for e in 0..g.edges.len() {
-        if skip[e] { continue }
+        if skip[e] || g.edges[e].from >= g.nodes.len() || g.edges[e].to >= g.nodes.len() { continue }
         dag.edges.push((g.edges[e].from, g.edges[e].to))
         if g.edges[e].label is .Some(_) { dag.labeled = true }
     }
@@ -128,7 +128,7 @@ priv fn place_nodes(g: Graph, plan: Plan, layer_gap: u64, node_gap: u64) -> Vec<
 priv fn align_ends(g: Graph, plan: Plan, max_level: u64, mut layers: Vec<Placed>) {
     let across = is_horizontal(g.direction)
     let leaves: Vec<bool> = [n.id.starts_with("__end__") for n in g.nodes]
-    for e in g.edges { leaves[e.from] = false }
+    for e in g.edges { if e.from < leaves.len() { leaves[e.from] = false } }
     let flow = NONE
     let next: u64 = 0
     for p in layers {
@@ -151,6 +151,7 @@ priv fn widen_parallel(g: Graph, plan: Plan, levels: Vec<u64>, max_level: u64, m
     let extra: Vec<u64> = Vec.filled(max_level, 0)
     for group in plan.parallel {
         let first = g.edges[group[0]]
+        if first.from >= levels.len() || first.to >= levels.len() { continue }
         let (a, b) = (levels[first.from], levels[first.to])
         if distance(a, b) != 1 { continue }
         let (count, widest) = (0u64, 0u64)
@@ -244,17 +245,21 @@ priv fn center_lone_nodes(g: Graph, plan: Plan, mut cells: Vec<Cell>) {
     let near: Vec<Vec<u64>> = Vec.from_fn(g.nodes.len()) { _ => [] }
     let enters: Vec<bool> = Vec.filled(g.nodes.len(), false)
     let leaves: Vec<bool> = Vec.filled(g.nodes.len(), false)
-    for e in g.edges {
-        if e.from == e.to { continue }
-        leaves[e.from] = true
-        enters[e.to] = true
-        if !near[e.from].contains(e.to) { near[e.from].push(e.to) }
-        if !near[e.to].contains(e.from) { near[e.to].push(e.from) }
+    let ends = g.loose.clone()
+    for e in g.edges { ends.push((e.from, e.to)) }
+    let n = g.nodes.len()
+    for (from, to) in ends {
+        if from == to { continue }
+        if from < n { leaves[from] = true }
+        if to < n { enters[to] = true }
+        if from >= n || to >= n { continue }
+        if !near[from].contains(to) { near[from].push(to) }
+        if !near[to].contains(from) { near[to].push(from) }
     }
     let before = cells.clone()
     for node in 0..cells.len() {
         let key = if across { before[node].col } else { before[node].row }
-        if !enters[node] || !leaves[node] || (layer_count.lookup(key) ?? 0) != 1 { continue }
+        if !enters[node] || !leaves[node] || near[node].is_empty() || !g.nodes[node].relabeled.is_empty() || (layer_count.lookup(key) ?? 0) != 1 { continue }
         // Twice the center of each neighbor.
         let centers: Vec<u64> = []
         for other in near[node] {

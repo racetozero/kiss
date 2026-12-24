@@ -81,7 +81,7 @@ def main():
         if "panic" in options:
             panics += 1
             continue
-        if got not in options and kind == "mermaid" and group in ("flowchart", "state", "class"):
+        if got not in options and kind == "mermaid" and group in ("flowchart", "state", "class", "architecture"):
             # A layout that Rust draws rarely: ask again before calling it a difference.
             again = run(RUST, [f"{kind} {arg}\n{source}\0"] * 40)[2]
             options = [text for result in again for text in result.split("\x01")]

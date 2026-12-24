@@ -9,6 +9,7 @@ import re
 import kinds
 import kinds_boxes  # noqa: F401
 import kinds_lines  # noqa: F401
+import kinds_tables  # noqa: F401
 
 CRATE = os.path.expanduser("~/.cargo/registry/src/*/mermaid-text-0.58.0/")
 WIDTHS = [24, 40, 60, 80, 120, 200]

@@ -57,8 +57,11 @@ priv struct Node {
     shape: Shape
     /// The address that a `click` statement gives.
     url: Option<str> = .None
+    /// The labels of later nodes with the same id, which are drawn over this one.
+    relabeled: Vec<str> = []
 }
 
+/// An end is a node, or a subgraph: its number plus the number of nodes.
 priv struct Edge {
     from: u64
     to: u64
@@ -84,6 +87,8 @@ priv struct Graph {
     subgraphs: Vec<Subgraph> = []
     /// The subgraph of every `subgraph` statement, so with repeats.
     mentions: Vec<u64> = []
+    /// Edges with an end that does not exist, which is `NONE`.
+    loose: Vec<(u64, u64)> = []
 }
 
 /// A cell of the drawing.
