@@ -83,7 +83,9 @@ priv fn compact_now(s: AgentSession, e: Engine, custom_instructions: Option<str>
     messages.drop_front(plan.cut)
     let _ = s.manager.with { mut m => m.append_compaction(chosen.summary, plan.tokens_before, std.mem.take(mut messages), chosen.local_usage, .Some(details)) }
     report_save(s)
-    if chosen.remote_usage is .Some(usage) { record_usage(s, id_of(s), "remote_compaction", model.provider, model.id, usage) }
+    if chosen.remote_usage is .Some(usage) {
+        record_usage(s, id_of(s), UsageEntry { kind: "remote_compaction", provider: model.provider.clone(), model: model.id.clone(), usage: usage.clone() })
+    }
     finish_compaction(s, chosen.summary, plan.tokens_before)
 }
 

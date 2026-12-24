@@ -107,6 +107,7 @@ priv fn refresh(s: AgentSession, e: Engine, w: Warming) -> bool needs { Io, Prov
     if is_over(w.cancel) { return false }
     let warmed = Provider.stream(w.model, context, options, { _ => () })
     if warmed.stop_reason is .Error | .Aborted { return false }
-    record_usage(s, session_id, "cache_warm", warmed.provider, warmed.response_model ?? warmed.model, warmed.usage)
+    let model = if warmed.response_model is .Some(name) { name.clone() } else { warmed.model.clone() }
+    record_usage(s, session_id, UsageEntry { kind: "cache_warm", provider: warmed.provider.clone(), model, usage: warmed.usage.clone() })
     true
 }

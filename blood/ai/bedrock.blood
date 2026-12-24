@@ -80,6 +80,8 @@ priv fn read_bedrock(mut x: net.Exchange, mut b: Builder, mut state: BedrockStat
         while true {
             let frame = try { next_aws_frame(mut buffer, mut at)? } catch { e => return .Failed("response error: ${e.text}") }
             let .Some(f) = frame else { break }
+            // One read may bring many frames, and an abort counts at once.
+            if std.tasks.scope_cancelled() { return .Aborted }
             if bedrock_frame(f, mut b, mut state, emit) is .Failed(why) { return .Failed(why) }
         }
         if !open {

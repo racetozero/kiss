@@ -172,6 +172,8 @@ priv fn run_agent_turn(s: AgentSession, e: Engine, move t: ChildTurn) needs { Io
 }
 
 priv fn run_current_turn(s: AgentSession, e: Engine, r: AgentRecord, turn: u64, prompt: str) needs { Io, Provider, Frontend, agent.Tools } {
+    // Read first: an interrupt that comes after the turn began must end it.
+    let aborts = r.session.with { child => abort_count(child) }
     let is_current = r.state.with { mut st =>
         let current = st.turn == turn && st.status is .Queued
         if current { st.status = .Running }
@@ -179,7 +181,7 @@ priv fn run_current_turn(s: AgentSession, e: Engine, r: AgentRecord, turn: u64, 
     }
     if !is_current { return }
     let _ = s.subagents.activity.signal()
-    let outcome = r.session.with { child => run_child(s, e, child, prompt) }
+    let outcome = r.session.with { child => run_child(s, e, child, prompt, aborts) }
     r.state.with { mut st =>
         if st.turn == turn && st.status is .Running {
             st.status = outcome.status
@@ -274,21 +276,21 @@ priv fn Subagents.wait(a: Subagents, targets: Vec<str>, timeout_ms: u64, cancel:
     outcome
 }
 
-priv fn interrupt(r: AgentRecord) {
-    let stopped = r.state.with { mut st =>
+/// Ends the turn as interrupted. The caller then aborts the child when this answers true.
+priv fn mark_interrupted(r: AgentRecord) -> bool {
+    r.state.with { mut st =>
         if st.status.is_terminal() { return false }
         st.status = .Interrupted
         st.result = .None
         st.error = .Some("interrupted")
         true
     }
-    if stopped { r.session.with { c => c.abort() } }
 }
 
 priv fn Subagents.interrupt(a: Subagents, target: str) -> AgentInfo needs { Io } fails { ai.Error } {
     let record = a.find(target)?
     let info = record.with { r =>
-        interrupt(r)
+        if mark_interrupted(r) { r.session.with { c => c.abort() } }
         r.info()
     }
     release_record(move record)
@@ -296,8 +298,16 @@ priv fn Subagents.interrupt(a: Subagents, target: str) -> AgentInfo needs { Io }
     info
 }
 
+/// Interrupts every subagent. All are marked before the first one is aborted, because its permit
+/// would let a queued one start.
 priv fn interrupt_agents(a: Subagents) {
-    a.records.with { mut all => for r in all.view_linear() { r.with { record => interrupt(record) } } }
+    a.records.with { mut all =>
+        let stopped: Vec<bool> = []
+        for r in all.view_linear() { stopped.push(r.with { record => mark_interrupted(record) }) }
+        for i in 0..stopped.len() {
+            if stopped[i] { all[i].with { record => record.session.with { c => c.abort() } } }
+        }
+    }
     let _ = a.activity.signal()
 }
 

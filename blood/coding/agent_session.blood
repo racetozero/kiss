@@ -117,6 +117,8 @@ priv struct State {
     is_closed: bool = false
     /// Ends the run. Each run has its own.
     cancel: core.Cancel
+    /// How often the session was aborted.
+    aborts: u64 = 0
     /// Ends the refreshes of the provider's cache.
     warming: Option<core.Cancel> = .None
     steering: Vec<QueuedPrompt> = []
@@ -314,11 +316,11 @@ priv fn base_system_prompt(s: AgentSession) -> str { s.state.with { mut st => st
 /// Records usage that no message of the session has: side requests, child agents, refreshes of the
 /// cache, remote compactions. A session that `session_id` does not name any more gets nothing, so
 /// that no usage counts for another session.
-priv fn record_usage(s: AgentSession, session_id: str, kind: str, provider: str, model: str, usage: ai.Usage) needs { Io, Frontend } {
-    if usage == (ai.Usage {}) { return }
+priv fn record_usage(s: AgentSession, session_id: str, entry: UsageEntry) needs { Io, Frontend } {
+    if entry.usage == (ai.Usage {}) { return }
     let is_same = s.manager.with { mut m =>
         let same = m.session_id() == session_id
-        if same { let _ = m.append(.Usage(UsageEntry { kind: kind.clone(), provider: provider.clone(), model: model.clone(), usage: usage.clone() })) }
+        if same { let _ = m.append(.Usage(entry.clone())) }
         same
     }
     if is_same { report_save(s) }
@@ -607,7 +609,14 @@ pub fn AgentSession.prompt_with_mode(s: AgentSession, e: Engine, move prompts: V
 
 /// Ends the active run. The part of the answer that arrived stays in the session, and the queued
 /// messages stay for [[AgentSession.reclaim_queued]].
-pub fn AgentSession.abort(s: AgentSession) { s.state.with { mut st => st.cancel.cancel() } }
+pub fn AgentSession.abort(s: AgentSession) {
+    s.state.with { mut st =>
+        st.aborts += 1
+        st.cancel.cancel()
+    }
+}
+
+priv fn abort_count(s: AgentSession) -> u64 { s.state.with { mut st => st.aborts } }
 
 /// Runs the accepted work in the task of the caller, and then whatever arrived in the queues.
 pub fn SessionRun.run(move r: SessionRun, s: AgentSession, e: Engine) needs { Io, Provider, Frontend, agent.Tools } {
