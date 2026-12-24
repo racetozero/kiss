@@ -11,6 +11,9 @@ of the Blood program, or a result that differs from a Rust program that did not 
 
 import argparse
 import collections
+import concurrent.futures
+import os
+import pickle
 import subprocess
 import sys
 
@@ -24,6 +27,20 @@ def run(program, records):
     data = "".join(records).encode()
     done = subprocess.run([program], input=data, capture_output=True, timeout=3600)
     return done.returncode, done.stderr.decode(errors="replace"), done.stdout.decode().split("\0")[:-1]
+
+
+def run_rust(records):
+    """The Rust results, from `build/rust-oracle.pickle` where known: some cases take seconds."""
+    path = "build/rust-oracle.pickle"
+    known = pickle.load(open(path, "rb")) if os.path.exists(path) else {}
+    missing = list(dict.fromkeys(r for r in records if r not in known))
+    parts = [missing[i :: os.cpu_count()] for i in range(os.cpu_count())]
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        for part, (_, _, results) in zip(parts, pool.map(lambda part: run(RUST, part), parts)):
+            assert len(part) == len(results)
+            known.update(zip(part, results))
+    pickle.dump(known, open(path, "wb"))
+    return [known[r] for r in records]
 
 
 def main():
@@ -52,16 +69,21 @@ def main():
                 lo = mid
         print(f"CRASH in case {lo}: {error[:600]}\n{records[lo]!r}\n{records[lo][:-1]}")
         sys.exit(1)
-    _, _, rust = run(RUST, records)
+    rust = run_rust(records)
     assert len(blood) == len(rust) == len(records), (len(blood), len(rust), len(records))
-    total, bad, varied, panics, shown = collections.Counter(), collections.Counter(), 0, 0, 0
+    total, bad, drawn, varied, panics, shown = collections.Counter(), collections.Counter(), collections.Counter(), 0, 0, 0
     for (group, kind, arg, source), got, want in zip(all_cases, blood, rust):
         total[group] += 1
+        drawn[group] += got.startswith("ok")
         options = want.split("\x01")
         varied += len(options) > 1
         if "panic" in options:
             panics += 1
             continue
+        if got not in options and kind == "mermaid" and group in ("flowchart", "state"):
+            # A layout that Rust draws rarely: ask again before calling it a difference.
+            again = run(RUST, [f"{kind} {arg}\n{source}\0"] * 40)[2]
+            options = [text for result in again for text in result.split("\x01")]
         if got in options:
             continue
         bad[group] += 1
@@ -69,7 +91,7 @@ def main():
             shown += 1
             print(f"=== {group}: {kind} {arg}\n{source}\n--- rust ({len(options)})\n{options[0]}\n--- blood\n{got}")
     for group in total:
-        print(f"{group:12} {total[group]:6} cases {bad[group]:5} differ")
+        print(f"{group:12} {total[group]:6} cases {drawn[group]:6} drawn {bad[group]:5} differ")
     print(f"total {sum(total.values())}, differ {sum(bad.values())}, rust draws several layouts {varied}, rust panics {panics}")
     sys.exit(bool(bad))
 

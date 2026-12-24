@@ -1,0 +1,682 @@
+/// Layered graph layout ("Sugiyama" layout), translated from the Rust crate `ascii-dag` 0.9.1 as
+/// `mermaid-text` calls it: cycles are cut depth first, each node goes one level below its deepest
+/// parent, edges that skip levels get a dummy cell in each, and passes of median ordering and
+/// neighbor exchange reduce crossings.
+///
+/// The crate also routes edges and draws. Only the places of the nodes leave this file, so only
+/// what moves a node is here. All of it works from top to bottom; the caller swaps the axes.
+namespace diagrams
+
+priv struct Dag {
+    widths: Vec<u64>
+    heights: Vec<u64>
+    edges: Vec<(u64, u64)>
+    /// Whether some edge has a label, which adds rows between levels.
+    labeled: bool
+    /// The subgraph of each node, or `NONE`.
+    owner: Vec<u64>
+    clusters: Vec<Cluster>
+}
+
+@derive(Copy)
+priv struct Cluster {
+    parent: u64
+    /// Bytes, as the crate counts, not cells.
+    label_len: u64
+}
+
+@derive(Copy)
+priv struct Placed {
+    node: u64
+    x: u64
+    y: u64
+    level: u64
+}
+
+/// A cell of a level is a node, or an edge that passes through: the edge's number plus this bit.
+priv const DUMMY: u64 = 0x8000_0000_0000_0000
+
+priv const CLUSTER_PAD: u64 = 2
+priv const CLUSTER_PAD_TOP: u64 = 3
+priv const CLUSTER_GAP: u64 = 5
+priv const CELL_GAP: u64 = 3
+priv const DUMMY_WIDTH: u64 = 3
+
+/// Places every node, level by level and from left to right.
+priv fn layer_nodes(dag: Dag) -> Vec<Placed> {
+    let back = back_edges(dag)
+    let level_of = node_levels(dag, back)
+    let depth: u64 = 1
+    for level in level_of { depth = std.num.max(depth, level + 1) }
+    let levels: Vec<Vec<u64>> = Vec.from_fn(depth) { _ => [] }
+    for node in 0..level_of.len() { levels[level_of[node]].push(node) }
+    for e in 0..dag.edges.len() {
+        let (from, to) = dag.edges[e]
+        let (upper, lower) = if back[e] { (level_of[to], level_of[from]) } else { (level_of[from], level_of[to]) }
+        for level in upper + 1..lower { levels[level].push(DUMMY | e) }
+    }
+    let touching = edges_by_node(dag)
+    reduce_crossings(dag, touching, mut levels)
+
+    let clustered = !dag.clusters.is_empty()
+    let xs: Vec<Vec<u64>> = []
+    let widths: Vec<Vec<u64>> = []
+    let owners: Vec<Vec<u64>> = []
+    for level in mut levels {
+        if clustered { level = group_by_root(dag, level) }
+        let row: Vec<u64> = []
+        let x: u64 = 0
+        for cell in level {
+            row.push(x)
+            x += cell_width(dag, cell) + CELL_GAP
+        }
+        xs.push(row)
+        widths.push([cell_width(dag, cell) for cell in level])
+        owners.push([cell_owner(dag, cell) for cell in level])
+    }
+    if clustered {
+        pad_clusters(owners, widths, mut xs)
+        let up = adjacent_positions(dag, touching, levels, true)
+        let down = adjacent_positions(dag, touching, levels, false)
+        for _ in 0..3 {
+            refine_xs(up, down, owners, widths, mut xs)
+            compact_clusters(dag, levels, owners, widths, mut xs)
+        }
+    }
+
+    let level_widths: Vec<u64> = []
+    let widest: u64 = 0
+    for level in 0..depth {
+        let width: u64 = 0
+        for i in 0..xs[level].len() { width = std.num.max(width, xs[level][i] + widths[level][i]) }
+        level_widths.push(width)
+        widest = std.num.max(widest, width)
+    }
+    let total = widest + 4 + if dag.labeled { 8 } else { 0 }
+    let node_x: Vec<u64> = Vec.filled(dag.widths.len(), 0)
+    for level in 0..depth {
+        // Without clusters each level is centered.
+        let shift = if clustered { 0 } else { (total - level_widths[level]) / 2 }
+        for i in 0..levels[level].len() {
+            if levels[level][i] & DUMMY == 0 { node_x[levels[level][i]] = xs[level][i] + shift }
+        }
+    }
+    if clustered { part_clusters(dag, level_of, mut node_x) }
+
+    let ys = level_rows(dag, levels, level_of, node_x)
+    let out: Vec<Placed> = Vec.with_capacity(dag.widths.len())
+    for level in 0..depth {
+        for cell in levels[level] {
+            if cell & DUMMY == 0 { out.push(Placed { node: cell, x: node_x[cell], y: ys[level], level }) }
+        }
+    }
+    out
+}
+
+/// The edges that close a cycle in a depth-first walk, and self loops.
+priv fn back_edges(dag: Dag) -> Vec<bool> {
+    let n = dag.widths.len()
+    let back: Vec<bool> = [e.0 == e.1 for e in dag.edges]
+    let out: Vec<Vec<u64>> = Vec.from_fn(n) { _ => [] }
+    for e in 0..dag.edges.len() { out[dag.edges[e].0].push(e) }
+    // 0: not seen, 1: on the current path, 2: done.
+    let color: Vec<u8> = Vec.filled(n, 0)
+    for start in 0..n {
+        if color[start] != 0 { continue }
+        color[start] = 1
+        let path: Vec<(u64, u64)> = [(start, 0)]
+        while !path.is_empty() {
+            let last = path.len() - 1
+            let (node, next) = path[last]
+            if next == out[node].len() {
+                color[node] = 2
+                path.truncate(last)
+                continue
+            }
+            path[last] = (node, next + 1)
+            let e = out[node][next]
+            let to = dag.edges[e].1
+            if color[to] == 1 { back[e] = true }
+            if color[to] == 0 {
+                color[to] = 1
+                path.push((to, 0))
+            }
+        }
+    }
+    back
+}
+
+priv fn node_levels(dag: Dag, back: Vec<bool>) -> Vec<u64> {
+    let levels: Vec<u64> = Vec.filled(dag.widths.len(), 0)
+    let changed = true
+    while changed {
+        changed = false
+        for e in 0..dag.edges.len() {
+            let (from, to) = dag.edges[e]
+            if from == to { continue }
+            let (upper, lower) = if back[e] { (to, from) } else { (from, to) }
+            if levels[upper] + 1 > levels[lower] {
+                levels[lower] = levels[upper] + 1
+                changed = true
+            }
+        }
+    }
+    levels
+}
+
+priv fn edges_by_node(dag: Dag) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = Vec.from_fn(dag.widths.len()) { _ => [] }
+    for e in 0..dag.edges.len() {
+        out[dag.edges[e].0].push(e)
+        out[dag.edges[e].1].push(e)
+    }
+    out
+}
+
+priv fn cell_width(dag: Dag, cell: u64) -> u64 { if cell & DUMMY == 0 { dag.widths[cell] } else { DUMMY_WIDTH } }
+
+/// The cluster of a cell; an edge belongs to the one that holds both its ends.
+priv fn cell_owner(dag: Dag, cell: u64) -> u64 {
+    if cell & DUMMY == 0 { return dag.owner[cell] }
+    let (from, to) = dag.edges[cell & ~DUMMY]
+    if dag.owner[from] == dag.owner[to] { dag.owner[from] } else { NONE }
+}
+
+/// Where each node and edge sits in one level; `NONE` for the others.
+priv struct Slots {
+    node: Vec<u64>
+    edge: Vec<u64>
+}
+
+priv fn fill_slots(mut slots: Slots, level: Vec<u64>) {
+    for i in 0..level.len() {
+        if level[i] & DUMMY == 0 { slots.node[level[i]] = i } else { slots.edge[level[i] & ~DUMMY] = i }
+    }
+}
+
+priv fn clear_slots(mut slots: Slots, level: Vec<u64>) {
+    for cell in level {
+        if cell & DUMMY == 0 { slots.node[cell] = NONE } else { slots.edge[cell & ~DUMMY] = NONE }
+    }
+}
+
+/// Appends the positions in `slots` of everything `cell` connects to.
+priv fn connected(dag: Dag, touching: Vec<Vec<u64>>, slots: Slots, cell: u64, mut out: Vec<u64>) {
+    if cell & DUMMY == 0 {
+        for e in touching[cell] {
+            let (from, to) = dag.edges[e]
+            if from != cell && slots.node[from] != NONE { out.push(slots.node[from]) }
+            if to != cell && slots.node[to] != NONE { out.push(slots.node[to]) }
+            if slots.edge[e] != NONE { out.push(slots.edge[e]) }
+        }
+    } else {
+        let e = cell & ~DUMMY
+        let (from, to) = dag.edges[e]
+        if slots.edge[e] != NONE { out.push(slots.edge[e]) }
+        if slots.node[from] != NONE { out.push(slots.node[from]) }
+        if slots.node[to] != NONE { out.push(slots.node[to]) }
+    }
+}
+
+/// Four rounds of median ordering, then two of exchanging neighbors; each goes down and up again.
+priv fn reduce_crossings(dag: Dag, touching: Vec<Vec<u64>>, mut levels: Vec<Vec<u64>>) {
+    let slots = Slots { node: Vec.filled(dag.widths.len(), NONE), edge: Vec.filled(dag.edges.len(), NONE) }
+    for round in 0u64..6 {
+        for step in 0..2 * (levels.len() - 1) {
+            let down = step < levels.len() - 1
+            let at = if down { step + 1 } else { 2 * (levels.len() - 1) - step - 1 }
+            let beside = if down { at - 1 } else { at + 1 }
+            fill_slots(mut slots, levels[beside])
+            if round < 4 {
+                order_by_median(dag, touching, slots, mut levels[at])
+            } else {
+                exchange_neighbors(dag, touching, slots, mut levels[at])
+            }
+            clear_slots(mut slots, levels[beside])
+        }
+    }
+}
+
+priv fn order_by_median(dag: Dag, touching: Vec<Vec<u64>>, slots: Slots, mut level: Vec<u64>) {
+    // Twice the median, so that a half stays an integer.
+    let keyed: Vec<(u64, u64)> = Vec.with_capacity(level.len())
+    let near: Vec<u64> = []
+    for i in 0..level.len() {
+        near.clear()
+        connected(dag, touching, slots, level[i], mut near)
+        keyed.push((if near.is_empty() { 2 * i } else { doubled_median(mut near) }, level[i]))
+    }
+    keyed.sort_by { a, b => a.0.cmp(b.0) }
+    for i in 0..level.len() { level[i] = keyed[i].1 }
+}
+
+priv fn doubled_median(mut xs: Vec<u64>) -> u64 {
+    xs.sort()
+    let mid = xs.len() / 2
+    if xs.len() % 2 == 1 { 2 * xs[mid] } else { xs[mid - 1] + xs[mid] }
+}
+
+priv fn exchange_neighbors(dag: Dag, touching: Vec<Vec<u64>>, slots: Slots, mut level: Vec<u64>) {
+    if level.len() < 2 { return }
+    let left: Vec<u64> = []
+    let right: Vec<u64> = []
+    for i in 0..level.len() - 1 {
+        left.clear()
+        right.clear()
+        connected(dag, touching, slots, level[i], mut left)
+        connected(dag, touching, slots, level[i + 1], mut right)
+        let (kept, swapped) = (0u64, 0u64)
+        for a in left {
+            for b in right {
+                if a > b { kept += 1 }
+                if a < b { swapped += 1 }
+            }
+        }
+        if swapped < kept { level.swap(i, i + 1) }
+    }
+}
+
+/// Brings the cells of each outermost cluster together, the groups in order of their mean place.
+priv fn group_by_root(dag: Dag, level: Vec<u64>) -> Vec<u64> {
+    let roots: Vec<u64> = []
+    let groups: Vec<(u64, Vec<u64>)> = []
+    for i in 0..level.len() {
+        let root = cell_owner(dag, level[i])
+        while root != NONE && dag.clusters[root].parent != NONE { root = dag.clusters[root].parent }
+        let at = roots.index_of(root) catch {
+            NotFound => {
+                roots.push(root)
+                groups.push((0, []))
+                groups.len() - 1
+            }
+        }
+        groups[at].0 += i
+        groups[at].1.push(level[i])
+    }
+    // The means `a.0 / a.1.len()` compared without rounding.
+    groups.sort_by { a, b => (a.0 * b.1.len()).cmp(b.0 * a.1.len()) }
+    let out: Vec<u64> = Vec.with_capacity(level.len())
+    for group in groups { out.append_copy(group.1) }
+    out
+}
+
+/// Spreads the cells of each level so that borders fit between clusters.
+priv fn pad_clusters(owners: Vec<Vec<u64>>, widths: Vec<Vec<u64>>, mut xs: Vec<Vec<u64>>) {
+    for level in 0..xs.len() {
+        let x: u64 = 0
+        for i in 0..xs[level].len() {
+            let before = if i == 0 { NONE } else { owners[level][i - 1] }
+            if owners[level][i] != before { x += if i == 0 { CLUSTER_PAD } else { 2 * CLUSTER_PAD } }
+            xs[level][i] = x
+            x += widths[level][i] + CELL_GAP
+        }
+    }
+}
+
+/// For each cell, the positions in the level above (or below) that it connects to.
+priv fn adjacent_positions(dag: Dag, touching: Vec<Vec<u64>>, levels: Vec<Vec<u64>>, above: bool) -> Vec<Vec<Vec<u64>>> {
+    let slots = Slots { node: Vec.filled(dag.widths.len(), NONE), edge: Vec.filled(dag.edges.len(), NONE) }
+    let out: Vec<Vec<Vec<u64>>> = []
+    for level in 0..levels.len() {
+        let rows: Vec<Vec<u64>> = []
+        if above && level == 0 || !above && level + 1 == levels.len() {
+            out.push(rows)
+            continue
+        }
+        let beside = if above { level - 1 } else { level + 1 }
+        fill_slots(mut slots, levels[beside])
+        for cell in levels[level] {
+            let near: Vec<u64> = []
+            connected(dag, touching, slots, cell, mut near)
+            rows.push(near)
+        }
+        clear_slots(mut slots, levels[beside])
+        out.push(rows)
+    }
+    out
+}
+
+/// The least space between two neighbors of a level.
+priv fn gap_between(owners: Vec<u64>, right: u64) -> u64 {
+    if owners[right - 1] != owners[right] { CLUSTER_GAP } else { CELL_GAP }
+}
+
+/// The range a cell can move in without touching its neighbors.
+priv fn free_range(owners: Vec<u64>, widths: Vec<u64>, xs: Vec<u64>, i: u64) -> (u64, u64) {
+    let low = if i == 0 {
+        if owners[0] != NONE { CLUSTER_PAD } else { 0 }
+    } else {
+        xs[i - 1] + widths[i - 1] + gap_between(owners, i)
+    }
+    let high = if i + 1 < xs.len() { less(xs[i + 1], widths[i] + gap_between(owners, i + 1)) } else { NONE }
+    (low, high)
+}
+
+/// `a - b`, or 0 when that is negative.
+priv fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+
+/// Moves cells below (or above) the middle of what they connect to, back and forth.
+priv fn refine_xs(up: Vec<Vec<Vec<u64>>>, down: Vec<Vec<Vec<u64>>>, owners: Vec<Vec<u64>>, widths: Vec<Vec<u64>>, mut xs: Vec<Vec<u64>>) {
+    let n = xs.len()
+    if n <= 1 { return }
+    let centers: Vec<u64> = []
+    for _ in 0..8 {
+        for step in 0..2 * (n - 1) {
+            let going_down = step < n - 1
+            let level = if going_down { step + 1 } else { 2 * (n - 1) - step - 1 }
+            let beside = if going_down { level - 1 } else { level + 1 }
+            let count = xs[level].len()
+            for k in 0..2 * count {
+                let i = if k < count { count - 1 - k } else { k - count }
+                let near = if going_down { up[level][i] } else { down[level][i] }
+                if near.is_empty() { continue }
+                centers.clear()
+                for p in near { centers.push(xs[beside][p] + widths[beside][p] / 2) }
+                let target = less(doubled_median(mut centers) / 2, widths[level][i] / 2)
+                let (low, high) = free_range(owners[level], widths[level], xs[level], i)
+                xs[level][i] = std.num.min(std.num.max(target, low), high)
+            }
+        }
+    }
+}
+
+/// Pulls the cells of each cluster towards its middle column.
+priv fn compact_clusters(dag: Dag, levels: Vec<Vec<u64>>, owners: Vec<Vec<u64>>, widths: Vec<Vec<u64>>, mut xs: Vec<Vec<u64>>) {
+    for cluster in 0..dag.clusters.len() {
+        let members: Vec<(u64, u64)> = []
+        let (sum, count) = (0u64, 0u64)
+        let (node_sum, node_count) = (0u64, 0u64)
+        for level in 0..levels.len() {
+            for i in 0..levels[level].len() {
+                if owners[level][i] != cluster { continue }
+                members.push((level, i))
+                let center = xs[level][i] + widths[level][i] / 2
+                sum += center
+                count += 1
+                if levels[level][i] & DUMMY == 0 {
+                    node_sum += center
+                    node_count += 1
+                }
+            }
+        }
+        if members.len() <= 1 { continue }
+        let middle = if node_count > 0 { node_sum / node_count } else { sum / count }
+        let far: Vec<(u64, u64, u64)> = []
+        for m in members {
+            let center = xs[m.0][m.1] + widths[m.0][m.1] / 2
+            far.push((m.0, m.1, distance(center, middle)))
+        }
+        far.sort_by { a, b => b.2.cmp(a.2) }
+        for m in far {
+            let (level, i, away) = m
+            if away < CLUSTER_GAP { continue }
+            let half = widths[level][i] / 2
+            let x = xs[level][i]
+            let center = x + half
+            let target = less(middle, half)
+            let (low, high) = free_range(owners[level], widths[level], xs[level], i)
+            let to = std.num.min(std.num.max(target, low), high)
+            if center > middle && to < x || center < middle && to > x {
+                xs[level][i] = to
+            } else if levels[level][i] & DUMMY != 0 {
+                continue
+            } else if center > middle && target < low {
+                xs[level][i] = (x + target) / 2
+                push_left(owners[level], widths[level], mut xs[level], i)
+            } else if center < middle && target > high {
+                xs[level][i] = (x + target) / 2
+                push_right(owners[level], widths[level], mut xs[level], i)
+            }
+        }
+    }
+}
+
+priv fn distance(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
+
+priv fn push_left(owners: Vec<u64>, widths: Vec<u64>, mut xs: Vec<u64>, from: u64) {
+    let i = from
+    while i > 0 {
+        let needed = less(xs[i], widths[i - 1] + gap_between(owners, i))
+        if xs[i - 1] <= needed { break }
+        xs[i - 1] = if i == 1 && owners[0] != NONE { std.num.max(needed, CLUSTER_PAD) } else { needed }
+        i -= 1
+    }
+}
+
+priv fn push_right(owners: Vec<u64>, widths: Vec<u64>, mut xs: Vec<u64>, from: u64) {
+    let i = from
+    while i + 1 < xs.len() {
+        let needed = xs[i] + widths[i] + gap_between(owners, i + 1)
+        if xs[i + 1] >= needed { break }
+        xs[i + 1] = needed
+        i += 1
+    }
+}
+
+@derive(Copy)
+priv struct Span {
+    low: u64
+    high: u64
+}
+
+/// The span over both; one with `low == NONE` is empty.
+priv fn span_over(a: Span, b: Span) -> Span {
+    Span { low: std.num.min(a.low, b.low), high: std.num.max(a.high, b.high) }
+}
+
+/// The clusters, each one after all it contains.
+priv fn inner_first(dag: Dag) -> Vec<u64> {
+    let keyed: Vec<(u64, u64)> = []
+    for i in 0..dag.clusters.len() {
+        let depth: u64 = 0
+        let at = dag.clusters[i].parent
+        while at != NONE {
+            depth += 1
+            at = dag.clusters[at].parent
+        }
+        keyed.push((depth, i))
+    }
+    keyed.sort_by { a, b => b.0.cmp(a.0) }
+    [k.1 for k in keyed]
+}
+
+/// Moves clusters apart that share a level and overlap.
+priv fn part_clusters(dag: Dag, level_of: Vec<u64>, mut node_x: Vec<u64>) {
+    let n = dag.clusters.len()
+    if n < 2 { return }
+    let empty = Span { low: NONE, high: 0 }
+    let order = inner_first(dag)
+    let level_span: Vec<Span> = Vec.filled(n, empty)
+    for node in 0..level_of.len() {
+        let c = dag.owner[node]
+        if c != NONE { level_span[c] = span_over(level_span[c], Span { low: level_of[node], high: level_of[node] }) }
+    }
+    for c in order {
+        let parent = dag.clusters[c].parent
+        if parent != NONE && level_span[c].low != NONE { level_span[parent] = span_over(level_span[parent], level_span[c]) }
+    }
+    // Clusters with the same parent, the groups in order of their first member.
+    let parents: Vec<u64> = []
+    let families: Vec<Vec<u64>> = []
+    for c in 0..n {
+        if level_span[c].low == NONE { continue }
+        let at = parents.index_of(dag.clusters[c].parent) catch {
+            NotFound => {
+                parents.push(dag.clusters[c].parent)
+                families.push([])
+                families.len() - 1
+            }
+        }
+        families[at].push(c)
+    }
+    for _ in 0..8 {
+        let boxes: Vec<Span> = Vec.filled(n, empty)
+        for node in 0..node_x.len() {
+            let c = dag.owner[node]
+            if c != NONE { boxes[c] = span_over(boxes[c], Span { low: node_x[node], high: node_x[node] + dag.widths[node] }) }
+        }
+        for c in order {
+            let parent = dag.clusters[c].parent
+            if parent != NONE && boxes[c].low != NONE {
+                boxes[parent] = span_over(boxes[parent], Span { low: less(boxes[c].low, 1), high: boxes[c].high + 1 })
+            }
+        }
+        for c in 0..n {
+            if boxes[c].low == NONE { continue }
+            let low = less(boxes[c].low, CLUSTER_PAD)
+            let high = std.num.max(boxes[c].high + CLUSTER_PAD, low + dag.clusters[c].label_len + 4)
+            boxes[c] = Span { low, high }
+        }
+        let moved = false
+        for family in families {
+            if family.len() < 2 { continue }
+            let row = family.clone()
+            row.sort_by { a, b => boxes[a].low.cmp(boxes[b].low) }
+            for i in 0..row.len() {
+                let c = row[i]
+                let frontier: u64 = 0
+                for j in 0..i {
+                    let (mine, other) = (level_span[c], level_span[row[j]])
+                    if other.low <= mine.high && mine.low <= other.high { frontier = std.num.max(frontier, boxes[row[j]].high) }
+                }
+                if frontier == 0 || frontier + 1 <= boxes[c].low { continue }
+                let shift = frontier + 1 - boxes[c].low
+                boxes[c].high += shift
+                moved = true
+                for node in 0..node_x.len() {
+                    if inside_cluster(dag, dag.owner[node], c) { node_x[node] += shift }
+                }
+            }
+        }
+        if !moved { return }
+        part_nodes(dag, level_of, mut node_x)
+    }
+}
+
+priv fn inside_cluster(dag: Dag, from: u64, cluster: u64) -> bool {
+    let at = from
+    while at != NONE {
+        if at == cluster { return true }
+        at = dag.clusters[at].parent
+    }
+    false
+}
+
+/// Moves nodes to the right until none of a level overlap.
+priv fn part_nodes(dag: Dag, level_of: Vec<u64>, mut node_x: Vec<u64>) {
+    let depth: u64 = 0
+    for level in level_of { depth = std.num.max(depth, level + 1) }
+    let rows: Vec<Vec<u64>> = Vec.from_fn(depth) { _ => [] }
+    for node in 0..level_of.len() { rows[level_of[node]].push(node) }
+    for row in mut rows {
+        row.sort_by { a, b => node_x[a].cmp(node_x[b]) }
+        for i in 1..row.len() {
+            let (left, right) = (row[i - 1], row[i])
+            let (a, b) = (dag.owner[left], dag.owner[right])
+            let gap = if a != NONE && b != NONE && a != b { CLUSTER_GAP } else { CELL_GAP }
+            node_x[right] = std.num.max(node_x[right], node_x[left] + dag.widths[left] + gap)
+        }
+    }
+}
+
+/// The first row of each level.
+priv fn level_rows(dag: Dag, levels: Vec<Vec<u64>>, level_of: Vec<u64>, node_x: Vec<u64>) -> Vec<u64> {
+    let slots = routing_slots(dag, levels.len(), level_of, node_x)
+    let (initial, extras) = cluster_rows(dag, level_of, levels.len())
+    let y = initial
+    let out: Vec<u64> = []
+    for level in 0..levels.len() {
+        out.push(y)
+        let height: u64 = 1
+        let passing: u64 = 0
+        for cell in levels[level] {
+            if cell & DUMMY == 0 { height = std.num.max(height, dag.heights[cell]) } else { passing += 1 }
+        }
+        y += height + if dag.labeled { 4 } else { 2 }
+        y += less(std.num.max(slots[level], passing), 1) + extras[level]
+    }
+    out
+}
+
+/// How many rows the crate reserves below each level for the horizontal parts of edges.
+priv fn routing_slots(dag: Dag, depth: u64, level_of: Vec<u64>, node_x: Vec<u64>) -> Vec<u64> {
+    let slot_of: Vec<u64> = Vec.filled(dag.widths.len(), NONE)
+    let used: Vec<Vec<Vec<Span>>> = Vec.from_fn(depth) { _ => [] }
+    for edge in dag.edges {
+        let (from, to) = edge
+        if level_of[to] <= level_of[from] { continue }
+        let start = node_x[from] + dag.widths[from] / 2
+        let end = node_x[to] + dag.widths[to] / 2
+        if start == end && level_of[to] == level_of[from] + 1 { continue }
+        let span = Span { low: std.num.min(start, end), high: std.num.max(start, end) }
+        let level = level_of[from]
+        if slot_of[from] != NONE {
+            let at = slot_of[from]
+            let last = used[level][at].len() - 1
+            let before = used[level][at][last]
+            if span.low <= before.high && span.high >= before.low {
+                used[level][at][last] = span_over(before, span)
+            } else {
+                used[level][at].push(span)
+            }
+            continue
+        }
+        let chosen = NONE
+        for at in 0..used[level].len() {
+            let spans = used[level][at]
+            let free = span.low >= spans[spans.len() - 1].high
+            if !free {
+                free = true
+                for s in spans { if s.low < span.high && s.high > span.low { free = false } }
+            }
+            if free {
+                chosen = at
+                break
+            }
+        }
+        if chosen == NONE && used[level].len() < 8 {
+            slot_of[from] = used[level].len()
+            used[level].push([span])
+        } else {
+            slot_of[from] = if chosen == NONE { 0 } else { chosen }
+            used[level][slot_of[from]].push(span)
+        }
+    }
+    [rows.len() for rows in used]
+}
+
+/// The rows for cluster borders: before the first level, and after each level.
+priv fn cluster_rows(dag: Dag, level_of: Vec<u64>, depth: u64) -> (u64, Vec<u64>) {
+    let extras: Vec<u64> = Vec.filled(depth, 0)
+    if dag.clusters.is_empty() || depth == 1 { return (0, extras) }
+    let spans: Vec<Span> = Vec.filled(dag.clusters.len(), Span { low: NONE, high: 0 })
+    for node in 0..level_of.len() {
+        let c = dag.owner[node]
+        if c != NONE { spans[c] = span_over(spans[c], Span { low: level_of[node], high: level_of[node] }) }
+    }
+    for c in inner_first(dag) {
+        let parent = dag.clusters[c].parent
+        if parent != NONE && spans[c].low != NONE { spans[parent] = span_over(spans[parent], spans[c]) }
+    }
+    let opening: Vec<u64> = Vec.filled(depth, 0)
+    let closing: Vec<u64> = Vec.filled(depth, 0)
+    for c in 0..spans.len() {
+        let span = spans[c]
+        if span.low == NONE { continue }
+        let (opens, closes) = (1u64, 1u64)
+        let at = dag.clusters[c].parent
+        while at != NONE && spans[at].low == span.low {
+            opens += 1
+            at = dag.clusters[at].parent
+        }
+        at = dag.clusters[c].parent
+        while at != NONE && spans[at].high == span.high {
+            closes += 1
+            at = dag.clusters[at].parent
+        }
+        opening[span.low] = std.num.max(opening[span.low], opens)
+        closing[span.high] = std.num.max(closing[span.high], closes)
+    }
+    for level in 0..depth - 1 { extras[level] = closing[level] * CLUSTER_PAD + opening[level + 1] * CLUSTER_PAD_TOP }
+    (opening[0] * CLUSTER_PAD_TOP, extras)
+}

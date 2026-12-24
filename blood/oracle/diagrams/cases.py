@@ -5,6 +5,8 @@ import os
 import random
 import re
 
+import mermaid_cases
+
 REGISTRY = os.path.expanduser("~/.cargo/registry/src/*/")
 
 LATEX = r"""
@@ -184,7 +186,7 @@ def width(r, count):
     return out
 
 
-GROUPS = {"width": width, "latex": latex}
+GROUPS = {"width": width, "latex": latex, **mermaid_cases.GROUPS}
 
 
 def damage(r, source):

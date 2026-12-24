@@ -407,24 +407,24 @@ priv fn parse_environment(mut p: Parser, s: str) -> Math fails { NoForm } {
 }
 
 /// Text lines of one width; `baseline` is the line that neighbours align with.
-priv struct Grid {
+priv struct Rows {
     lines: Vec<str>
     width: u64
     baseline: u64
 }
 
-priv fn make_grid(move lines: Vec<str>, baseline: u64) -> Grid {
+priv fn make_grid(move lines: Vec<str>, baseline: u64) -> Rows {
     let width: u64 = 0
     for line in lines { width = std.num.max(width, str_width(line)) }
     for line in mut lines { pad_to(mut line, width) }
-    Grid { lines, width, baseline }
+    Rows { lines, width, baseline }
 }
 
-priv fn line_grid(move line: str) -> Grid {
+priv fn line_grid(move line: str) -> Rows {
     let width = str_width(line)
     let lines: Vec<str> = []
     lines.push(line)
-    Grid { lines, width, baseline: 0 }
+    Rows { lines, width, baseline: 0 }
 }
 
 priv fn pad_to(mut line: str, width: u64) {
@@ -444,7 +444,7 @@ priv fn pad_blank(mut out: str, n: u64) {
     for _ in 0..n { out.push(" ") }
 }
 
-priv fn hcat(move left: Grid, right: Grid) -> Grid {
+priv fn hcat(move left: Rows, right: Rows) -> Rows {
     if left.lines.len() == 1 && right.lines.len() == 1 {
         left.lines[0].push(right.lines[0])
         // Not the sum: characters can join across the seam.
@@ -463,18 +463,18 @@ priv fn hcat(move left: Grid, right: Grid) -> Grid {
 }
 
 /// Row `row` of a drawing whose baseline is `baseline`, as `g` fills it.
-priv fn grid_line(g: Grid, row: u64, baseline: u64) -> str {
+priv fn grid_line(g: Rows, row: u64, baseline: u64) -> str {
     let at = g.baseline + row
     if at >= baseline && at - baseline < g.lines.len() { g.lines[at - baseline].clone() } else { std.text.repeat(" ", g.width) }
 }
 
-priv fn render_body(s: str, body: Body) -> Grid fails { NoForm } {
+priv fn render_body(s: str, body: Body) -> Rows fails { NoForm } {
     let out = line_grid("")
     for node in body.items { out = hcat(move out, render_math(s, node)?) }
     out
 }
 
-priv fn render_math(s: str, node: MathNode) -> Grid fails { NoForm } {
+priv fn render_math(s: str, node: MathNode) -> Rows fails { NoForm } {
     match node.kind {
         .Text => line_grid(s[node.start..node.end].clone())
         .Control => line_grid(s[node.start + 1..node.end].clone())
@@ -521,12 +521,12 @@ priv fn render_math(s: str, node: MathNode) -> Grid fails { NoForm } {
     }
 }
 
-priv fn single_line(move g: Grid) -> str fails { NoForm } {
+priv fn single_line(move g: Rows) -> str fails { NoForm } {
     if g.lines.len() != 1 { fail NoForm {} }
     g.lines[0].clone()
 }
 
-priv fn append_suffix(mut g: Grid, suffix: str) {
+priv fn append_suffix(mut g: Rows, suffix: str) {
     let at = g.baseline
     g.lines[at].push(suffix)
     g.width = 0
@@ -555,7 +555,7 @@ priv fn accented(text: str, mark: u32) -> str {
     out
 }
 
-priv fn render_environment(s: str, name: str, rows: Vec<Vec<Body>>) -> Grid fails { NoForm } {
+priv fn render_environment(s: str, name: str, rows: Vec<Vec<Body>>) -> Rows fails { NoForm } {
     if rows.is_empty() && (name == "aligned" || name == "split") { return line_grid("") }
     let cells: Vec<Vec<str>> = []
     let widths: Vec<u64> = []

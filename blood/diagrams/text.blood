@@ -45,6 +45,20 @@ priv fn words(s: view str) -> Vec<view str> {
     out
 }
 
+/// The place of the first white space at or after `from`, or the end.
+priv fn find_space(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        if std.text.is_whitespace(d.c) { break }
+        at += d.len
+    }
+    at
+}
+
+/// The first word of a trimmed text.
+priv fn first_word(s: view str) -> view str { cut(s, 0, find_space(s, 0)) }
+
 /// The lines of `s` as Rust's `str::lines` reads them.
 priv fn lines(s: view str) -> Vec<view str> {
     let out: Vec<view str> = []
@@ -60,16 +74,37 @@ priv fn lines(s: view str) -> Vec<view str> {
     out
 }
 
-priv fn strip_prefix(s: str, prefix: str) -> Option<view str> {
-    if s.starts_with(prefix) { .Some(s[prefix.len()..]) } else { .None }
+/// `line` up to `%%` outside of quotes.
+priv fn without_comment(line: view str) -> view str {
+    let quoted = false
+    let b: [u8] = line
+    for i in 0..b.len() {
+        if b[i] == '"' { quoted = !quoted }
+        if !quoted && b[i] == '%' && i + 1 < b.len() && b[i + 1] == '%' { return line[..i] }
+    }
+    line
 }
 
-test "x" {
-    let v = " a b\u{3000}c ".clone()
-    let w = words(v)
-    assert w.len() == 3
-    assert trim(v) == "a b\u{3000}c"
-    let .Some(x) = strip_prefix(v, " a") else { return }
-    assert trim(x).len() == 5
-    assert lines("a\r\nb\r")[1] == "b\r"
+/// What follows `keyword`, trimmed, if `line` starts with it in any case and has white space after it.
+priv fn after_keyword(line: view str, keyword: str) -> Option<view str> {
+    let n = keyword.len()
+    if line.len() <= n || !is_ascii_space(line.byte(n)) || !cut(line, 0, n).eq_ignore_ascii_case(keyword) { return .None }
+    .Some(trim(cut(line, n, line.len())))
+}
+
+/// Rust's `is_ascii_whitespace`: without the vertical tab.
+priv fn is_ascii_space(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == 12 || b == '\r' }
+
+/// `s` with every way to write a `<br>` tag replaced.
+priv fn replace_breaks(s: view str, by: str) -> str {
+    let out = s.to_owned()
+    if out.contains("<") {
+        for tag in ["<br/>", "<br>", "<br />", "<BR/>", "<BR>", "<BR />"] { out = out.replace(tag, by) }
+    }
+    out
+}
+
+/// `s` without one pair of double quotes around it.
+priv fn unquote(s: view str) -> view str {
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") { cut(s, 1, s.len() - 1) } else { s }
 }

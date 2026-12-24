@@ -44,6 +44,17 @@ fn render(case: str, mut out: std.bytes.Bytes) {
                 out.push_str("none")
             }
         }
+        "mermaid" => {
+            match diagrams.draw_mermaid(source, arg, true) {
+                .Drawn(text) if text.is_empty() => out.push_str("blank")
+                .Drawn(text) => {
+                    out.push_str("ok\n")
+                    out.push_str(text)
+                }
+                .TooWide(needed) => out.push_str("wide $needed")
+                .Failed(message) => out.push_str("error $message")
+            }
+        }
         _ => out.push_str("unknown case kind")
     }
 }

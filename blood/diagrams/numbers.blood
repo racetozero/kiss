@@ -1,0 +1,85 @@
+/// Numbers and quoted texts as Rust's `parse` and `{:?}` treat them.
+namespace diagrams
+
+/// An optional `+` and digits, at most `max`.
+priv fn parse_uint(s: str, max: u64) -> Option<u64> {
+    let b: [u8] = s
+    let from: u64 = if b.len() > 0 && b[0] == '+' { 1 } else { 0 }
+    if from == b.len() { return .None }
+    let n: u64 = 0
+    for c in b[from..] {
+        if !std.text.is_ascii_digit(c) { return .None }
+        let digit: u64 = (c - '0').to_u64()
+        if n > (max - digit) / 10 { return .None }
+        n = n * 10 + digit
+    }
+    .Some(n)
+}
+
+/// What Rust's `parse::<f64>` makes of `s`. It also reads `5.`, `.5`, `+1` and names like `inf`.
+priv fn parse_float(s: str) -> Option<f64> {
+    let b: [u8] = s
+    let at: u64 = 0
+    let sign: f64 = 1.0
+    if b.len() > 0 && (b[0] == '+' || b[0] == '-') {
+        if b[0] == '-' { sign = -1.0 }
+        at = 1
+    }
+    let name = s[at..].clone()
+    match std.text.ascii_lower_str(name) {
+        "inf" | "infinity" => return .Some(sign * std.f64.INFINITY)
+        "nan" => return .Some(std.f64.NAN)
+        _ => {}
+    }
+    let end = skip_digits(b, at)
+    let digits = end - at
+    let plain = "0"
+    plain.push(cut(s, at, end))
+    if end < b.len() && b[end] == '.' {
+        let from = end + 1
+        end = skip_digits(b, from)
+        digits += end - from
+        plain.push(".")
+        plain.push(cut(s, from, end))
+        plain.push("0")
+    }
+    if digits == 0 { return .None }
+    if end < b.len() && (b[end] == 'e' || b[end] == 'E') {
+        end += 1
+        let small = end < b.len() && b[end] == '-'
+        if end < b.len() && (b[end] == '-' || b[end] == '+') { end += 1 }
+        let from = end
+        end = skip_digits(b, from)
+        if end == from { return .None }
+        // Far beyond the range of a float every exponent gives the same value.
+        let exponent = parse_uint(cut(s, from, end), 99_999_999) ?? 99_999_999
+        plain.push(if small { "e-$exponent" } else { "e$exponent" })
+    }
+    if end != b.len() { return .None }
+    if (try std.num.parse_f64(plain)) is .Ok(x) { .Some(sign * x) } else { .None }
+}
+
+/// `s` as Rust's `{:?}` writes it, with the quotes.
+priv fn debug_text(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '"' || c == '\\' {
+            out.push("\\")
+            out.push_scalar(c)
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == 0 {
+            out.push("\\0")
+        } else if c < 32 || c == 127 || c >= 128 && in_ranges(ESCAPED, c) {
+            out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push("\"")
+    out
+}

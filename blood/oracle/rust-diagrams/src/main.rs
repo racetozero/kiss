@@ -13,8 +13,10 @@ use std::io::{Read, Write};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("chars") {
-        return characters();
+    match std::env::args().nth(1).as_deref() {
+        Some("chars") => return characters(),
+        Some("escapes") => return escapes(),
+        _ => {}
     }
     let rounds: Option<u32> = (std::env::args().nth(1).as_deref() == Some("bench"))
         .then(|| std::env::args().nth(2).unwrap().parse().unwrap());
@@ -63,6 +65,22 @@ fn characters() {
     std::io::stdout().write_all(out.as_bytes()).unwrap();
 }
 
+/// The ranges of characters above ASCII that `{:?}` writes as `\u{..}`. `gen/tables.py` reads them.
+fn escapes() {
+    let escaped = |c: u32| char::from_u32(c).is_some_and(|c| format!("{:?}", c.to_string()).contains("\\u{"));
+    let mut start = None;
+    for c in 0x80..=char::MAX as u32 + 1 {
+        match (escaped(c), start) {
+            (true, None) => start = Some(c),
+            (false, Some(first)) if !(0xD800..0xE000).contains(&c) => {
+                println!("{first} {}", c - 1);
+                start = None;
+            }
+            _ => {}
+        }
+    }
+}
+
 /// `markdown.rs` shows inline math on one line, and display math as it is laid out.
 fn latex(source: &str, display: bool) -> String {
     let normalized = [
@@ -93,12 +111,12 @@ fn latex(source: &str, display: bool) -> String {
 fn every_layout(source: &str, width: usize) -> String {
     let mut seen = BTreeSet::new();
     let mut tries = 0;
-    let mut most = 8;
+    let mut most = if source.contains("subgraph") || source.contains("state ") { 40 } else { 4 };
     while tries < most {
         seen.insert(mermaid(source, width));
         tries += 1;
         if seen.len() > 1 {
-            most = 400;
+            most = 200;
         }
     }
     seen.into_iter().collect::<Vec<_>>().join("\x01")
@@ -131,7 +149,7 @@ fn mermaid(source: &str, inner_width: usize) -> String {
             options.max_width = Some(hint);
             options.max_width_strict = false;
             result = mermaid_text::render_with_options(&diagram_source, &options).and_then(|diagram| {
-                let diagram_width = diagram.lines().map(|l| l.width()).max().unwrap_or_default();
+                let diagram_width = diagram.lines().map(display_width).max().unwrap_or_default();
                 if diagram_width <= inner_width {
                     Ok(diagram)
                 } else {
@@ -146,6 +164,52 @@ fn mermaid(source: &str, inner_width: usize) -> String {
         Err(Error::TooWide { actual, .. }) => format!("wide {actual}"),
         Err(error) => format!("error {error}"),
     }
+}
+
+/// `text.rs` of kiss-tui: the width without escape sequences.
+fn display_width(s: &str) -> usize {
+    let mut width = 0;
+    let mut visible_start = 0;
+    while let Some(offset) = s[visible_start..].find('\x1b') {
+        let start = visible_start + offset;
+        width += s[visible_start..start].width();
+        visible_start = ansi_sequence_end(s, start);
+    }
+    width + s[visible_start..].width()
+}
+
+fn ansi_sequence_end(text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let mut index = start + 1;
+    match bytes.get(index) {
+        Some(b'[') => {
+            index += 1;
+            while index < bytes.len() {
+                let byte = bytes[index];
+                index += 1;
+                if (0x40..=0x7e).contains(&byte) {
+                    break;
+                }
+            }
+        }
+        Some(b']' | b'_') => {
+            index += 1;
+            while index < bytes.len() {
+                if bytes[index] == b'\x07' {
+                    index += 1;
+                    break;
+                }
+                if bytes[index] == b'\x1b' && bytes.get(index + 1) == Some(&b'\\') {
+                    index += 2;
+                    break;
+                }
+                index += 1;
+            }
+        }
+        Some(_) => index += text[index..].chars().next().map_or(1, char::len_utf8),
+        None => {}
+    }
+    index
 }
 
 fn sequence_arrows_mermaid_text_parses(source: &str) -> String {

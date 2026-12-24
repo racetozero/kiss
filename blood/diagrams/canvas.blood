@@ -1,0 +1,112 @@
+/// The plain character canvas that the kinds with their own layout draw on, from
+/// `render/box_table.rs` of `mermaid-text` 0.58.0. Later characters replace earlier ones.
+namespace diagrams
+
+struct Canvas {
+    width: u64
+    height: u64
+    /// By row; [[CONTINUATION]] is the right half of a wide character.
+    cells: Vec<u32>
+    /// Combining characters, by cell.
+    marks: Map<u64, str>
+}
+
+priv const CONTINUATION: u32 = 0
+
+/// An empty canvas. Fails for a size that no real diagram has.
+priv fn new_canvas(width: u64, height: u64) -> Canvas fails { Refusal } {
+    if width > MAX_CELLS || height > MAX_CELLS || width * height > MAX_CELLS { fail .Broken(TOO_LARGE) }
+    Canvas { width, height, cells: Vec.filled(width * height, ' '), marks: Map.new() }
+}
+
+fn Canvas.get(c: Canvas, row: u64, col: u64) -> u32 {
+    if row < c.height && col < c.width { c.cells[row * c.width + col] } else { ' ' }
+}
+
+/// Puts a narrow character into a cell, unless that is the right half of a wide one.
+fn Canvas.put(mut c: Canvas, row: u64, col: u64, glyph: u32) {
+    if row >= c.height || col >= c.width { return }
+    let at = row * c.width + col
+    if c.cells[at] == CONTINUATION { return }
+    c.release(at, col)
+    c.cells[at] = glyph
+}
+
+/// Frees what belongs to the character in a cell: its marks and its right half.
+priv fn Canvas.release(mut c: Canvas, at: u64, col: u64) {
+    if !c.marks.is_empty() { let _ = c.marks.remove(at) }
+    if col + 1 < c.width && c.cells[at + 1] == CONTINUATION {
+        c.cells[at + 1] = ' '
+        if !c.marks.is_empty() { let _ = c.marks.remove(at + 1) }
+    }
+}
+
+fn Canvas.write(mut c: Canvas, row: u64, col: u64, text: str) { c.write_until(row, col, text, c.width) }
+
+/// Writes text up to the column `end`. It stops at the first character that does not fit.
+fn Canvas.write_until(mut c: Canvas, row: u64, col: u64, text: str, end: u64) {
+    if row >= c.height { return }
+    let limit = std.num.min(end, c.width)
+    let x = col
+    let last = NONE
+    for glyph in text.chars() {
+        let width = char_width(glyph) ?? 1
+        let at = row * c.width + x
+        if width == 0 {
+            if last != NONE {
+                let marks = c.marks.lookup(last) ?? ""
+                marks.push_scalar(glyph)
+                c.marks.insert(last, marks)
+            }
+            continue
+        }
+        if x >= limit || width == 2 && x + 1 >= limit { break }
+        last = NONE
+        if c.cells[at] != CONTINUATION {
+            for i in 0..width { if x + i < c.width { c.release(at + i, x + i) } }
+            let code: u32 = glyph
+            c.cells[at] = code
+            last = at
+            if width == 2 { c.cells[at + 1] = CONTINUATION }
+        }
+        x += width
+    }
+}
+
+/// A horizontal line with its ends.
+fn Canvas.line(mut c: Canvas, row: u64, left: u64, right: u64, start: u32, end: u32) {
+    c.put(row, left, start)
+    for x in left + 1..std.num.min(right, c.width) { c.put(row, x, LINE_ACROSS) }
+    c.put(row, right, end)
+}
+
+/// The text without white space at the end of its lines and without empty lines at its end.
+fn Canvas.text(c: Canvas) -> str {
+    let out = std.bytes.Bytes.with_capacity(c.cells.len() + c.height)
+    let ends: u64 = 0
+    for row in 0..c.height {
+        let line = ""
+        for at in row * c.width..(row + 1) * c.width {
+            if c.cells[at] == CONTINUATION { continue }
+            line.push_scalar(c.cells[at])
+            if !c.marks.is_empty() {
+                if c.marks.get_view(at) is .Some(marks) { line.push(marks) }
+            }
+        }
+        let shown = trim_end(line)
+        if !shown.is_empty() {
+            for _ in 0..ends { out.push_byte('\n') }
+            ends = 0
+            out.push_str(shown)
+        }
+        ends += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// `s` with spaces up to `width` cells.
+priv fn padded(s: view str, width: u64) -> str {
+    let out = s.to_owned()
+    pad_to(mut out, width)
+    out
+}

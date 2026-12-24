@@ -1,0 +1,314 @@
+/// Mermaid diagrams as box drawings: finds the kind, draws it, and tries harder when it is too wide.
+///
+/// `mermaid-text` 0.58.0 draws; the attempts are those of kiss's Markdown renderer. Both are here
+/// because the attempts share one layout.
+namespace diagrams
+
+pub enum Drawing {
+    /// The drawing without line ends after it. `""` means that there is nothing to show.
+    Drawn(str)
+    /// The narrowest attempt needs this many columns.
+    TooWide(u64)
+    /// The text of the crate's error.
+    Failed(str)
+}
+
+/// Draws a Mermaid diagram in at most `width` columns, or answers `.None` when that is not possible.
+pub fn mermaid(source: str, width: u64) -> Option<str> {
+    match move draw_mermaid(source, width, true) {
+        .Drawn(text) => if text.is_empty() { .None } else { .Some(text) }
+        _ => .None
+    }
+}
+
+/// Like [[mermaid]], but says why there is no drawing. Set `complete` when the source has arrived in
+/// full; only then a flowchart that is too wide gets its labels wrapped harder and harder.
+pub fn draw_mermaid(source: str, width: u64, complete: bool) -> Drawing {
+    try {
+        draw_kind(trim(source), width, complete)?
+    } catch {
+        Refusal.Empty => .Failed("empty or blank input")
+        Refusal.Unknown(kind) => .Failed("unsupported diagram type: '$kind'")
+        Refusal.Broken(message) => .Failed("parse error: $message")
+    }
+}
+
+priv fn draw_kind(source: str, width: u64, complete: bool) -> Drawing fails { Refusal } {
+    let kind = diagram_kind(source)?
+    let text: str = match kind {
+        "graph" | "flowchart" => return draw_flow(parse_flowchart(source)?, width, complete)?
+        "statediagram" | "statediagram-v2" => return draw_flow(parse_state_diagram(source)?, width, complete)?
+        "sequencediagram" => draw_sequence(parse_sequence(known_arrows(source))?)?
+        _ => fail .Unknown(kind)
+    }
+    let needed = visible_width(text)
+    if needed > width { .TooWide(needed) } else { .Drawn(finished(text)) }
+}
+
+/// The first word of the first line that is not blank or a comment, in lower case.
+priv fn diagram_kind(source: str) -> str fails { Refusal } {
+    for line in lines(source) {
+        let s = trim(line)
+        if !s.is_empty() && !s.starts_with("%%") { return std.text.lower(s[..find_space(s, 0)]) }
+    }
+    fail .Empty
+}
+
+/// `text` without the line ends after it, or `""` when only white space is in it.
+priv fn finished(text: str) -> str {
+    if trim(text).is_empty() { return "" }
+    let end = text.len()
+    while text.byte(end - 1) == '\n' { end -= 1 }
+    text[..end].clone()
+}
+
+/// Space between levels and between the nodes of a level, widest first.
+priv const GAPS: [(u64, u64); 4] = [(6, 2), (4, 2), (2, 1), (1, 0)]
+
+priv const TOO_LARGE: str = "the diagram is too large to draw; split it into smaller diagrams"
+
+/// Below this many columns a width no longer makes labels wrap harder.
+priv const MIN_HINT: u64 = 24
+
+priv struct Attempt {
+    text: str
+    width: u64
+}
+
+priv fn draw_flow(g: Graph, width: u64, complete: bool) -> Drawing fails { Refusal } {
+    let plan = plan_layout(g)
+    let first = draw_with_gaps(g, plan, 2, 2)?
+    if visible_width(first) <= width { return .Drawn(finished(first)) }
+    // The same graph with each of `GAPS`, as far as needed.
+    let known: Vec<Attempt> = []
+    let text = draw_fitting(g, plan, mut known, width)?
+    let needed = visible_width(text)
+    if needed <= width { return .Drawn(finished(text)) }
+    let hint = width * 3 / 4
+    while complete && hint >= MIN_HINT {
+        let smaller = draw_fitting(g, plan, mut known, hint)?
+        let shown = shown_width(smaller)
+        if shown <= width { return .Drawn(finished(smaller)) }
+        needed = std.num.min(needed, shown)
+        hint = hint * 3 / 4
+    }
+    .TooWide(needed)
+}
+
+/// Draws with the widest gaps that fit in `budget`. When none do, wraps the labels.
+priv fn draw_fitting(g: Graph, plan: Plan, mut known: Vec<Attempt>, budget: u64) -> str fails { Refusal } {
+    for i in 0..GAPS.len() {
+        if i == known.len() {
+            let text = draw_with_gaps(g, plan, GAPS[i].0, GAPS[i].1)?
+            known.push(Attempt { width: widest_line(text), text })
+        }
+        if known[i].width <= budget { return known[i].text.clone() }
+    }
+    let narrowest = known[GAPS.len() - 1]
+    let longest: u64 = 0
+    for node in g.nodes { longest = std.num.max(longest, label_width(node.label)) }
+    let target = std.num.max(longest * budget / narrowest.width, 6)
+    if target < longest {
+        let wrapped = g.clone()
+        for node in mut wrapped.nodes { node.label = wrap_label(node.label, target) }
+        let text = draw_with_gaps(wrapped, plan_layout(wrapped), GAPS[GAPS.len() - 1].0, GAPS[GAPS.len() - 1].1)?
+        let width = widest_line(text)
+        if width <= budget || width < narrowest.width { return text }
+    }
+    narrowest.text.clone()
+}
+
+priv fn draw_with_gaps(g: Graph, plan: Plan, layer_gap: u64, node_gap: u64) -> str fails { Refusal } {
+    let cells = place_nodes(g, plan, layer_gap, node_gap)
+    draw_graph(g, plan, cells, subgraph_bounds(g, plan, cells)) ?? fail .Broken(TOO_LARGE)
+}
+
+priv fn widest_line(text: str) -> u64 {
+    let width: u64 = 0
+    for line in lines(text) { width = std.num.max(width, str_width(line)) }
+    width
+}
+
+/// The widest line of `text`, one character at a time and without the escape sequences of links.
+priv fn visible_width(text: str) -> u64 {
+    let widest: u64 = 0
+    for line in lines(text) {
+        let width: u64 = 0
+        let at: u64 = 0
+        while at < line.len() {
+            let d = std.text.decode_char(line, at)
+            at += d.len
+            if d.c != 0x1B {
+                width += char_width(d.c) ?? 0
+                continue
+            }
+            if at == line.len() { break }
+            let kind = std.text.decode_char(line, at)
+            at += kind.len
+            if kind.c == '[' {
+                while at < line.len() {
+                    at += 1
+                    if line.byte(at - 1) >= 0x40 && line.byte(at - 1) <= 0x7E { break }
+                }
+            } else if kind.c == ']' {
+                at = escape_end(line, at, false)
+            }
+        }
+        widest = std.num.max(widest, width)
+    }
+    widest
+}
+
+/// The same as kiss measures it: the width of each piece of text between escape sequences.
+priv fn shown_width(text: str) -> u64 {
+    if !text.contains("\u{1b}") { return widest_line(text) }
+    let widest: u64 = 0
+    for line in lines(text) {
+        let width: u64 = 0
+        let from: u64 = 0
+        while (try line.find_from("\u{1b}", from)) is .Ok(escape) {
+            width += str_width(cut(line, from, escape))
+            let at = escape + 1
+            if at < line.len() {
+                let kind = std.text.decode_char(line, at)
+                at += kind.len
+                if kind.c == '[' {
+                    while at < line.len() {
+                        at += 1
+                        if line.byte(at - 1) >= 0x40 && line.byte(at - 1) <= 0x7E { break }
+                    }
+                } else if kind.c == ']' || kind.c == '_' {
+                    at = escape_end(line, at, true)
+                }
+            }
+            // A sequence can end inside of a character that is not ASCII.
+            while !line.is_char_boundary(at) { at += 1 }
+            from = at
+        }
+        widest = std.num.max(widest, width + str_width(cut(line, from, line.len())))
+    }
+    widest
+}
+
+/// The end of an operating system command that starts before `from`. When `whole` is false, an
+/// escape that is not followed by a backslash ends it too.
+priv fn escape_end(line: str, from: u64, whole: bool) -> u64 {
+    let at = from
+    while at < line.len() {
+        at += 1
+        if line.byte(at - 1) == 7 { return at }
+        if line.byte(at - 1) == 0x1B {
+            if at < line.len() && line.byte(at) == '\\' { return at + 1 }
+            if !whole { return at }
+        }
+    }
+    at
+}
+
+/// Breaks lines of a label between words, and words that are too long anywhere.
+priv fn wrap_label(label: str, width: u64) -> str {
+    let out = ""
+    let rows = lines(label)
+    for i in 0..rows.len() {
+        if i > 0 { out.push("\n") }
+        if str_width(rows[i]) <= width {
+            out.push(rows[i])
+            continue
+        }
+        let used: u64 = 0
+        let first = true
+        for word in words(rows[i]) {
+            let needed = str_width(word)
+            if !first {
+                if used + 1 + needed <= width {
+                    out.push(" ")
+                    out.push(word)
+                    used += 1 + needed
+                    continue
+                }
+                out.push("\n")
+            }
+            first = false
+            if needed <= width {
+                out.push(word)
+                used = needed
+                continue
+            }
+            used = 0
+            for c in word.chars() {
+                let cell = char_width(c) ?? 1
+                if used + cell > width {
+                    out.push("\n")
+                    used = 0
+                }
+                out.push_scalar(c)
+                used += cell
+            }
+        }
+    }
+    out
+}
+
+/// Arrows that the crate cannot read, or that only look like others, and what replaces them. At one
+/// place a longer arrow wins over the start of it.
+priv const ARROWS: [(str, str); 10] = [
+    ("<<-->>", "-->>"),
+    ("<<->>", "->>"),
+    ("-->>", "-->>"),
+    ("--x", "-->>"),
+    ("--)", "-->>"),
+    ("-->", "-->"),
+    ("->>", "->>"),
+    ("-x", "->>"),
+    ("-)", "->>"),
+    ("->", "->")
+]
+
+/// Lines that start with these words are not messages.
+priv const NOT_MESSAGES: [str; 24] = [
+    "participant", "actor", "create", "destroy", "note", "loop", "alt", "else", "opt", "par", "par_over", "and",
+    "critical", "option", "break", "rect", "box", "end", "autonumber", "activate", "deactivate", "title", "link", "links"
+]
+
+priv fn is_statement_word(word: str) -> bool {
+    for known in NOT_MESSAGES { if word.eq_ignore_ascii_case(known) { return true } }
+    false
+}
+
+/// Replaces the first arrow of each message by one that the sequence parser knows. Text after `:` stays
+/// as written.
+priv fn known_arrows(source: str) -> str {
+    let out = std.text.with_capacity(source.len())
+    let rows = std.text.split_views(source, "\n")
+    for i in 0..rows.len() {
+        if i > 0 { out.push("\n") }
+        let line: view str = rows[i]
+        let head: view str = cut(line, 0, line.find(":") ?? line.len())
+        let parts = words(head)
+        let word: str = if parts.is_empty() { "" } else { parts[0].to_owned() }
+        let from = NONE
+        let rule: u64 = 0
+        if !is_statement_word(word) {
+            for at in 0..head.len() {
+                if head.byte(at) != '-' && head.byte(at) != '<' { continue }
+                for k in 0..ARROWS.len() { if from == NONE && std.text.matches_at(head, at, ARROWS[k].0) {
+                    from = at
+                    rule = k
+                } }
+                if from != NONE { break }
+            }
+        }
+        if from != NONE {
+            let after = from + ARROWS[rule].0.len()
+            // In `web-xhr->>api` the `-x` is part of a name.
+            if ARROWS[rule].0 != ARROWS[rule].1 && (head.byte(from) == '<' || !cut(head, after, head.len()).contains("->")) {
+                out.push(cut(line, 0, from))
+                out.push(ARROWS[rule].1)
+                out.push(cut(line, after, line.len()))
+                continue
+            }
+        }
+        out.push(line)
+    }
+    out
+}

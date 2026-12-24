@@ -1,0 +1,854 @@
+/// `sequenceDiagram`: participants side by side, messages from top to bottom. From
+/// `parser/sequence.rs` and `render/sequence.rs` of `mermaid-text` 0.58.0.
+namespace diagrams
+
+priv struct Person {
+    id: str
+    label: str
+}
+
+priv struct Message {
+    from: u64
+    to: u64
+    text: str
+    dashed: bool
+    arrow: bool
+}
+
+@derive(Copy, Eq)
+priv enum NoteSide {
+    Left
+    Right
+    Over
+    Across
+}
+
+priv struct Note {
+    side: NoteSide
+    first: str
+    /// For [[NoteSide.Across]].
+    second: str
+    text: str
+    /// How many messages come before it.
+    after: u64
+}
+
+/// A time in which a participant is active, from one message to another.
+priv struct Activation {
+    person: str
+    start: u64
+    /// For an `activate` statement, the first note after it.
+    note: u64
+    end: u64
+}
+
+priv struct Branch {
+    label: str
+    start: u64
+}
+
+priv struct Block {
+    kind: str
+    /// For `rect` its shade, else 0.
+    shade: u32
+    branches: Vec<Branch>
+    end: u64 = 0
+}
+
+/// From message `at` on, numbers start at `next`, or stop when it is 0.
+@derive(Copy)
+priv struct Numbering {
+    at: u64
+    on: bool
+    next: u64
+}
+
+priv struct Team {
+    label: str
+    members: Vec<u64> = []
+}
+
+priv struct Sequence {
+    people: Vec<Person> = []
+    names: Map<str, u64>
+    messages: Vec<Message> = []
+    notes: Vec<Note> = []
+    activations: Vec<Activation> = []
+    blocks: Vec<Block> = []
+    numbering: Vec<Numbering> = []
+    teams: Vec<Team> = []
+}
+
+priv fn Sequence.person(s: Sequence, id: str) -> u64 { s.names.lookup(id) ?? NONE }
+
+priv fn Sequence.add_person(mut s: Sequence, move id: str, move label: str) -> u64 {
+    s.names.insert(id.clone(), s.people.len())
+    s.people.push(Person { id, label })
+    s.people.len() - 1
+}
+
+/// Adds a declared participant, or gives a known one another label.
+priv fn Sequence.declare(mut s: Sequence, rest: str) -> u64 fails { Refusal } {
+    let split = NONE
+    let b: [u8] = rest
+    for i in 0..less(b.len(), 3) {
+        if split == NONE && b[i] == ' ' && b[i + 3] == ' ' && cut(rest, i + 1, i + 3).eq_ignore_ascii_case("as") { split = i }
+    }
+    let id = if split == NONE { trim(rest) } else { trim(cut(rest, 0, split)) }
+    if id.is_empty() { fail .Broken("participant declaration has an empty ID") }
+    let label = if split == NONE { id.to_owned() } else { replace_breaks(trim(cut(rest, split + 4, rest.len())), " ") }
+    let known = s.person(id)
+    if known == NONE { return s.add_person(id.to_owned(), label) }
+    s.people[known].label = label
+    known
+}
+
+priv fn parse_sequence(source: str) -> Sequence fails { Refusal } {
+    let s = Sequence { names: Map.new() }
+    let open: Vec<Block> = []
+    let team: Option<Team> = .None
+    let active: Map<str, Vec<(u64, u64)>> = Map.new()
+    for raw in lines(source) {
+        let line = trim(without_comment(raw))
+        if line.is_empty() { continue }
+        let lower = std.text.lower(line)
+        if lower.starts_with("sequencediagram") { continue }
+        let count = s.messages.len()
+        if line.eq_ignore_ascii_case("autonumber") {
+            s.numbering.push(Numbering { at: count, on: true, next: 1 })
+            continue
+        }
+        if after_keyword(line, "autonumber") is .Some(rest) {
+            let next = parse_uint(first_word(rest), 4_294_967_295) ?? 1
+            s.numbering.push(Numbering { at: count, on: !rest.eq_ignore_ascii_case("off"), next })
+            continue
+        }
+        if line.eq_ignore_ascii_case("end note") {
+            fail .Broken("sequence diagrams use `<br>` for multi-line notes, not `end note` (which is a state-diagram form)")
+        }
+        if after_keyword(line, "note") is .Some(rest) {
+            if read_note(rest, count) is .Some(note) { s.notes.push(note.clone()) }
+            continue
+        }
+        if after_keyword(line, "activate") is .Some(person) {
+            if person.is_empty() { fail .Broken("`activate` directive missing participant") }
+            let starts = active.lookup(person) ?? []
+            starts.push((count, s.notes.len()))
+            active.insert(person.to_owned(), starts)
+            continue
+        }
+        if after_keyword(line, "deactivate") is .Some(person) {
+            if person.is_empty() { fail .Broken("`deactivate` directive missing participant") }
+            close_activation(mut s, mut active, person, less(count, 1))?
+            continue
+        }
+        let head = first_word(lower)
+        let declared = after_keyword(line, "participant")
+        if declared is .None { declared = after_keyword(line, "actor") }
+        if team is .Some(t) {
+            if declared is .Some(rest) {
+                let member = s.declare(rest)?
+                let grown = t.clone()
+                grown.members.push(member)
+                team = .Some(grown)
+            } else if head == "end" {
+                s.teams.push(t.clone())
+                team = .None
+            } else {
+                fail .Broken("unexpected line inside `box` group (only `participant`/`actor`/`end` are valid inside a box): ${debug_text(line)}")
+            }
+            continue
+        }
+        if head == "box" && s.messages.is_empty() {
+            team = .Some(Team { label: box_label(after_keyword(line, "box") ?? "") })
+            continue
+        }
+        if head is "loop" | "alt" | "opt" | "par" | "critical" | "break" | "rect" {
+            let label = trim(after_keyword(line, head) ?? "")
+            let block = Block { kind: head.to_owned(), shade: 0, branches: [] }
+            if head == "rect" {
+                let (shade, kind) = rect_shade(label)
+                block.shade = shade
+                block.kind = kind
+                block.branches.push(Branch { label: "", start: count })
+            } else {
+                block.branches.push(Branch { label: label.to_owned(), start: count })
+            }
+            open.push(block)
+            continue
+        }
+        if head == "else" || head == "and" || head == "option" {
+            if open.is_empty() { fail .Broken("`$head` continuation keyword outside any block") }
+            let top = open.len() - 1
+            let expected = match open[top].kind {
+                "alt" => "else"
+                "par" => "and"
+                "critical" => "option"
+                _ => "end"
+            }
+            if expected != head { fail .Broken("`$head` not valid inside `${block_name(open[top].kind)}` block (expected `$expected`)") }
+            open[top].branches.push(Branch { label: trim(after_keyword(line, head) ?? "").to_owned(), start: count })
+            continue
+        }
+        if head == "end" {
+            let .Some(block) = open.try_pop() else { fail .Broken("`end` with no matching block opener") }
+            block.end = less(count, 1)
+            s.blocks.push(block)
+            continue
+        }
+        if declared is .Some(rest) {
+            let _ = s.declare(rest)?
+            continue
+        }
+        let .Some(found) = read_message(line) else { fail .Broken("unrecognised sequence diagram line: ${debug_text(line)}") }
+        let from = s.person(found.from)
+        if from == NONE { from = s.add_person(found.from.clone(), found.from.clone()) }
+        let to = s.person(found.to)
+        if to == NONE { to = s.add_person(found.to.clone(), found.to.clone()) }
+        s.messages.push(Message { from, to, text: found.text.clone(), dashed: found.dashed, arrow: found.arrow })
+        if found.marker == '+' {
+            let starts = active.lookup(found.to) ?? []
+            starts.push((count, NONE))
+            active.insert(found.to.clone(), starts)
+        }
+        if found.marker == '-' { close_activation(mut s, mut active, found.from, count)? }
+    }
+    if !open.is_empty() {
+        let kinds = [std.text.lower(block_name(b.kind)) for b in open]
+        fail .Broken("unclosed block(s) at end of input: ${std.text.join(kinds, ", ")} (missing `end`)")
+    }
+    let last = less(s.messages.len(), 1)
+    let names = active.keys_view().to_vec()
+    for name in names { while close_activation_if_open(mut s, mut active, name, last) {} }
+    s
+}
+
+/// The block's name in messages: that of the crate's Rust type.
+priv fn block_name(kind: str) -> str {
+    match kind {
+        "loop" => "Loop"
+        "alt" => "Alt"
+        "opt" => "Opt"
+        "par" => "Par"
+        "critical" => "Critical"
+        "break" => "Break"
+        _ => kind.clone()
+    }
+}
+
+priv fn close_activation(mut s: Sequence, mut active: Map<str, Vec<(u64, u64)>>, person: view str, end: u64) fails { Refusal } {
+    if !close_activation_if_open(mut s, mut active, person, end) { fail .Broken("deactivate `$person` with no matching activate") }
+}
+
+priv fn close_activation_if_open(mut s: Sequence, mut active: Map<str, Vec<(u64, u64)>>, person: view str, end: u64) -> bool {
+    let starts = active.lookup(person) ?? []
+    let .Some(start) = starts.try_pop() else { return false }
+    active.insert(person.to_owned(), starts)
+    s.activations.push(Activation { person: person.to_owned(), start: start.0, note: start.1, end })
+    true
+}
+
+/// `left of X: text`, `right of X: text`, `over X: text` or `over X,Y: text`.
+priv fn read_note(rest: str, after: u64) -> Option<Note> {
+    let colon = rest.find(":") ?? NONE
+    if colon == NONE { return .None }
+    let anchor = trim(cut(rest, 0, colon))
+    let (side, ids): (NoteSide, view str) = if anchor.starts_with("left of ") {
+        (.Left, trim(cut(anchor, 8, anchor.len())))
+    } else if anchor.starts_with("right of ") {
+        (.Right, trim(cut(anchor, 9, anchor.len())))
+    } else if anchor.starts_with("over ") {
+        (.Over, trim(cut(anchor, 5, anchor.len())))
+    } else {
+        return .None
+    }
+    let comma = if side == .Over { ids.find(",") ?? NONE } else { NONE }
+    let first = trim(cut(ids, 0, if comma == NONE { ids.len() } else { comma }))
+    let second = if comma == NONE { "" } else { trim(cut(ids, comma + 1, ids.len())).to_owned() }
+    if first.is_empty() || comma != NONE && second.is_empty() { return .None }
+    let text = trim(cut(rest, colon + 1, rest.len())).to_owned()
+    text = text.replace("<br/>", "\n")
+    text = text.replace("<br>", "\n")
+    .Some(Note { side: if comma == NONE { side } else { .Across }, first: first.to_owned(), second, text, after })
+}
+
+priv struct FoundMessage {
+    from: str
+    to: str
+    text: str
+    dashed: bool
+    arrow: bool
+    /// `+`, `-` or 0.
+    marker: u8
+}
+
+priv fn read_message(line: str) -> Option<FoundMessage> {
+    for (arrow, dashed, head) in [("-->>", true, true), ("-->", true, false), ("->>", false, true), ("->", false, false)] {
+        let at = line.find(arrow) ?? NONE
+        if at == NONE { continue }
+        let from = trim(cut(line, 0, at))
+        let rest: view str = cut(line, at + arrow.len(), line.len())
+        let colon = rest.find(":") ?? rest.len()
+        let to = trim(cut(rest, 0, colon))
+        let marker: u8 = if to.starts_with("+") || to.starts_with("-") { to.byte(0) } else { 0 }
+        if marker != 0 { to = trim(cut(to, 1, to.len())) }
+        if from.is_empty() || to.is_empty() { continue }
+        let text = if colon < rest.len() { replace_breaks(trim(cut(rest, colon + 1, rest.len())), " ") } else { "" }
+        return .Some(FoundMessage { from: from.to_owned(), to: to.to_owned(), text, dashed, arrow: head, marker })
+    }
+    .None
+}
+
+/// The label of a `box` after its color, which kiss does not show.
+priv fn box_label(rest: str) -> str {
+    let lower = std.text.lower(rest)
+    let from: u64 = 0
+    if lower.starts_with("rgba(") || lower.starts_with("rgb(") {
+        if (try rest.find(")")) is .Ok(close) { from = close + 1 }
+    } else if rest.starts_with("#") {
+        let end: u64 = 0
+        while end < rest.len() && !is_ascii_space(rest.byte(end)) { end += 1 }
+        if parse_hex_color(cut(rest, 0, end)) is .Some(_) { from = end }
+    }
+    unquote(trim(cut(rest, from, rest.len()))).to_owned()
+}
+
+/// `#rgb` or `#rrggbb`.
+priv fn parse_hex_color(s: str) -> Option<[u64; 3]> {
+    if s.len() != 4 && s.len() != 7 || s.byte(0) != '#' { return .None }
+    let size = (s.len() - 1) / 3
+    let out: [u64; 3] = [0, 0, 0]
+    for i in 0u64..3 {
+        for k in 0..size {
+            let c = std.text.ascii_lower(s.byte(1 + i * size + k))
+            // Rust's number parser takes a sign before the digit.
+            if c == '+' && size == 2 && k == 0 { continue }
+            let digit: u8 = if std.text.is_ascii_digit(c) { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }
+            out[i] = out[i] * 16 + digit.to_u64()
+        }
+        if size == 1 { out[i] *= 17 }
+    }
+    .Some(out)
+}
+
+/// The shade for a `rect` of some color, and the block's name in messages.
+priv fn rect_shade(color: str) -> (u32, str) {
+    let s = trim(color)
+    let lower = std.text.lower(s)
+    let rgb: [u64; 3] = [128, 128, 128]
+    let alpha: Option<u64> = .None
+    let has_alpha = lower.starts_with("rgba(")
+    if (has_alpha || lower.starts_with("rgb(")) && lower.ends_with(")") {
+        let inner = lower[if has_alpha { 5 } else { 4 }..lower.len() - 1].clone()
+        let parts = std.text.split_views(inner, ",")
+        // With one bad part the whole color is ignored.
+        let bytes = [parse_uint(trim(part), 255) for part in parts]
+        if parts.len() == if has_alpha { 4 } else { 3 } && bytes[0] is .Some(r) && bytes[1] is .Some(g) && bytes[2] is .Some(b) {
+            if has_alpha { alpha = parse_alpha(trim(parts[3])) }
+            if !has_alpha || alpha is .Some(_) { rgb = [r, g, b] }
+        }
+    } else if s.starts_with("#") {
+        if parse_hex_color(s) is .Some(known) { rgb = known }
+    }
+    let luminance: f32 = 0.299 * rgb[0].to_f32() + 0.587 * rgb[1].to_f32() + 0.114 * rgb[2].to_f32()
+    let opacity: f32 = if alpha is .Some(a) { a.to_f32() / 255.0 } else { 1.0 }
+    let intensity: f32 = (255.0 - luminance) * opacity
+    let shade: u32 = if intensity < 60.0 { 0x2591 } else if intensity < 130.0 { 0x2592 } else { 0x2593 }
+    let shown = if alpha is .Some(a) { "Some($a)" } else { "None" }
+    (shade, "Rect { rgb: Rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]}), alpha: $shown }")
+}
+
+/// The opacity `50%`, `127` or `0.5` as a byte.
+priv fn parse_alpha(s: str) -> Option<u64> {
+    if s.ends_with("%") {
+        let .Some(x) = parse_float(trim(cut(s, 0, s.len() - 1))) else { return .None }
+        return .Some((x.to_f32() / 100.0 * 255.0).to_u8().to_u64())
+    }
+    if parse_uint(s, 255) is .Some(n) { return .Some(n) }
+    let .Some(x) = parse_float(s) else { return .None }
+    .Some((x.to_f32() * 255.0).to_u8().to_u64())
+}
+
+/// Where a participant stands.
+@derive(Copy)
+priv struct Column {
+    center: u64
+    box_width: u64
+    /// The width of its activation bars.
+    lanes: u64
+}
+
+/// The columns that an activation bar takes, and the distance to one inside of it.
+priv const BAR: u64 = 2
+priv const BAR_STEP: u64 = 3
+
+priv fn draw_sequence(s: Sequence) -> str fails { Refusal } {
+    let n = s.people.len()
+    if n == 0 { return "" }
+    let depths = activation_depths(s)
+    let labels = message_labels(s)
+    let columns = sequence_columns(s, depths, labels)
+    let widths = active_widths(s, depths)
+
+    let notes: Vec<str> = [wrap_note(note.text, note_budget(s, columns, note)) for note in s.notes]
+    let body: u64 = if s.messages.is_empty() { 2 } else { 1 }
+    for m in s.messages { body += if m.from == m.to { 4 } else { 2 } }
+    for text in notes { body += label_height(text) + 3 }
+    for b in s.blocks { body += 4 + 2 * (b.branches.len() - 1) }
+    let frame: u64 = if s.teams.is_empty() { 0 } else { 1 }
+    let height = 2 * frame + 6 + body
+    let last = columns[n - 1]
+    let loops: u64 = 0
+    for i in 0..labels.len() {
+        if s.messages[i].from == n - 1 && s.messages[i].to == n - 1 { loops = std.num.max(loops, str_width(labels[i]) + 6) }
+    }
+    let width = last.center + last.box_width / 2 + 2 + loops + last.lanes
+    for i in 0..notes.len() {
+        if note_columns(s, columns, s.notes[i], label_width(notes[i])) is .Some(span) { width = std.num.max(width, span.1 + 2) }
+    }
+
+    let c = new_canvas(width, height)?
+    let footer = height - 3 - frame
+    for i in 0..n {
+        for top in [frame, footer] { draw_person(mut c, top, columns[i], s.people[i].label) }
+    }
+    for team in s.teams { draw_team(mut c, team, columns, footer + 3) }
+    let first_row = frame + 3
+    for column in columns {
+        for row in first_row..footer { if c.get(row, column.center) == ' ' { c.put(row, column.center, DOTTED_UPRIGHT) } }
+    }
+
+    let rows = SequenceRows {
+        next: first_row + 1
+        messages: []
+        tops: Vec.filled(s.blocks.len(), 0)
+        bottoms: Vec.filled(s.blocks.len(), 0)
+        dividers: [Vec.filled(b.branches.len(), 0u64) for b in s.blocks]
+        notes: Vec.filled(notes.len(), NONE)
+    }
+    rows.draw_notes(mut c, s, columns, notes, 0)
+    rows.place_blocks(s, 0)
+    for i in 0..s.messages.len() {
+        if i > 0 { rows.place_blocks(s, i) }
+        let m = s.messages[i]
+        let row = rows.next
+        rows.messages.push(row)
+        let from = message_end(columns[m.from], active_at(widths[m.from], i), m.from <= m.to)
+        if m.from == m.to {
+            draw_self_message(mut c, from, row, labels[i], m)
+            rows.next += 4
+        } else {
+            draw_message(mut c, from, message_end(columns[m.to], active_at(widths[m.to], i), m.to < m.from), row, labels[i], m)
+            rows.next += 2
+        }
+        rows.draw_notes(mut c, s, columns, notes, i + 1)
+    }
+    rows.place_blocks(s, s.messages.len())
+    draw_activations(mut c, s, columns, depths, rows, first_row, footer - 1)
+    draw_blocks(mut c, s, columns, rows)
+    for i in 0..notes.len() {
+        // Again, because bars and frames cover them.
+        if rows.notes[i] != NONE { draw_note(mut c, s, columns, s.notes[i], notes[i], rows.notes[i]) }
+    }
+    c.text()
+}
+
+/// How many activations of the same participant contain each one.
+priv fn activation_depths(s: Sequence) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.activations.len() {
+        let a = s.activations[i]
+        let depth: u64 = 0
+        for j in 0..s.activations.len() {
+            let b = s.activations[j]
+            if i == j || b.start > a.start || b.end < a.end || b.person != a.person { continue }
+            // Of two equal ones the later is the outer one.
+            if b.start != a.start || b.end != a.end || j > i { depth += 1 }
+        }
+        out.push(depth)
+    }
+    out
+}
+
+/// For each participant, the width of its bars from which message on.
+priv fn active_widths(s: Sequence, depths: Vec<u64>) -> Vec<Vec<(u64, u64)>> {
+    let events: Vec<Vec<(u64, u64, u64)>> = Vec.from_fn(s.people.len()) { _ => [] }
+    for i in 0..s.activations.len() {
+        let a = s.activations[i]
+        let person = s.person(a.person)
+        if person == NONE || a.start > a.end || a.end >= s.messages.len() { continue }
+        events[person].push((a.start, depths[i], 1))
+        events[person].push((a.end + 1, depths[i], 0))
+    }
+    let out: Vec<Vec<(u64, u64)>> = []
+    for list in mut events {
+        list.sort()
+        let open: Vec<u64> = []
+        let changes: Vec<(u64, u64)> = []
+        for (message, depth, opens) in list {
+            while open.len() <= depth { open.push(0) }
+            if opens == 1 { open[depth] += 1 } else if open[depth] > 0 { open[depth] -= 1 }
+            let width: u64 = 0
+            for d in 0..open.len() { if open[d] > 0 { width = d * BAR_STEP + BAR } }
+            if !changes.is_empty() && changes[changes.len() - 1].0 == message { changes.truncate(changes.len() - 1) }
+            changes.push((message, width))
+        }
+        out.push(changes)
+    }
+    out
+}
+
+priv fn active_at(changes: Vec<(u64, u64)>, message: u64) -> u64 {
+    let width: u64 = 0
+    for (from, value) in changes { if from <= message { width = value } }
+    width
+}
+
+/// The column where a message meets a participant, beside its bars.
+priv fn message_end(column: Column, active: u64, right: bool) -> u64 {
+    if active == 0 { column.center } else if right { column.center + active } else { less(column.center, 1) }
+}
+
+/// The texts of the messages with their numbers.
+priv fn message_labels(s: Sequence) -> Vec<str> {
+    let out: Vec<str> = []
+    let state = Numbering { at: 0, on: false, next: 0 }
+    let change: u64 = 0
+    for i in 0..s.messages.len() {
+        while change < s.numbering.len() && s.numbering[change].at <= i {
+            state = s.numbering[change]
+            change += 1
+        }
+        let text = s.messages[i].text
+        if !state.on {
+            out.push(text.clone())
+            continue
+        }
+        out.push(if text.is_empty() { "[${state.next}]" } else { "[${state.next}] $text" })
+        state.next = std.num.min(state.next + 1, 4_294_967_295)
+    }
+    out
+}
+
+priv fn sequence_columns(s: Sequence, depths: Vec<u64>, labels: Vec<str>) -> Vec<Column> {
+    let n = s.people.len()
+    let gaps: Vec<u64> = Vec.filled(n, 2)
+    for i in 0..labels.len() {
+        let (a, b) = (s.messages[i].from, s.messages[i].to)
+        if a == b { continue }
+        let (low, high) = (std.num.min(a, b), std.num.max(a, b))
+        let need = str_width(labels[i]) + 2
+        // A label over several gaps can share them, but not with bars in between.
+        if s.activations.is_empty() { need = (need + high - low - 1) / (high - low) }
+        for gap in low..high { gaps[gap] = std.num.max(gaps[gap], need) }
+    }
+    let lanes: Vec<u64> = Vec.filled(n, 0)
+    for i in 0..depths.len() {
+        let person = s.person(s.activations[i].person)
+        if person != NONE { lanes[person] = std.num.max(lanes[person], depths[i] * BAR_STEP + BAR) }
+    }
+    let out: Vec<Column> = []
+    for i in 0..n {
+        let box_width = std.num.max(str_width(s.people[i].label) + 6, 8)
+        let center = if i == 0 {
+            box_width / 2 + 1
+        } else {
+            out[i - 1].center + out[i - 1].box_width / 2 + gaps[i - 1] + box_width / 2 + lanes[i - 1]
+        }
+        out.push(Column { center, box_width, lanes: lanes[i] })
+    }
+    out
+}
+
+priv fn draw_person(mut c: Canvas, top: u64, column: Column, label: str) {
+    let left = less(column.center, column.box_width / 2)
+    let right = left + column.box_width - 1
+    c.line(top, left, right, CORNER_TL, CORNER_TR)
+    c.put(top + 1, left, LINE_UPRIGHT)
+    c.write(top + 1, left + 1 + less(column.box_width - 2, str_width(label)) / 2, label)
+    c.put(top + 1, right, LINE_UPRIGHT)
+    c.line(top + 2, left, right, CORNER_BL, CORNER_BR)
+}
+
+/// The frame around the participants of a `box`.
+priv fn draw_team(mut c: Canvas, team: Team, columns: Vec<Column>, bottom: u64) {
+    if team.members.is_empty() { return }
+    let (low, high) = (NONE, 0u64)
+    for m in team.members {
+        low = std.num.min(low, m)
+        high = std.num.max(high, m)
+    }
+    let (left, right) = column_span(columns, low, high)
+    c.line(0, left, right, CORNER_TL, CORNER_TR)
+    if !team.label.is_empty() { c.write(0, left + 2, "[${team.label}]") }
+    c.line(bottom, left, right, CORNER_BL, CORNER_BR)
+}
+
+/// The columns just outside of the boxes of the participants `low` to `high`.
+priv fn column_span(columns: Vec<Column>, low: u64, high: u64) -> (u64, u64) {
+    (less(columns[low].center, columns[low].box_width / 2 + 1), columns[high].center + columns[high].box_width / 2 + 1)
+}
+
+/// The rows given to everything between the first and the last boxes.
+priv struct SequenceRows {
+    next: u64
+    messages: Vec<u64>
+    /// 0 until the place of a block is known.
+    tops: Vec<u64>
+    bottoms: Vec<u64>
+    dividers: Vec<Vec<u64>>
+    notes: Vec<u64>
+}
+
+/// Gives rows to the borders of blocks before message `at`: ends, then starts, then dividers.
+priv fn SequenceRows.place_blocks(mut rows: SequenceRows, s: Sequence, at: u64) {
+    for i in 0..s.blocks.len() {
+        if at > 0 && s.blocks[i].end + 1 == at {
+            rows.bottoms[i] = rows.next
+            rows.next += 2
+        }
+    }
+    for k in 0..s.blocks.len() {
+        let i = s.blocks.len() - 1 - k
+        if s.blocks[i].branches[0].start == at {
+            rows.tops[i] = rows.next
+            rows.next += 2
+        }
+    }
+    for i in 0..s.blocks.len() {
+        for j in 1..s.blocks[i].branches.len() {
+            if s.blocks[i].branches[j].start == at {
+                rows.dividers[i][j] = rows.next
+                rows.next += 2
+            }
+        }
+    }
+}
+
+priv fn SequenceRows.draw_notes(mut rows: SequenceRows, mut c: Canvas, s: Sequence, columns: Vec<Column>, texts: Vec<str>, after: u64) {
+    for i in 0..texts.len() {
+        if s.notes[i].after != after || note_columns(s, columns, s.notes[i], 0) is .None { continue }
+        rows.notes[i] = rows.next
+        draw_note(mut c, s, columns, s.notes[i], texts[i], rows.next)
+        rows.next += label_height(texts[i]) + 3
+    }
+}
+
+/// The first and last column of a note, or `.None` when its participant is not known.
+priv fn note_columns(s: Sequence, columns: Vec<Column>, note: Note, text: u64) -> Option<(u64, u64)> {
+    let width = text + 4
+    let a = s.person(note.first)
+    if a == NONE { return .None }
+    let center = columns[a].center
+    match note.side {
+        .Left => .Some((less(less(center, 2), width - 1), less(center, 2)))
+        .Right => {
+            let left = center + columns[a].lanes + 2
+            .Some((left, left + width - 1))
+        }
+        .Over => {
+            let left = less(center, width / 2)
+            .Some((left, left + width - 1))
+        }
+        .Across => {
+            let b = s.person(note.second)
+            if b == NONE { return .None }
+            let other = columns[b].center
+            let span = std.num.max(width, distance(center, other) + 3)
+            let left = less((center + other) / 2, span / 2)
+            .Some((left, left + span - 1))
+        }
+    }
+}
+
+/// The width at which the text of a note wraps. 0 means never.
+priv fn note_budget(s: Sequence, columns: Vec<Column>, note: Note) -> u64 {
+    let a = s.person(note.first)
+    match note.side {
+        .Left if a != NONE => less(columns[a].center, 6)
+        .Right => 30
+        .Across if a != NONE => {
+            let b = s.person(note.second)
+            if b == NONE { 40 } else { std.num.max(less(distance(columns[a].center, columns[b].center) + 1, 4), 40) }
+        }
+        _ => 40
+    }
+}
+
+/// Breaks long lines between words that ASCII white space separates.
+priv fn wrap_note(text: str, budget: u64) -> str {
+    if budget == 0 { return text.clone() }
+    let out = ""
+    let rows = std.text.split_views(text, "\n")
+    for i in 0..rows.len() {
+        if i > 0 { out.push("\n") }
+        let row: view str = rows[i]
+        if str_width(row) <= budget {
+            out.push(row)
+            continue
+        }
+        let used = NONE
+        let from: u64 = 0
+        for at in 0..=row.len() {
+            if at < row.len() && !is_ascii_space(row.byte(at)) { continue }
+            let word: view str = cut(row, from, at)
+            from = at + 1
+            if word.is_empty() { continue }
+            let width = str_width(word)
+            if used != NONE && used + 1 + width <= budget {
+                out.push(" ")
+                used += 1 + width
+            } else {
+                if used != NONE { out.push("\n") }
+                used = width
+            }
+            out.push(word)
+        }
+        if used == NONE { out.push(row) }
+    }
+    out
+}
+
+priv fn draw_note(mut c: Canvas, s: Sequence, columns: Vec<Column>, note: Note, text: str, row: u64) {
+    let .Some(span) = note_columns(s, columns, note, label_width(text)) else { return }
+    let (left, right) = span
+    c.line(row, left, right, 0x256D, 0x256E)
+    let rows = lines(text)
+    for i in 0..rows.len() {
+        let at = row + 1 + i
+        c.put(at, left, LINE_UPRIGHT)
+        for x in left + 1..right { c.put(at, x, ' ') }
+        c.put(at, right, LINE_UPRIGHT)
+        c.write(at, left + 2, rows[i])
+    }
+    c.line(row + 1 + rows.len(), left, right, 0x2570, 0x256F)
+}
+
+priv fn draw_message(mut c: Canvas, from: u64, to: u64, row: u64, text: str, m: Message) {
+    let (left, right) = (std.num.min(from, to), std.num.max(from, to))
+    let dash: u32 = if m.dashed { DOTTED_ACROSS } else { LINE_ACROSS }
+    for x in left..=right { c.put(row, x, dash) }
+    if m.arrow { c.put(row, to, if to > from { HEAD_RIGHT } else { HEAD_LEFT }) }
+    if !text.is_empty() { c.write(row - 1, left + 2, text) }
+}
+
+priv fn draw_self_message(mut c: Canvas, center: u64, row: u64, text: str, m: Message) {
+    let dash: u32 = if m.dashed { DOTTED_ACROSS } else { LINE_ACROSS }
+    let right = center + std.num.max(str_width(text), 4) + 3
+    c.put(row, center, TEE_RIGHT)
+    for x in center + 1..right { c.put(row, x, dash) }
+    c.put(row, right, CORNER_TR)
+    c.put(row + 1, right, LINE_UPRIGHT)
+    if !text.is_empty() { c.write(row + 1, center + 1, text) }
+    c.put(row + 2, center, TEE_RIGHT)
+    c.put(row + 2, center + 1, if m.arrow { HEAD_LEFT } else { dash })
+    for x in center + 2..right { c.put(row + 2, x, dash) }
+    c.put(row + 2, right, CORNER_BR)
+}
+
+priv fn draw_activations(mut c: Canvas, s: Sequence, columns: Vec<Column>, depths: Vec<u64>, rows: SequenceRows, first: u64, last: u64) {
+    for i in 0..s.activations.len() {
+        let a = s.activations[i]
+        let person = s.person(a.person)
+        if person == NONE || a.start >= rows.messages.len() || a.end >= rows.messages.len() { continue }
+        let top = rows.messages[a.start]
+        if a.note != NONE {
+            for k in a.note..s.notes.len() {
+                if s.notes[k].after == a.start && rows.notes[k] != NONE { top = std.num.min(top, rows.notes[k]) }
+            }
+        }
+        let end = s.messages[a.end]
+        let bottom = std.num.min(rows.messages[a.end] + if end.from == end.to { 2 } else { 0 }, last)
+        let col = columns[person].center + depths[i] * BAR_STEP
+        for row in std.num.max(top - 1, first)..=bottom {
+            for x in col..col + BAR { c.put(row, x, 0x2588) }
+        }
+    }
+}
+
+priv fn draw_blocks(mut c: Canvas, s: Sequence, columns: Vec<Column>, rows: SequenceRows) {
+    let frames: Vec<Rect> = []
+    let shades: Vec<(Rect, u32)> = []
+    let border_rows: Set<u64> = Set.new()
+    for i in 0..s.blocks.len() {
+        let b = s.blocks[i]
+        let start = b.branches[0].start
+        let (top, bottom) = (rows.tops[i], rows.bottoms[i])
+        if start > b.end || start >= rows.messages.len() || top == 0 || bottom == 0 || top >= bottom { continue }
+        let (low, high) = (NONE, 0u64)
+        for m in start..=b.end {
+            low = std.num.min(low, std.num.min(s.messages[m].from, s.messages[m].to))
+            high = std.num.max(high, std.num.max(s.messages[m].from, s.messages[m].to))
+        }
+        let (left, right) = column_span(columns, low, high)
+        // Inner blocks are a little narrower.
+        let depth: u64 = 0
+        for j in 0..s.blocks.len() {
+            let (from, to) = (s.blocks[j].branches[0].start, s.blocks[j].end)
+            if j != i && from <= start && to >= b.end && (from < start || to > b.end) { depth += 1 }
+        }
+        depth = std.num.min(depth, (right - left) / 4)
+        let area = Rect { col: left + depth, row: top, width: less(right, depth) - left - depth, height: bottom - top }
+        if b.shade != 0 {
+            shades.push((area, b.shade))
+            continue
+        }
+        let _ = border_rows.insert(top)
+        let _ = border_rows.insert(bottom)
+        for row in rows.dividers[i] { if row != 0 { let _ = border_rows.insert(row) } }
+        draw_block_frame(mut c, area, b, rows.dividers[i])
+        frames.push(area)
+    }
+    for f in frames {
+        for row in f.row + 1..f.row + f.height {
+            if border_rows.contains(row) { continue }
+            for x in f.col + 1..f.col + f.width { if c.get(row, x) == ' ' { c.put(row, x, 0x2591) } }
+        }
+    }
+    for (f, shade) in shades {
+        for row in f.row + 1..f.row + f.height {
+            for x in f.col + 1..f.col + f.width {
+                let glyph = c.get(row, x)
+                // A darker shade covers a lighter one.
+                if glyph == ' ' || glyph >= 0x2591 && glyph <= 0x2592 && glyph < shade { c.put(row, x, shade) }
+            }
+        }
+    }
+}
+
+/// Puts a border character over a blank, a lifeline or an activation bar.
+priv fn put_border(mut c: Canvas, row: u64, col: u64, glyph: u32) {
+    let under = c.get(row, col)
+    if under == ' ' || under == DOTTED_UPRIGHT || under == 0x2588 { c.put(row, col, glyph) }
+}
+
+/// The double frame of a block. `area` goes from its left and top border to its right and bottom one.
+priv fn draw_block_frame(mut c: Canvas, area: Rect, b: Block, dividers: Vec<u64>) {
+    let (left, right, top, bottom) = (area.col, area.col + area.width, area.row, area.row + area.height)
+    if right <= left { return }
+    put_border(mut c, top, left, 0x2554)
+    for x in left + 1..right { put_border(mut c, top, x, 0x2550) }
+    put_border(mut c, top, right, 0x2557)
+    write_tag(mut c, top, left + 2, b.kind)
+    if !b.branches[0].label.is_empty() { write_tag(mut c, top, left + 6 + b.kind.len(), b.branches[0].label) }
+    for j in 1..dividers.len() {
+        let row = dividers[j]
+        if row <= top || row >= bottom { continue }
+        c.put(row, left, 0x2560)
+        c.put(row, right, 0x2563)
+        for x in left + 1..right { put_border(mut c, row, x, DOTTED_ACROSS) }
+        write_tag(mut c, row, left + 2, b.branches[j].label)
+    }
+    for row in top + 1..bottom {
+        if dividers.contains(row) { continue }
+        put_border(mut c, row, left, 0x2551)
+        put_border(mut c, row, right, 0x2551)
+    }
+    put_border(mut c, bottom, left, 0x255A)
+    for x in left + 1..right { put_border(mut c, bottom, x, 0x2550) }
+    put_border(mut c, bottom, right, 0x255D)
+}
+
+priv fn write_tag(mut c: Canvas, row: u64, col: u64, label: str) {
+    if !label.is_empty() { c.write(row, col, "[$label]") }
+}

@@ -1,0 +1,200 @@
+/// The graph that flowcharts and state diagrams parse to, and that layout and drawing share.
+///
+/// Translated from `mermaid-text` 0.58.0. The crate finds nodes and subgraphs by name in every step;
+/// here the parsers give each a number and everything after them uses that.
+namespace diagrams
+
+/// Marks the absence of an index.
+priv const NONE: u64 = 18_446_744_073_709_551_615
+
+@derive(Copy, Eq)
+priv enum Direction {
+    Right
+    Down
+    Left
+    Up
+}
+
+@derive(Copy, Eq)
+priv enum Shape {
+    Rectangle
+    Rounded
+    Diamond
+    Circle
+    Stadium
+    Subroutine
+    Cylinder
+    Hexagon
+    Asymmetric
+    Parallelogram
+    Trapezoid
+    ParallelogramBackslash
+    TrapezoidInverted
+    DoubleCircle
+    BarAcross
+    BarUpright
+    Note
+}
+
+@derive(Copy, Eq)
+priv enum Stroke {
+    Solid
+    Dotted
+    Thick
+}
+
+@derive(Copy, Eq)
+priv enum Tip {
+    Arrow
+    Plain
+    Circle
+    Cross
+}
+
+priv struct Node {
+    id: str
+    label: str
+    shape: Shape
+    /// The address that a `click` statement gives.
+    url: Option<str> = .None
+}
+
+priv struct Edge {
+    from: u64
+    to: u64
+    label: Option<str> = .None
+    stroke: Stroke = .Solid
+    start: Tip = .Plain
+    end: Tip = .Arrow
+}
+
+priv struct Subgraph {
+    id: str
+    label: str
+    direction: Option<Direction> = .None
+    nodes: Vec<u64> = []
+    children: Vec<u64> = []
+}
+
+priv struct Graph {
+    direction: Direction
+    nodes: Vec<Node> = []
+    edges: Vec<Edge> = []
+    /// Each name once.
+    subgraphs: Vec<Subgraph> = []
+    /// The subgraph of every `subgraph` statement, so with repeats.
+    mentions: Vec<u64> = []
+}
+
+/// A cell of the drawing.
+@derive(Copy, Eq)
+priv struct Cell {
+    col: u64
+    row: u64
+}
+
+@derive(Copy)
+priv struct Geom {
+    width: u64
+    height: u64
+    /// The first row of the label, counted from the top border.
+    text_row: u64
+}
+
+priv fn parse_direction(s: str) -> Option<Direction> {
+    match std.text.ascii_upper_str(s) {
+        "LR" => .Some(.Right)
+        "TD" | "TB" => .Some(.Down)
+        "RL" => .Some(.Left)
+        "BT" => .Some(.Up)
+        _ => .None
+    }
+}
+
+priv fn is_horizontal(d: Direction) -> bool { d is .Right | .Left }
+
+priv fn label_width(label: str) -> u64 {
+    let width: u64 = 0
+    for line in lines(label) { width = std.num.max(width, str_width(line)) }
+    width
+}
+
+priv fn label_height(label: str) -> u64 { std.num.max(lines(label).len(), 1) }
+
+priv fn node_geom(node: Node) -> Geom {
+    let inner = label_width(node.label) + 4
+    let extra = label_height(node.label) - 1
+    match node.shape {
+        .Rectangle | .Rounded | .Diamond | .Note => Geom { width: inner, height: 3 + extra, text_row: 1 }
+        .Cylinder => Geom { width: inner, height: 4 + extra, text_row: 2 }
+        .DoubleCircle => Geom { width: inner + 4, height: 5 + extra, text_row: 2 }
+        .BarAcross => Geom { width: 5, height: 3, text_row: 0 }
+        .BarUpright => Geom { width: 3, height: 5, text_row: 0 }
+        _ => Geom { width: inner + 2, height: 3 + extra, text_row: 1 }
+    }
+}
+
+/// Groups of two or more edges between the same two nodes, in either direction, by first edge.
+priv fn parallel_groups(g: Graph) -> Vec<Vec<u64>> {
+    let first: Map<(u64, u64), u64> = Map.new()
+    let groups: Vec<Vec<u64>> = []
+    for i in 0..g.edges.len() {
+        let (a, b) = (g.edges[i].from, g.edges[i].to)
+        let key = if a <= b { (a, b) } else { (b, a) }
+        if first.lookup(key) is .Some(at) {
+            groups[at].push(i)
+        } else {
+            first.insert(key, groups.len())
+            groups.push([i])
+        }
+    }
+    groups.retain { group => group.len() >= 2 }
+    groups
+}
+
+/// The extra columns or rows a subgraph needs beside its nodes for the labels of parallel edges,
+/// when it runs across the direction of the whole graph.
+priv fn parallel_label_extra(g: Graph, groups: Vec<Vec<u64>>, sg: Subgraph) -> (u64, u64) {
+    let .Some(dir) = sg.direction else { return (0, 0) }
+    if is_horizontal(dir) == is_horizontal(g.direction) { return (0, 0) }
+    let widest: u64 = 0
+    for group in groups {
+        let first = g.edges[group[0]]
+        if !sg.nodes.contains(first.from) || !sg.nodes.contains(first.to) { continue }
+        for i in group {
+            if g.edges[i].label is .Some(label) { widest = std.num.max(widest, str_width(label)) }
+        }
+    }
+    if widest == 0 { (0, 0) } else if is_horizontal(dir) { (0, widest + 2) } else { (widest + 2, 0) }
+}
+
+/// How deep subgraphs may nest, and how often they may be visited from the outside in. A text can
+/// name one subgraph again inside itself or many times inside others; the crate never finishes then.
+priv const MAX_DEPTH: u64 = 200
+priv const MAX_VISITS: u64 = 20_000
+
+/// Whether the subgraphs form a tree, or something close enough to one to be walked as one.
+priv fn nesting_is_sound(g: Graph) -> bool {
+    // Visits from each subgraph; 0 while it is not known.
+    let visits: Vec<u64> = Vec.filled(g.subgraphs.len(), 0)
+    let total: u64 = 0
+    for i in 0..g.subgraphs.len() {
+        if !count_visits(g, i, 0, mut visits) { return false }
+        total += visits[i]
+        if total > MAX_VISITS { return false }
+    }
+    true
+}
+
+priv fn count_visits(g: Graph, at: u64, depth: u64, mut visits: Vec<u64>) -> bool {
+    if visits[at] > 0 { return true }
+    if depth > MAX_DEPTH { return false }
+    let sum: u64 = 1
+    for child in g.subgraphs[at].children {
+        if !count_visits(g, child, depth + 1, mut visits) { return false }
+        sum += visits[child]
+        if sum > MAX_VISITS { return false }
+    }
+    visits[at] = sum
+    true
+}

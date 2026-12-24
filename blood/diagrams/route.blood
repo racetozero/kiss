@@ -1,0 +1,476 @@
+/// Draws the edges of a graph on the grid, then moves lines away from nodes they do not touch.
+/// From `layout/router.rs` and `layout/nudge.rs` of `mermaid-text` 0.58.0.
+namespace diagrams
+
+/// Where an edge leaves its first node and enters its second.
+@derive(Copy)
+priv struct Ends {
+    from: Cell
+    to: Cell
+}
+
+@derive(Copy)
+priv struct Rect {
+    col: u64
+    row: u64
+    width: u64
+    height: u64
+}
+
+/// Draws all edges, short ones first. An edge that has no path gets an empty one.
+priv fn route_edges(mut g: Grid, direction: Direction, ends: Vec<Ends>, tips: Vec<u32>, back: Vec<bool>) -> Vec<Vec<Cell>> {
+    let across = is_horizontal(direction)
+    let paths: Vec<Vec<Cell>> = Vec.from_fn(ends.len()) { _ => [] }
+    let order: Vec<(u64, u64)> = []
+    for e in 0..ends.len() {
+        order.push((distance(ends[e].from.col, ends[e].to.col) + distance(ends[e].from.row, ends[e].to.row), e))
+    }
+    order.sort_by { a, b => a.0.cmp(b.0) }
+    for (_, e) in order {
+        let (from, to) = (ends[e].from, ends[e].to)
+        let path = if back[e] {
+            g.route(from, to, across, tips[e], true)
+        } else if straight_is_free(g, from, to) {
+            g.route(from, to, across, tips[e], false)
+        } else {
+            match better_elbow(g, from, to, across) {
+                .Some(first) => g.route(from, to, first, tips[e], false)
+                .None => {
+                    let detour = path_below(g, from, to)
+                    if detour.is_empty() {
+                        g.route(from, to, across, tips[e], false)
+                    } else {
+                        g.draw_path(detour, tips[e])
+                        Option.Some(detour)
+                    }
+                }
+            }
+        }
+        let .Some(cells) = path else { continue }
+        // A vertical diagram whose edge starts sideways keeps its connection to the node.
+        if !across && cells[0].row == cells[1].row { g.add_dirs(cells[0].col, cells[0].row, if direction == .Down { UP } else { DOWN }) }
+        paths[e] = cells.clone()
+    }
+    paths
+}
+
+priv fn straight_is_free(g: Grid, from: Cell, to: Cell) -> bool {
+    if from.col != to.col && from.row != to.row { return false }
+    for col in std.num.min(from.col, to.col)..=std.num.max(from.col, to.col) {
+        for row in std.num.min(from.row, to.row)..=std.num.max(from.row, to.row) {
+            if g.is_box(col, row) { return false }
+        }
+    }
+    true
+}
+
+/// Whether a line with one corner should start sideways, or `.None` when no such line is free.
+priv fn better_elbow(g: Grid, from: Cell, to: Cell, across_first: bool) -> Option<bool> {
+    if from.col == to.col || from.row == to.row { return .None }
+    let sideways = elbow_cost(g, from, Cell { col: to.col, row: from.row }, to)
+    let upright = elbow_cost(g, from, Cell { col: from.col, row: to.row }, to)
+    if sideways == NONE && upright == NONE { return .None }
+    .Some(if sideways == upright { across_first } else { sideways < upright })
+}
+
+/// How many other lines the two legs of an elbow use, or `NONE` when a node is in the way.
+priv fn elbow_cost(g: Grid, from: Cell, corner: Cell, to: Cell) -> u64 {
+    let cost: u64 = 0
+    for leg in 0u64..2 {
+        let (a, b) = if leg == 0 { (from, corner) } else { (corner, to) }
+        for col in std.num.min(a.col, b.col)..=std.num.max(a.col, b.col) {
+            for row in std.num.min(a.row, b.row)..=std.num.max(a.row, b.row) {
+                if g.is_box(col, row) {
+                    if col != to.col || row != to.row { return NONE }
+                    cost += 0x7FFF_FFFF
+                } else if g.kinds[row * g.width + col] == EDGE_ACROSS || g.kinds[row * g.width + col] == EDGE_UPRIGHT {
+                    cost += 1
+                }
+            }
+        }
+    }
+    cost
+}
+
+/// A path that turns down between two nodes, runs below them and comes up to its end: the highest
+/// free row, and in it the first free column to turn. Empty when there is none.
+priv fn path_below(g: Grid, from: Cell, to: Cell) -> Vec<Cell> {
+    if from.col >= to.col || g.is_box(from.col, from.row) { return [] }
+    // The first box below the start row in each column that the start row reaches.
+    let blocked: Vec<u64> = []
+    for col in from.col + 1..to.col {
+        if g.is_box(col, from.row) { break }
+        let row = from.row
+        while !g.is_box(col, row) { row += 1 }
+        blocked.push(row)
+    }
+    let first = std.num.max(from.row, to.row) + 1
+    for row in to.row..first - 1 { if g.is_box(to.col, row) { return [] } }
+    for below in first..g.height {
+        if g.is_box(to.col, below - 1) { return [] }
+        // The bottom run must be free from the turn to the end.
+        let turn = to.col + 1
+        while turn > from.col + 1 && !g.is_box(turn - 1, below) { turn -= 1 }
+        while turn < from.col + 1 + blocked.len() && blocked[turn - from.col - 1] <= below { turn += 1 }
+        if turn >= from.col + 1 + blocked.len() { continue }
+        let path: Vec<Cell> = []
+        for col in from.col..=turn { path.push(Cell { col, row: from.row }) }
+        for row in from.row + 1..=below { path.push(Cell { col: turn, row }) }
+        for col in turn + 1..=to.col { path.push(Cell { col, row: below }) }
+        let row = below
+        while row > to.row {
+            row -= 1
+            path.push(Cell { col: to.col, row })
+        }
+        return path
+    }
+    []
+}
+
+/// How far a line moves at most.
+priv const MAX_SHIFT: u64 = 4
+
+/// Tidies the drawn paths: joins back edges that run side by side, then moves one line that runs
+/// along a foreign node. `fan` adds the steps for plain left to right graphs: lines at the corners of
+/// their own nodes, and lines through the ends of others.
+priv fn nudge_paths(mut g: Grid, mut paths: Vec<Vec<Cell>>, back: Vec<bool>, labeled: Vec<bool>, boxes: Vec<Rect>, keep_ends: bool, fan: bool, tips: Vec<u32>) {
+    join_back_edges(mut g, mut paths, back, keep_ends, tips)
+    move_first(mut g, mut paths, labeled, boxes, .Halo, tips)
+    if fan {
+        move_first(mut g, mut paths, labeled, boxes, .Corner, tips)
+        leave_foreign_end(mut g, mut paths, labeled, tips)
+    }
+}
+
+priv fn replace_path(mut g: Grid, mut paths: Vec<Vec<Cell>>, e: u64, move path: Vec<Cell>, tips: Vec<u32>) {
+    g.erase_path(paths[e])
+    if path.len() < 2 { return }
+    g.draw_path(path, tips[e])
+    paths[e] = path
+}
+
+/// A run of cells of one path in one row.
+@derive(Copy)
+priv struct Level {
+    edge: u64
+    row: u64
+    low: u64
+    high: u64
+    first: u64
+    last: u64
+}
+
+priv fn join_back_edges(mut g: Grid, mut paths: Vec<Vec<Cell>>, back: Vec<bool>, keep_ends: bool, tips: Vec<u32>) {
+    let runs: Vec<Level> = []
+    for e in 0..paths.len() {
+        if !back[e] || paths[e].len() < 2 { continue }
+        let path = paths[e]
+        let first: u64 = 0
+        for i in 1..path.len() {
+            // A run ends where the direction changes, or with the path.
+            let upright = path[i - 1].col == path[i].col
+            if i + 1 < path.len() && (path[i].col == path[i + 1].col) == upright { continue }
+            let (low, high) = (std.num.min(path[first].col, path[i].col), std.num.max(path[first].col, path[i].col))
+            let at_end = first == 0 || i + 1 == path.len()
+            if !upright && high - low + 1 >= 4 && !(keep_ends && at_end) {
+                runs.push(Level { edge: e, row: path[first].row, low, high, first, last: i })
+            }
+            first = i
+        }
+    }
+    let moves: Vec<(u64, Vec<Cell>)> = []
+    let moved: Vec<bool> = Vec.filled(paths.len(), false)
+    for i in 0..runs.len() {
+        for j in i + 1..runs.len() {
+            let (a, b) = (runs[i], runs[j])
+            if a.edge == b.edge || moved[a.edge] || moved[b.edge] { continue }
+            let gap = distance(a.row, b.row)
+            if gap == 0 || gap > 3 || a.high < b.low || b.high < a.low { continue }
+            let upper = if a.row < b.row { a } else { b }
+            let path = with_run_at(paths[upper.edge], upper, std.num.max(a.row, b.row))
+            if !path_is_free(g, path) { continue }
+            moved[upper.edge] = true
+            moves.push((upper.edge, path))
+        }
+    }
+    for m in moves { replace_path(mut g, mut paths, m.0, m.1.clone(), tips) }
+}
+
+/// The path with one of its horizontal runs moved to another row.
+priv fn with_run_at(old: Vec<Cell>, run: Level, row: u64) -> Vec<Cell> {
+    let path = old.view_of()[..run.first].to_vec()
+    if run.first > 0 {
+        extend_down(mut path, old[run.first].col, old[run.first - 1].row, row)
+    } else {
+        push_cell(mut path, old[0].col, row)
+    }
+    for i in run.first..=run.last { push_cell(mut path, old[i].col, row) }
+    if run.last + 1 < old.len() {
+        let next = old[run.last + 1]
+        extend_down(mut path, old[run.last].col, row, next.row)
+        extend_across(mut path, next.row, old[run.last].col, next.col)
+        for i in run.last + 2..old.len() { push_cell(mut path, old[i].col, old[i].row) }
+    }
+    path
+}
+
+priv fn push_cell(mut path: Vec<Cell>, col: u64, row: u64) {
+    let c = Cell { col, row }
+    if path.is_empty() || path[path.len() - 1] != c { path.push(c) }
+}
+
+/// Appends the cells of a row from `from`, which is not included, to `to`.
+priv fn extend_across(mut path: Vec<Cell>, row: u64, from: u64, to: u64) {
+    let col = from
+    loop {
+        if col < to { col += 1 } else if col > to { col -= 1 }
+        push_cell(mut path, col, row)
+        if col == to { return }
+    }
+}
+
+priv fn extend_down(mut path: Vec<Cell>, col: u64, from: u64, to: u64) {
+    let row = from
+    loop {
+        if row < to { row += 1 } else if row > to { row -= 1 }
+        push_cell(mut path, col, row)
+        if row == to { return }
+    }
+}
+
+/// Whether a line can run through every cell but the last.
+priv fn path_is_free(g: Grid, path: Vec<Cell>) -> bool {
+    if path.is_empty() { return false }
+    for i in 0..path.len() - 1 {
+        let at = g.at(path[i].col, path[i].row)
+        if at == NONE || g.kinds[at] == NODE_BOX || g.flags[at] & PROTECTED != 0 && g.dirs[at] == 0 { return false }
+    }
+    true
+}
+
+/// Whether `c` is a cell of the ring around `r`.
+priv fn in_halo(r: Rect, c: Cell) -> bool {
+    let (right, bottom) = (r.col + r.width, r.row + r.height)
+    if c.col + 1 < r.col || c.col > right || c.row + 1 < r.row || c.row > bottom { return false }
+    c.col < r.col || c.col == right || c.row < r.row || c.row == bottom
+}
+
+/// Whether `c` is in the ring next to a corner of `r`, but not diagonal to it.
+priv fn beside_corner(r: Rect, c: Cell) -> bool {
+    if !in_halo(r, c) { return false }
+    let (right, bottom) = (r.col + r.width, r.row + r.height)
+    let beside = c.col + 1 == r.col || c.col == right
+    let above = c.row + 1 == r.row || c.row == bottom
+    beside && (c.row == r.row || c.row + 1 == bottom) || above && (c.col == r.col || c.col + 1 == right)
+}
+
+priv fn near_box(r: Rect, c: Cell) -> bool {
+    c.col + 1 >= r.col && c.col <= r.col + r.width && c.row + 1 >= r.row && c.row <= r.row + r.height
+}
+
+/// Which lines [[move_first]] moves: those along a node that their edge does not touch, or those at
+/// the corners of a node that it does.
+@derive(Copy, Eq)
+priv enum Nuisance {
+    Halo
+    Corner
+}
+
+/// Part of a path along one side of a node.
+@derive(Copy)
+priv struct Run {
+    upright: bool
+    first: u64
+    last: u64
+    /// The column of an upright run or the row of a horizontal one.
+    line: u64
+    /// Whether moving away from the node makes `line` larger.
+    outward: bool
+}
+
+/// Moves the first line that is a nuisance and has a better place. At most one line moves.
+priv fn move_first(mut g: Grid, mut paths: Vec<Vec<Cell>>, labeled: Vec<bool>, boxes: Vec<Rect>, kind: Nuisance, tips: Vec<u32>) {
+    let crossings = NONE
+    for e in 0..paths.len() {
+        if labeled[e] || paths[e].len() < 4 { continue }
+        let path = paths[e].clone()
+        let (own, foreign): (Vec<Rect>, Vec<Rect>) = ([], [])
+        for r in boxes {
+            if near_box(r, path[0]) || near_box(r, path[path.len() - 1]) { own.push(r) } else { foreign.push(r) }
+        }
+        let watched = if kind == .Halo { foreign } else { own }
+        let before = count_nuisance(path, watched, kind)
+        if before == 0 { continue }
+        if crossings == NONE { crossings = g.crossings() }
+        for r in watched {
+            for run in halo_runs(path, r) {
+                if kind == .Halo && (run.first <= 1 || run.last + 2 >= path.len() || !has_junction(g, path, run)) { continue }
+                if kind == .Corner && !run_at_corner(path, r, run) { continue }
+                for shift in 1..=MAX_SHIFT {
+                    if !run.outward && run.line < shift { break }
+                    let candidate = with_run_moved(path, run, if run.outward { run.line + shift } else { run.line - shift })
+                    if !path_is_free(g, candidate) || count_nuisance(candidate, watched, kind) >= before { continue }
+                    let after = g.crossings_with(crossings, path, candidate)
+                    if after <= crossings || kind == .Halo && crossings == 0 && after == 1 {
+                        replace_path(mut g, mut paths, e, candidate, tips)
+                        return
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn count_nuisance(path: Vec<Cell>, boxes: Vec<Rect>, kind: Nuisance) -> u64 {
+    let n: u64 = 0
+    for i in 1..path.len() - 1 {
+        for r in boxes {
+            if if kind == .Halo { in_halo(r, path[i]) } else { beside_corner(r, path[i]) } {
+                n += 1
+                break
+            }
+        }
+    }
+    n
+}
+
+priv fn has_junction(g: Grid, path: Vec<Cell>, run: Run) -> bool {
+    for i in run.first..=run.last {
+        let glyph = g.get(path[i].col, path[i].row)
+        if glyph == TEE_DOWN || glyph == TEE_UP || glyph == TEE_RIGHT || glyph == TEE_LEFT || glyph == CROSS { return true }
+    }
+    false
+}
+
+priv fn run_at_corner(path: Vec<Cell>, r: Rect, run: Run) -> bool {
+    for i in run.first..=run.last { if beside_corner(r, path[i]) { return true } }
+    false
+}
+
+/// The parts of a path in the ring around a node that lie along one of its sides.
+priv fn halo_runs(path: Vec<Cell>, r: Rect) -> Vec<Run> {
+    let out: Vec<Run> = []
+    let i: u64 = 1
+    while i + 1 < path.len() {
+        if !in_halo(r, path[i]) {
+            i += 1
+            continue
+        }
+        let first = i
+        while i + 1 < path.len() && in_halo(r, path[i + 1]) { i += 1 }
+        let last = i
+        i += 1
+        if i == path.len() { break }
+        let upright = path[first].col == path[last].col
+        if first == last {
+            // One cell: the line must pass straight through it.
+            upright = path[first - 1].col == path[first].col
+            if first + 1 < path.len() && (path[first].col == path[first + 1].col) != upright { continue }
+        } else if !upright && path[first].row != path[last].row {
+            continue
+        }
+        let c = path[first]
+        let before = path[first - 1]
+        let (line, low, high, from) = if upright { (c.col, r.col, r.col + r.width, before.col) } else { (c.row, r.row, r.row + r.height, before.row) }
+        let outward = if line < low {
+            false
+        } else if line >= high {
+            true
+        } else if last > first || from == line {
+            continue
+        } else {
+            from < line
+        }
+        out.push(Run { upright, first, last, line, outward })
+    }
+    out
+}
+
+/// The path with a run moved to another column or row.
+priv fn with_run_moved(old: Vec<Cell>, run: Run, line: u64) -> Vec<Cell> {
+    let before = old[run.first - 1]
+    let after = old[run.last + 1]
+    let path = old.view_of()[..run.first].to_vec()
+    if run.upright {
+        extend_across(mut path, before.row, before.col, line)
+        extend_down(mut path, line, before.row, old[run.first].row)
+        for i in run.first..=run.last { push_cell(mut path, line, old[i].row) }
+        extend_down(mut path, line, old[run.last].row, after.row)
+        extend_across(mut path, after.row, line, after.col)
+    } else {
+        extend_down(mut path, before.col, before.row, line)
+        extend_across(mut path, line, before.col, old[run.first].col)
+        for i in run.first..=run.last { push_cell(mut path, old[i].col, line) }
+        extend_across(mut path, line, old[run.last].col, after.col)
+        extend_down(mut path, after.col, line, after.row)
+    }
+    for i in run.last + 2..old.len() { push_cell(mut path, old[i].col, old[i].row) }
+    path
+}
+
+/// Moves the last turn of the first line that reaches its node through the end of another edge.
+priv fn leave_foreign_end(mut g: Grid, mut paths: Vec<Vec<Cell>>, labeled: Vec<bool>, tips: Vec<u32>) {
+    let crossings = NONE
+    for e in 0..paths.len() {
+        if labeled[e] || paths[e].len() < 4 { continue }
+        let path = paths[e].clone()
+        let tip = path[path.len() - 1]
+        let before_tip = path[path.len() - 2]
+        if !is_foreign_end(paths, e, before_tip) { continue }
+        let upright = before_tip.col == tip.col
+        if !upright && before_tip.row != tip.row { continue }
+        let used = count_foreign_ends(paths, e, path)
+        if crossings == NONE { crossings = g.crossings() }
+        let line = if upright { before_tip.col } else { before_tip.row }
+        for k in 0..2 * MAX_SHIFT {
+            // Towards the start of the grid first.
+            let shift = k % MAX_SHIFT + 1
+            if k < MAX_SHIFT && line < shift { continue }
+            let candidate = with_last_turn(path, upright, if k < MAX_SHIFT { line - shift } else { line + shift })
+            if !path_is_free(g, candidate) || count_foreign_ends(paths, e, candidate) >= used { continue }
+            if g.crossings_with(crossings, path, candidate) <= crossings {
+                replace_path(mut g, mut paths, e, candidate, tips)
+                return
+            }
+        }
+    }
+}
+
+priv fn is_foreign_end(paths: Vec<Vec<Cell>>, own: u64, c: Cell) -> bool {
+    for e in 0..paths.len() {
+        if e != own && !paths[e].is_empty() && paths[e][paths[e].len() - 1] == c { return true }
+    }
+    false
+}
+
+priv fn count_foreign_ends(paths: Vec<Vec<Cell>>, own: u64, path: Vec<Cell>) -> u64 {
+    let n: u64 = 0
+    for i in 1..path.len() - 1 { if is_foreign_end(paths, own, path[i]) { n += 1 } }
+    n
+}
+
+/// The path with its last part moved to column (or row) `line`, or an empty one when it has no cell
+/// on that side to turn from.
+priv fn with_last_turn(old: Vec<Cell>, upright: bool, line: u64) -> Vec<Cell> {
+    let tip = old[old.len() - 1]
+    let before = old[old.len() - 2]
+    let kept = NONE
+    for i in 0..old.len() - 1 {
+        let c = old[i]
+        if if upright { c.row != before.row } else { c.col != before.col } { continue }
+        let (at, turn) = if upright { (c.col, before.col) } else { (c.row, before.row) }
+        if line < turn && at < line || line > turn && at > line { kept = i } else { break }
+    }
+    if kept == NONE { return [] }
+    let path = old.view_of()[..kept + 1].to_vec()
+    if upright {
+        extend_across(mut path, before.row, old[kept].col, line)
+        extend_down(mut path, line, before.row, tip.row)
+        extend_across(mut path, tip.row, line, tip.col)
+    } else {
+        extend_down(mut path, before.col, old[kept].row, line)
+        extend_across(mut path, line, before.col, tip.col)
+        extend_down(mut path, tip.col, line, tip.row)
+    }
+    path
+}

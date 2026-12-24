@@ -1,4 +1,4 @@
-"""Writes `../width_table.blood` and `../latex_table.blood` from the Rust crates.
+"""Writes `../width_table.blood`, `../latex_table.blood` and `../escape_table.blood` from the Rust crates.
 
 Run `python3 gen/tables.py` in `blood/diagrams`. The crates come from the cargo registry, so build
 `blood/oracle/rust-diagrams` once before.
@@ -7,6 +7,7 @@ Run `python3 gen/tables.py` in `blood/diagrams`. The crates come from the cargo 
 import glob
 import os
 import re
+import subprocess
 
 REGISTRY = os.path.expanduser("~/.cargo/registry/src/*/")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -93,5 +94,12 @@ def latex():
     write("latex_table.blood", out)
 
 
+def escapes():
+    oracle = os.path.join(HERE, "../../oracle/rust-diagrams/target/release/diagrams-oracle")
+    ranges = subprocess.run([oracle, "escapes"], capture_output=True, check=True, text=True).stdout.split()
+    write("escape_table.blood", "/// Characters above ASCII that Rust's `{:?}` escapes: pairs of first and last, sorted.\n" + const("ESCAPED", "u32", ranges))
+
+
 width()
 latex()
+escapes()
