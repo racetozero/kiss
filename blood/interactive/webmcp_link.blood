@@ -10,6 +10,11 @@ pub enum WebMcpAnswer {
     Disconnected
 }
 
+/// Gives the bridge the settings of the session, for the next connections.
+priv fn configure_browser(b: webmcp.Bridge, s: coding.WebMcpSettings) {
+    b.configure(webmcp.Config { allowed_origins: s.allowed_origins.clone(), disallowed_origins: s.disallowed_origins.clone(), cdp: s.cdp.clone() })
+}
+
 priv fn run_webmcp(b: webmcp.Bridge, command: WebMcpCommand) -> Result<WebMcpAnswer, str> {
     match command {
         .Connect => match try b.connect() {

@@ -166,6 +166,8 @@ priv fn run_console(mut c: Console, args: cmdline.Args, env: ai.Environment, cwd
             let modes.Startup { engine, session, servers, settings, skills, prompt_templates, context_file_paths, enabled_models, initial_message, needs_login, warnings } = move startup
             let desk = Desk.new()
             desk.mcp.session.replace(move servers)
+            let _ = desk.start(.ServeMcpSession)
+            configure_browser(browser, settings.webmcp)
             let files = filesearch.FileSearch.new(git_env(env, cwd))
             let first = FirstState { settings, skills, templates: prompt_templates, context_files: context_file_paths, models: enabled_models, message: initial_message, needs_login, warnings, submits }
             let x = Ctx { session, engine, desk, files, browser, args, cwd }

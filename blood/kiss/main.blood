@@ -2,11 +2,14 @@
 /// `--help` end before the environment is copied, and libcurl loads with the first connection.
 namespace kiss
 
-/// What the commands and the modes need from the program root, beside the streams and the variables.
-pub bundle Io = { parts.Io }
+/// What the commands and the modes need from the program root, beside the variables.
+pub bundle Io = { parts.Io, sdk.Io }
 
-/// The streams, the terminal and the signals. Only the task that runs [[main]] has them.
-pub bundle Console = { std.sys.SystemStdio, TtyCalls, std.sys.Signals.Live }
+/// The terminal and the signals. Only the task that runs [[main]] has them.
+pub bundle Console = { TtyCalls, std.sys.Signals.Live, interactive.RunIo }
+
+/// Everything together. The bundles share services, which only one bundle may do.
+priv bundle Root = { Io, Console, Environ }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.FsSys } {
     let args = cmdline.Args.parse(cmdline.argv(), cmdline.terminal_width()) catch { stop => return stop.print() }
@@ -16,14 +19,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.FsS
         return 1
     } }
     let env = ai.Environment.read()
-    provide { Io, Console, Environ } {
+    provide { Root } {
         let resume_token = take_program_resume_token(mut env)
         let run = Run { args: move args, cwd: move cwd, resume_token }
         try {
             if run.args.command is .Some(command) { return run_command(run, move env, command)? }
             if run.args.list_models is .Some(search) { return list_models(move env, search) }
             if run.args.export is .Some(files) { return export(env, files)? }
-            run_mode(run, move env)?
+            run_mode(run, env)?
         } catch { e => {
             std.sys.Stdio.eprintln("error: ${e.full()}")
             1
@@ -40,7 +43,7 @@ pub struct Run {
 }
 
 priv fn run_command(run: Run, move env: ai.Environment, command: cmdline.KissCommand) -> u8 needs { Io, Console } fails { ai.Error } {
-    if command is .Acp { return run_mode(run, move env)? }
+    if command is .Acp { return run_mode(run, env)? }
     if command is .CacheUsage { session, provider } {
         let settings = coding.Settings.load(env, run.cwd, coding.is_trusted(env, run.cwd, run.args.trust_override()))
         let dir = coding.session_dir(env, run.args.session_dir, settings.session_dir)

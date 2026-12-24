@@ -221,6 +221,7 @@ pub fn App.reload(mut app: App, x: Ctx) needs { Ui } {
     app.context_files = move context_file_paths
     let _ = x.session.remove_tool(webmcp.TOOL_NAME)
     x.browser.disconnect()
+    configure_browser(x.browser, settings.webmcp)
     x.desk.mcp.session.replace(move servers)
     let _ = x.desk.start(.ServeMcpSession)
     app.settings = settings.clone()

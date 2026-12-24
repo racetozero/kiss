@@ -451,6 +451,29 @@ def session_cases(r: random.Random) -> Iterator[Case]:
     yield Case("export into file", ["--export", "s.jsonl", "s.jsonl/x"], files({"work/s.jsonl": text}))
 
 
+def mode_cases() -> Iterator[Case]:
+    """That `kiss` reaches each mode. `oracle` of the package `modes` compares what the modes do."""
+    local = {"providers": {"local": {"baseUrl": f"http://127.0.0.1:{PORT}/v1", "api": "openai-completions", "apiKey": "k", "models": [{"id": "small", "contextWindow": 32000}]}}}
+    choose = ["--provider", "local", "--model", "small", "--no-session", "--no-tools", "--no-context-files", "--system-prompt", "Be brief"]
+
+    def routes(method: str, host: str, path: str, body: bytes, n: int) -> Reply | None:
+        if not path.endswith("/chat/completions"):
+            return None
+        parts = [{"choices": [{"index": 0, "delta": {"role": "assistant", "content": "good "}}]}, {"choices": [{"index": 0, "delta": {"content": "morning"}, "finish_reason": "stop"}]}, {"choices": [], "usage": {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}}]
+        return Reply(200, "".join(f"data: {json.dumps({'id': 'c1', 'object': 'chat.completion.chunk', 'model': 'small'} | part)}\n\n" for part in parts).encode() + b"data: [DONE]\n\n", {"content-type": "text/event-stream"})
+
+    ids = [(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f-]{22}", "<UUID>"), (r"\d{4}-\d\d-\d\dT[\d:.]+Z", "<TIME>")]
+    for name, args in {"print": ["-p"], "json": ["--mode", "json"]}.items():
+        yield Case(f"mode {name}", [*args, *choose, "hello"], files({MODELS: local}), routes=routes, normal=ids)
+        yield Case(f"mode {name} from standard input", [*args, *choose], files({MODELS: local}), stdin=b"hello\n", routes=routes, normal=ids)
+        yield Case(f"mode {name} without a prompt", [*args, *choose], files({MODELS: local}))
+        yield Case(f"mode {name} without a model", [*args, "hello"])
+    yield Case("mode rpc", ["--mode", "rpc", *choose], files({MODELS: local}), normal=ids)
+    yield Case("mode rpc bad line", ["--mode", "rpc", *choose], files({MODELS: local}), stdin=b"nonsense\n", normal=ids)
+    yield Case("mode acp", ["acp"], files({MODELS: local}))
+    yield Case("mode acp initialize", ["acp"], files({MODELS: local}), stdin=b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1}}\n')
+
+
 def other_cases() -> Iterator[Case]:
     yield Case("unknown mode", ["--mode", "yaml"])
     # The program must end although its background work waits for servers.
@@ -460,5 +483,5 @@ def other_cases() -> Iterator[Case]:
 
 
 def all_cases(r: random.Random) -> Iterator[Case]:
-    for group in (provider_cases(), login_cases(), auth_cases(), catalog_cases(), doctor_cases(), update_cases(), oauth_cases(), mcp_cases(), session_cases(r), other_cases()):
+    for group in (provider_cases(), login_cases(), auth_cases(), catalog_cases(), doctor_cases(), update_cases(), oauth_cases(), mcp_cases(), session_cases(r), mode_cases(), other_cases()):
         yield from group

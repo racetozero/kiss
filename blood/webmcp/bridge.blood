@@ -65,7 +65,7 @@ priv enum Job {
 }
 
 pub struct Bridge {
-    pub config: Config
+    priv config: Mutex<Config>
     priv jobs: std.sync.Channel<Job>
     priv state: Mutex<State>
     /// Ends the task of a connection, by its epoch.
@@ -73,13 +73,17 @@ pub struct Bridge {
 }
 
 pub fn Bridge.new(config: Config) -> Bridge {
-    Bridge { config: config.clone(), jobs: std.sync.Channel.new<Job>(0), state: Mutex.new(State { callers: Vec.new_linear<Caller>() }), stops: core.Stops.new() }
+    Bridge { config: Mutex.new(config.clone()), jobs: std.sync.Channel.new<Job>(0), state: Mutex.new(State { callers: Vec.new_linear<Caller>() }), stops: core.Stops.new() }
 }
+
+/// Sets the settings of the next connections. An open one keeps those that it began with.
+pub fn Bridge.configure(b: Bridge, config: Config) { b.config.with { mut c => c = config.clone() } }
 
 /// Call it after [[Bridge.run]] has returned.
 pub fn Bridge.release(move b: Bridge) {
     b.state.with { mut st => reset(mut st, CANCELLED) }
-    let Bridge { jobs, state, stops, .. } = move b
+    let Bridge { config, jobs, state, stops } = move b
+    let _ = Mutex.into_inner(move config)
     stops.release()
     std.sync.Channel.release(move jobs)
     let State { callers, attempt, waker, .. } = Mutex.into_inner(move state)
