@@ -43,6 +43,6 @@ test "dark theme uses catppuccin mocha" {
 }
 
 test "a theme without colors says what to add" {
-    let .Err(e) = (try Theme.parse("{\"name\":\"x\"}")) else { return }
-    assert e.message.contains("\"colors\" object")
+    let message = try { Theme.parse("{\"name\":\"x\"}")?.name } catch { ThemeError { message } => message }
+    assert message.contains("\"colors\" object")
 }

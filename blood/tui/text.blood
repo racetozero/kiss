@@ -13,12 +13,35 @@ priv fn display_width_bytes(b: [u8]) -> u64 {
     let n = b.len()
     let width: u64 = 0
     let from: u64 = 0
-    loop {
-        let esc = b.find_byte(from, n, ESC)
-        width += text_width(b[from..esc])
-        if esc == n { return width }
-        from = ansi_sequence_end(b, esc)
+    while from < n {
+        let at = printable_end(b, from)
+        width += at - from
+        if at == n { break }
+        if b[at] == ESC {
+            from = ansi_sequence_end(b, at)
+            continue
+        }
+        // Take the last printable character too: what follows can join it.
+        let start = if at > from { at - 1 } else { at }
+        let esc = b.find_byte(at, n, ESC)
+        width = width - (at - start) + text_width(b[start..esc])
+        from = esc
     }
+    width
+}
+
+/// The end of the run of printable ASCII that starts at `from`.
+@overflow(wrap)
+priv fn printable_end(b: [u8], from: u64) -> u64 {
+    let n = b.len()
+    let at = from
+    while at + 8 <= n {
+        let w = std.bytes.load_u64_le(b, at)
+        if (w | (w + 0x0101_0101_0101_0101) | (w - 0x2020_2020_2020_2020)) & 0x8080_8080_8080_8080 != 0 { break }
+        at += 8
+    }
+    while at < n && b[at] >= 0x20 && b[at] < 0x7F { at += 1 }
+    at
 }
 
 pub fn strip_ansi(s: str) -> str {

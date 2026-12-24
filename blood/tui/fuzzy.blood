@@ -113,6 +113,7 @@ priv fn greedy_from<T: Letter + Copy>(query: [u32], candidate: [T], start: u64) 
 /// matches. Higher is better; `.None` is no match.
 pub fn fuzzy_score(query: str, candidate: str) -> Option<i64> { PreparedFuzzyQuery.new(query).score(candidate) }
 
+@derive(Copy)
 priv struct Ranked { index: u64, len: u64, score: i64 }
 
 /// The positions of the candidates that match `query`, best match first. Equal scores prefer the

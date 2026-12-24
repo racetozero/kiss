@@ -244,7 +244,7 @@ def documents(paths: list[str]) -> list[str]:
 def without_backends(text: str) -> str:
     """Take out what needs the highlight and diagram packages, which `tui` only stubs for now."""
     text = re.sub(r"^([ >\t]*)(```+|~~~+)[ \t]*[^\s`~][^\n`]*", r"\1\2zzz", text, flags=re.M)
-    return text.replace("$", "S")
+    return text.replace("```rs", "```zz").replace("$", "S")
 
 
 def markdown_cases(paths: list[str]) -> tuple[list[str], list[str]]:

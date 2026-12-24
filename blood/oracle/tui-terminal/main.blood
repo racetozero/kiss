@@ -7,7 +7,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let failed = provide { tui.TerminalIo } {
         try {
             let raw = tui.RawMode.enter()?
-            defer raw.leave()
+            defer { let _ = raw.leave() }
             let size = tui.terminal_size()
             let r = tui.DiffRenderer.new()
             let rows: Vec<str> = ["size ${size.0} ${size.1}", "prompt ${tui.CURSOR_MARKER}"]

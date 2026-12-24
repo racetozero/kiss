@@ -224,7 +224,8 @@ priv fn Editor.split_line(mut e: Editor) {
 
 /// `row` is at most the number of lines.
 priv fn Editor.insert_line(mut e: Editor, row: u64, move line: str) {
-    try { e.state.lines.insert(row, move line)? } catch { NotFound { .. } => () }
+    let done = try e.state.lines.insert(row, move line)
+    assert done.is_ok()
 }
 
 /// `row` is less than the number of lines.

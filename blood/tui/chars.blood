@@ -24,7 +24,10 @@ priv fn char_start_before(b: [u8], to: u64) -> u64 {
 }
 
 @inline
-priv fn is_whitespace(c: u32) -> bool { std.text.is_whitespace(std.text.Char(c)) }
+priv fn is_whitespace(c: u32) -> bool {
+    if c < 0x80 { return c == ' ' || (c >= 0x09 && c <= 0x0D) }
+    std.text.is_whitespace(std.text.Char(c))
+}
 
 /// C0 and C1 control characters.
 @inline

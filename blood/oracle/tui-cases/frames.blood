@@ -1,7 +1,7 @@
 /// The random walk of frames that `oracle/rust-tui` also makes.
 namespace oracle.tui
 
-priv struct Rng { state: u64 }
+@derive(Copy) priv struct Rng { state: u64 }
 
 @overflow(wrap)
 priv fn Rng.next(mut r: Rng, bound: u64) -> u64 {

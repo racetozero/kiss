@@ -27,6 +27,7 @@ priv fn fnv(mut hash: u64, bytes: [u8]) {
     for b in bytes { hash = (hash ^ b.to_u64()) * 0x0100_0000_01b3 }
 }
 
+@derive(Copy)
 priv struct Walk { seed: u64 }
 
 @overflow(wrap)

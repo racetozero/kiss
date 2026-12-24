@@ -409,7 +409,7 @@ priv fn starts_html_block(b: [u8], at: u64) -> bool {
     while end < b.len() && is_alnum(b[end]) { end += 1 }
     if end == from || end - from > 10 { return false }
     let name: str = " "
-    for i in from..end { name.push_byte(b[i] | 0x20) }
+    for i in from..end { name.push_byte((b[i] | 0x20) & 0x7F) }
     name.push(" ")
     if !HTML_TAGS.contains(name) { return false }
     if end >= b.len() { return true }
@@ -462,6 +462,7 @@ priv fn scan_email(b: [u8], at: u64) -> Option<u64> {
 }
 
 /// Offsets before which a scan for the end of an inline HTML construct always fails.
+@derive(Copy)
 priv struct HtmlGuard { cdata: u64 = 0, processing: u64 = 0, declaration: u64 = 0, comment: u64 = 0 }
 
 /// The offset after an HTML comment, declaration or CDATA section. `at` is after the `<!`.

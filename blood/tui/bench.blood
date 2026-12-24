@@ -24,9 +24,10 @@ pub fn bench_tui_ansi_width_2000(mut b: std.perf.Bencher) -> u64 {
 pub fn bench_tui_renderer_full_1800(mut b: std.perf.Bencher) -> u64 {
     let lines = bench_lines(1_800)
     let sum: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(262_144)
     while b.step() {
         let r = DiffRenderer.new()
-        let out = std.bytes.Bytes.with_capacity(262_144)
+        out.clear()
         out.push_bytes(r.render_frame(lines, 120, 40))
         sum += out.len()
     }
@@ -65,5 +66,56 @@ pub fn bench_tui_renderer_resize_1800(mut b: std.perf.Bencher) -> u64 {
         wide = !wide
         sum += r.render_frame(lines, if wide { 120 } else { 100 }, 40).len()
     }
+    sum
+}
+
+priv const STREAMED: str = "This is a deterministic streaming paragraph with **bold text**, `code`, and a [link](https://example.com).\n\n"
+
+pub fn bench_tui_markdown_full_40k(mut b: std.perf.Bencher) -> u64 {
+    let markdown = STREAMED.repeat(400)
+    let r = MarkdownRenderer.new(Theme.dark())
+    let sum: u64 = 0
+    while b.step() { sum += r.render_with_state(markdown, 100, false, .Off).len() }
+    sum
+}
+
+pub fn bench_tui_markdown_growing_40k_200(mut b: std.perf.Bencher) -> u64 {
+    let markdown = STREAMED.repeat(400)
+    let r = MarkdownRenderer.new(Theme.dark())
+    let sum: u64 = 0
+    while b.step() {
+        for part in 1u64..=200 { sum += r.render_with_state(markdown[0..markdown.len() * part / 200], 100, true, .Off).len() }
+    }
+    sum
+}
+
+pub fn bench_tui_markdown_incremental_40k_200(mut b: std.perf.Bencher) -> u64 {
+    let markdown = STREAMED.repeat(400)
+    let r = MarkdownRenderer.new(Theme.dark())
+    let cache = StreamingMarkdownCache.new()
+    let sum: u64 = 0
+    while b.step() {
+        for part in 1u64..=200 { sum += cache.render(r, markdown[0..markdown.len() * part / 200], 100, .Off).len() }
+    }
+    sum
+}
+
+pub fn bench_tui_table_render(mut b: std.perf.Bencher) -> u64 {
+    let row = "| Example | This is a deliberately long line of text that keeps going across the table cell to show how a table renders when its content is much wider than the column heading. |\n"
+    let source = "| Column | Long line |\n|---|---|\n${row.repeat(20)}"
+    let r = MarkdownRenderer.new(Theme.dark())
+    let sum: u64 = 0
+    while b.step() { sum += r.render(source, 80).len() }
+    sum
+}
+
+/// Meaningful once `highlight` is not a stub.
+pub fn bench_tui_markdown_syntax_rust_200(mut b: std.perf.Bencher) -> u64 {
+    let markdown: str = "```rust\n"
+    for i in 0u64..200 { markdown.push("fn item_$i() -> usize { $i }\n") }
+    markdown.push("```")
+    let r = MarkdownRenderer.new(Theme.dark())
+    let sum: u64 = 0
+    while b.step() { sum += r.render(markdown, 100).len() }
     sum
 }

@@ -10,6 +10,7 @@ priv const BACKENDS_STUBBED: bool = true
 
 namespace highlight
 
+@derive(Copy)
 pub enum ThemeName {
     Mocha
     Latte

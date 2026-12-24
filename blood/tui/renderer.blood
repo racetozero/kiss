@@ -34,6 +34,7 @@ pub trait FrozenRows {
 }
 
 /// A frame without frozen rows.
+@derive(Copy)
 priv struct NoRows {}
 priv impl FrozenRows for NoRows {
     fn count(_r: Self) -> u64 { 0 }
@@ -241,14 +242,12 @@ priv fn DiffRenderer.render<F: FrozenRows, L: Lines>(mut r: DiffRenderer, frozen
     // The rows before `same` are the same as in the previous frame.
     let count = lines.count()
     let same = if reusable { same_rows(r.held, lines, std.num.min(count, held)) } else { 0 }
-    let wide = false
-    for i in same..count {
+    let wide = for i in same..count {
         let line = lines.line(i)
         let unchanged = reusable && i < held && std.bytes.eq(r.held.source(i), line)
-        if !unchanged && line.len() > width && display_width(line) > width {
-            wide = true
-            break
-        }
+        if !unchanged && line.len() > width && display_width(line) > width { break true }
+    } else {
+        false
     }
 
     let wrapped: Vec<str> = []
@@ -343,7 +342,6 @@ priv struct Change { first: u64, last: u64, cursor: Option<Position> }
 priv fn DiffRenderer.prepare<L: Lines>(mut r: DiffRenderer, lines: L, start: u64, viewport_top: u64, offset: u64, width: u64, reusable: bool) -> Change {
     let held = r.held.rows.len()
     let change = Change { first: std.u64.MAX, last: 0, cursor: .None }
-    let marker_len = CURSOR_MARKER.len()
     r.next.clear()
     for i in start..lines.count() {
         let line = lines.line(i)

@@ -14,7 +14,7 @@ priv const WORKING_FRAMES: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴"
 priv const MAX_TITLE_CHARS: u64 = 48
 
 /// `struct termios`, which no field of matters here.
-@repr(C) @derive(Copy)
+@repr(C)
 priv struct Termios { words: [u64; 16] }
 
 priv shareable extern service TermiosSys {
@@ -78,7 +78,7 @@ pub fn RawMode.enter() -> RawMode needs { TerminalIo } fails { TerminalError } {
         let _ = TermiosSys.tcgetattr(0, mut mode)?
         // Register before the switch: the snapshot must hold the mode to go back to.
         let _ = std.os.ExitCleanup.register(1, "$RESTORE_SEQUENCE$STATUS_CRASHED", 0, 1)?
-        let raw = mode
+        let raw = mode.clone()
         TermiosSys.cfmakeraw(mut raw)
         let _ = TermiosSys.tcsetattr(0, std.os.TCSANOW, raw)?
     } catch {
@@ -88,7 +88,7 @@ pub fn RawMode.enter() -> RawMode needs { TerminalIo } fails { TerminalError } {
         }
     }
     let raw = RawMode { saved: mode }
-    errdefer raw.leave()
+    errdefer { let _ = raw.leave() }
     let out = std.bytes.Bytes.new()
     out.push_str(ENTER_SEQUENCE)
     push_title(mut out, 0, "")
@@ -97,13 +97,14 @@ pub fn RawMode.enter() -> RawMode needs { TerminalIo } fails { TerminalError } {
     raw
 }
 
-/// Gives the terminal back as [[RawMode.enter]] found it.
-pub fn RawMode.leave(move r: RawMode) needs { TerminalIo } {
+/// Gives the terminal back as [[RawMode.enter]] found it. Returns whether the terminal took that; a
+/// closed one does not, and then nothing is left to do.
+pub fn RawMode.leave(move r: RawMode) -> bool needs { TerminalIo } {
     let RawMode { saved } = move r
-    // Nothing is left to do when the terminal is gone.
-    let _ = try write_terminal(RESTORE_SEQUENCE)
-    let _ = try TermiosSys.tcsetattr(0, std.os.TCSANOW, saved)
+    let written = (try write_terminal(RESTORE_SEQUENCE)).is_ok()
+    let cooked = (try TermiosSys.tcsetattr(0, std.os.TCSANOW, saved)).is_ok()
     let _ = std.os.ExitCleanup.clear()
+    written && cooked
 }
 
 /// Writes bytes for the terminal, such as a frame.
