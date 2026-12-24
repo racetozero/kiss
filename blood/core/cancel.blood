@@ -43,3 +43,50 @@ pub fn Cancel.run(c: Cancel, body: () -> ()) needs { std.tasks.Tasks } {
         watcher.join_ok()
     }
 }
+
+/// Tasks of one scope that can be ended one by one, by a number that is used only once.
+///
+/// `Task.cancel` does not do this: it cancels the whole scope that the task belongs to, with every
+/// other task in it. Call [[Stops.add]] before the `fork`, and [[Stops.run]] in the task.
+pub struct Stops { priv live: Mutex<Vec<Stop>> }
+
+priv struct Stop { number: u64, handle: Cancel }
+
+pub fn Stops.new() -> Stops { Stops { live: Mutex.new(Vec.new_linear<Stop>()) } }
+
+pub fn Stops.release(move s: Stops) {
+    let Stops { live } = move s
+    Vec.drain_with(Mutex.into_inner(move live)) { move x => release_stop(move x) }
+}
+
+priv fn release_stop(move x: Stop) {
+    let Stop { handle, .. } = move x
+    handle.release()
+}
+
+pub fn Stops.add(s: Stops, number: u64) { s.live.with { mut list => list.push_linear(Stop { number, handle: Cancel.new() }) } }
+
+/// Ends the task `number`. A task that has not started yet starts cancelled, and one that is over
+/// feels nothing.
+pub fn Stops.stop(s: Stops, number: u64) {
+    s.live.with { mut list => if list.find_index({ x => x.number == number }) is .Some(i) { list[i].handle.cancel() } }
+}
+
+/// The handle of the task `number`, for [[Stops.run]].
+pub fn Stops.enter(s: Stops, number: u64) -> Cancel {
+    s.live.with { mut list => if list.find_index({ x => x.number == number }) is .Some(i) { list[i].handle.share() } else { Cancel.new() } }
+}
+
+pub fn Stops.leave(s: Stops, number: u64) {
+    let gone = s.live.with { mut list => if list.find_index({ x => x.number == number }) is .Some(i) { (try list.remove(i)).ok() } else { Option<Stop>.None } }
+    if move gone is .Some(x) { release_stop(move x) }
+}
+
+/// Runs `body` in a scope that [[Stops.stop]] ends.
+@inline
+pub fn Stops.run(s: Stops, number: u64, body: () -> ()) needs { std.tasks.Tasks } {
+    let own = s.enter(number)
+    own.run() { body() }
+    own.release()
+    s.leave(number)
+}

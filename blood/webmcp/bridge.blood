@@ -68,16 +68,19 @@ pub struct Bridge {
     pub config: Config
     priv jobs: std.sync.Channel<Job>
     priv state: Mutex<State>
+    /// Ends the task of a connection, by its epoch.
+    priv stops: core.Stops
 }
 
 pub fn Bridge.new(config: Config) -> Bridge {
-    Bridge { config: config.clone(), jobs: std.sync.Channel.new<Job>(0), state: Mutex.new(State { callers: Vec.new_linear<Caller>() }) }
+    Bridge { config: config.clone(), jobs: std.sync.Channel.new<Job>(0), state: Mutex.new(State { callers: Vec.new_linear<Caller>() }), stops: core.Stops.new() }
 }
 
 /// Call it after [[Bridge.run]] has returned.
 pub fn Bridge.release(move b: Bridge) {
     b.state.with { mut st => reset(mut st, CANCELLED) }
-    let Bridge { jobs, state, .. } = move b
+    let Bridge { jobs, state, stops, .. } = move b
+    stops.release()
     std.sync.Channel.release(move jobs)
     let State { callers, attempt, waker, .. } = Mutex.into_inner(move state)
     drop_callers(move callers)
@@ -96,24 +99,25 @@ pub fn Bridge.run(b: Bridge, client: ai.Client) needs { ai.Io } {
         let workers = Vec.new_linear<Worker>()
         while (try b.jobs.recv()).ok() is .Some(job) {
             match job {
-                .Start(epoch) => workers.push_linear(Worker { epoch, task: fork { connection(b, client, epoch) } })
-                .Stop(epoch) => if take_worker(mut workers, epoch) is .Some(t) { std.tasks.Task.cancel(move t) }
-                .Done(epoch) => if take_worker(mut workers, epoch) is .Some(t) { t.join_ok() }
+                .Start(epoch) => {
+                    b.stops.add(epoch)
+                    workers.push_linear(Worker { epoch, task: fork { connection(b, client, epoch) } })
+                }
+                .Stop(epoch) => b.stops.stop(epoch)
+                .Done(epoch) => {
+                    let at = workers.find_index { w => w.epoch == epoch }
+                    if at is .Some(i) && move (try workers.remove(i)) is .Ok(w) { end_worker(b, move w) }
+                }
             }
         }
-        Vec.drain_with(move workers) { move w =>
-            let Worker { task, .. } = move w
-            std.tasks.Task.cancel(move task)
-        }
+        Vec.drain_with(move workers) { move w => end_worker(b, move w) }
     }
 }
 
-priv fn take_worker(mut workers: Vec<Worker>, epoch: u64) -> Option<std.tasks.Task<(), std.tasks.NoError>> {
-    let .Some(at) = workers.find_index { w => w.epoch == epoch } else { return .None }
-    let found = (try workers.remove(at)).ok()
-    let .Some(w) = move found else { return .None }
-    let Worker { task, .. } = move w
-    .Some(move task)
+priv fn end_worker(b: Bridge, move w: Worker) needs { std.tasks.Tasks } {
+    let Worker { epoch, task } = move w
+    b.stops.stop(epoch)
+    task.join_ok()
 }
 
 /// Ends the connection, and lets [[Bridge.run]] return. Later connects fail.
