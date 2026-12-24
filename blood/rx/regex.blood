@@ -83,7 +83,7 @@ pub fn Regex.compile(pattern: str, options: Options) -> Regex fails { Error } {
     let program = build_program(trees, root, options.size_limit) catch {
         TooBig {} => fail Error { message: "compiled regex exceeds size limit of ${options.size_limit}" }
     }
-    Regex.of(move program, trees, root)
+    Regex.from_program(move program, trees, root)
 }
 
 /// `text` with every character that has a meaning in a pattern escaped.
@@ -96,7 +96,7 @@ pub fn escape(text: str) -> str {
     out.into_str_lossy()
 }
 
-priv fn Regex.of(move program: Program, trees: Trees, root: u32) -> Regex {
+fn Regex.from_program(move program: Program, trees: Trees, root: u32) -> Regex {
     let looks: u32 = 0
     for s in program.states {
         if s is .Look { look, .. } { looks |= look.bit() }

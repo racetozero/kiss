@@ -114,6 +114,7 @@ priv fn texts_of(trees: Trees, at: u32) -> Texts {
             }
             Texts { exact, need }
         }
+        .Capture { .. } | .Around { .. } | .Back { .. } => nothing
     }
 }
 

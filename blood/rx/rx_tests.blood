@@ -90,3 +90,27 @@ test "many different states do not change the answers" {
     let n = text.len()
     assert m.is_match(re, text) == (text[n - 16] == 'a')
 }
+
+priv fn ecma(pattern: str, text: str) -> str {
+    let re = EcmaRegex.compile(pattern) catch { NotARegex {} => return "refused" }
+    let m = re.matcher()
+    let found = m.is_match(re, text) catch { TooHard {} => return "too hard" }
+    if found { "yes" } else { "no" }
+}
+
+test "JavaScript patterns keep their own classes" {
+    assert ecma("^\\d+$$", "123") == "yes" && ecma("^\\d+$$", "\u{663}") == "no"
+    assert ecma("^\\s$$", "\u{feff}") == "yes" && ecma("^\\w$$", "é") == "no"
+    assert ecma("^.$$", "\u{2028}") == "no" && ecma("^[[a]$$", "[") == "yes" && ecma("^\\cA$$", "\u{1}") == "yes"
+    for refused in ["(", "a**", "\\a", "[b-a]", "(?-u)a", "(?:)*", "\\1(", "(?<x>a)(?<x>b)"] { assert ecma(refused, "a") == "refused" }
+}
+
+test "look-around and backreferences" {
+    assert ecma("^(?!foo).*$$", "food") == "no" && ecma("^(?!foo).*$$", "bar") == "yes"
+    assert ecma("(?<=a|bc)x", "bcx") == "yes" && ecma("(?<!a)b", "ab") == "no"
+    assert ecma("^(\\w)(\\w)?\\2\\1$$", "abba") == "yes" && ecma("^(\\w)(\\w)?\\2\\1$$", "abab") == "no"
+    assert ecma("^(?:(?<n>a)|(?<n>b))\\k<n>$$", "bb") == "yes"
+    // An empty loop ends, and an endless search gives up.
+    assert ecma("^(?=(a*)*)b", "b") == "yes"
+    assert ecma("^(?=(a+)+$$)", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab") == "too hard"
+}

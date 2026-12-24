@@ -128,6 +128,8 @@ priv fn Builder.node(mut b: Builder, trees: Trees, at: u32, next: u32) -> u32 fa
             for _ in 0u32..left { to = b.node(trees, body, to)? }
             to
         }
+        // Only `translate_fancy` makes these, and its trees go to `Backtracker`.
+        .Capture { .. } | .Around { .. } | .Back { .. } => next
     }
 }
 

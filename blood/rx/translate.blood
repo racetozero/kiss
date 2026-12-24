@@ -32,6 +32,11 @@ priv enum Tree {
     Repeat { min: u32, max: Option<u32>, body: u32 }
     Concat(Vec<u32>)
     Alt(Vec<u32>)
+    /// The rest needs a [[Backtracker]].
+    Capture { number: u32, body: u32 }
+    Around { around: Around, body: u32 }
+    /// The text of the first of these groups that took part in the match, or nothing.
+    Back { numbers: Vec<u32>, is_folded: bool }
 }
 
 /// The nodes of a tree; children come before their parents.
@@ -48,6 +53,7 @@ fn Trees.add(mut t: Trees, move node: Tree) -> u32 {
         .Repeat { body, .. } => t.is_blank[body.to_u64()]
         .Concat(parts) => t.all_blank(parts)
         .Alt(parts) => t.all_blank(parts)
+        .Capture { .. } | .Around { .. } | .Back { .. } => false
     }
     t.nodes.push(move node)
     t.is_blank.push(is_blank)
@@ -69,6 +75,8 @@ struct Mode {
     dot_all: bool
     unicode: bool
     crlf: bool
+    /// `\d`, `\w`, `\s` and `.` mean what they mean in JavaScript.
+    is_ecma: bool = false
 }
 
 fn Mode.with(m: Mode, f: Flags) -> Mode {
@@ -78,6 +86,7 @@ fn Mode.with(m: Mode, f: Flags) -> Mode {
         dot_all: f.dot_all ?? m.dot_all
         unicode: f.unicode ?? m.unicode
         crlf: f.crlf ?? m.crlf
+        is_ecma: m.is_ecma
     }
 }
 
@@ -86,10 +95,18 @@ priv struct Translator {
     mode: Mode
     /// Whether the pattern may match only valid UTF-8.
     utf8: bool
+    is_fancy: bool
 }
 
 priv fn translate(ast: Ast, root: u32, mode: Mode, utf8: bool) -> (Trees, u32) fails { Fault } {
-    let t = Translator { trees: Trees { nodes: [], is_blank: [] }, mode, utf8 }
+    let t = Translator { trees: Trees { nodes: [], is_blank: [] }, mode, utf8, is_fancy: false }
+    let top = t.visit(ast, root)?
+    (move t.trees, top)
+}
+
+/// For a tree of [[parse_fancy]], with the captures that its backreferences need.
+priv fn translate_fancy(ast: Ast, root: u32, mode: Mode) -> (Trees, u32) fails { Fault } {
+    let t = Translator { trees: Trees { nodes: [], is_blank: [] }, mode, utf8: true, is_fancy: true }
     let top = t.visit(ast, root)?
     (move t.trees, top)
 }
@@ -132,12 +149,26 @@ priv fn Translator.visit(mut t: Translator, ast: Ast, at: u32) -> u32 fails { Fa
             if lo == 1 && hi == .Some(1) { return sub }
             t.trees.add(.Repeat { min: lo, max: hi, body: sub })
         }
-        .Group { flags, body } => {
+        .Group { flags, capture, body } => {
             let before = t.mode
             if flags is .Some(f) { t.mode = t.mode.with(f) }
             let sub = t.visit(ast, body)?
             t.mode = before
-            sub
+            if t.is_fancy && capture > 0 { t.trees.add(.Capture { number: capture, body: sub }) } else { sub }
+        }
+        .Around(around, body) => {
+            let before = t.mode
+            let sub = t.visit(ast, body)?
+            t.mode = before
+            t.trees.add(.Around { around, body: sub })
+        }
+        .Back(number) => t.trees.add(.Back { numbers: [number], is_folded: t.mode.fold })
+        .BackName(name) => {
+            let numbers: Vec<u32> = []
+            for n in ast.names {
+                if n.0 == name { numbers.push(n.1) }
+            }
+            t.trees.add(.Back { numbers, is_folded: t.mode.fold })
         }
         .Alt(parts) => {
             let subs: Vec<u32> = []
@@ -173,6 +204,11 @@ priv fn Translator.visit_char(mut t: Translator, s: Scalar) -> u32 fails { Fault
 }
 
 priv fn Translator.visit_dot(mut t: Translator, span: Span) -> u32 fails { Fault } {
+    if t.mode.is_ecma {
+        let line = Class.of([(10, 10), (13, 13), (0x2028, 0x2029)], false)
+        line.negate()
+        return t.class(move line)
+    }
     if t.utf8 && !t.mode.unicode { fail fault("pattern can match invalid UTF-8", span) }
     let c = Class.new(!t.mode.unicode)
     if !t.mode.dot_all {
@@ -214,7 +250,22 @@ priv fn Translator.check_utf8(t: Translator, c: Class, span: Span) fails { Fault
     }
 }
 
+priv const ECMA_SPACES: Vec<(u32, u32)> = [
+    (9, 13), (32, 32), (0xA0, 0xA0), (0x1680, 0x1680), (0x2000, 0x200A), (0x2028, 0x2029),
+    (0x202F, 0x202F), (0x205F, 0x205F), (0x3000, 0x3000), (0xFEFF, 0xFEFF),
+]
+
 priv fn Translator.perl_class(t: Translator, p: PerlClass) -> Class fails { Fault } {
+    if t.mode.is_ecma {
+        let c = Class.new(false)
+        match p.kind {
+            .Digit => c.ranges = [('0', '9')]
+            .Space => c.ranges = ECMA_SPACES.clone()
+            .Word => c.ranges = [('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')]
+        }
+        t.finish_class(mut c, p.negated, p.span)?
+        return c
+    }
     let c = if t.mode.unicode {
         match p.kind {
             .Digit => table("g:Decimal_Number") ?? Class.new(false)

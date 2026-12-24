@@ -90,8 +90,14 @@ priv enum Node {
     Prop(Property)
     Class { negated: bool, body: u32 }
     Repeat { min: u32, max: Option<u32>, body: u32 }
-    /// `flags` belongs to `(?flags:..)`. Captures and plain groups look the same.
-    Group { flags: Option<Flags>, body: u32 }
+    /// `flags` belongs to `(?flags:..)`. `capture` counts from 1, and is 0 for a plain group.
+    Group { flags: Option<Flags>, capture: u32, body: u32 }
+    /// Look-ahead or look-behind, which only [[parse_fancy]] reads.
+    Around(Around, u32)
+    /// `\1`, for [[parse_fancy]].
+    Back(u32)
+    /// `\k<name>`, for [[parse_fancy]].
+    BackName(str)
     Alt(Vec<u32>)
     Concat(Vec<u32>)
 }
@@ -101,6 +107,29 @@ priv struct Ast {
     spans: Vec<Span>
     items: Vec<Item>
     item_spans: Vec<Span>
+    /// The named groups and their numbers.
+    names: Vec<(str, u32)>
+}
+
+priv fn has_name(a: Ast, name: str) -> bool {
+    for n in a.names {
+        if n.0 == name { return true }
+    }
+    false
+}
+
+@derive(Copy)
+struct Around {
+    is_behind: bool
+    is_negated: bool
+}
+
+@derive(Copy)
+priv enum GroupKind {
+    Plain
+    Capture(u32)
+    Flags(Flags)
+    Around(Around)
 }
 
 /// Expressions side by side, before they become a node.
@@ -110,7 +139,7 @@ priv struct Run {
 }
 
 priv enum Open {
-    Group { before: Run, span: Span, flags: Option<Flags>, was_spaced: bool }
+    Group { before: Run, span: Span, kind: GroupKind, was_spaced: bool }
     Alt(Run)
 }
 
@@ -130,6 +159,9 @@ priv struct Parser {
     groups: Vec<Open>
     classes: Vec<OpenClass>
     names: Vec<(str, Span)>
+    captures: u32
+    /// Whether look-around and backreferences are allowed.
+    is_fancy: bool
 }
 
 priv fn fault(why: str, span: Span) -> Fault { Fault { why: why.clone(), span, other: .None } }
@@ -239,17 +271,24 @@ priv fn Parser.finish_run(mut p: Parser, move r: Run) -> u32 {
     if parts.is_empty() { p.node(.Empty, span) } else { p.node(.Concat(move parts), span) }
 }
 
-priv fn parse(pattern: str) -> (Ast, u32) fails { Fault } {
+priv fn parse(pattern: str) -> (Ast, u32) fails { Fault } { parse_as(pattern, false)? }
+
+/// Also takes look-around, backreferences and equal names, which only [[Backtracker]] can match.
+priv fn parse_fancy(pattern: str) -> (Ast, u32) fails { Fault } { parse_as(pattern, true)? }
+
+priv fn parse_as(pattern: str, is_fancy: bool) -> (Ast, u32) fails { Fault } {
     let p = Parser {
         text: pattern
         pos: Pos { at: 0, line: 1, column: 1 }
         c: 0
         width: 0
         spaced: false
-        ast: Ast { nodes: [], spans: [], items: [], item_spans: [] }
+        ast: Ast { nodes: [], spans: [], items: [], item_spans: [], names: [] }
         groups: []
         classes: []
         names: []
+        captures: 0
+        is_fancy
     }
     p.seek(Pos { at: 0, line: 1, column: 1 })
     let run = p.new_run()
@@ -273,7 +312,14 @@ priv fn parse(pattern: str) -> (Ast, u32) fails { Fault } {
             '?' => p.parse_repeat(mut run, 0, .Some(1))?
             '*' => p.parse_repeat(mut run, 0, .None)?
             '+' => p.parse_repeat(mut run, 1, .None)?
-            '{' => p.parse_counted(mut run)?
+            '{' => {
+                if p.is_fancy && !p.is_count(run) {
+                    let n = p.parse_primitive()?
+                    run.parts.push(n)
+                } else {
+                    p.parse_counted(mut run)?
+                }
+            }
             _ => {
                 let n = p.parse_primitive()?
                 run.parts.push(n)
@@ -328,12 +374,18 @@ priv fn Parser.open_group(mut p: Parser, move run: Run) -> Run fails { Fault } {
     let open = p.char_span()
     let _ = p.bump()
     p.bump_space()
-    if p.bump_if("?=") || p.bump_if("?!") || p.bump_if("?<=") || p.bump_if("?<!") {
-        fail fault("look-around, including look-ahead and look-behind, is not supported", p.since(open.from))
+    if p.around() is .Some(around) {
+        if !p.is_fancy {
+            fail fault("look-around, including look-ahead and look-behind, is not supported", p.since(open.from))
+        }
+        p.groups.push(.Group { before: move run, span: open, kind: .Around(around), was_spaced: p.spaced })
+        return p.new_run()
     }
     let inner = p.here()
-    let flags: Option<Flags> = .None
+    let kind: GroupKind = .Plain
     if p.bump_if("?P<") || p.bump_if("?<") {
+        p.captures += 1
+        kind = .Capture(p.captures)
         p.parse_name()?
     } else if p.bump_if("?") {
         if p.is_end() { fail fault("unclosed group", open) }
@@ -349,12 +401,23 @@ priv fn Parser.open_group(mut p: Parser, move run: Run) -> Run fails { Fault } {
             out.parts.push(p.node(.Flags(set), p.since(open.from)))
             return out
         }
-        flags = .Some(set)
+        kind = .Flags(set)
+    } else {
+        p.captures += 1
+        kind = .Capture(p.captures)
     }
     let was_spaced = p.spaced
-    if flags is .Some(f) && f.spaced is .Some(on) { p.spaced = on }
-    p.groups.push(.Group { before: move run, span: open, flags, was_spaced })
+    if kind is .Flags(f) && f.spaced is .Some(on) { p.spaced = on }
+    p.groups.push(.Group { before: move run, span: open, kind, was_spaced })
     p.new_run()
+}
+
+priv fn Parser.around(mut p: Parser) -> Option<Around> {
+    if p.bump_if("?=") { return .Some(Around { is_behind: false, is_negated: false }) }
+    if p.bump_if("?!") { return .Some(Around { is_behind: false, is_negated: true }) }
+    if p.bump_if("?<=") { return .Some(Around { is_behind: true, is_negated: false }) }
+    if p.bump_if("?<!") { return .Some(Around { is_behind: true, is_negated: true }) }
+    .None
 }
 
 priv fn Parser.close_group(mut p: Parser, move run: Run) -> Run fails { Fault } {
@@ -363,11 +426,17 @@ priv fn Parser.close_group(mut p: Parser, move run: Run) -> Run fails { Fault } 
     let body = p.finish_branches(move run)
     let .Some(top) = p.groups.try_pop() else { fail fault("unopened group", closing) }
     match move top {
-        .Group { before, span, flags, was_spaced } => {
+        .Group { before, span, kind, was_spaced } => {
             p.spaced = was_spaced
             let _ = p.bump()
             let out = move before
-            out.parts.push(p.node(.Group { flags, body }, p.since(span.from)))
+            let node: Node = match kind {
+                .Plain => .Group { flags: .None, capture: 0, body }
+                .Capture(n) => .Group { flags: .None, capture: n, body }
+                .Flags(f) => .Group { flags: .Some(f), capture: 0, body }
+                .Around(a) => .Around(a, body)
+            }
+            out.parts.push(p.node(move node, p.since(span.from)))
             out
         }
         .Alt(_) => fail fault("unopened group", closing)
@@ -396,7 +465,7 @@ priv fn Parser.parse_name(mut p: Parser) fails { Fault } {
     if p.is_end() { fail fault("unclosed capture group name", p.here()) }
     let start = p.pos
     while p.c != '>' {
-        if !is_name_char(p.c, p.pos == start) { fail fault("invalid capture group character", p.char_span()) }
+        if !is_name_char(p.c, p.pos == start) && !(p.is_fancy && p.c == '$') { fail fault("invalid capture group character", p.char_span()) }
         if !p.bump() { break }
     }
     let end = p.pos
@@ -405,6 +474,10 @@ priv fn Parser.parse_name(mut p: Parser) fails { Fault } {
     let name = p.text[start.at..end.at].clone()
     let span = Span { from: start, to: end }
     if name.is_empty() { fail fault("empty capture group name", Span { from: start, to: start }) }
+    if p.is_fancy {
+        p.ast.names.push((name.clone(), p.captures))
+        return
+    }
     for known in p.names {
         if known.0 == name {
             fail Fault { why: "duplicate capture group name", span, other: .Some(known.1) }
@@ -500,6 +573,24 @@ priv fn Parser.parse_counted(mut p: Parser, mut run: Run) fails { Fault } {
     p.push_repeat(mut run, min, max, body)
 }
 
+/// Whether `{` starts a count in `fancy-regex`. There it is plain text after another repetition, at
+/// the start of an expression, and when no count follows.
+priv fn Parser.is_count(p: Parser, run: Run) -> bool {
+    let last = run.parts.len()
+    if last == 0 || p.ast.nodes[run.parts[last - 1].to_u64()] is .Repeat { .. } { return false }
+    let at = p.pos.at + 1
+    let start = at
+    while at < p.text.len() && p.text.byte(at) >= '0' && p.text.byte(at) <= '9' { at += 1 }
+    let has_low = at > start
+    if at < p.text.len() && p.text.byte(at) == ',' {
+        at += 1
+        while at < p.text.len() && p.text.byte(at) >= '0' && p.text.byte(at) <= '9' { at += 1 }
+    } else if !has_low {
+        return false
+    }
+    at < p.text.len() && p.text.byte(at) == '}'
+}
+
 priv fn Parser.parse_decimal(mut p: Parser) -> u32 fails { Fault } {
     while !p.is_end() && std.text.is_whitespace(std.text.Char(p.c)) { let _ = p.bump() }
     let start = p.pos
@@ -527,6 +618,8 @@ priv fn Parser.parse_primitive(mut p: Parser) -> u32 fails { Fault } {
                 let span = c.span
                 p.node(.Prop(c.clone()), span)
             }
+            .Back(n, span) => p.node(.Back(n), span)
+            .BackName(name, span) => p.node(.BackName(name.clone()), span)
         }
     }
     let span = p.char_span()
@@ -546,6 +639,8 @@ priv enum Escape {
     Assert(Assert, Span)
     Perl(PerlClass)
     Prop(Property)
+    Back(u32, Span)
+    BackName(str, Span)
 }
 
 priv fn Escape.span(e: Escape) -> Span {
@@ -554,6 +649,8 @@ priv fn Escape.span(e: Escape) -> Span {
         .Assert(_, span) => span
         .Perl(c) => c.span
         .Prop(c) => c.span
+        .Back(_, span) => span
+        .BackName(_, span) => span
     }
 }
 
@@ -563,6 +660,23 @@ priv fn Parser.parse_escape(mut p: Parser) -> Escape fails { Fault } {
         fail fault("incomplete escape sequence, reached end of pattern prematurely", p.since(start))
     }
     let c = p.c
+    if p.is_fancy && p.classes.is_empty() {
+        if c >= '1' && c <= '9' {
+            let number: u32 = 0
+            while !p.is_end() && p.c >= '0' && p.c <= '9' {
+                number = std.num.min(number, 100_000u32) * 10 + (p.c - '0')
+                let _ = p.bump()
+            }
+            return .Back(number, p.since(start))
+        }
+        if p.bump_if("k<") {
+            let from = p.pos.at
+            while !p.is_end() && p.c != '>' { let _ = p.bump() }
+            let name = p.text[from..p.pos.at].clone()
+            let _ = p.bump()
+            return .BackName(move name, p.since(start))
+        }
+    }
     if c >= '0' && c <= '9' {
         fail fault("backreferences are not supported", Span { from: start, to: p.after() })
     }
@@ -594,6 +708,7 @@ priv fn Parser.parse_escape(mut p: Parser) -> Escape fails { Fault } {
     if c < 128 && !is_letter && c != '<' && c != '>' { return .Char(Scalar { c, span }) }
     match c {
         'a' => .Char(Scalar { c: 7, span })
+        'e' if p.is_fancy => .Char(Scalar { c: 27, span })
         'f' => .Char(Scalar { c: 12, span })
         't' => .Char(Scalar { c: 9, span })
         'n' => .Char(Scalar { c: 10, span })
@@ -854,7 +969,7 @@ priv fn Parser.parse_range(mut p: Parser) -> u32 fails { Fault } {
             .Char(s) => p.item(.Char(s), span)
             .Perl(c) => p.item(.Perl(c), span)
             .Prop(c) => p.item(.Prop(c.clone()), span)
-            .Assert(_, _) => fail fault("invalid escape sequence found in character class", span)
+            _ => fail fault("invalid escape sequence found in character class", span)
         }
     }
     if !p.bump_and_space() { fail p.unclosed_class() }
@@ -889,6 +1004,7 @@ priv fn check_nesting(ast: Ast, at: u32, depth: u32) fails { Fault } {
         }
         .Repeat { body, .. } => check_nesting(ast, body, deeper(ast.spans[i], depth)?)?
         .Group { body, .. } => check_nesting(ast, body, deeper(ast.spans[i], depth)?)?
+        .Around(_, body) => check_nesting(ast, body, deeper(ast.spans[i], depth)?)?
         .Alt(parts) => {
             let d = deeper(ast.spans[i], depth)?
             for x in parts { check_nesting(ast, x, d)? }
