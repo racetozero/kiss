@@ -1,0 +1,82 @@
+/// How a session reaches a model, and the change to another account when one is rate limited.
+namespace coding
+
+/// Sends the requests of a session: the turns of the agent, summaries, and side questions.
+pub shareable service Provider {
+    /// Sends one request, hands every event to `emit`, and returns the finished message, which says
+    /// itself whether it failed. To end it early, call it inside [[core.Cancel.run]].
+    fn stream(model: ai.Model, context: ai.Context, options: ai.StreamOptions, emit: ai.Event -> ()) -> ai.AssistantMessage from {};
+}
+
+/// Sends the requests to the provider of the model.
+pub layer Provider.Live(client: ai.Client): Provider needs { ai.Io } {
+    fn stream(model: ai.Model, context: ai.Context, options: ai.StreamOptions, emit: ai.Event -> ()) -> ai.AssistantMessage {
+        ai.stream(client, model, context, options, emit)
+    }
+}
+
+/// Learns that a request went on with another account.
+pub shareable service AccountEvents {
+    fn switched(change: ai.AccountSwitch);
+}
+
+/// Sends a request again with the next account when the active one is rate limited.
+///
+/// It holds back the event `Start` until the provider sends real output. When the first real event
+/// is a rate limit of an account in a pool, it makes the next ready account active and sends the
+/// same request again. The agent, the transcript and the session file never see the failed attempt.
+pub layer Provider.Failover(client: ai.Client, registry: ai.Registry): Provider needs { Provider, AccountEvents, ai.Io } {
+    fn stream(model: ai.Model, context: ai.Context, options: ai.StreamOptions, emit: ai.Event -> ()) -> ai.AssistantMessage {
+        let provider = registry.credential_provider(model.provider)
+        let accounts = if client.pool(provider) is .Some(pool) { pool.accounts.len() } else { 0 }
+        if accounts < 2 || options.credential is .None { return Provider.stream(model, context, options, emit) }
+        let now = options.clone()
+        let attempt: u64 = 0
+        loop {
+            attempt += 1
+            let start: Option<ai.AssistantMessage> = .None
+            let streaming = false
+            let failed_first = false
+            let message = Provider.stream(model, context, now, { e =>
+                if streaming {
+                    emit(e)
+                } else {
+                    match e {
+                        .Start(m) => { start = .Some(m.to_owned()) }
+                        .Error { .. } => { failed_first = true }
+                        _ => {
+                            if start is .Some(m) { emit(.Start(m)) }
+                            streaming = true
+                            emit(e)
+                        }
+                    }
+                }
+            })
+            if streaming { return message }
+            if failed_first && attempt < accounts && message.stop_reason != .Aborted {
+                let next = next_credential(client, registry, provider, now.credential, message)
+                if next is .Some(credential) {
+                    now.credential = .Some(credential.clone())
+                    continue
+                }
+            }
+            if start is .Some(m) { emit(.Start(m)) }
+            if failed_first { emit(.Error { reason: message.stop_reason, message }) }
+            return message
+        }
+    }
+}
+
+/// The credential of the next account when `message` is a rate limit of the one that was used.
+priv fn next_credential(client: ai.Client, registry: ai.Registry, provider: str, used: Option<ai.Credential>, message: ai.AssistantMessage) -> Option<ai.Credential> needs { ai.Io, AccountEvents } {
+    let failed = if used is .Some(c) { c.value().to_owned() } else { "" }
+    let .Some(why) = message.error_message else { return .None }
+    let .Some(hint) = ai.rate_limit_retry_after(why) else { return .None }
+    let change = client.mark_limited_and_rotate(provider, failed, hint) ?? return .None
+    let .Some(switch) = change else { return .None }
+    let found = client.resolve_credential(provider, registry.declared_keys) ?? return .None
+    let .Some(credential) = found else { return .None }
+    if credential.value() == failed { return .None }
+    AccountEvents.switched(switch)
+    .Some(credential.clone())
+}

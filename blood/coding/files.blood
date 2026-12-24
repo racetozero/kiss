@@ -64,6 +64,9 @@ pub fn ancestors(path: str) -> Vec<str> {
     out
 }
 
+/// Whether two paths have the same components.
+priv fn same_path(a: str, b: str) -> bool { a[..path_end(a, a.len())] == b[..path_end(b, b.len())] }
+
 /// The file name without its extension, and the extension without its dot.
 pub fn split_name(name: view str) -> (view str, view str) {
     let at = name.rfind(".") ?? 0

@@ -1,0 +1,144 @@
+/// The YAML header of skills and prompt templates.
+///
+/// Rust kiss reads it with the crate serde-saphyr. A key whose value has another type than kiss
+/// reads counts as absent, and YAML that is not a mapping has no keys.
+namespace coding
+
+/// The keys that skills and prompt templates have.
+pub struct FrontMatter {
+    pub name: Option<str> = .None
+    pub description: Option<str> = .None
+    pub argument_hint: Option<str> = .None
+    pub disable_model_invocation: bool = false
+}
+
+/// Splits a Markdown document into its header and the rest.
+pub fn split_front_matter(text: view str) -> (Option<view str>, view str) {
+    if !text.starts_with("---") { return (.None, text) }
+    let rest: view str = text[3..]
+    if rest.starts_with("\n") { rest = rest[1..] } else if rest.starts_with("\r\n") { rest = rest[2..] }
+    // The order of these ends decides when a text has several.
+    for end in ["\n---\n", "\n---\r\n", "\r\n---\r\n", "\r\n---\n"] {
+        if (try rest.find(end)).ok() is .Some(at) { return (.Some(rest[..at]), rest[at + end.len()..]) }
+    }
+    for end in ["\n---", "\r\n---"] {
+        if rest.ends_with(end) { return (.Some(rest[..rest.len() - end.len()]), rest[rest.len()..]) }
+    }
+    (.None, text)
+}
+
+/// What a plain scalar stands for in the core schema of YAML 1.2.
+@derive(Eq, Copy)
+priv enum ScalarType {
+    Text
+    True
+    False
+    Null
+    Number
+    /// `.inf`, `.nan` and numbers that do not fit. serde-saphyr refuses them where the type is open.
+    NotFinite
+}
+
+/// Reads the header `text`.
+pub fn parse_front_matter(text: view str) -> FrontMatter fails { ai.Error } {
+    let doc = yaml.parse_with(text, yaml.Options { allow_duplicate_keys: false, validate_aliases: true, ..yaml.Options.default() }) catch {
+        e => fail ai.Error.new("${e.msg} at line ${e.line}, column ${e.col}")
+    }
+    let out = FrontMatter {}
+    let .Some(root) = doc.root_id() else { return out }
+    if !(doc.kind(root) is .Map) { return out }
+    // One number that is not finite makes the whole mapping unreadable for the Rust build, which
+    // then goes on without any key.
+    for id in 0..doc.node_count() {
+        if scalar_type(doc, yaml.NodeId { idx: id.to_u32() }) is .NotFinite { return out }
+    }
+    out.name = text_key(doc, root, "name")
+    out.description = text_key(doc, root, "description")
+    out.argument_hint = text_key(doc, root, "argument-hint")
+    if value_of(doc, root, "disable-model-invocation") is .Some(id) { out.disable_model_invocation = scalar_type(doc, id) is .True }
+    out
+}
+
+/// The value of a key, through aliases.
+priv fn value_of(doc: yaml.Doc, root: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    let id = doc.get(root, key)?
+    doc.resolve(id)
+}
+
+/// The text of a key without the line breaks at its end.
+priv fn text_key(doc: yaml.Doc, root: yaml.NodeId, key: str) -> Option<str> {
+    let id = value_of(doc, root, key)?
+    if !(doc.kind(id) is .Scalar) || !(scalar_type(doc, id) is .Text) { return .None }
+    let text = doc.as_str(id)?
+    let end = text.len()
+    while end > 0 && (text.byte(end - 1) == '\n' || text.byte(end - 1) == '\r') { end -= 1 }
+    .Some(text[..end].clone())
+}
+
+priv fn scalar_type(doc: yaml.Doc, id: yaml.NodeId) -> ScalarType {
+    if !(doc.kind(id) is .Scalar) { return .Text }
+    if !(doc.scalar_style(id) is .Plain) { return .Text }
+    let raw = doc.as_str(id) ?? return .Text
+    plain_type(raw)
+}
+
+priv fn plain_type(text: str) -> ScalarType {
+    match text {
+        "" | "~" | "null" | "Null" | "NULL" => return .Null
+        "true" | "True" | "TRUE" => return .True
+        "false" | "False" | "FALSE" => return .False
+        ".nan" | ".NaN" | ".NAN" => return .NotFinite
+        _ => {}
+    }
+    let signed = text.starts_with("+") || text.starts_with("-")
+    let t: view str = if signed { text[1..] } else { text }
+    if t == ".inf" || t == ".Inf" || t == ".INF" { return .NotFinite }
+    if t.starts_with("0x") { return if are_digits(t[2..], 16) { .Number } else { .Text } }
+    if t.starts_with("0o") { return if are_digits(t[2..], 8) { .Number } else { .Text } }
+    if t.starts_with("0b") { return if are_digits(t[2..], 2) { .Number } else { .Text } }
+    if are_digits(t, 10) { return .Number }
+    float_type(t)
+}
+
+/// Digits of `radix`, with single underscores between them.
+priv fn are_digits(t: view str, radix: u32) -> bool {
+    if t.is_empty() { return false }
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c == '_' {
+            if i == 0 || i + 1 == t.len() || t.byte(i - 1) == '_' || t.byte(i + 1) == '_' { return false }
+            continue
+        }
+        let low = std.text.ascii_lower(c)
+        let d: u32 = if c >= '0' && c <= '9' { (c - '0').to_u32() } else if low >= 'a' && low <= 'f' { (low - 'a').to_u32() + 10 } else { 99 }
+        if d >= radix { return false }
+    }
+    true
+}
+
+/// `1.5`, `.5`, `1.` and `1e9`.
+priv fn float_type(t: view str) -> ScalarType {
+    let at: u64 = 0
+    let digits: u64 = 0
+    while at < t.len() && std.text.is_ascii_digit(t.byte(at)) {
+        at += 1
+        digits += 1
+    }
+    if at < t.len() && t.byte(at) == '.' {
+        at += 1
+        while at < t.len() && std.text.is_ascii_digit(t.byte(at)) {
+            at += 1
+            digits += 1
+        }
+    }
+    if digits == 0 { return .Text }
+    if at < t.len() && (t.byte(at) == 'e' || t.byte(at) == 'E') {
+        at += 1
+        if at < t.len() && (t.byte(at) == '+' || t.byte(at) == '-') { at += 1 }
+        if at == t.len() { return .Text }
+        while at < t.len() && std.text.is_ascii_digit(t.byte(at)) { at += 1 }
+    }
+    if at < t.len() { return .Text }
+    let x = std.num.parse_f64(t) ?? return .Number
+    if std.f64.is_finite(x) { .Number } else { .NotFinite }
+}
