@@ -272,7 +272,7 @@ def tool_rows(r: random.Random) -> list[dict]:
         # Partial results come at most every 100 ms, so these sleep longer between two outputs.
         {"name": "progress", "files": {}, "calls": [
             bash("echo a; sleep 0.3; echo b; sleep 0.3", progress=True), bash("sleep 0.3; echo late; sleep 0.3", progress=True),
-            bash("seq 1 2500; sleep 0.3; printf partial; sleep 0.3; exit 1", progress=True), bash("exec 2>&-; sleep 0.3; echo x; sleep 0.3", progress=True),
+            bash("seq 1 2500; sleep 0.3; printf partial; sleep 0.3; exit 1", progress=True), bash("exec 2>&-; sleep 0.3; echo x", progress=True),
             bash("(sleep 0.6; echo child) & sleep 0.3", progress=True), bash("echo x; sleep 5", timeout=0.4, progress=True)]},
         {"name": "zsh", "files": {}, "shell": "/bin/zsh", "calls": [bash("echo $ZSH_NAME; exit 5")]},
         {"name": "sh", "files": {}, "shell": "sh", "prefix": "export GREETING=hello", "calls": [bash("echo $GREETING"), bash("exit 9")]},
