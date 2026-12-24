@@ -9,12 +9,18 @@
 #undef curl_easy_setopt
 #undef curl_easy_getinfo
 #undef curl_multi_setopt
+#include <dirent.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define KC_SOCKS 16
 
@@ -61,6 +67,12 @@ static void init(void) {
   void *so = dlopen("/usr/lib/libcurl.4.dylib", RTLD_LAZY);
 #else
   void *so = dlopen("libcurl.so.4", RTLD_LAZY);
+  /* Debian has this one with GnuTLS wherever Git is installed. */
+  if (!so) so = dlopen("libcurl-gnutls.so.4", RTLD_LAZY);
+  /* The TLS libraries write to a socket that the server may have closed. macOS has an option of the
+   * socket for this. A signal handler of the caller stays. */
+  struct sigaction now;
+  if (!sigaction(SIGPIPE, NULL, &now) && now.sa_handler == SIG_DFL) signal(SIGPIPE, SIG_IGN);
 #endif
   if (!so) return;
   struct curl_calls found;
@@ -226,6 +238,110 @@ void kc_pin(struct kc *k, const char *entry) {
   k->pin = strdup(entry);
 }
 
+/* The roots that a request trusts, by the rules of rustls-native-certs, which the Rust client uses:
+ * the certificates in the named file and in every file of the named directories, or else the ones
+ * of the system. Mozilla's roots serve only when there are none at all, as in a small container. */
+extern const char kc_mozilla_roots[];
+static const char BEGIN[] = "-----BEGIN CERTIFICATE-----", END[] = "-----END CERTIFICATE-----";
+
+/* Adds the certificates of a file, and answers how many it has. */
+static int add_certificates(struct bytes *out, const char *path) {
+  struct stat about;
+  FILE *f = stat(path, &about) == 0 && S_ISREG(about.st_mode) ? fopen(path, "rbe") : NULL;
+  if (!f) return 0;
+  struct bytes all = {0};
+  char part[16384];
+  size_t n;
+  while ((n = fread(part, 1, sizeof part, f))) push(&all, part, n);
+  fclose(f);
+  int count = 0;
+  const char *p = all.data, *stop = all.data + all.len;
+  while (p && (p = memmem(p, (size_t)(stop - p), BEGIN, sizeof BEGIN - 1))) {
+    const char *last = memmem(p, (size_t)(stop - p), END, sizeof END - 1);
+    if (!last) break;
+    last += sizeof END - 1;
+    count += push(out, p, (size_t)(last - p)) && push(out, "\n", 1);
+    p = last;
+  }
+  free(all.data);
+  return count;
+}
+
+/* `dirs` has a colon between two directories. */
+static void add_directories(struct bytes *out, const char *dirs) {
+  char *list = strdup(dirs), *rest = NULL;
+  for (char *dir = list ? strtok_r(list, ":", &rest) : NULL; dir; dir = strtok_r(NULL, ":", &rest)) {
+    DIR *d = opendir(dir);
+    if (!d) continue;
+    for (struct dirent *entry; (entry = readdir(d));) {
+      char path[4096];
+      if (snprintf(path, sizeof path, "%s/%s", dir, entry->d_name) < (int)sizeof path) add_certificates(out, path);
+    }
+    closedir(d);
+  }
+  free(list);
+}
+
+struct roots {
+  struct roots *next;
+  const char *file, *dirs; /* what the caller named */
+  const char *path;        /* curl can read this file itself */
+  struct bytes pem;
+};
+
+static const struct roots *roots_for(const char *file, const char *dirs) {
+  static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+  static struct roots *known;
+  pthread_mutex_lock(&lock);
+  struct roots *r = known;
+  while (r && (strcmp(r->file, file) || strcmp(r->dirs, dirs))) r = r->next;
+  if (!r && (r = calloc(1, sizeof *r))) {
+    r->file = strdup(file);
+    r->dirs = strdup(dirs);
+#ifndef __APPLE__
+    if (!*file && !*dirs) {
+      static const char *const files[] = {
+        "/etc/ssl/certs/ca-certificates.crt", "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem", "/etc/pki/tls/cacert.pem", "/etc/ssl/cert.pem", "/opt/etc/ssl/certs/ca-certificates.crt",
+        "/etc/ssl/certs/cacert.pem"};
+      for (size_t i = 0; i < sizeof files / sizeof *files && !*file; i++)
+        if (!access(files[i], F_OK)) file = files[i];
+      dirs = "/etc/ssl/certs:/etc/pki/tls/certs:/etc/security/certificates";
+      if (add_certificates(&r->pem, file)) dirs = "";
+    } else
+#endif
+    add_certificates(&r->pem, file);
+    if (r->pem.len && !*dirs) {
+      r->path = strdup(file);
+      free(r->pem.data);
+      memset(&r->pem, 0, sizeof r->pem);
+    } else {
+      add_directories(&r->pem, dirs);
+      if (!r->pem.len) push(&r->pem, kc_mozilla_roots, strlen(kc_mozilla_roots));
+    }
+    r->next = known;
+    known = r;
+  }
+  pthread_mutex_unlock(&lock);
+  return r;
+}
+
+static void trust(CURL *e, const char *file, const char *dirs) {
+#ifdef __APPLE__
+  if (!*file && !*dirs) return; /* curl asks the system */
+#endif
+  const struct roots *r = roots_for(file, dirs);
+  if (!r) return;
+  struct curl_blob pem = {r->pem.data, r->pem.len, CURL_BLOB_NOCOPY};
+  curl_easy_setopt(e, CURLOPT_CAINFO, r->path);
+  curl_easy_setopt(e, CURLOPT_PROXY_CAINFO, r->path);
+  curl_easy_setopt(e, CURLOPT_CAPATH, NULL);
+  curl_easy_setopt(e, CURLOPT_PROXY_CAPATH, NULL);
+  if (r->path) return;
+  curl_easy_setopt(e, CURLOPT_CAINFO_BLOB, &pem);
+  curl_easy_setopt(e, CURLOPT_PROXY_CAINFO_BLOB, &pem);
+}
+
 /* `headers` holds one header per line. `body` must stay in place until `kc_end`. An empty `proxy`
  * means a direct connection, and empty CA paths mean the system's roots. */
 int32_t kc_begin(struct kc *k, const char *url, const char *method, const char *headers,
@@ -281,10 +397,7 @@ int32_t kc_begin(struct kc *k, const char *url, const char *method, const char *
   /* Set both, so that curl never applies its own reading of the environment. */
   curl_easy_setopt(e, CURLOPT_PROXY, proxy);
   curl_easy_setopt(e, CURLOPT_NOPROXY, "");
-  if (*ca_file || *ca_dir) {
-    curl_easy_setopt(e, CURLOPT_CAINFO, *ca_file ? ca_file : NULL);
-    curl_easy_setopt(e, CURLOPT_CAPATH, *ca_dir ? ca_dir : NULL);
-  }
+  trust(e, ca_file, ca_dir);
   if (o->websocket) {
     curl_easy_setopt(e, CURLOPT_CONNECT_ONLY, 1L);
   } else {

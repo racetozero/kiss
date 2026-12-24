@@ -190,6 +190,26 @@ def doctor_cases() -> Iterator[Case]:
         yield Case(f"doctor terminal plain {summary}", ["doctor", *summary], talk=[], env={"NO_COLOR": ""}, routes=some, unordered=True)
 
 
+def root_cases() -> Iterator[Case]:
+    """Where the trusted certificates come from. `{TOP}/roots` has the one of the local proxy."""
+    radius = {"baseUrl": "https://radius.pi.dev/v1", "models": [{"id": "fast", "name": "Fast", "api": "pi-messages", "contextWindow": 128000, "maxTokens": 8000, "input": ["text"], "reasoning": False, "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0}}]}
+    places = {
+        "one directory": {"SSL_CERT_FILE": "{UNSET}", "SSL_CERT_DIR": "{TOP}/roots"},
+        "two directories": {"SSL_CERT_FILE": "{UNSET}", "SSL_CERT_DIR": "{WORK}/none:{TOP}/roots:"},
+        "file and directory": {"SSL_CERT_FILE": "{WORK}/none.pem", "SSL_CERT_DIR": "{TOP}/roots"},
+        "file with text": {"SSL_CERT_FILE": "{TOP}/roots/company.txt"},
+        # Then only the roots of Mozilla are left, and those do not know the proxy.
+        "missing file": {"SSL_CERT_FILE": "{WORK}/none.pem"},
+        "empty file": {"SSL_CERT_FILE": "{WORK}/empty.pem"},
+        "broken file": {"SSL_CERT_FILE": "{TOP}/roots/broken.pem"},
+        "system": {"SSL_CERT_FILE": "{UNSET}"},
+        "empty names": {"SSL_CERT_FILE": "{UNSET}", "SSL_CERT_DIR": ""},
+    }
+    for name, env in places.items():
+        # The reason of a refused certificate is in the words of curl.
+        yield Case(f"roots: {name}", ["--list-models", "radius"], files({"work/empty.pem": ""}), env=env | {"RADIUS_API_KEY": "k"}, routes=lambda method, host, path, body, n: js(radius), normal=[(r"(for url \([^)]*\)).*", r"\1")])
+
+
 INSTALLER = b"""#!/bin/sh
 set -eu
 [ "${KISS_TARGET-unset}" = unset ]
@@ -483,5 +503,5 @@ def other_cases() -> Iterator[Case]:
 
 
 def all_cases(r: random.Random) -> Iterator[Case]:
-    for group in (provider_cases(), login_cases(), auth_cases(), catalog_cases(), doctor_cases(), update_cases(), oauth_cases(), mcp_cases(), session_cases(r), mode_cases(), other_cases()):
+    for group in (provider_cases(), login_cases(), auth_cases(), catalog_cases(), doctor_cases(), root_cases(), update_cases(), oauth_cases(), mcp_cases(), session_cases(r), mode_cases(), other_cases()):
         yield from group

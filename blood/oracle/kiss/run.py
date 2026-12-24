@@ -8,7 +8,8 @@ server saw must be equal. Nothing leaves the machine: both programs run under `s
 refuses every connection that is not local, every write to the real home directory, the Keychain
 tool and the programs that open a browser or a notification. The hosts of the providers and of
 GitHub are played by a local proxy with a certificate of its own, and `open`, `gcloud` and the
-update commands are scripts.
+update commands are scripts. Linux has no `sandbox-exec`, so there it runs only in a container, which
+should have no network (`docker run --network none`).
 """
 
 import argparse
@@ -143,15 +144,17 @@ def scripts(folder: Path) -> Path:
     """The programs that kiss can start. Each writes its arguments to `$KISS_ORACLE_CALLS`."""
     folder.mkdir()
     note = 'printf "%s" "$(basename "$0")" >>"$KISS_ORACLE_CALLS"; for a in "$@"; do printf " <%s>" "$a" >>"$KISS_ORACLE_CALLS"; done; printf "\\n" >>"$KISS_ORACLE_CALLS"\n'
+    browser = 'exec /usr/bin/python3 -B "$KISS_ORACLE_BROWSER" "$1" >/dev/null 2>&1\n'
     bodies = {
-        "open": 'exec /usr/bin/python3 -B "$KISS_ORACLE_BROWSER" "$1" >/dev/null 2>&1\n',
+        "open": browser,
+        "xdg-open": browser,
         "gcloud": "echo gcloud-token\n",
         "az": "exit 1\n",
         "updater": 'echo "updating to $1"; echo "careful" >&2; exit "${KISS_ORACLE_EXIT:-0}"\n',
     }
     for name, body in bodies.items():
         path = folder / name
-        path.write_text("#!/bin/sh\n" + (note if name != "open" else "") + body)
+        path.write_text("#!/bin/sh\n" + (note if body != browser else "") + body)
         path.chmod(0o755)
     return folder
 
@@ -220,6 +223,9 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("-v", action="store_true", help="print the output of the Rust program")
     options = parser.parse_args()
+    is_mac = sys.platform == "darwin"
+    if not is_mac and not Path("/.dockerenv").exists():
+        parser.error("this system has no sandbox-exec. Run the oracle in a Docker container without a network")
     programs = {"rust": options.rust.resolve(), "blood": options.blood.resolve()}
     top = Path(tempfile.mkdtemp(prefix="kiss-oracle-")).resolve()
     differences = 0
@@ -229,6 +235,10 @@ def main() -> None:
         cases.PORT = world.port
         shims = scripts(top / "shims")
         (top / "sandbox").write_text(SANDBOX)
+        (top / "roots").mkdir()
+        # Not the name that `openssl rehash` gives, and with text around the certificate.
+        (top / "roots" / "company.txt").write_text("The root of the company\n" + (top / "ca.pem").read_text() + "end\n")
+        (top / "roots" / "broken.pem").write_text("-----BEGIN CERTIFICATE-----\n")
         for case in cases.all_cases(random.Random(options.seed)):
             if options.k not in case.name:
                 continue
@@ -250,13 +260,15 @@ def main() -> None:
                     "HTTPS_PROXY": f"http://127.0.0.1:{world.port}", "SSL_CERT_FILE": str(top / "ca.pem"),
                     "KISS_ORACLE_CALLS": str(calls), "KISS_ORACLE_BROWSER": str(HERE / "browser.py"), "NO_PROXY": "127.0.0.1,localhost",
                 }
+                if not is_mac:
+                    env["DISPLAY"] = ":0"
                 for name, value in case.env.items():
-                    env[name] = value.replace("{PORT}", str(world.port)).replace("{HOME}", str(home)).replace("{WORK}", str(work))
+                    env[name] = value.replace("{PORT}", str(world.port)).replace("{HOME}", str(home)).replace("{WORK}", str(work)).replace("{TOP}", str(top))
                     if value == "{UNSET}":
                         del env[name]
                 world.reset(case.routes)
                 args = [a.replace("{HOME}", str(home)).replace("{WORK}", str(work)) for a in case.args]
-                argv = ["/usr/bin/sandbox-exec", "-f", str(top / "sandbox"), str(binary), *args]
+                argv = [*(["/usr/bin/sandbox-exec", "-f", str(top / "sandbox")] if is_mac else []), str(binary), *args]
                 if case.lost_directory:
                     argv = ["/bin/sh", "-c", 'mkdir gone && cd gone && rmdir ../gone && exec "$@"', "sh", *argv]
                 stdout, stderr, code = run_terminal(argv, env, work, case.talk) if case.talk is not None else run_plain(argv, env, work, case.stdin)
