@@ -167,3 +167,18 @@ test "the total limit ends an exchange" {
         let _ = s.close()
     }
 }
+
+test "a header cannot smuggle in another one" {
+    provide { Io, std.tasks.PoolTasks } {
+        let p = Pool.new()
+        defer p.release()
+        for bad in [("X-A", "b\r\nAuthorization: x"), ("X-A", "b\nc"), ("X-A\nY", "b"), ("X A", "b"), ("", "b"), ("X-A", "b\0")] {
+            let req = Request.get("http://127.0.0.1:1/")
+            req.headers.push(bad.0, bad.1)
+            assert fetch(p, move req).contains("has a line break or another control character")
+        }
+        let fine = Request.get("http://127.0.0.1:1/")
+        fine.headers.push("X-A", "tab\tand é")
+        assert !fetch(p, move fine).contains("control character")
+    }
+}
