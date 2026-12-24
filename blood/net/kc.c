@@ -1,6 +1,9 @@
 /* One HTTP exchange at a time over a curl multi handle. The multi handle keeps its connections
  * between exchanges, so a caller that reuses a `kc` reuses its connection. Nothing here blocks:
  * the caller waits on the sockets `kc_socks` lists and then calls `kc_step`. */
+#ifdef __linux__
+#define _GNU_SOURCE /* memmem */
+#endif
 #include <curl/curl.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -21,13 +24,14 @@ struct kc {
   int32_t fds[KC_SOCKS], masks[KC_SOCKS]; /* a mask carries its row's birth number above bit 1 */
   int32_t socks, births;
   int32_t code; /* -1 while running, then the CURLcode */
+  int32_t h2;   /* the connection agreed on HTTP/2 */
   int64_t timer_ms;
   char error[CURL_ERROR_SIZE];
 };
 
 struct kc_opts {
   int64_t connect_ms, total_ms;
-  int32_t http1, websocket, has_body, stream_body;
+  int32_t http1, http2_only, websocket, has_body, stream_body;
 };
 
 static pthread_once_t once = PTHREAD_ONCE_INIT;
@@ -93,6 +97,20 @@ static int on_sock(CURL *e, curl_socket_t fd, int what, void *u, void *own) {
   k->fds[i] = (int32_t)fd;
   k->masks[i] = (k->masks[i] & ~3) | (what & 3); /* 1 read, 2 write, 3 both */
   return 0;
+}
+
+/* curl names the protocol that TLS agreed on only in its log. A new choice replaces the old one. */
+static int on_log(CURL *e, curl_infotype kind, char *p, size_t n, void *u) {
+  (void)e;
+  if (kind == CURLINFO_TEXT && n >= 4 && !memcmp(p, "ALPN", 4))
+    ((struct kc *)u)->h2 = memmem(p, n, "accepted", 8) && memmem(p, n, "h2", 2);
+  return 0;
+}
+
+/* curl calls this on a ready connection, before it sends the request. */
+static int on_ready(void *u, char *ip, char *local, int port, int local_port) {
+  (void)ip, (void)local, (void)port, (void)local_port;
+  return ((struct kc *)u)->h2 ? CURL_PREREQFUNC_OK : CURL_PREREQFUNC_ABORT;
 }
 
 static int on_timer(CURLM *m, long ms, void *u) {
@@ -176,6 +194,13 @@ int32_t kc_begin(struct kc *k, const char *url, const char *method, const char *
   curl_easy_setopt(e, CURLOPT_TIMEOUT_MS, (long)o->total_ms);
   curl_easy_setopt(e, CURLOPT_HTTP_VERSION,
                    (long)(o->http1 ? CURL_HTTP_VERSION_1_1 : CURL_HTTP_VERSION_2TLS));
+  if (o->http2_only) {
+    curl_easy_setopt(e, CURLOPT_VERBOSE, 1L);
+    curl_easy_setopt(e, CURLOPT_DEBUGFUNCTION, on_log);
+    curl_easy_setopt(e, CURLOPT_DEBUGDATA, k);
+    curl_easy_setopt(e, CURLOPT_PREREQFUNCTION, on_ready);
+    curl_easy_setopt(e, CURLOPT_PREREQDATA, k);
+  }
   /* Set both, so that curl never applies its own reading of the environment. */
   curl_easy_setopt(e, CURLOPT_PROXY, proxy);
   curl_easy_setopt(e, CURLOPT_NOPROXY, "");
@@ -247,6 +272,13 @@ int32_t kc_status(const struct kc *k) {
   long status = 0;
   if (k->easy) curl_easy_getinfo(k->easy, CURLINFO_RESPONSE_CODE, &status);
   return (int32_t)status;
+}
+
+/* Whether the reply came over HTTP/2. The connection stays that way for the next request. */
+int32_t kc_http2(struct kc *k) {
+  long version = 0;
+  if (k->easy) curl_easy_getinfo(k->easy, CURLINFO_HTTP_VERSION, &version);
+  return k->h2 = version == CURL_HTTP_VERSION_2_0;
 }
 
 size_t kc_error(const struct kc *k, uint8_t *out, size_t n) {

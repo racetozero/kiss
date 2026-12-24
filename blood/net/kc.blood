@@ -6,6 +6,7 @@ priv struct KcOpts {
     connect_ms: i64
     total_ms: i64
     http1: i32
+    http2_only: i32
     websocket: i32
     has_body: i32
     stream_body: i32
@@ -27,6 +28,7 @@ pub shareable extern service Kc {
     priv fn body(k: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "kc_body"
     priv fn head(k: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "kc_head"
     priv fn status(k: std.ffi.MutPtr<u8>) -> i32 = "kc_status"
+    priv fn http2(k: std.ffi.MutPtr<u8>) -> i32 = "kc_http2"
     priv fn error(k: std.ffi.MutPtr<u8>, mut out: [u8]) -> u64 = "kc_error"
     priv fn upload(k: std.ffi.MutPtr<u8>, bytes: [u8]) = "kc_upload"
     priv fn ws_send(k: std.ffi.MutPtr<u8>, bytes: [u8]) -> i64 = "kc_ws_send"
