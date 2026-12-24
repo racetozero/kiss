@@ -11,8 +11,8 @@ def label(r):
 
 def kind(hand):
     def add(f):
-        HAND[f.__name__] = hand
-        RANDOM[f.__name__] = f
+        HAND[f.__name__.strip("_")] = hand
+        RANDOM[f.__name__.strip("_")] = f
         return f
 
     return add

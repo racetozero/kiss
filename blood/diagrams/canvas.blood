@@ -32,6 +32,15 @@ fn Canvas.put(mut c: Canvas, row: u64, col: u64, glyph: u32) {
     c.cells[at] = glyph
 }
 
+/// Like [[Canvas.put]], but combining characters of what was there stay.
+fn Canvas.stamp(mut c: Canvas, row: u64, col: u64, glyph: u32) {
+    if row >= c.height || col >= c.width { return }
+    let at = row * c.width + col
+    if c.cells[at] == CONTINUATION { return }
+    if col + 1 < c.width && c.cells[at + 1] == CONTINUATION { c.cells[at + 1] = ' ' }
+    c.cells[at] = glyph
+}
+
 /// Frees what belongs to the character in a cell: its marks and its right half.
 priv fn Canvas.release(mut c: Canvas, at: u64, col: u64) {
     if !c.marks.is_empty() { let _ = c.marks.remove(at) }

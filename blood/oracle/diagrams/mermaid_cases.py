@@ -7,6 +7,7 @@ import os
 import re
 
 import kinds
+import kinds_boxes  # noqa: F401
 import kinds_lines  # noqa: F401
 
 CRATE = os.path.expanduser("~/.cargo/registry/src/*/mermaid-text-0.58.0/")

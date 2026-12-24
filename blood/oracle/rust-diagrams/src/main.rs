@@ -15,7 +15,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("chars") => return characters(),
-        Some("escapes") => return escapes(),
+        Some("escapes") => return ranges(|c| format!("{:?}", c.to_string()).contains("\\u{")),
+        // Upper case without a lower case form, or the other way around.
+        Some("odd-case") => return ranges(|c| c.is_uppercase() != (c.to_lowercase().next() != Some(c))),
         _ => {}
     }
     let rounds: Option<u32> = (std::env::args().nth(1).as_deref() == Some("bench"))
@@ -65,12 +67,12 @@ fn characters() {
     std::io::stdout().write_all(out.as_bytes()).unwrap();
 }
 
-/// The ranges of characters above ASCII that `{:?}` writes as `\u{..}`. `gen/tables.py` reads them.
-fn escapes() {
-    let escaped = |c: u32| char::from_u32(c).is_some_and(|c| format!("{:?}", c.to_string()).contains("\\u{"));
+/// The ranges of characters above ASCII for which `test` holds. `gen/tables.py` reads them.
+fn ranges(test: impl Fn(char) -> bool) {
+    let holds = |c: u32| char::from_u32(c).is_some_and(&test);
     let mut start = None;
     for c in 0x80..=char::MAX as u32 + 1 {
-        match (escaped(c), start) {
+        match (holds(c), start) {
             (true, None) => start = Some(c),
             (false, Some(first)) if !(0xD800..0xE000).contains(&c) => {
                 println!("{first} {}", c - 1);
@@ -111,7 +113,7 @@ fn latex(source: &str, display: bool) -> String {
 fn every_layout(source: &str, width: usize) -> String {
     let mut seen = BTreeSet::new();
     let mut tries = 0;
-    let mut most = if source.contains("subgraph") || source.contains("state ") { 40 } else { 4 };
+    let mut most = if source.contains("subgraph") || source.contains("state ") || source.to_lowercase().contains("classdiagram") { 40 } else { 4 };
     while tries < most {
         seen.insert(mermaid(source, width));
         tries += 1;

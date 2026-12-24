@@ -96,8 +96,10 @@ def latex():
 
 def escapes():
     oracle = os.path.join(HERE, "../../oracle/rust-diagrams/target/release/diagrams-oracle")
-    ranges = subprocess.run([oracle, "escapes"], capture_output=True, check=True, text=True).stdout.split()
-    write("escape_table.blood", "/// Characters above ASCII that Rust's `{:?}` escapes: pairs of first and last, sorted.\n" + const("ESCAPED", "u32", ranges))
+    ranges = lambda mode: subprocess.run([oracle, mode], capture_output=True, check=True, text=True).stdout.split()
+    out = "/// Characters above ASCII that Rust's `{:?}` escapes: pairs of first and last, sorted.\n" + const("ESCAPED", "u32", ranges("escapes"))
+    out += "\n/// Upper case letters without a lower case form, and the opposite: pairs of first and last, sorted.\n"
+    write("escape_table.blood", out + const("ODD_CASE", "u32", ranges("odd-case")))
 
 
 width()

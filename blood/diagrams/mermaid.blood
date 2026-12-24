@@ -39,6 +39,7 @@ priv fn draw_kind(source: str, width: u64, complete: bool, today: Option<i64>) -
     let text: str = match kind {
         "graph" | "flowchart" => return draw_flow(parse_flowchart(source)?, width, complete)?
         "statediagram" | "statediagram-v2" => return draw_flow(parse_state_diagram(source)?, width, complete)?
+        "classdiagram" => draw_class_diagram(source)?
         "pie" => draw_pie(source, width)?
         "journey" => draw_journey(source)?
         "timeline" => draw_timeline(source, width)?
