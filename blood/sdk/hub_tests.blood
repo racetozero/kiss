@@ -26,6 +26,30 @@ test "a closed subscription cannot resume after it reports the end" {
     assert fourth == .None
 }
 
+test "a wait for an event takes none" {
+    provide { std.tasks.PoolTasks } {
+        let hub = new_hub(4)
+        let events = subscribe(hub)
+        let before = events.poll()
+        scope {
+            let later = fork { put(hub, "one") }
+            events.wait()
+            later.join_ok()
+        }
+        events.wait()
+        let first = events.poll()
+        hub.with { h => close_hub(h) }
+        // The end does not let anyone wait either.
+        events.wait()
+        let last = events.poll()
+        events.release()
+        release_hub(move hub)
+        assert before == (.None, false)
+        assert first == (.Some("one"), false)
+        assert last == (.None, true)
+    }
+}
+
 test "a slow subscriber learns how many events it missed" {
     // Three becomes four.
     let hub = new_hub(3)

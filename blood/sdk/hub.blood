@@ -113,6 +113,26 @@ pub fn EventStream.end(e: EventStream) {
 /// The next event when one is there already.
 pub fn EventStream.try_recv(e: EventStream) -> Option<str> { e.hub.with { h => take_event(h, e.id) }.0 }
 
+/// The next event when one is there already, or else whether the stream has ended.
+pub fn EventStream.poll(e: EventStream) -> (Option<str>, bool) { e.hub.with { h => take_event(h, e.id) } }
+
+/// Waits until [[EventStream.poll]] has an event or an end to tell, and takes nothing. So a caller that
+/// gives up its wait loses no event.
+pub fn EventStream.wait(e: EventStream) {
+    loop {
+        let seen = e.hub.with { h => h.changed.version() }
+        if e.hub.with({ h => has_news(h, e.id) }) { return }
+        if e.hub.with({ h => h.changed.next(seen, .None) }) is .None { return }
+    }
+}
+
+priv fn has_news(h: Hub, id: u64) -> bool {
+    h.state.with { mut s =>
+        let .Some(at) = s.readers.find_index({ r => r.id == id }) else { return true }
+        s.is_closed || s.readers[at].next < s.first + s.events.len()
+    }
+}
+
 /// The next event, or else whether the stream has ended. An ended stream stays ended, because its
 /// subscriber leaves the list.
 priv fn take_event(h: Hub, id: u64) -> (Option<str>, bool) {

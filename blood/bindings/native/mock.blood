@@ -1,0 +1,61 @@
+/// The exports for the scripted provider that the tests of the packages use.
+namespace embed
+
+priv fn release_mock(move mock: Shared<sdk.MockProvider>) needs { std.sys.Net } { Shared.release_with(move mock) { move last => last.release() } }
+
+/// Listens on the loopback interface and writes `models.json` into `directory`, whose path is the text
+/// of the answer. The host then calls [[kiss_mock_serve]].
+@export("kiss_mock_open")
+pub fn kiss_mock_open(directory: [u8], script: [u8]) -> KissReply {
+    provide { Io } {
+        let parsed = try { sdk.MockScript.from_json(parse(script)?)? }
+        match move parsed {
+            .Err(e) => reply_text(WRONG, e.full())
+            .Ok(turns) => match move (try sdk.MockProvider.start(std.text.from_utf8_lossy(directory), move turns)) {
+                .Err(e) => reply_text(FAILED, ai.io_text(e))
+                .Ok(provider) => {
+                    let path = provider.catalog_path.clone()
+                    match move keep(Shared.new(move provider)) {
+                        .Ok(handle) => KissReply { number: handle, ..reply_text(DONE, path) }
+                        .Err(unkept) => {
+                            release_mock(move unkept)
+                            reply_text(FAILED, "too many providers are open. Stop providers that you do not need")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Answers requests until [[kiss_mock_release]]. It waits.
+@export("kiss_mock_serve")
+pub fn kiss_mock_serve(mock: u64) -> u32 {
+    provide { Io } {
+        let .Some(own) = borrow<sdk.MockProvider>(mock) else { return UNKNOWN }
+        own.with { p => p.serve() }
+        release_mock(move own)
+        DONE
+    }
+}
+
+/// The bodies of all requests so far, as a JSON list.
+@export("kiss_mock_requests")
+pub fn kiss_mock_requests(mock: u64) -> KissReply {
+    provide { Heap, std.sys.Net.Live } {
+        let .Some(own) = borrow<sdk.MockProvider>(mock) else { return reply(UNKNOWN) }
+        let bodies = own.with { p => core.Json.Array(p.requests()).dump() }
+        release_mock(move own)
+        reply_text(DONE, bodies)
+    }
+}
+
+@export("kiss_mock_release")
+pub fn kiss_mock_release(mock: u64) {
+    provide { std.sys.Net.Live } {
+        if move take_back<sdk.MockProvider>(mock) is .Some(own) {
+            own.with { p => p.stop() }
+            release_mock(move own)
+        }
+    }
+}

@@ -10,6 +10,8 @@ Package {
     test_caps: [.Clock, .Random, .Net, .Scheduler, .Env]
     ffi: Ffi {
         symbols: ["kc_*"]
-        common: Link { c_sources: ["kc.c", "p256.c"] }
+        // Not `common`: the build for browsers has neither libcurl nor a C library.
+        macos: Link { c_sources: ["kc.c", "p256.c"] }
+        linux: Link { c_sources: ["kc.c", "p256.c"] }
     }
 }

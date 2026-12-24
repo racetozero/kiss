@@ -61,6 +61,8 @@ Package {
     test_caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]
     ffi: Ffi {
         symbols: ["kp_*"]
-        common: Link { c_sources: ["proc.c"] }
+        // Not `common`: a browser has no processes, and its C compiler has no `errno.h`.
+        macos: Link { c_sources: ["proc.c"] }
+        linux: Link { c_sources: ["proc.c"] }
     }
 }

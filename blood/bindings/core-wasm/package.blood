@@ -1,0 +1,16 @@
+/// The agent loop inside a web page. JavaScript supplies the model and the tools.
+Package {
+    name: "kernel"
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "agent", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+    ]
+    // The packages below declare these. Nothing here uses more than the clock and the tasks.
+    caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]
+    test_caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]
+    ffi: Ffi {
+        symbols: ["kiss_*"]
+        common: Link { ld_flags: ["--allow-undefined"] }
+    }
+}

@@ -8,43 +8,103 @@
 namespace core
 
 /// A shared handle. Every handle goes back with [[Cancel.release]].
-pub struct Cancel { priv flag: Shared<std.sync.WaitFlag> }
+pub struct Cancel { priv cell: Shared<CancelCell> }
 
-pub fn Cancel.new() -> Cancel { Cancel { flag: Shared.new(std.sync.WaitFlag.new()) } }
-pub fn Cancel.share(c: Cancel) -> Cancel { Cancel { flag: c.flag.share() } }
-
-pub fn Cancel.release(move c: Cancel) {
-    let Cancel { flag } = move c
-    Shared.release(move flag)
+priv struct CancelCell {
+    flag: std.sync.WaitFlag
+    runs: Mutex<CancelRuns>
 }
 
-pub fn Cancel.cancel(c: Cancel) { c.flag.with { f => f.notify_all() } }
-pub fn Cancel.is_cancelled(c: Cancel) -> bool { c.flag.with { f => f.is_set() } }
+/// The bodies of [[Cancel.run]] that run now.
+priv struct CancelRuns { list: Vec<CancelRun>, next: u64 = 0 }
+
+/// `bell` rings when the body is over or the handle is cancelled.
+priv struct CancelRun { number: u64, bell: Shared<std.sync.WaitFlag> }
+
+pub fn Cancel.new() -> Cancel {
+    Cancel { cell: Shared.new(CancelCell { flag: std.sync.WaitFlag.new(), runs: Mutex.new(CancelRuns { list: Vec.new_linear() }) }) }
+}
+pub fn Cancel.share(c: Cancel) -> Cancel { Cancel { cell: c.cell.share() } }
+
+pub fn Cancel.release(move c: Cancel) {
+    let Cancel { cell } = move c
+    Shared.release_with(move cell) { move last =>
+        let CancelCell { runs, .. } = move last
+        let CancelRuns { list, .. } = Mutex.into_inner(move runs)
+        list.drain_with { move run => release_run(move run) }
+    }
+}
+
+priv fn release_run(move run: CancelRun) {
+    let CancelRun { bell, .. } = move run
+    Shared.release(move bell)
+}
+
+pub fn Cancel.cancel(c: Cancel) {
+    c.cell.with { cell =>
+        cell.flag.notify_all()
+        cell.runs.with { mut r => for i in 0..r.list.len_linear() { r.list[i].bell.with { bell => bell.notify_all() } } }
+    }
+}
+pub fn Cancel.is_cancelled(c: Cancel) -> bool { c.cell.with { cell => cell.flag.is_set() } }
+
+/// Notes a body that starts, and gives its bell.
+priv fn Cancel.enter(c: Cancel) -> CancelRun {
+    c.cell.with { cell => cell.runs.with { mut r =>
+        r.next += 1
+        let bell = Shared.new(std.sync.WaitFlag.new())
+        r.list.push_linear(CancelRun { number: r.next, bell: bell.share() })
+        CancelRun { number: r.next, bell }
+    } }
+}
+
+priv fn Cancel.leave(c: Cancel, move run: CancelRun) {
+    c.cell.with { cell => forget_run(cell, run.number) }
+    release_run(move run)
+}
+
+priv fn forget_run(cell: CancelCell, number: u64) {
+    cell.runs.with { mut r =>
+        for i in 0..r.list.len_linear() {
+            if r.list[i].number != number { continue }
+            if move r.list.try_remove(i) is .Some(own) { release_run(move own) }
+            return
+        }
+    }
+}
 
 /// Waits until the handle is cancelled, or until the scope of the caller ends, which answers false.
 /// It needs no service, so a pure trait method can call it.
 pub fn Cancel.wait(c: Cancel) -> bool { c.wait_for(.None) }
 
 /// [[Cancel.wait]] for at most `limit_ns`, after which it answers false too.
-pub fn Cancel.wait_for(c: Cancel, limit_ns: Option<u64>) -> bool { c.flag.with { f => f.wait_cancel(limit_ns) } }
+pub fn Cancel.wait_for(c: Cancel, limit_ns: Option<u64>) -> bool { c.cell.with { cell => cell.flag.wait_cancel(limit_ns) } }
 
-/// Waits until `flag` is set or the scope ends, and in the first case cancels the scope.
-priv fn watch(flag: Shared<std.sync.WaitFlag>, tok: std.tasks.CancelToken) needs { std.tasks.Tasks } {
-    if flag.with({ f => f.wait_cancel(.None) }) { tok.cancel() }
+/// Waits for the bell of a run, and cancels the scope when the handle rang it.
+///
+/// It does not wait for the end of the scope: in a library (`--emit cdylib`) a task learns of that
+/// only every 20 ms, and each request and each command would take that much longer.
+priv fn watch(c: Cancel, run: CancelRun, tok: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    let _ = run.bell.with { bell => bell.wait_cancel(.None) }
+    if c.is_cancelled() { tok.cancel() }
 }
 
 /// Runs `body` in a scope that [[Cancel.cancel]] ends. A handle cancelled earlier starts it
 /// cancelled. `body` leaves its result in a local of the caller.
 @inline
 pub fn Cancel.run(c: Cancel, body: () -> ()) needs { std.tasks.Tasks } {
+    let run = c.enter()
     scope {
         let tok = std.tasks.scope_token()
         if c.is_cancelled() { tok.cancel() }
-        let watcher = fork { watch(c.flag, tok) }
+        let watcher = fork { watch(c, run, tok) }
         body()
-        tok.cancel()
+        run.bell.with { bell => bell.notify_all() }
         watcher.join_ok()
+        // Tasks that the body left behind end too.
+        tok.cancel()
     }
+    c.leave(move run)
 }
 
 /// Tasks of one scope that can be ended one by one, by a number that is used only once.

@@ -226,6 +226,39 @@ test "zero parallel tool limit runs one call at a time" {
     }
 }
 
+/// Takes the calls of a batch and ends the last one first. The call with the number 1 fails.
+priv layer OutsideTools(waiting: Mutex<Vec<u64>>): Tools needs { Tools } {
+    fn execute(call: Call, update: ToolResult -> ()) -> ToolResult fails { ai.Error } { fail ai.Error.new("the loop must start these calls") }
+    fn start(index: u64, call: Call) -> bool {
+        waiting.with { mut w => w.push(index) }
+        true
+    }
+    fn next_ended(update: (u64, ToolResult) -> ()) -> Ended {
+        let index = waiting.with { mut w => (try w.pop()).ok() } ?? 0
+        update(index, ToolResult.text("half"))
+        Ended { index, result: ToolResult.text("$index"), failure: if index == 1 { .Some(ai.Error.new("no luck")) } else { .None } }
+    }
+}
+
+priv fn run_outside(s: Script, waiting: Mutex<Vec<u64>>) -> Vec<AgentMessage> needs { Io } {
+    provide { ScriptHost(s), Tools.None, OutsideTools(waiting) } {
+        run([AgentMessage.user("go")], Context { tools: script_tools() }, Config { max_concurrent_tools: 2, ..fake_config() }, s.cancel)
+    }
+}
+
+test "a layer can run the calls of a batch outside of Blood" {
+    provide { Io } {
+        let s = script([answer_batch("echo", 3, .ToolUse), answer("done", .Stop)], Settings {})
+        let waiting: Mutex<Vec<u64>> = Mutex.new([])
+        let results = results_of(run_outside(s, waiting))
+        let _ = Mutex.into_inner(move waiting)
+        let log = close_script(move s)
+        log.retain { line => line.starts_with("tool_") }
+        assert log == ["tool_start:echo", "tool_start:echo", "tool_start:echo", "tool_update", "tool_end:err=true", "tool_update", "tool_end:err=false", "tool_update", "tool_end:err=false"]
+        assert [ai.join_text(r.content, "") for r in results] == ["0", "no luck", "2"]
+    }
+}
+
 test "cancellation does not start queued parallel tools" {
     provide { Io } {
         let s = script([answer_batch("measured", 12, .ToolUse)], Settings { delay_ms: 20 })

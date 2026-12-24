@@ -246,6 +246,15 @@ test "every draft reads its own keywords" {
         == "Invalid tool arguments: Unevaluated properties are not allowed ('b' was unexpected)"
 }
 
+test "portable validation checks nested arrays and extra properties" {
+    let schema = core.parse_json(r#"{"type": "object", "properties": {"items": {"type": "array", "items": {"type": "integer"}}}, "required": ["items"], "additionalProperties": false}"#)?
+    assert (try check_portable(schema, core.parse_json(r#"{"items": [1, 2]}"#)?)).is_ok()
+    let failed = (try check_portable(schema, core.parse_json(r#"{"items": [1, "x"], "a/b": true}"#)?)).err()
+    assert failed is .Some(e) && e.message == "Invalid tool arguments: /items/1: expected integer; /a~1b: additional property is not allowed"
+    let missing = (try check_portable(schema, core.parse_json("{}")?)).err()
+    assert missing is .Some(e) && e.message == "Invalid tool arguments: /items: required property is missing"
+}
+
 test "patterns are JavaScript patterns" {
     assert errors(r#"{"pattern": "^(?!foo)\\w+$"}"#, "\"food\"") == "Invalid tool arguments: \"food\" does not match \"^(?!foo)\\w+$$\""
     assert errors(r#"{"pattern": "^(?!foo)\\w+$"}"#, "\"bar\"") == ""

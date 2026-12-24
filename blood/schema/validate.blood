@@ -109,6 +109,8 @@ priv fn Documents.other_drafts(d: Documents, at: u32, draft: Draft, main: Draft,
 }
 
 fn Checker.validate(mut k: Checker, schema: core.Json, args: core.Json) fails { InvalidArguments } {
+    // The Rust build for browsers has the small validator too, so its errors are the same.
+    if std.os.target() is .Wasm { return check_portable(schema, args)? }
     if is_certainly_valid(schema, args) { return }
     let compiled = k.compile(schema) catch { BrokenSchema {} => return }
     report(compiled.failures(args, MAX_ERRORS))?

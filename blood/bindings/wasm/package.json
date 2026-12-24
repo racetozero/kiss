@@ -1,0 +1,23 @@
+{
+  "name": "kiss-wasm",
+  "type": "module",
+  "description": "WebAssembly browser client for the kiss agent RPC protocol",
+  "version": "0.0.51",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/racetozero/kiss.git",
+    "directory": "blood/bindings/wasm"
+  },
+  "files": [
+    "pkg/kiss_wasm_bg.wasm",
+    "pkg/kiss_wasm.js",
+    "pkg/kiss_wasm.d.ts"
+  ],
+  "main": "pkg/kiss_wasm.js",
+  "types": "pkg/kiss_wasm.d.ts",
+  "scripts": {
+    "build": "bun ../scripts/build-wasm.mjs remote kiss_wasm",
+    "test": "deno test --allow-net --allow-read test/client_test.ts"
+  }
+}
