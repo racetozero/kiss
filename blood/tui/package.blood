@@ -5,5 +5,5 @@ Package {
     deps: [Dep { name: "core" }]
     caps: [.Fs, .Stdio, .Env]
     test_caps: [.Fs, .Stdio, .Env]
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["tcgetattr", "tcsetattr", "cfmakeraw", "getpid"] }
 }

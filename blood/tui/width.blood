@@ -239,6 +239,14 @@ pub fn text_width(s: [u8]) -> u64 {
     let sum: i64 = 0
     let info: u32 = 0
     while at > 0 {
+        // Eight printable ASCII bytes at a time.
+        while info == 0 && at >= 8 {
+            let w = std.bytes.load_u64_le(s, at - 8)
+            if (w | (w - 0x2020_2020_2020_2020)) & 0x8080_8080_8080_8080 != 0 { break }
+            sum += 8
+            at -= 8
+        }
+        if at == 0 { break }
         at -= 1
         let b = s[at]
         if b < 0x80 {

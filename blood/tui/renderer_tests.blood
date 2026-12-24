@@ -2,13 +2,8 @@ namespace tui
 
 /// The bytes a frame writes, as text.
 priv fn draw(mut r: DiffRenderer, lines: Vec<str>, width: u64, height: u64) -> str {
-    let out = std.bytes.Bytes.new()
-    r.render_frame(lines, width, height) { bytes => out.push_bytes(bytes) }
-    out.into_str_lossy()
+    std.text.from_utf8_lossy(r.render_frame(lines, width, height))
 }
-
-@derive(Show)
-priv struct Broken {}
 
 test "shared frames preserve terminal bytes and recover from write failure" {
     let r = DiffRenderer.new()
@@ -16,14 +11,9 @@ test "shared frames preserve terminal bytes and recover from write failure" {
     assert draw(mut r, Vec.filled(2000, "old"), 80, 24) == ""
 
     let rows = Vec.filled(20_000, "retry")
-    let writes: u64 = 0
-    let done = try r.render_frame(rows, 80, 24) { _ =>
-        writes += 1
-        fail Broken {}
-    }
-    assert done is .Err(_)
-    // Buffered output is not sent again after an error.
-    assert writes == 1
+    // The terminal took only a part of this frame.
+    let _ = draw(mut r, rows, 80, 24)
+    r.invalidate()
     let recovered = draw(mut r, rows, 80, 24)
     assert recovered.starts_with("\u{1b}[?2026h\u{1b}[2J\u{1b}[H\u{1b}[3J")
     let t = VirtualTerminal.new(80, 24)
@@ -186,10 +176,9 @@ test "frozen prefix frames write the same bytes as full frames" {
             }
             count = freeze_more(frozen, rows, count, changed_from, width)
             let expected = draw(mut flat, rows, width, height)
-            let actual = std.bytes.Bytes.new()
             let tail: Vec<str> = rows.slice(count, rows.len())
-            frozen.render_frozen_frame(Head { rows: rows.clone(), count }, epoch, tail, width, height) { bytes => actual.push_bytes(bytes) }
-            assert std.bytes.eq(actual, expected)
+            let same = std.bytes.eq(frozen.render_frozen_frame(Head { rows: rows.clone(), count }, epoch, tail, width, height), expected)
+            assert same
             assert frozen.line_count() == flat.line_count()
             if count > 0 { frozen_frames += 1 }
             // Sometimes freeze at once, as the transcript does after a frame.
@@ -319,9 +308,9 @@ test "an unchanged frame allocates nothing" {
     let r = DiffRenderer.new()
     let lines = generated_lines(500)
     let written: u64 = 0
-    for _ in 0..3 { r.render_frame(lines, 120, 40) { bytes => written += bytes.len() } }
+    for _ in 0..3 { written += r.render_frame(lines, 120, 40).len() }
     let before = std.perf.heap_allocs()
-    r.render_frame(lines, 120, 40) { bytes => written += bytes.len() }
+    written += r.render_frame(lines, 120, 40).len()
     assert std.perf.heap_allocs() == before
 }
 

@@ -195,17 +195,19 @@ pub fn DiffRenderer.holds_verbatim(r: DiffRenderer, row: u64, line: str, width: 
     std.bytes.eq(r.held.prepared(row - r.base), line)
 }
 
-/// Renders one logical frame for a terminal of `width` by `height` cells. `write` gets the bytes for
-/// the terminal in one call; when it fails, the next frame replays everything.
-pub fn DiffRenderer.render_frame<L: Lines>(mut r: DiffRenderer, lines: L, width: u64, height: u64, write: [u8] -> () fails E) fails E {
-    r.render(NoRows {}, .None, lines, width, height, write)?
+/// Renders one logical frame for a terminal of `width` by `height` cells and returns the bytes to
+/// write. Call [[DiffRenderer.invalidate]] when the terminal does not take them all.
+pub fn DiffRenderer.render_frame<L: Lines>(mut r: DiffRenderer, lines: L, width: u64, height: u64) -> [u8] {
+    r.render(NoRows {}, .None, lines, width, height)
+    r.out.view_of()
 }
 
 /// Renders a frame that starts with `frozen` rows, followed by `lines`. Change `epoch` whenever a
 /// frozen row can differ from the previous frame. The bytes are the same as for
 /// [[DiffRenderer.render_frame]] with all rows.
-pub fn DiffRenderer.render_frozen_frame<F: FrozenRows, L: Lines>(mut r: DiffRenderer, frozen: F, epoch: u64, lines: L, width: u64, height: u64, write: [u8] -> () fails E) fails E {
-    r.render(frozen, .Some(epoch), lines, width, height, write)?
+pub fn DiffRenderer.render_frozen_frame<F: FrozenRows, L: Lines>(mut r: DiffRenderer, frozen: F, epoch: u64, lines: L, width: u64, height: u64) -> [u8] {
+    r.render(frozen, .Some(epoch), lines, width, height)
+    r.out.view_of()
 }
 
 /// Lines the held rows up with the first unfrozen row of the new frame. Returns whether it could.
@@ -224,7 +226,9 @@ priv fn DiffRenderer.align<L: Lines>(mut r: DiffRenderer, frozen: u64, epoch: Op
     true
 }
 
-priv fn DiffRenderer.render<F: FrozenRows, L: Lines>(mut r: DiffRenderer, frozen: F, epoch: Option<u64>, lines: L, full_width: u64, full_height: u64, write: [u8] -> () fails E) fails E {
+priv fn DiffRenderer.render<F: FrozenRows, L: Lines>(mut r: DiffRenderer, frozen: F, epoch: Option<u64>, lines: L, full_width: u64, full_height: u64) {
+    r.out.clear()
+    if r.out.cap() > KEEP_OUTPUT { r.out = std.bytes.Bytes.new() }
     let width = std.num.max(full_width, 1)
     let height = std.num.max(full_height, 1)
     let frozen_count = frozen.count()
@@ -236,17 +240,7 @@ priv fn DiffRenderer.render<F: FrozenRows, L: Lines>(mut r: DiffRenderer, frozen
 
     // The rows before `same` are the same as in the previous frame.
     let count = lines.count()
-    let same: u64 = 0
-    if reusable {
-        let shared = std.num.min(count, held)
-        let start: u64 = 0
-        while same < shared {
-            let end = r.held.rows[same].end
-            if !std.bytes.eq(r.held.text.view_range(start, end), lines.line(same)) { break }
-            start = end
-            same += 1
-        }
-    }
+    let same = if reusable { same_rows(r.held, lines, std.num.min(count, held)) } else { 0 }
     let wide = false
     for i in same..count {
         let line = lines.line(i)
@@ -285,13 +279,14 @@ priv fn DiffRenderer.render<F: FrozenRows, L: Lines>(mut r: DiffRenderer, frozen
     if !whole && held == total && change.first == std.u64.MAX {
         // Only the cursor can have moved. The held rows stay as the terminal got them.
         r.place_cursor(change.cursor, false)
-        r.flush(write)?
         return
     }
     r.held.truncate(start)
     r.held.append(mut r.next)
+    let clear = !first_render || r.invalidated
+    r.invalidated = false
     if whole {
-        r.replay(frozen, frozen_count, change.cursor, !first_render || r.invalidated, write)?
+        r.replay(frozen, frozen_count, change.cursor, clear)
         return
     }
     let previous_len = r.base + held
@@ -303,12 +298,41 @@ priv fn DiffRenderer.render<F: FrozenRows, L: Lines>(mut r: DiffRenderer, frozen
     let from = std.num.min(first, new_len - 1)
     // A differential write cannot change a row that has left the viewport.
     if from < r.previous_viewport_top {
-        r.replay(frozen, frozen_count, change.cursor, true, write)?
+        r.replay(frozen, frozen_count, change.cursor, true)
         return
     }
     r.update(from, std.num.min(last, new_len - 1), new_len < previous_len, new_len > previous_len && from == previous_len && from > 0)
     r.place_cursor(change.cursor, true)
-    r.flush(write)?
+}
+
+/// Byte equality for rows. Most rows are 16 to 128 bytes long and equal, so one test at the end
+/// beats an exit at the first difference.
+@overflow(wrap)
+priv fn same_bytes(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    if n != b.len() { return false }
+    if n < 16 || n > 256 { return std.bytes.eq(a, b) }
+    let last = n - 16
+    let differ = std.simd.u8x16.load_slice(a, last) ^ std.simd.u8x16.load_slice(b, last)
+    let at: u64 = 0
+    while at < last {
+        differ |= std.simd.u8x16.load_slice(a, at) ^ std.simd.u8x16.load_slice(b, at)
+        at += 16
+    }
+    !(differ != 0).any()
+}
+
+/// How many of the first `limit` rows have the same source text as `lines`.
+priv fn same_rows<L: Lines>(held: Frame, lines: L, limit: u64) -> u64 {
+    let rows = held.rows.view_of()
+    let text = held.text.view_of()
+    let start: u64 = 0
+    for i in 0..limit {
+        let end = rows[i].end
+        if !same_bytes(text[start..end], lines.line(i)) { return i }
+        start = end
+    }
+    limit
 }
 
 /// The first and last held row that differ from the new rows on the terminal, and the cursor.
@@ -409,7 +433,7 @@ priv fn DiffRenderer.replay_frozen<F: FrozenRows>(mut r: DiffRenderer, frozen: F
 }
 
 /// Writes the whole frame again.
-priv fn DiffRenderer.replay<F: FrozenRows>(mut r: DiffRenderer, frozen: F, frozen_count: u64, cursor: Option<Position>, clear: bool, write: [u8] -> () fails E) fails E {
+priv fn DiffRenderer.replay<F: FrozenRows>(mut r: DiffRenderer, frozen: F, frozen_count: u64, cursor: Option<Position>, clear: bool) {
     let total = frozen_count + r.held.rows.len()
     let viewport_top = if total > r.height { total - r.height } else { 0 }
     let hidden = std.num.min(frozen_count, viewport_top)
@@ -426,18 +450,6 @@ priv fn DiffRenderer.replay<F: FrozenRows>(mut r: DiffRenderer, frozen: F, froze
     }
     r.out.push_str("\u{1b}[?2026l")
     r.place_cursor(cursor, true)
-    r.flush(write)?
-}
-
-priv fn DiffRenderer.flush(mut r: DiffRenderer, write: [u8] -> () fails E) fails E {
-    if r.out.is_empty() { return }
-    r.invalidated = true
-    defer {
-        r.out.clear()
-        if r.out.cap() > KEEP_OUTPUT { r.out = std.bytes.Bytes.new() }
-    }
-    write(r.out)?
-    r.invalidated = false
 }
 
 priv fn DiffRenderer.place_cursor(mut r: DiffRenderer, position: Option<Position>, force: bool) {

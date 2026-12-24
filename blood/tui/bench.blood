@@ -27,7 +27,7 @@ pub fn bench_tui_renderer_full_1800(mut b: std.perf.Bencher) -> u64 {
     while b.step() {
         let r = DiffRenderer.new()
         let out = std.bytes.Bytes.with_capacity(262_144)
-        r.render_frame(lines, 120, 40) { bytes => out.push_bytes(bytes) }
+        out.push_bytes(r.render_frame(lines, 120, 40))
         sum += out.len()
     }
     sum
@@ -37,8 +37,8 @@ pub fn bench_tui_renderer_same_10000(mut b: std.perf.Bencher) -> u64 {
     let lines = bench_lines(10_000)
     let r = DiffRenderer.new()
     let sum: u64 = 0
-    r.render_frame(lines, 120, 40) { bytes => sum += bytes.len() }
-    while b.step() { r.render_frame(lines, 120, 40) { bytes => sum += bytes.len() } }
+    sum += r.render_frame(lines, 120, 40).len()
+    while b.step() { sum += r.render_frame(lines, 120, 40).len() }
     sum
 }
 
@@ -46,12 +46,12 @@ pub fn bench_tui_renderer_last_change_10000(mut b: std.perf.Bencher) -> u64 {
     let lines = bench_lines(10_000)
     let r = DiffRenderer.new()
     let sum: u64 = 0
-    r.render_frame(lines, 120, 40) { bytes => sum += bytes.len() }
+    sum += r.render_frame(lines, 120, 40).len()
     let toggle = false
     while b.step() {
         toggle = !toggle
         lines[9_999] = if toggle { "changed terminal row a" } else { "changed terminal row b" }
-        r.render_frame(lines, 120, 40) { bytes => sum += bytes.len() }
+        sum += r.render_frame(lines, 120, 40).len()
     }
     sum
 }
@@ -63,7 +63,7 @@ pub fn bench_tui_renderer_resize_1800(mut b: std.perf.Bencher) -> u64 {
     let wide = false
     while b.step() {
         wide = !wide
-        r.render_frame(lines, if wide { 120 } else { 100 }, 40) { bytes => sum += bytes.len() }
+        sum += r.render_frame(lines, if wide { 120 } else { 100 }, 40).len()
     }
     sum
 }

@@ -98,14 +98,10 @@ priv fn frames(mut out: std.bytes.Bytes, case: Vec<Vec<u8>>) {
             count = same
             epoch += 1
         }
-        let a = std.bytes.Bytes.new()
-        let b = std.bytes.Bytes.new()
-        flat.render_frame(rows, width, height) { bytes => a.push_bytes(bytes) }
         let prefix = Prefix { rows: rows.clone(), count }
         let tail = Tail { rows: rows.clone(), from: count }
-        frozen.render_frozen_frame(prefix, epoch, tail, width, height) { bytes => b.push_bytes(bytes) }
-        show_all(mut out, "flat", [a.into_str_lossy()])
-        show_all(mut out, "frozen", [b.into_str_lossy()])
+        show_all(mut out, "flat", [std.text.from_utf8_lossy(flat.render_frame(rows, width, height))])
+        show_all(mut out, "frozen", [std.text.from_utf8_lossy(frozen.render_frozen_frame(prefix, epoch, tail, width, height))])
         out.push_str("${flat.line_count()} ${flat.rows_above_viewport()}\n")
         while count < rows.len() && !rows[count].contains(tui.CURSOR_MARKER) && count < frozen.rows_above_viewport()
             && frozen.holds_verbatim(count, rows[count], width) { count += 1 }
