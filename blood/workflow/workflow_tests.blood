@@ -432,3 +432,58 @@ test "a runner can hand its work to a supervisor that holds the services" {
     Workflow.release(move w)
     assert result.dump() == r#"["served a","served b"]"#
 }
+
+test "a long chain of operators needs no stack" {
+    provide { std.tasks.PoolTasks } {
+        assert ran("return 1${" + 1".repeat(50000)}", Setup {})?.result.dump() == "50001"
+    }
+}
+
+/// Answers after a moment, or as soon as it is told to stop.
+@derive(Copy)
+priv struct SlowRunner {}
+impl AgentRunner for SlowRunner {
+    fn run_agent(r: Self, request: AgentRequest, cancel: core.Cancel) -> AgentOutcome {
+        let from = std.perf.now_ns()
+        while std.perf.now_ns() - from < 50_000 { if cancel.is_cancelled() { return .Stopped } }
+        .Done(.Str(request.prompt.clone()))
+    }
+}
+
+/// Presses every control in turn until the run has ended, and stops the run after `stop_at`
+/// presses. A pause can so come after the stop, which must not hold a worker for ever.
+priv fn press_controls(state: RunState, stop_at: u32) needs { std.tasks.Tasks } {
+    let n: u32 = 0
+    while !state.status().is_finished() {
+        if n == stop_at { state.stop() }
+        match n % 5 {
+            0 => state.pause()
+            1 => if n < stop_at { state.resume() }
+            2 => state.restart_agent(n % 200)
+            3 => state.stop_agent(n * 7 % 200)
+            _ => Shared.release(state.snapshot())
+        }
+        n += 1
+        let _ = try std.tasks.sleep(std.time.nanos(5_000))
+    }
+}
+
+test "controls from another task never leave a run hanging" {
+    let args = core.Json.array()
+    for i in 0i64..200 { args.push(.Int(i)) }
+    provide { std.tasks.PoolTasks } {
+        for stop_at in [std.u32.MAX, 0, 5, 41, 60, 85, 100] {
+            let w = prepare("return (await pipeline(args, n => agent(`a$${n}`), a => agent(`b$${a}`))).length", Setup { args: args.clone(), max_concurrency: 4 })?
+            let result: core.Json = .Null
+            scope {
+                let user = fork { press_controls(w.state, stop_at) }
+                result = w.run(SlowRunner {}) ?? .Bool(false)
+                user.join_ok()
+            }
+            let end = seen(w.state)
+            Workflow.release(move w)
+            assert result.dump() == (if end.status is .Stopped { "null" } else { "200" })
+            assert end.finished_agents() == end.total_agents()
+        }
+    }
+}

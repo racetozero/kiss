@@ -92,11 +92,19 @@ test "finished counts ignore agents still working" {
     assert snapshot.tokens == 12
 }
 
-/// Waits on a paused state in another task while `act` runs, and answers what the wait said.
+/// Begins agent 0 and answers whether it could start.
+priv fn starts(state: RunState) -> bool {
+    let .Some(cancel) = state.begin_agent(0) else { return false }
+    core.Cancel.release(move cancel)
+    true
+}
+
+/// Begins an agent on a paused state in another task while `act` runs, and answers as [[starts]].
 priv fn wait_through(state: RunState, act: () -> ()) -> bool needs { std.tasks.Tasks } {
     let carried_on = false
     scope {
-        let waiter = fork { state.wait_while_paused() }
+        state.register_agent(0, "agent", "prompt")
+        let waiter = fork { starts(state) }
         let _ = try std.tasks.sleep(std.time.millis(5))
         act()
         carried_on = waiter.join_ok()
@@ -122,16 +130,17 @@ test "a restart requested before the call begins still restarts it" {
     let state = RunState.new([])
     state.register_agent(0, "agent", "prompt")
     state.restart_agent(0)
+    let asked = state.agent_token(0)
     state.agent_started(0)
-    let next = state.take_restart(0)
-    let restarted = false
-    if move next is .Some(cancel) {
-        restarted = !cancel.is_cancelled()
-        core.Cancel.release(move cancel)
-    }
+    let stopped = asked.is_cancelled()
+    let restarted = state.settle_agent(0, .Stopped, .None, .None, 0)
+    let next = state.agent_token(0)
+    let fresh = !next.is_cancelled()
+    core.Cancel.release(move asked)
+    core.Cancel.release(move next)
     let snapshot = seen(state)
     RunState.release(move state)
-    assert restarted
+    assert stopped && restarted && fresh
     assert snapshot.phases[0].agents[0].status == .Queued
 }
 

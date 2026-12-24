@@ -185,11 +185,15 @@ priv fn RunState.read<R: ?Discard>(s: RunState, f: (mut Inner) -> R from { f }) 
 priv fn RunState.change(s: RunState, f: (mut Inner) -> ()) {
     s.read { mut i =>
         f(mut i)
-        i.version = i.version.wrapping_add(1)
-        i.keep_snapshot(.None)
-        // A full bell already tells its viewer to look.
-        for bell in i.bells.view_linear() { let _ = bell.ring.try_send(()) }
+        i.announce()
     }
+}
+
+priv fn Inner.announce(mut i: Inner) {
+    i.version = i.version.wrapping_add(1)
+    i.keep_snapshot(.None)
+    // A full bell already tells its viewer to look.
+    for bell in i.bells.view_linear() { let _ = bell.ring.try_send(()) }
 }
 
 /// Runs `f` on the record of agent `id`, when there is one, and announces a new version.
@@ -227,22 +231,11 @@ pub fn RunState.register_agent(s: RunState, id: u32, move label: str, move promp
     }
 }
 
-/// The token that stops agent `id`. It is set already when the agent or the run was stopped.
-pub fn RunState.agent_token(s: RunState, id: u32) -> core.Cancel {
-    let cancel = core.Cancel.new()
-    s.read { mut i =>
-        if i.is_cancelled(id) { cancel.cancel() }
-        i.live.push_linear(Live { id, cancel: cancel.share() })
-    }
-    // Checked last: a stop that comes later finds the token in `live`.
-    if s.is_stopped() { cancel.cancel() }
-    cancel
-}
-
-priv fn Inner.is_cancelled(i: Inner, id: u32) -> bool {
-    if id >= i.places.len() { return false }
+/// Registers the token that stops agent `id`, and sets it when the user has stopped the agent.
+priv fn Inner.add_token(mut i: Inner, id: u32, cancel: core.Cancel) {
     let at = i.places[id]
-    i.phases[at.0].agents[at.1].1.cancelled
+    if i.phases[at.0].agents[at.1].1.cancelled { cancel.cancel() }
+    i.live.push_linear(Live { id, cancel: cancel.share() })
 }
 
 /// Forgets the token of agent `id`.
@@ -255,23 +248,96 @@ priv fn Inner.drop_token(mut i: Inner, id: u32) {
     }
 }
 
-pub fn RunState.agent_started(s: RunState, id: u32) {
-    s.with_agent(id) { mut a =>
-        // A restart that arrived before the call began must survive it.
-        if !(a.status is .Restarting) { a.status = .Running }
-        a.started = .Some(std.perf.now_ns())
+priv fn AgentRecord.start(mut a: AgentRecord) {
+    // A restart that arrived before the call began must survive it.
+    if !(a.status is .Restarting) { a.status = .Running }
+    a.started = .Some(std.perf.now_ns())
+}
+
+/// Puts a record back to its start when the user asked for a new attempt. Answers whether he did.
+priv fn AgentRecord.restart(mut a: AgentRecord) -> bool {
+    if !(a.status is .Restarting) { return false }
+    a.status = .Queued
+    a.started = .None
+    a.elapsed_ns = 0
+    a.result = .None
+    a.error = .None
+    a.cancelled = false
+    true
+}
+
+pub fn RunState.agent_started(s: RunState, id: u32) { s.with_agent(id) { mut a => a.start() } }
+
+/// The token for a new attempt of agent `id`.
+pub fn RunState.agent_token(s: RunState, id: u32) -> core.Cancel {
+    let cancel = core.Cancel.new()
+    s.read { mut i => i.add_token(id, cancel) }
+    // Checked last: a stop that comes later finds the token in `live`.
+    if s.is_stopped() { cancel.cancel() }
+    cancel
+}
+
+/// Waits for the end of a pause, then marks agent `id` as running and answers its token. Answers
+/// `.None`, and marks the agent as stopped, when the run was stopped first.
+pub fn RunState.begin_agent(s: RunState, id: u32) -> Option<core.Cancel> {
+    let cancel = core.Cancel.new()
+    while !s.is_stopped() {
+        let held = false
+        let begun = false
+        s.read { mut i =>
+            // Looked at again under the lock: a pause that came after a stop has no resume to end
+            // it, so nobody may wait for one.
+            if s.is_stopped() { return }
+            held = i.status is .Paused
+            if held {
+                i.held += 1
+                return
+            }
+            i.add_token(id, cancel)
+            let at = i.places[id]
+            i.phases[at.0].agents[at.1].1.start()
+            i.announce()
+            begun = true
+        }
+        if begun {
+            if s.is_stopped() { cancel.cancel() }
+            return .Some(cancel)
+        }
+        if held && s.hub.with({ h => (try h.resumed.recv()).is_err() }) { break }
     }
+    core.Cancel.release(move cancel)
+    s.agent_finished(id, .Stopped, .None, .None, 0)
+    .None
+}
+
+/// Records how agent `id` ended. Answers true instead when the user asked for a restart: the
+/// record is then as new and waits for its next token.
+pub fn RunState.settle_agent(s: RunState, id: u32, status: AgentStatus, move result: Option<str>, move error: Option<str>, tokens: u64) -> bool {
+    let restarted = false
+    let allowed = !s.is_stopped()
+    s.change { mut i =>
+        i.drop_token(id)
+        if id < i.places.len() {
+            let at = i.places[id]
+            restarted = allowed && i.phases[at.0].agents[at.1].1.restart()
+            if !restarted {
+                i.phases[at.0].agents[at.1].1.finish(status, std.mem.replace(mut result, .None), std.mem.replace(mut error, .None), tokens)
+            }
+        }
+    }
+    restarted
+}
+
+priv fn AgentRecord.finish(mut a: AgentRecord, status: AgentStatus, move result: Option<str>, move error: Option<str>, tokens: u64) {
+    a.status = status
+    a.result = move result
+    a.error = move error
+    a.tokens = tokens
+    if a.started is .Some(from) { a.elapsed_ns = std.perf.now_ns() - from }
 }
 
 pub fn RunState.agent_finished(s: RunState, id: u32, status: AgentStatus, move result: Option<str>, move error: Option<str>, tokens: u64) {
-    s.read { mut i => i.drop_token(id) }
-    s.with_agent(id) { mut a =>
-        a.status = status
-        a.result = std.mem.replace(mut result, .None)
-        a.error = std.mem.replace(mut error, .None)
-        a.tokens = tokens
-        if a.started is .Some(from) { a.elapsed_ns = std.perf.now_ns() - from }
-    }
+    s.with_agent(id) { mut a => a.finish(status, std.mem.replace(mut result, .None), std.mem.replace(mut error, .None), tokens) }
 }
 
 pub fn RunState.finish(s: RunState, status: RunStatus, move error: Option<str>) {
@@ -302,20 +368,6 @@ pub fn RunState.resume(s: RunState) {
 
 pub fn RunState.status(s: RunState) -> RunStatus { s.read { mut i => i.status } }
 pub fn RunState.is_paused(s: RunState) -> bool { s.status() is .Paused }
-
-/// Waits here while the run is paused. Answers false when the run was stopped, or when the scope
-/// of the caller ended.
-pub fn RunState.wait_while_paused(s: RunState) -> bool {
-    while !s.is_stopped() {
-        let paused = s.read { mut i =>
-            if i.status is .Paused { i.held += 1 }
-            i.status is .Paused
-        }
-        if !paused { return true }
-        if s.hub.with({ h => (try h.resumed.recv()).is_err() }) { return false }
-    }
-    false
-}
 
 /// Stops the whole run, cancelling every agent still working.
 pub fn RunState.stop(s: RunState) {
@@ -349,29 +401,6 @@ pub fn RunState.restart_agent(s: RunState, id: u32) {
         }
     }
     if accepted { s.cancel_live(id) }
-}
-
-/// The token for the next attempt when a restart was asked for, or `.None`.
-pub fn RunState.take_restart(s: RunState, id: u32) -> Option<core.Cancel> {
-    if s.is_stopped() { return .None }
-    let restarting = false
-    s.read { mut i =>
-        if id < i.places.len() {
-            let at = i.places[id]
-            restarting = i.phases[at.0].agents[at.1].1.status is .Restarting
-        }
-        if restarting { i.drop_token(id) }
-    }
-    if !restarting { return .None }
-    s.with_agent(id) { mut a =>
-        a.status = .Queued
-        a.started = .None
-        a.elapsed_ns = 0
-        a.result = .None
-        a.error = .None
-        a.cancelled = false
-    }
-    .Some(s.agent_token(id))
 }
 
 // ----- viewers --------------------------------------------------------------

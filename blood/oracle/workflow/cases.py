@@ -204,7 +204,7 @@ METAS: list[str] = [
     "const g = () => { while (0) { const h = () => { return { a: [agent('x')] } } } }\nexport const meta = { name: 'n', description: 'd' }",
 ]
 
-WORDS: list[str] = ["a", "b", "c", "i", "list", "f", "g", "args", "nope"]
+WORDS: list[str] = ["a", "b", "c", "i", "list", "f", "g", "args"] * 4 + ["nope", "x"]
 LITERALS: list[str] = ["0", "1", "2", "3.5", "1e21", "''", "'x'", "'a b'", "'é'", "'12'", "true", "false", "null", "[]", "{}"]
 METHODS: list[str] = ["map", "filter", "find", "some", "every", "join", "slice", "includes", "indexOf", "concat", "flat", "reverse", "sort", "push", "split", "trim", "toUpperCase", "replace", "replaceAll", "padStart", "startsWith", "length", "x"]
 BINARY: list[str] = ["+", "-", "*", "/", "%", "===", "!==", "<", "<=", ">", ">=", "&&", "||", "??"]
@@ -292,7 +292,7 @@ def main() -> None:
     cases += [({}, f"{HEADER}const v = {value}\nreturn [`${{v}}`, v]") for value in VALUES if not value.startswith("{")]
     cases += [(options, HEADER + body) for options, body in WITH_OPTIONS]
     for _ in range(count):
-        lines = ["const list = [1, 'b', null, { a: 2 }]", "let i = 0", "const a = 'a1'", "const b = { x: 1, a: [2] }", "const c = 7", "const f = x => x"]
+        lines = ["const list = [1, 'b', null, { a: 2 }]", "let i = 0", "const a = 'a1'", "const b = { x: 1, a: [2] }", "const c = 7", "const f = x => x", "const g = (a, b) => `${a}${b}`"]
         lines += [statement(rng, 2) for _ in range(rng.randrange(1, 6))]
         source = HEADER + "\n".join(lines) + f"\nreturn {expression(rng, 2)}"
         cases.append(({"steps": 20000, "args": [1, "z"]}, damaged(rng, source) if rng.random() < 0.5 else source))
