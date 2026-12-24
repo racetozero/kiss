@@ -1,0 +1,15 @@
+/// HTTP and WebSocket transport over the system libcurl.
+///
+/// `kc.c` owns the curl handles and copies nothing but bytes that have already arrived; every
+/// decision (waiting, cancelling, redirects, pooling) is in Blood. TLS comes from the platform's
+/// audited library, because Blood's own TLS is TLS 1.3 only and not meant for production.
+Package {
+    name: "net"
+    deps: [Dep { name: "core" }]
+    caps: [.Clock, .Net, .Scheduler, .Env]
+    test_caps: [.Clock, .Net, .Scheduler, .Env]
+    ffi: Ffi {
+        symbols: ["kc_*"]
+        common: Link { c_sources: ["kc.c"], libs: ["curl"] }
+    }
+}

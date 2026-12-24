@@ -1,0 +1,82 @@
+/// A scripted HTTP server for tests: it answers requests in order with canned bytes and keeps what
+/// each client sent. Every layer that talks to a provider tests against it.
+namespace net
+
+/// One step of a reply.
+pub enum Step { Send(str), Wait(u64), Hangup }
+
+pub struct ScriptServer {
+    priv listener: std.os.Fd
+    pub port: u16
+    /// Each request as it arrived, head and body.
+    pub seen: Mutex<Vec<str>>
+    pub connections: Atomic<u64>
+}
+
+pub fn ScriptServer.new() -> ScriptServer needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let port = std.sys.Net.local_port(listener) ?? 0
+    ScriptServer { listener: move listener, port, seen: Mutex.new([]), connections: Atomic.new(0) }
+}
+
+pub fn ScriptServer.url(s: ScriptServer, path: str) -> str { "http://127.0.0.1:${s.port}$path" }
+
+pub fn ScriptServer.close(move s: ScriptServer) -> Vec<str> needs { std.sys.Net } {
+    let ScriptServer { listener, seen, .. } = move s
+    std.sys.Net.close_quiet(move listener)
+    Mutex.into_inner(move seen)
+}
+
+/// Serves `replies` one after another, then returns. A reply that ends without [[Step.Hangup]]
+/// leaves its connection open for the next request.
+pub fn ScriptServer.serve(s: ScriptServer, replies: Vec<Vec<Step>>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let i: u64 = 0
+    while i < replies.len() {
+        let fd = std.sys.Net.accept(s.listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = s.connections.fetch_add(1, .Relaxed)
+        let rx = std.bytes.Bytes.new()
+        while i < replies.len() {
+            let .Some(text) = read_request(fd, mut rx)? else { break }
+            s.seen.with { mut seen => seen.push(text.clone()) }
+            i += 1
+            if !play(fd, replies[i - 1])? { break }
+        }
+    }
+}
+
+priv fn play(fd: std.os.Fd, steps: Vec<Step>) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    for step in steps {
+        match step {
+            .Send(text) => std.sys.Net.send(fd, text)?
+            .Wait(ms) => { let _ = try std.tasks.sleep(std.time.millis(ms.to_i64())) }
+            .Hangup => return false
+        }
+    }
+    true
+}
+
+/// Reads one request with its `Content-Length` body, or nothing when the client hung up.
+priv fn read_request(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let text = std.text.from_utf8_lossy(rx)
+        if (try text.find("\r\n\r\n")).ok() is .Some(end) {
+            let length: u64 = 0
+            for line in text[..end].lines() {
+                let low = line.lower()
+                if low.starts_with("content-length:") { length = std.num.parse_u64(low[15..].trim()) ?? 0 }
+            }
+            if rx.len() >= end + 4 + length {
+                let whole = std.text.from_utf8_lossy(rx.view_range(0, end + 4 + length))
+                rx.consume(end + 4 + length)
+                return .Some(whole)
+            }
+        }
+        if std.sys.Net.recv(fd, mut rx)? == 0 { return .None }
+    }
+}
+
+/// A complete reply with a `Content-Length`.
+pub fn reply(status: str, headers: str, body: str) -> Vec<Step> {
+    [.Send("HTTP/1.1 $status\r\n${headers}Content-Length: ${body.len()}\r\n\r\n$body")]
+}

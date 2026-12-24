@@ -1,0 +1,41 @@
+/// Cancellation that crosses tasks: the counterpart of the Rust build's `CancellationToken`.
+///
+/// Blood cancels lexical scopes. A [[Cancel]] is the handle another task holds to do that:
+/// [[Cancel.run]] opens a scope and leaves a parked watcher in it, and [[Cancel.cancel]] wakes the
+/// watcher, which cancels the scope. Everything that waits inside the scope (`sleep`,
+/// `Channel.recv`, `Poll.wait`, a nested scope) then ends at once, so no wait needs to be told
+/// about cancellation. A nested scope gives a child token for free.
+namespace core
+
+/// A shared handle. Every handle goes back with [[Cancel.release]].
+pub struct Cancel { priv flag: Shared<std.sync.WaitFlag> }
+
+pub fn Cancel.new() -> Cancel { Cancel { flag: Shared.new(std.sync.WaitFlag.new()) } }
+pub fn Cancel.share(c: Cancel) -> Cancel { Cancel { flag: c.flag.share() } }
+
+pub fn Cancel.release(move c: Cancel) {
+    let Cancel { flag } = move c
+    Shared.release(move flag)
+}
+
+pub fn Cancel.cancel(c: Cancel) { c.flag.with { f => f.notify_all() } }
+pub fn Cancel.is_cancelled(c: Cancel) -> bool { c.flag.with { f => f.is_set() } }
+
+/// Waits until `flag` is set or the scope ends, and in the first case cancels the scope.
+priv fn watch(flag: Shared<std.sync.WaitFlag>, tok: std.tasks.CancelToken) needs { std.tasks.Tasks } {
+    if flag.with({ f => f.wait_cancel(.None) }) { tok.cancel() }
+}
+
+/// Runs `body` in a scope that [[Cancel.cancel]] ends. A handle cancelled earlier starts it
+/// cancelled. `body` leaves its result in a local of the caller.
+@inline
+pub fn Cancel.run(c: Cancel, body: () -> ()) needs { std.tasks.Tasks } {
+    scope {
+        let tok = std.tasks.scope_token()
+        if c.is_cancelled() { tok.cancel() }
+        let watcher = fork { watch(c.flag, tok) }
+        body()
+        tok.cancel()
+        watcher.join_ok()
+    }
+}

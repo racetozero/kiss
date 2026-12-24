@@ -1,0 +1,252 @@
+/* One HTTP exchange at a time over a curl multi handle. The multi handle keeps its connections
+ * between exchanges, so a caller that reuses a `kc` reuses its connection. Nothing here blocks:
+ * the caller waits on the sockets `kc_socks` lists and then calls `kc_step`. */
+#include <curl/curl.h>
+#include <pthread.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define KC_SOCKS 16
+
+struct bytes { char *data; size_t len, cap, from; };
+
+struct kc {
+  CURLM *multi;
+  CURL *easy;
+  struct curl_slist *headers;
+  struct bytes head, body;
+  int32_t fds[KC_SOCKS], masks[KC_SOCKS]; /* a mask carries its row's birth number above bit 1 */
+  int32_t socks, births;
+  int32_t code; /* -1 while running, then the CURLcode */
+  int64_t timer_ms;
+  char error[CURL_ERROR_SIZE];
+};
+
+struct kc_opts {
+  int64_t connect_ms, total_ms;
+  int32_t http1, websocket, no_proxy, has_body;
+};
+
+static pthread_once_t once = PTHREAD_ONCE_INIT;
+static void init(void) { curl_global_init(CURL_GLOBAL_DEFAULT); }
+
+static int push(struct bytes *b, const char *p, size_t n) {
+  if (b->from == b->len) b->from = b->len = 0;
+  if (b->len + n > b->cap) {
+    size_t cap = b->cap ? b->cap : 4096;
+    while (cap < b->len + n) cap *= 2;
+    char *d = realloc(b->data, cap);
+    if (!d) return 0;
+    b->data = d;
+    b->cap = cap;
+  }
+  memcpy(b->data + b->len, p, n);
+  b->len += n;
+  return 1;
+}
+
+static size_t on_body(char *p, size_t s, size_t n, void *u) {
+  return push(&((struct kc *)u)->body, p, s * n) ? s * n : 0;
+}
+
+/* A new status line starts a new head, so a redirect's or a proxy's head never leaks through. */
+static size_t on_head(char *p, size_t s, size_t n, void *u) {
+  struct kc *k = u;
+  if (s * n >= 5 && !memcmp(p, "HTTP/", 5)) k->head.len = k->head.from = 0;
+  return push(&k->head, p, s * n) ? s * n : 0;
+}
+
+static int on_sock(CURL *e, curl_socket_t fd, int what, void *u, void *own) {
+  struct kc *k = u;
+  int32_t i = 0;
+  (void)e;
+  (void)own;
+  while (i < k->socks && k->fds[i] != fd) i++;
+  if (what == CURL_POLL_REMOVE) {
+    if (i < k->socks) {
+      k->socks--;
+      k->fds[i] = k->fds[k->socks];
+      k->masks[i] = k->masks[k->socks];
+    }
+    return 0;
+  }
+  if (i == KC_SOCKS) return -1;
+  if (i == k->socks) {
+    k->socks++;
+    k->births = (k->births + 1) & 0xffffff;
+    k->masks[i] = k->births << 2;
+  }
+  k->fds[i] = (int32_t)fd;
+  k->masks[i] = (k->masks[i] & ~3) | (what & 3); /* 1 read, 2 write, 3 both */
+  return 0;
+}
+
+static int on_timer(CURLM *m, long ms, void *u) {
+  (void)m;
+  ((struct kc *)u)->timer_ms = ms;
+  return 0;
+}
+
+struct kc *kc_new(void) {
+  pthread_once(&once, init);
+  struct kc *k = calloc(1, sizeof *k);
+  if (!k) return NULL;
+  k->multi = curl_multi_init();
+  k->code = -1;
+  k->timer_ms = -1;
+  curl_multi_setopt(k->multi, CURLMOPT_SOCKETFUNCTION, on_sock);
+  curl_multi_setopt(k->multi, CURLMOPT_SOCKETDATA, k);
+  curl_multi_setopt(k->multi, CURLMOPT_TIMERFUNCTION, on_timer);
+  curl_multi_setopt(k->multi, CURLMOPT_TIMERDATA, k);
+  curl_multi_setopt(k->multi, CURLMOPT_MAXCONNECTS, 2L);
+  return k;
+}
+
+void kc_end(struct kc *k) {
+  if (k->easy) {
+    curl_multi_remove_handle(k->multi, k->easy);
+    curl_easy_cleanup(k->easy);
+    k->easy = NULL;
+  }
+  curl_slist_free_all(k->headers);
+  k->headers = NULL;
+  k->head.len = k->head.from = k->body.len = k->body.from = 0;
+  /* One large reply must not stay allocated for the life of the connection. */
+  if (k->body.cap > 65536) {
+    free(k->body.data);
+    memset(&k->body, 0, sizeof k->body);
+  }
+}
+
+void kc_free(struct kc *k) {
+  kc_end(k);
+  curl_multi_cleanup(k->multi);
+  free(k->head.data);
+  free(k->body.data);
+  free(k);
+}
+
+/* `headers` holds one header per line. `body` must stay in place until `kc_end`. */
+int32_t kc_begin(struct kc *k, const char *url, const char *method, const char *headers,
+                 const uint8_t *body, size_t body_len, const struct kc_opts *o) {
+  kc_end(k);
+  CURL *e = k->easy = curl_easy_init();
+  if (!e) return -1;
+  k->code = -1;
+  k->error[0] = 0;
+  while (*headers) {
+    const char *end = strchr(headers, '\n');
+    size_t n = end ? (size_t)(end - headers) : strlen(headers);
+    char *line = strndup(headers, n);
+    if (line) k->headers = curl_slist_append(k->headers, line);
+    free(line);
+    headers += n + (end ? 1 : 0);
+  }
+  curl_easy_setopt(e, CURLOPT_URL, url);
+  curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(e, CURLOPT_NOPROGRESS, 1L);
+  curl_easy_setopt(e, CURLOPT_TCP_NODELAY, 1L);
+  curl_easy_setopt(e, CURLOPT_TCP_KEEPALIVE, 1L);
+  curl_easy_setopt(e, CURLOPT_ERRORBUFFER, k->error);
+  curl_easy_setopt(e, CURLOPT_HTTPHEADER, k->headers);
+  curl_easy_setopt(e, CURLOPT_WRITEFUNCTION, on_body);
+  curl_easy_setopt(e, CURLOPT_WRITEDATA, k);
+  curl_easy_setopt(e, CURLOPT_HEADERFUNCTION, on_head);
+  curl_easy_setopt(e, CURLOPT_HEADERDATA, k);
+  curl_easy_setopt(e, CURLOPT_SUPPRESS_CONNECT_HEADERS, 1L);
+  curl_easy_setopt(e, CURLOPT_CONNECTTIMEOUT_MS, (long)o->connect_ms);
+  curl_easy_setopt(e, CURLOPT_TIMEOUT_MS, (long)o->total_ms);
+  curl_easy_setopt(e, CURLOPT_HTTP_VERSION,
+                   (long)(o->http1 ? CURL_HTTP_VERSION_1_1 : CURL_HTTP_VERSION_2TLS));
+  if (o->no_proxy) curl_easy_setopt(e, CURLOPT_NOPROXY, "*");
+  if (o->websocket) {
+    curl_easy_setopt(e, CURLOPT_CONNECT_ONLY, 1L);
+  } else {
+    if (o->has_body) {
+      curl_easy_setopt(e, CURLOPT_POST, 1L);
+      curl_easy_setopt(e, CURLOPT_POSTFIELDS, body);
+      curl_easy_setopt(e, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)body_len);
+    }
+    if (!strcmp(method, "HEAD")) curl_easy_setopt(e, CURLOPT_NOBODY, 1L);
+    else curl_easy_setopt(e, CURLOPT_CUSTOMREQUEST, method);
+  }
+  CURLMcode rc = curl_multi_add_handle(k->multi, e);
+  return rc == CURLM_OK ? 0 : (int32_t)rc;
+}
+
+/* Handles readiness on `fd` (mask 1 read, 2 write), or an elapsed timer when `fd` is -1. */
+void kc_step(struct kc *k, int32_t fd, int32_t mask) {
+  int running = 0, left = 0;
+  if (fd < 0) {
+    k->timer_ms = -1;
+    curl_multi_socket_action(k->multi, CURL_SOCKET_TIMEOUT, 0, &running);
+  } else {
+    curl_multi_socket_action(k->multi, fd, mask, &running);
+  }
+  CURLMsg *m;
+  while ((m = curl_multi_info_read(k->multi, &left)))
+    if (m->msg == CURLMSG_DONE && m->easy_handle == k->easy) k->code = (int32_t)m->data.result;
+}
+
+int32_t kc_code(const struct kc *k) { return k->code; }
+int64_t kc_timer(const struct kc *k) { return k->timer_ms; }
+
+int32_t kc_socks(const struct kc *k, int32_t *fds, size_t n, int32_t *masks, size_t m) {
+  int32_t i = 0;
+  for (; i < k->socks && (size_t)i < n && (size_t)i < m; i++) {
+    fds[i] = k->fds[i];
+    masks[i] = k->masks[i];
+  }
+  return i;
+}
+
+static size_t pull(struct bytes *b, uint8_t *out, size_t n) {
+  size_t have = b->len - b->from;
+  if (n > have) n = have;
+  memcpy(out, b->data + b->from, n);
+  b->from += n;
+  return n;
+}
+
+size_t kc_body_len(const struct kc *k) { return k->body.len - k->body.from; }
+size_t kc_head_len(const struct kc *k) { return k->head.len - k->head.from; }
+size_t kc_body(struct kc *k, uint8_t *out, size_t n) { return n ? pull(&k->body, out, n) : 0; }
+size_t kc_head(struct kc *k, uint8_t *out, size_t n) { return n ? pull(&k->head, out, n) : 0; }
+
+int32_t kc_status(const struct kc *k) {
+  long status = 0;
+  if (k->easy) curl_easy_getinfo(k->easy, CURLINFO_RESPONSE_CODE, &status);
+  return (int32_t)status;
+}
+
+size_t kc_error(const struct kc *k, uint8_t *out, size_t n) {
+  const char *why = k->error[0] ? k->error : curl_easy_strerror((CURLcode)k->code);
+  size_t len = strlen(why);
+  if (len > n) len = n;
+  memcpy(out, why, len);
+  return len;
+}
+
+/* The raw stream of a WebSocket connection. Both answer the byte count, 0 when the call would
+ * block, -1 at the end of the stream, and -2 on an error. */
+int64_t kc_ws_send(struct kc *k, const uint8_t *p, size_t n) {
+  size_t sent = 0;
+  CURLcode rc = curl_easy_send(k->easy, p, n, &sent);
+  return rc == CURLE_OK ? (int64_t)sent : rc == CURLE_AGAIN ? 0 : -2;
+}
+
+int64_t kc_ws_recv(struct kc *k, uint8_t *p, size_t n) {
+  size_t got = 0;
+  CURLcode rc = curl_easy_recv(k->easy, p, n, &got);
+  if (rc == CURLE_AGAIN) return 0;
+  if (rc != CURLE_OK) return -2;
+  return got ? (int64_t)got : -1;
+}
+
+int32_t kc_ws_fd(const struct kc *k) {
+  curl_socket_t fd = CURL_SOCKET_BAD;
+  curl_easy_getinfo(k->easy, CURLINFO_ACTIVESOCKET, &fd);
+  return (int32_t)fd;
+}

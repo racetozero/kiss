@@ -1,0 +1,150 @@
+namespace net
+
+/// The whole exchange as text, a failure included, so a test never leaves a task unjoined.
+priv fn fetch(p: Pool, move req: Request) -> str needs { Io } {
+    try {
+        let x = p.open(move req)?
+        errdefer x.close()
+        let body = x.read_all()?
+        let status = x.status
+        p.finish(move x)
+        "$status ${body.into_str_lossy()}"
+    } catch { e => "$e" }
+}
+
+test "a connection serves the next request to the same origin" {
+    provide { Io, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let s = ScriptServer.new()?
+        let p = Pool.new()
+        defer p.release()
+        scope {
+            let t = fork { try s.serve([reply("200 OK", "", "one"), reply("201 Created", "", "two")]) }
+            assert fetch(p, Request.get(s.url("/1"))) == "200 one"
+            let req = Request.post(s.url("/2"), std.bytes.of_str("hello"))
+            req.headers.push("X-Test", "yes")
+            assert fetch(p, move req) == "201 two"
+            assert t.join_ok().is_ok()
+        }
+        assert s.connections.load(.Relaxed) == 1
+        let seen = s.close()
+        assert seen[0].starts_with("GET /1 HTTP/1.1\r\n")
+        assert seen[1].starts_with("POST /2 HTTP/1.1\r\n") && seen[1].contains("X-Test: yes\r\n") && seen[1].ends_with("hello")
+        assert !seen[1].contains("Expect")
+    }
+}
+
+priv struct Paced { first: str, first_ns: u64, all: str, header: str }
+
+priv fn read_paced(p: Pool, url: str) -> Paced needs { Io } fails { Error } {
+    let from = std.perf.now_ns()
+    let x = p.open(Request.get(url))?
+    errdefer x.close()
+    let header = (x.headers.get("x-a") ?? "").to_owned()
+    let out = std.bytes.Bytes.new()
+    let _ = x.read(mut out)?
+    let first = std.text.from_utf8_lossy(out)
+    let first_ns = std.perf.now_ns() - from
+    while x.read(mut out)? {}
+    p.finish(move x)
+    Paced { first, first_ns, all: out.into_str_lossy(), header }
+}
+
+test "body bytes are handed over before the reply ends" {
+    provide { Io, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let s = ScriptServer.new()?
+        let p = Pool.new()
+        defer p.release()
+        scope {
+            let t = fork { try s.serve([[.Send("HTTP/1.1 200 OK\r\nX-A: b\r\nContent-Length: 4\r\n\r\nab"), .Wait(300), .Send("cd")]]) }
+            let got = try read_paced(p, s.url("/"))
+            assert t.join_ok().is_ok()
+            if got is .Ok(r) {
+                assert r.first == "ab" && r.first_ns < 250_000_000 && r.all == "abcd" && r.header == "b"
+            } else { assert false }
+        }
+        let _ = s.close()
+    }
+}
+
+test "a redirect to another origin drops the credentials and turns a 302 POST into a GET" {
+    provide { Io, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let a = ScriptServer.new()?
+        let b = ScriptServer.new() ?? {
+            let _ = a.close()
+            return
+        }
+        let p = Pool.new()
+        defer p.release()
+        let to = b.url("/next")
+        scope {
+            let t = fork { try a.serve([reply("302 Found", "Location: $to\r\n", "")]) }
+            let u = fork { try b.serve([reply("200 OK", "", "done")]) }
+            let req = Request.post(a.url("/"), std.bytes.of_str("x"))
+            req.headers.push("Authorization", "Bearer secret")
+            assert fetch(p, move req) == "200 done"
+            assert t.join_ok().is_ok()
+            assert u.join_ok().is_ok()
+        }
+        let _ = a.close()
+        let seen = b.close()
+        assert seen[0].starts_with("GET /next ") && !seen[0].contains("secret")
+    }
+}
+
+test "cancelling ends a stalled read at once" {
+    provide { Io, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let s = ScriptServer.new()?
+        let p = Pool.new()
+        defer p.release()
+        let c = core.Cancel.new()
+        defer c.release()
+        let got = ""
+        let from = std.perf.now_ns()
+        scope {
+            let t = fork { try s.serve([[.Send("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nab"), .Wait(400), .Hangup]]) }
+            let u = fork {
+                let _ = try std.tasks.sleep(std.time.millis(50))
+                c.cancel()
+            }
+            c.run() { got = fetch(p, Request.get(s.url("/"))) }
+            assert std.perf.now_ns() - from < 300_000_000
+            u.join_ok()
+            let _ = t.join_ok()
+        }
+        assert got == "request cancelled"
+        let _ = s.close()
+    }
+}
+
+test "a refused connection and a short body name their cause" {
+    provide { Io, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let s = ScriptServer.new()?
+        let p = Pool.new()
+        defer p.release()
+        assert fetch(p, Request.get("http://127.0.0.1:1/x")).starts_with("error sending request for url (http://127.0.0.1:1/x)")
+        scope {
+            let t = fork { try s.serve([[.Send("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nab"), .Hangup]]) }
+            let why = fetch(p, Request.get(s.url("/")))
+            assert why.starts_with("error decoding response body: ")
+            let _ = t.join_ok()
+        }
+        let _ = s.close()
+    }
+}
+
+test "the total limit ends an exchange" {
+    provide { Io, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let s = ScriptServer.new()?
+        let p = Pool.new()
+        defer p.release()
+        scope {
+            let t = fork { try s.serve([[.Wait(300), .Hangup]]) }
+            let req = Request.get(s.url("/"))
+            req.total_ms = 80
+            let why = fetch(p, move req)
+            assert why.contains("timed out")
+            let _ = t.join_ok()
+        }
+        let _ = s.close()
+    }
+}

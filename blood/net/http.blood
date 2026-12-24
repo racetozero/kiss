@@ -1,0 +1,342 @@
+/// A streaming HTTP client: [[Pool.open]] answers once the reply's head is in, and
+/// [[Exchange.read]] hands over the body as it arrives.
+namespace net
+
+/// Header names compare without case. A name may repeat.
+pub struct Headers { pub list: Vec<(str, str)> }
+
+pub fn Headers.new() -> Headers { Headers { list: [] } }
+pub fn Headers.push(mut h: Headers, name: str, value: str) { h.list.push((name.clone(), value.clone())) }
+
+/// The first value of `name`.
+pub fn Headers.get(h: Headers, name: str) -> Option<view str> {
+    for i in 0..h.list.len() {
+        if h.list[i].0.eq_ignore_ascii_case(name) { return .Some(h.list[i].1) }
+    }
+    .None
+}
+
+/// Replaces every `name` header with one value.
+pub fn Headers.set(mut h: Headers, name: str, value: str) {
+    h.remove(name)
+    h.push(name, value)
+}
+
+pub fn Headers.remove(mut h: Headers, name: str) {
+    h.list.retain { pair => !pair.0.eq_ignore_ascii_case(name) }
+}
+
+pub struct Request {
+    pub method: str
+    pub url: str
+    pub headers: Headers
+    pub body: Option<Vec<u8>> = .None
+    pub connect_ms: u64 = 30_000
+    /// The limit for the whole exchange, body included; `0` for none.
+    pub total_ms: u64 = 0
+    pub http1: bool = false
+    /// How many redirects to follow, as reqwest does by default.
+    pub redirects: u32 = 10
+}
+
+pub fn Request.get(url: str) -> Request {
+    Request { method: "GET", url: url.clone(), headers: Headers.new() }
+}
+
+pub fn Request.post(url: str, move body: Vec<u8>) -> Request {
+    Request { method: "POST", url: url.clone(), headers: Headers.new(), body: .Some(move body) }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind { Connect, Timeout, Cancelled, Redirect, Body, Request }
+
+/// Why an exchange failed. `detail` is curl's text and never holds a header or a body.
+@derive(Eq)
+pub struct Error {
+    pub kind: ErrorKind
+    pub url: str
+    pub detail: str
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        match e.kind {
+            .Body => s.push("error decoding response body")
+            .Cancelled => s.push("request cancelled")
+            .Redirect => s.push("error following redirect for url (${e.url})")
+            _ => s.push("error sending request for url (${e.url})")
+        }
+        if e.detail.len() > 0 { s.push(": ${e.detail}") }
+    }
+}
+
+/// A curl handle with its live connection, and the poller that knows the connection's socket.
+priv struct Conn {
+    origin: str
+    kc: std.ffi.MutPtr<u8>
+    poller: std.sys.Poller
+    known: Vec<(i32, i32)>
+    idle_since: u64
+}
+
+/// Connections waiting to be used again, shared by every task that makes requests.
+pub struct Pool { priv idle: Shared<Mutex<Vec<Conn>>> }
+
+/// As in the Rust client: an idle connection is kept for 90 seconds.
+priv const IDLE_NS: u64 = 90_000_000_000
+
+pub fn Pool.new() -> Pool { Pool { idle: Shared.new_mutex<Vec<Conn>>([]) } }
+pub fn Pool.share(p: Pool) -> Pool { Pool { idle: p.idle.share() } }
+
+pub fn Pool.release(move p: Pool) needs { Io } {
+    let Pool { idle } = move p
+    // Another handle may still be in use: it only loses connections it can open again.
+    let last = idle.with_mutex { mut conns => std.mem.take(mut conns) }
+    for c in move last { Conn.close(c) }
+    Shared.release_mutex(move idle)
+}
+
+/// `scheme://host:port` of a URL: a connection only serves requests with the same one.
+priv fn origin_of(url: str) -> str {
+    let Some(from) = (try url.find("://")).ok() else { return url.clone() }
+    let end = from + 3
+    while end < url.len() && !(url.byte(end) == '/' || url.byte(end) == '?' || url.byte(end) == '#') { end += 1 }
+    url[..end].clone()
+}
+
+priv fn Conn.open(origin: str) -> Conn needs { Io } fails { Error } {
+    let .Some(kc) = Kc.new() else {
+        fail Error { kind: .Request, url: origin.clone(), detail: "curl could not start" }
+    }
+    let poller = std.sys.Poll.open() ?? {
+        Kc.free(kc)
+        fail Error { kind: .Request, url: origin.clone(), detail: "no poll descriptor" }
+    }
+    Conn { origin: origin.clone(), kc, poller, known: [], idle_since: 0 }
+}
+
+priv fn Conn.close(move c: Conn) needs { Io } {
+    let Conn { kc, poller, .. } = move c
+    Kc.free(kc)
+    std.sys.Poll.close(mut poller) ?? ()
+}
+
+/// A connection to `origin` that is still fresh, or a new one.
+priv fn Pool.take(p: Pool, origin: str) -> Conn needs { Io } fails { Error } {
+    let now = std.sys.Clock.now()
+    let stale: Vec<Conn> = []
+    let hit = p.idle.with_mutex { mut conns =>
+        let found: Option<Conn> = .None
+        let i = conns.len()
+        while i > 0 {
+            i -= 1
+            let old = now - conns[i].idle_since > IDLE_NS
+            if old || (found is .None && conns[i].origin == origin) {
+                let c = (try conns.swap_remove(i)).ok()
+                if old {
+                    if move c is .Some(gone) { stale.push(move gone) }
+                } else {
+                    found = move c
+                }
+            }
+        }
+        move found
+    }
+    for c in move stale { Conn.close(c) }
+    if move hit is .Some(c) { return c }
+    Conn.open(origin)?
+}
+
+/// One request and its reply, from [[Pool.open]] until [[Exchange.close]].
+pub linear struct Exchange {
+    priv conn: Conn
+    priv url: str
+    /// curl reads the body from here until the exchange ends.
+    priv body: Vec<u8>
+    priv events: Vec<std.sys.PollEvent>
+    pub status: u16
+    pub headers: Headers
+}
+
+priv fn Exchange.fault(x: Exchange, kind: ErrorKind, detail: str) -> Error {
+    Error { kind, url: x.url.clone(), detail: detail.clone() }
+}
+
+/// Tells the poller which sockets curl now waits on. A row's birth number is part of its mask, so
+/// a descriptor that was closed and opened again under the same number is registered again.
+priv fn Conn.watch(mut c: Conn) needs { Io } fails { std.sys.IoError } {
+    let fds = [0i32; 16]
+    let masks = [0i32; 16]
+    let n = Kc.socks(c.kc, mut fds, mut masks).to_u64()
+    for old in c.known {
+        let kept = for i in 0..n { if fds[i] == old.0 && masks[i] >> 2 == old.1 >> 2 { break true } } else { false }
+        if !kept { std.sys.Poll.deregister(mut c.poller, old.0) ?? () }
+    }
+    let next: Vec<(i32, i32)> = []
+    for i in 0..n {
+        let want = std.sys.Interest.empty()
+        if masks[i] & 1 != 0 { want = want.with(.Readable) }
+        if masks[i] & 2 != 0 { want = want.with(.Writable) }
+        let token = std.sys.Token { raw: fds[i].to_u64() }
+        let same = for old in c.known { if old.0 == fds[i] && old.1 >> 2 == masks[i] >> 2 { break Option<i32>.Some(old.1) } } else { Option<i32>.None }
+        match same {
+            .None => std.sys.Poll.register(mut c.poller, fds[i], token, want)?
+            .Some(mask) if mask != masks[i] => std.sys.Poll.modify(mut c.poller, fds[i], token, want)?
+            _ => {}
+        }
+        next.push((fds[i], masks[i]))
+    }
+    c.known = move next
+}
+
+/// Waits for the network once and lets curl act on what happened.
+priv fn Exchange.turn(mut x: Exchange) needs { Io } fails { Error } {
+    if std.tasks.scope_cancelled() { fail x.fault(.Cancelled, "") }
+    let ms = Kc.timer(x.conn.kc)
+    if ms == 0 {
+        Kc.step(x.conn.kc, -1, 0)
+        return
+    }
+    let limit: Option<u64> = if ms > 0 { .Some(ms.to_u64() * 1_000_000) } else { .None }
+    x.events.clear()
+    let from = std.perf.now_ns()
+    try {
+        x.conn.watch()?
+        let _ = std.sys.Poll.wait(mut x.conn.poller, mut x.events, limit)?
+    } catch { e => {
+        if std.tasks.scope_cancelled() { fail x.fault(.Cancelled, "") }
+        fail x.fault(.Request, e.kind.message())
+    } }
+    if std.tasks.scope_cancelled() { fail x.fault(.Cancelled, "") }
+    for e in x.events {
+        let mask: i32 = 0
+        if e.readable || e.hangup || e.error { mask |= 1 }
+        if e.writable || e.error { mask |= 2 }
+        Kc.step(x.conn.kc, e.token.raw.to_i32(), mask)
+    }
+    if x.events.len() == 0 && limit is .Some(ns) && std.perf.now_ns() - from >= ns { Kc.step(x.conn.kc, -1, 0) }
+}
+
+/// The failure curl ended with, or nothing when it is still running or has finished well.
+priv fn Exchange.check(x: Exchange, after_head: bool) needs { Io } fails { Error } {
+    let code = Kc.code(x.conn.kc)
+    if code <= 0 { return }
+    let text = [0u8; 256]
+    let n = Kc.error(x.conn.kc, mut text)
+    let detail = std.text.from_utf8_lossy(text[..n])
+    fail x.fault(match code {
+        28 => .Timeout
+        5 | 6 | 7 | 35 | 60 => .Connect
+        _ => if after_head { .Body } else { .Request }
+    }, detail)
+}
+
+priv fn parse_head(raw: [u8], mut h: Headers) {
+    for line in std.text.from_utf8_lossy(raw).split("\n") {
+        if (try line.find(":")).ok() is .Some(at) {
+            h.push(line[..at].trim(), line[at + 1..].trim())
+        }
+    }
+}
+
+/// Sends `req` on an idle connection to the same origin, or on a new one, and waits for the head
+/// of the reply. Redirects are followed first. A cancelled scope fails [[ErrorKind.Cancelled]].
+pub fn Pool.open(p: Pool, move req: Request) -> Exchange needs { Io } fails { Error } {
+    let hops: u32 = 0
+    loop {
+        let x = p.send_once(mut req)?
+        let to = ""
+        if x.status is 301 | 302 | 303 | 307 | 308 && x.headers.get("location") is .Some(l) { to = l.to_owned() }
+        if to.len() == 0 { return x }
+        let status = x.status
+        if req.body is .Some(_) { req.body = .Some(std.mem.take(mut x.body)) }
+        p.finish(move x)
+        let next = {
+            let to_url = std.url.resolve(req.url, to) ?? fail Error { kind: .Redirect, url: req.url.clone(), detail: "the location is not a URL" }
+            to_url.href()
+        }
+        if req.redirects == 0 || hops >= req.redirects {
+            fail Error { kind: .Redirect, url: req.url.clone(), detail: "too many redirects" }
+        }
+        hops += 1
+        if origin_of(next) != origin_of(req.url) {
+            for name in ["authorization", "cookie", "proxy-authorization", "www-authenticate"] { req.headers.remove(name) }
+        }
+        if status == 303 && req.method != "HEAD" || (status == 301 || status == 302) && req.method == "POST" {
+            req.method = "GET"
+            req.body = .None
+            for name in ["content-type", "content-length", "content-encoding", "transfer-encoding"] { req.headers.remove(name) }
+        }
+        req.url = move next
+    }
+}
+
+priv fn Pool.send_once(p: Pool, mut req: Request) -> Exchange needs { Io } fails { Error } {
+    let conn = p.take(origin_of(req.url))?
+    let has_body = req.body is .Some(_)
+    let body = std.mem.replace(mut req.body, if has_body { .Some([]) } else { .None }) ?? []
+    let x = Exchange { conn: move conn, url: req.url.clone(), body: move body, events: [], status: 0, headers: Headers.new() }
+    errdefer x.close()
+    let lines = "Expect:"
+    for h in req.headers.list { lines.push("\n${h.0}: ${h.1}") }
+    let opts = KcOpts {
+        connect_ms: req.connect_ms.to_i64(), total_ms: req.total_ms.to_i64(),
+        http1: if req.http1 { 1 } else { 0 }, websocket: 0, no_proxy: 0,
+        has_body: if has_body { 1 } else { 0 },
+    }
+    let rc: i32 = -1
+    provide { std.mem.Arena } {
+        try {
+            rc = Kc.begin(x.conn.kc, std.ffi.CStr.from_str(req.url)?, std.ffi.CStr.from_str(req.method)?, std.ffi.CStr.from_str(lines)?, x.body, opts)
+        } catch { std.Malformed { .. } => { rc = -1 } }
+    }
+    if rc != 0 { fail x.fault(.Request, "the URL, the method or a header is not valid") }
+    // The head is complete when the body starts or the exchange ends.
+    while Kc.body_len(x.conn.kc) == 0 && Kc.code(x.conn.kc) < 0 { x.turn()? }
+    // A failure after the head belongs to the read that meets it.
+    if Kc.head_len(x.conn.kc) == 0 { x.check(false)? }
+    x.status = Kc.status(x.conn.kc).to_u16()
+    let raw = std.bytes.Bytes.zeroed(Kc.head_len(x.conn.kc))
+    let len = raw.len()
+    let _ = Kc.head(x.conn.kc, mut raw.slice_mut(0, len))
+    parse_head(raw, mut x.headers)
+    x
+}
+
+/// Appends the bytes that have arrived to `out`, waiting for the first. Answers `false` at the end.
+pub fn Exchange.read(mut x: Exchange, mut out: std.bytes.Bytes) -> bool needs { Io } fails { Error } {
+    while Kc.body_len(x.conn.kc) == 0 {
+        if Kc.code(x.conn.kc) >= 0 {
+            x.check(true)?
+            return false
+        }
+        x.turn()?
+    }
+    let n = Kc.body_len(x.conn.kc)
+    let at = out.len()
+    out.resize(at + n, 0)
+    let _ = Kc.body(x.conn.kc, mut out.slice_mut(at, at + n))
+    true
+}
+
+/// The rest of the body.
+pub fn Exchange.read_all(mut x: Exchange) -> std.bytes.Bytes needs { Io } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    while x.read(mut out)? {}
+    out
+}
+
+/// Drops the connection. Use it when the body was not read to its end.
+pub fn Exchange.close(move x: Exchange) needs { Io } {
+    let Exchange { conn, .. } = move x
+    Conn.close(move conn)
+}
+
+/// Ends the exchange and keeps its connection for the next request when the body was read to its end.
+pub fn Pool.finish(p: Pool, move x: Exchange) needs { Io } {
+    if Kc.code(x.conn.kc) != 0 { return Exchange.close(move x) }
+    let Exchange { conn, .. } = move x
+    Kc.end(conn.kc)
+    conn.idle_since = std.sys.Clock.now()
+    p.idle.with_mutex { mut conns => conns.push(move conn) }
+}
