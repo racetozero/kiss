@@ -1,0 +1,287 @@
+/// The messages of the Cursor Agent service that KISS sends, and its frames. The full private schema
+/// is much larger; a reader skips the fields that are not named here.
+namespace ai
+
+priv const CURSOR_MAX_FRAME: u64 = 33_554_432
+
+/// A frame of the Connect protocol: a flag byte, the length, and the message.
+priv fn cursor_frame(message: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0)
+    out.push_u32_be(message.len().to_u32())
+    out.push_bytes(message)
+    out
+}
+
+/// Takes the first complete frame from the front of `buffer`: its flags and its message.
+priv fn next_cursor_frame(mut buffer: std.bytes.Bytes) -> Option<(u8, Vec<u8>)> fails { Error } {
+    let b = buffer.view_of()
+    if b.len() < 5 { return .None }
+    let len = be32(b, 1)
+    if len > CURSOR_MAX_FRAME {
+        fail Error { text: "Cursor sent a frame of $len bytes. Frames must be at most $CURSOR_MAX_FRAME bytes. Reduce the response size and try again." }
+    }
+    if b.len() < len + 5 { return .None }
+    let flags = b[0]
+    let message = b[5..len + 5].to_vec()
+    buffer.consume(len + 5)
+    .Some((flags, message))
+}
+
+/// Keeps the message in the connection alive.
+priv fn cursor_heartbeat() -> std.bytes.Bytes { pb_wrap(7, []) }
+
+/// `field` is 1 to close the stream of a tool, 2 to refuse it with `error`, and 3 to keep it alive.
+priv fn exec_control(field: u64, id: i64, error: str) -> std.bytes.Bytes {
+    let inner = std.bytes.Bytes.new()
+    pb_number(mut inner, 1, id)
+    pb_text(mut inner, 2, error)
+    pb_wrap(5, pb_wrap(field, inner))
+}
+
+/// The answer to a tool request. `field` names the kind of the tool.
+priv fn exec_reply(id: i64, exec_id: str, field: u64, result: [u8]) -> std.bytes.Bytes {
+    let inner = std.bytes.Bytes.new()
+    pb_number(mut inner, 1, id)
+    // Rust writes the fields in the order of their numbers, and so does this.
+    if field < 15 { pb_bytes(mut inner, field, result) }
+    pb_text(mut inner, 15, exec_id)
+    if field > 15 { pb_bytes(mut inner, field, result) }
+    pb_wrap(2, inner)
+}
+
+priv fn cursor_tool(tool: ToolDef) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    pb_text(mut out, 1, tool.name)
+    pb_text(mut out, 2, tool.description)
+    let schema = json_to_pb(tool.parameters)
+    if schema.len() > 0 { pb_bytes(mut out, 3, schema) }
+    pb_text(mut out, 4, "kiss")
+    pb_text(mut out, 5, tool.name)
+    out
+}
+
+/// Texts and images by the hash of their bytes. Cursor asks for them when it needs them.
+priv struct CursorBlobs { map: Map<str, Vec<u8>> }
+
+/// Keeps `data` and answers its ID.
+priv fn store_blob(mut blobs: CursorBlobs, data: [u8]) -> Vec<u8> {
+    let id = std.crypto.sha256(data).to_vec()
+    blobs.map.insert(std.enc.hex_str(id), data.to_vec())
+    id
+}
+
+/// Answers a request to read or to keep a blob. A message without either gets no answer.
+priv fn blob_reply(m: Pb, mut blobs: CursorBlobs) -> Option<std.bytes.Bytes> fails { Error } {
+    let kind = pb_which(m, [2, 3])
+    if kind == 0 { return .None }
+    let ask = pb_message(m, kind)?
+    let id = std.enc.hex_str(pb_raw(ask, 1) ?? [])
+    let result = std.bytes.Bytes.new()
+    if kind == 3 {
+        blobs.map.insert(id, pb_raw(ask, 2) ?? [])
+    } else if blobs.map.get_view(id) is .Some(data) {
+        pb_bytes(mut result, 1, data[..])
+    }
+    let inner = std.bytes.Bytes.new()
+    pb_number(mut inner, 1, pb_int(m, 1) ?? 0)
+    pb_bytes(mut inner, kind, result)
+    .Some(pb_wrap(3, inner))
+}
+
+/// One text part of a message in the prompt.
+priv fn text_message(role: str, text: str) -> core.Json {
+    let part = member("type", core.Json.str("text"))
+    part.set_str("text", text)
+    let out = member("role", core.Json.str(role))
+    out.set("content", .Array([part]))
+    out
+}
+
+/// A message of the history in the form that Cursor keeps its prompts in.
+priv fn cursor_history(m: Message) -> Option<core.Json> {
+    match m {
+        .User(u) => .Some(text_message("user", "<user_query>\n${u.content.as_text()}\n</user_query>"))
+        .Assistant(a) => {
+            let parts: Vec<core.Json> = []
+            for block in a.content {
+                match block {
+                    .Text(t) if !t.text.is_empty() => {
+                        let part = member("type", core.Json.str("text"))
+                        part.set_str("text", t.text)
+                        parts.push(part)
+                    }
+                    .ToolCall(call) => {
+                        let part = member("type", core.Json.str("tool-call"))
+                        part.set_str("toolCallId", call.id)
+                        part.set_str("toolName", "mcp_kiss_${call.name}")
+                        part.set("args", call.arguments.clone())
+                        parts.push(part)
+                    }
+                    _ => {}
+                }
+            }
+            if parts.len() == 0 { return .None }
+            let out = member("role", core.Json.str("assistant"))
+            out.set("content", .Array(parts))
+            .Some(out)
+        }
+        .ToolResult(r) => {
+            let part = member("type", core.Json.str("tool-result"))
+            part.set_str("toolCallId", r.tool_call_id)
+            part.set_str("toolName", "mcp_kiss_${r.tool_name}")
+            part.set_str("result", cursor_result_text(r))
+            part.set("isError", .Bool(r.is_error))
+            let out = member("role", core.Json.str("tool"))
+            out.set("content", .Array([part]))
+            .Some(out)
+        }
+    }
+}
+
+priv fn cursor_result_text(r: ToolResultMessage) -> str { join_text(r.content, "\n") }
+
+priv fn new_uuid() -> str needs { std.sys.Random } { (std.Uuid.v4() ?? std.Uuid.nil()).text() }
+
+/// The settings of the model. `max` also turns the maximum mode on.
+priv fn requested_model(model: Model, options: StreamOptions, max_mode: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    pb_text(mut out, 1, model.id)
+    pb_number(mut out, 2, if max_mode { 1 } else { 0 })
+    if model.id == "gpt-5.5" {
+        let effort = match options.reasoning {
+            .Off => "none"
+            .Minimal | .Low => "low"
+            .Medium => "medium"
+            .High => "high"
+            _ => "extra-high"
+        }
+        for pair in [("context", "272k"), ("reasoning", effort), ("fast", if options.fast_mode { "true" } else { "false" })] {
+            let parameter = std.bytes.Bytes.new()
+            pb_text(mut parameter, 1, pair.0)
+            pb_text(mut parameter, 2, pair.1)
+            pb_bytes(mut out, 3, parameter)
+        }
+    }
+    out
+}
+
+/// The first message of a run: the prompt, the history as blobs, and the tools. `account_default` is
+/// the model that Cursor chose for `auto`, as Cursor described it.
+priv fn cursor_run_request(model: Model, context: Context, options: StreamOptions, account_default: Option<Vec<u8>>, mut blobs: CursorBlobs) -> std.bytes.Bytes needs { std.sys.Random } fails { Error } {
+    let count = context.messages.len()
+    let text = "Continue from the tool results above."
+    let images: Vec<(Vec<u8>, str)> = []
+    if count > 0 && context.messages[count - 1] is .User(u) {
+        count -= 1
+        text = u.content.as_text()
+        if u.content is .Blocks(blocks) {
+            for block in blocks { if block is .Image(i) && (try std.enc.base64_decode_vec(i.data, .Standard)).ok() is .Some(raw) { images.push((raw, i.mime_type.clone())) } }
+        }
+    }
+    let ids: Vec<Vec<u8>> = []
+    let system = context.system_prompt ?? ""
+    if !trim(system).is_empty() { ids.push(store_blob(mut blobs, std.bytes.of_str(text_message("user", "<rules>\n$system\n</rules>").dump()))) }
+    for i in 0..count { if cursor_history(context.messages[i]) is .Some(v) { ids.push(store_blob(mut blobs, std.bytes.of_str(v.dump()))) } }
+
+    let selected = std.bytes.Bytes.new()
+    for id in ids { pb_bytes(mut selected, 1, id) }
+    pb_text(mut selected, 22, "kiss")
+    let pictures = std.bytes.Bytes.new()
+    for image in images {
+        let one = std.bytes.Bytes.new()
+        pb_bytes(mut one, 8, image.0)
+        pb_text(mut one, 2, new_uuid())
+        pb_text(mut one, 7, image.1)
+        pb_bytes(mut pictures, 1, one)
+    }
+    let message_id = new_uuid()
+    let user = std.bytes.Bytes.new()
+    pb_text(mut user, 1, text)
+    pb_text(mut user, 2, message_id)
+    pb_bytes(mut user, 3, pictures)
+    pb_number(mut user, 4, 1)
+    pb_bytes(mut user, 10, store_blob(mut blobs, selected))
+    pb_text(mut user, 17, message_id)
+
+    let state = std.bytes.Bytes.new()
+    for id in ids { pb_bytes(mut state, 1, id) }
+    pb_number(mut state, 10, 1)
+    pb_text(mut state, 22, "kiss")
+    let tools = std.bytes.Bytes.new()
+    for tool in context.tools { pb_bytes(mut tools, 1, cursor_tool(tool)) }
+    let max_mode = options.reasoning is .Max
+    let run = std.bytes.Bytes.new()
+    pb_bytes(mut run, 1, state)
+    pb_bytes(mut run, 2, pb_wrap(1, pb_wrap(1, user)))
+    if account_default is .Some(details) {
+        pb_bytes(mut run, 3, details)
+        if (pb_int(read_pb(details)?, 7) ?? 0) != 0 { max_mode = true }
+    } else {
+        let details = std.bytes.Bytes.new()
+        pb_text(mut details, 1, model.id)
+        pb_text(mut details, 3, model.id)
+        pb_text(mut details, 4, model.name)
+        pb_number(mut details, 7, if max_mode { 1 } else { 0 })
+        pb_bytes(mut run, 3, details)
+    }
+    pb_bytes(mut run, 4, tools)
+    pb_text(mut run, 5, new_uuid())
+    pb_bytes(mut run, 9, requested_model(model, options, max_mode))
+    pb_wrap(1, run)
+}
+
+/// The answer to a request for the context: the system prompt as a rule, the workspace and the tools.
+/// Cursor takes the workspace from here. Without it Cursor tells the model that the workspace is
+/// `none`, and the model then refuses to edit files.
+priv fn cursor_context(system: str, tools: Vec<ToolDef>, cwd: str, shell: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if !trim(system).is_empty() {
+        let rule = std.bytes.Bytes.new()
+        pb_text(mut rule, 1, "/kiss/system-prompt.mdc")
+        pb_text(mut rule, 2, system)
+        pb_bytes(mut rule, 3, pb_wrap(1, []))
+        // The user is the source of the rule.
+        pb_number(mut rule, 4, 2)
+        pb_bytes(mut out, 2, rule)
+    }
+    let env = std.bytes.Bytes.new()
+    pb_text(mut env, 1, if std.os.target() is .MacOs { "macos" } else if std.os.target() is .Windows { "windows" } else { "linux" })
+    if !cwd.is_empty() { pb_bytes(mut env, 2, std.bytes.of_str(cwd)) }
+    pb_text(mut env, 3, shell)
+    if !cwd.is_empty() { pb_bytes(mut env, 21, std.bytes.of_str(cwd)) }
+    pb_bytes(mut out, 4, env)
+    for tool in tools { pb_bytes(mut out, 7, cursor_tool(tool)) }
+    pb_wrap(1, pb_wrap(1, out))
+}
+
+/// The answer to a look at the MCP servers. The model does it before it calls KISS's tools, and
+/// without an answer it spends a step on the error.
+priv fn cursor_servers(tools: Vec<ToolDef>) -> std.bytes.Bytes {
+    let server = std.bytes.Bytes.new()
+    pb_text(mut server, 1, "kiss")
+    pb_text(mut server, 2, "kiss")
+    for tool in tools { pb_bytes(mut server, 5, cursor_tool(tool)) }
+    pb_wrap(1, pb_wrap(1, server))
+}
+
+/// The answer to a question of Cursor itself: its hosted searches may go on, and what needs a user
+/// interface is refused.
+priv fn interaction_reply(m: Pb) -> std.bytes.Bytes fails { Error } {
+    let id = pb_int(m, 1) ?? 0
+    let reason = std.bytes.Bytes.new()
+    pb_text(mut reason, 1, "Cursor requested a native interaction that KISS cannot perform. Use the registered mcp_kiss tools or ask the user in your reply")
+    let kind = pb_which(m, [2, 3, 4, 5, 6, 7, 8, 9])
+    let result = match kind {
+        2 | 5 | 6 | 9 => pb_wrap(1, [])
+        3 => pb_wrap(1, pb_wrap(3, reason))
+        4 => pb_wrap(2, reason)
+        7 => pb_wrap(1, pb_wrap(2, reason))
+        8 => fail Error { text: "Cursor requested VM setup (query $id). KISS runs tools on your machine. Ask Cursor to use the registered mcp_kiss tools instead of a VM" }
+        _ => fail Error { text: "Cursor sent an unknown interaction type (query $id). KISS supports web search and fetch permissions. Ask Cursor to use the registered mcp_kiss tools instead" }
+    }
+    let out = std.bytes.Bytes.new()
+    pb_number(mut out, 1, id)
+    pb_bytes(mut out, kind, result)
+    pb_wrap(6, out)
+}

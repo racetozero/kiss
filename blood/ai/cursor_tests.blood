@@ -1,0 +1,630 @@
+namespace ai
+
+priv fn cursor_model(id: str) -> Model {
+    Model { id: id.clone(), name: "Auto", api: "cursor-agent", provider: "cursor", base_url: CURSOR_URL, reasoning: true, input: ["text", "image"], context_window: 200_000, max_tokens: 128_000 }
+}
+
+priv fn plain_tool(name: str) -> ToolDef { ToolDef { name: name.clone(), description: "Test tool", parameters: json("{\"type\":\"object\",\"properties\":{}}") } }
+
+/// The field at `path`, as nested messages, of a message in bytes.
+priv fn pb_at(raw: [u8], path: [u64]) -> Pb {
+    let m = read_pb(raw) ?? Pb { fields: [] }
+    for number in path { m = pb_message(m, number) ?? Pb { fields: [] } }
+    m
+}
+
+priv fn text_delta(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    pb_text(mut out, 1, text)
+    out
+}
+
+test "connect decoder accepts split and joined frames" {
+    let all = std.bytes.Bytes.new()
+    for text in ["one", "two", "三"] { all.push_bytes(cursor_frame(text_delta(text))) }
+    let raw = all.into_vec()
+    let buffer = std.bytes.Bytes.new()
+    let texts: Vec<str> = []
+    for b in raw {
+        buffer.push_byte(b)
+        while next_cursor_frame(mut buffer)? is .Some(frame) {
+            assert frame.0 == 0
+            texts.push(pb_string(read_pb(frame.1)?, 1))
+        }
+    }
+    assert texts == ["one", "two", "三"]
+    buffer.push_bytes([0u8, 2, 0, 0, 1])
+    let why = ""
+    try { let _ = next_cursor_frame(mut buffer)? } catch { e => { why = e.text } }
+    assert why.starts_with("Cursor sent a frame of 33554433 bytes. Frames must be at most 33554432 bytes.")
+}
+
+test "client run request round trips" {
+    provide { Io } {
+        let blobs = CursorBlobs { map: Map.new() }
+        let raw = cursor_run_request(cursor_model("auto"), Context {}, StreamOptions {}, .None, mut blobs)?.into_vec()
+        assert pb_string(pb_at(raw, [1, 9]), 1) == "auto"
+        // A number of another form or a cut message is refused.
+        assert (try read_pb(raw[..raw.len() - 1])).is_err() && (try read_pb([0x0fu8, 1])).is_err()
+        assert pb_int(read_pb([0x08u8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01])?, 1) == .Some(-1)
+    }
+}
+
+test "request contains history current prompt and tools" {
+    provide { Io } {
+        let old = reply_from(cursor_model("auto"))
+        old.content = [.ToolCall(ToolCall { id: "call-1", name: "read", arguments: json("{\"path\":\"x\"}") })]
+        let context = Context { system_prompt: .Some("Be exact."), messages: [Message.user("old", 1), .Assistant(move old), Message.user("new", 2)], tools: [plain_tool("read")] }
+        let blobs = CursorBlobs { map: Map.new() }
+        let raw = cursor_run_request(cursor_model("auto"), context, StreamOptions {}, .None, mut blobs)?.into_vec()
+        assert pb_string(pb_at(raw, [1, 9]), 1) == "auto" && pb_string(pb_at(raw, [1, 4, 1]), 5) == "read"
+        assert pb_string(pb_at(raw, [1, 2, 1, 1]), 1) == "new"
+        let texts: Vec<str> = []
+        for id in pb_all(pb_at(raw, [1, 1]), 1) { texts.push(std.text.from_utf8_lossy(blobs.map.lookup_str(std.enc.hex_str(id)) ?? [])) }
+        assert texts == [
+            "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<rules>\\nBe exact.\\n</rules>\"}]}"
+            "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"<user_query>\\nold\\n</user_query>\"}]}"
+            "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool-call\",\"toolCallId\":\"call-1\",\"toolName\":\"mcp_kiss_read\",\"args\":{\"path\":\"x\"}}]}"
+        ]
+    }
+}
+
+test "protobuf value keeps json argument types" {
+    let v = json("{\"a\":[null,1.5],\"b\":true,\"n\":2.5,\"o\":{\"z\":-3},\"s\":\"x\"}")
+    assert pb_to_json(json_to_pb(v))?.dump() == v.dump()
+}
+
+test "tool prefix is removed once" {
+    assert without_tool_prefix("mcp_kiss_read") == "read" && without_tool_prefix("read") == "read"
+    assert without_tool_prefix("mcp_kiss_mcp_kiss_a") == "mcp_kiss_a"
+}
+
+test "blob request returns exact stored bytes" {
+    let blobs = CursorBlobs { map: Map.new() }
+    blobs.map.insert("010203", b"prompt json".to_vec())
+    let ask = std.bytes.Bytes.new()
+    pb_number(mut ask, 1, 7)
+    pb_bytes(mut ask, 2, pb_wrap(1, [1u8, 2, 3]))
+    let reply = (blob_reply(read_pb(ask)?, mut blobs)? ?? std.bytes.Bytes.new()).into_vec()
+    assert pb_int(pb_at(reply, [3]), 1) == .Some(7) && pb_string(pb_at(reply, [3, 2]), 1) == "prompt json"
+    // A blob that the server sets comes back later, and an unknown one is empty.
+    let kept = std.bytes.Bytes.new()
+    pb_bytes(mut kept, 1, [9u8])
+    pb_bytes(mut kept, 2, b"new")
+    let _ = blob_reply(read_pb(pb_wrap(3, kept))?, mut blobs)?
+    assert blobs.map.lookup_str("09") == .Some(b"new".to_vec())
+    let none = (blob_reply(read_pb(pb_wrap(2, pb_wrap(1, [5u8])))?, mut blobs)? ?? std.bytes.Bytes.new()).into_vec()
+    assert none == [0x1au8, 0x02, 0x12, 0x00]
+}
+
+priv fn cursor_output(text: str, is_error: bool) -> ToolResultMessage { ToolResultMessage { tool_call_id: "call-1", tool_name: "read", content: [ContentBlock.text(text)], is_error, timestamp: 0 } }
+
+test "tool result is sent as mcp result" {
+    provide { Io } {
+        let raw = cursor_answers(9, "exec-9", .Mcp, cursor_output("file data", false), "/")[0].view_of().to_vec()
+        assert pb_int(pb_at(raw, [2]), 1) == .Some(9) && pb_string(pb_at(raw, [2]), 15) == "exec-9"
+        assert pb_string(pb_at(raw, [2, 11, 1, 1, 1]), 1) == "file data"
+    }
+}
+
+/// The matches of a Grep answer as `file:line:text`, with `-` for a line around a match, and its counts.
+priv fn grep_shown(raw: [u8]) -> str {
+    let union = pb_at(raw, [1, 4, 2])
+    let out: Vec<str> = []
+    for group in pb_all(pb_at(raw, [1, 4, 2, 3]), 1) {
+        let file = pb_string(pb_at(group, []), 1)
+        for one in pb_all(pb_at(group, []), 2) {
+            let m = pb_at(one, [])
+            let mark = if pb_int(m, 4) is .Some(_) { "-" } else { ":" }
+            out.push("$file$mark${pb_int(m, 1) ?? 0}$mark${pb_string(m, 2)}")
+        }
+    }
+    for file in pb_all(pb_at(raw, [1, 4, 2, 2]), 1) { out.push(std.text.from_utf8_lossy(file)) }
+    for one in pb_all(pb_at(raw, [1, 4, 2, 1]), 1) { out.push("${pb_string(pb_at(one, []), 1)}=${pb_int(pb_at(one, []), 2) ?? 0}") }
+    let kind = pb_which(union, [1, 2, 3])
+    let sums = pb_at(raw, [1, 4, 2, kind])
+    "${std.text.join(out, "|")} ${pb_int(sums, 2) ?? 0} ${pb_int(sums, 3) ?? 0} ${pb_int(sums, 4) ?? 0}"
+}
+
+test "native file results follow cursor shapes" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let out = in_temp_dir { dir =>
+            put_file(dir, "src/a-1-b.rs", "x")
+            put_file(dir, "lib.rs", "x")
+            put_file(dir, "three.rs", "a\nb\nc\n")
+            let lines: Vec<str> = []
+            // A line around a match in a file whose name holds `-1-`, a match whose text holds `:2:`,
+            // and a notice of KISS after the blank line.
+            let text = "src/a-1-b.rs-4-before\nsrc/a-1-b.rs:5:let x = y:2:z\nlib.rs:9:fn main()\nmissing.rs:1:gone\n\n[Match limit of 2 reached. Narrow the pattern or raise limit.]"
+            let content = grep_result(CursorGrep { pattern: "x" }, cursor_output(text, false), dir).into_vec()
+            lines.push("${pb_string(pb_at(content, [1]), 3)} ${pb_string(pb_at(content, [1, 4]), 1) == dir} ${grep_shown(content)}")
+            for mode in ["files_with_matches", "count"] { lines.push(grep_shown(grep_result(CursorGrep { pattern: "x", mode: .Some(mode.clone()) }, cursor_output(text, false), dir))) }
+            // Cursor's Glob is a Grep without a pattern. `rg --files` prints paths as seen from the
+            // workspace, and the find tool as seen from the folder of the search.
+            for pair in [(Option<str>.None, "./lib.rs\nsrc/a-1-b.rs"), (.Some("src"), "a-1-b.rs\n\n[Result limit of 1 reached.]"), (.None, "No files found")] {
+                lines.push(grep_shown(grep_result(CursorGrep { path: pair.0.clone(), mode: .Some("files_with_matches") }, cursor_output(pair.1, false), dir)))
+            }
+            lines.push(grep_shown(grep_result(CursorGrep { mode: .Some("count") }, cursor_output("src/a-1-b.rs:3\nlib.rs:1", false), dir)))
+            for pair in [("Invalid pattern: x", true), ("zsh: command not found: rg", false), ("(no output)", false)] {
+                let raw = grep_result(CursorGrep {}, cursor_output(pair.0, pair.1), dir).into_vec()
+                lines.push("${pb_which(pb_at(raw, []), [1, 2])} ${pb_string(pb_at(raw, [2]), 1)}")
+            }
+            let listed = ls_result("src", cursor_output("nested/\nfile.rs\n\n[1 entries limit reached]", false), dir).into_vec()
+            let root = pb_at(listed, [1, 1])
+            lines.push("${pb_string(root, 1)} ${pb_string(pb_at(listed, [1, 1, 2]), 1)} ${pb_string(pb_at(listed, [1, 1, 3]), 1)} ${pb_int(root, 4) ?? 0} ${pb_int(root, 6) ?? 0}".replace(dir, "~"))
+            let gone = ls_result("gone", cursor_output("Path not found: gone", true), dir).into_vec()
+            lines.push("${pb_string(pb_at(gone, [2]), 1)}: ${pb_string(pb_at(gone, [2]), 2)}")
+            // KISS's notice about the next page becomes a flag.
+            for row in [("a\nb\n\n[Showing lines 1-2. Use offset=3 to continue.]", 0u64), ("abcdefgh", 4), ("short", 5)] {
+                let read = pb_at(read_result("three.rs", row.1, true, cursor_output(row.0, false), dir), [1])
+                lines.push("${pb_string(read, 2)} ${pb_int(read, 3) ?? 0} ${pb_int(read, 4) ?? 0} ${pb_int(read, 6) ?? 0} ${pb_int(read, 8) ?? 0}".replace("\n", "/"))
+            }
+            let missing = pb_at(read_result("three.rs", 0, true, cursor_output("File not found", true), dir), [2])
+            lines.push("${pb_string(missing, 1)}: ${pb_string(missing, 2)}")
+            std.text.join(lines, "\n")
+        }?
+        let want: Vec<str> = [
+            "content true src/a-1-b.rs-4-before|src/a-1-b.rs:5:let x = y:2:z|lib.rs:9:fn main() 3 2 1", "src/a-1-b.rs|lib.rs 2 1 0", "src/a-1-b.rs=1|lib.rs=1 2 2 1",
+            "lib.rs|src/a-1-b.rs 2 0 0", "src/a-1-b.rs 1 1 0", " 0 0 0", "src/a-1-b.rs=3|lib.rs=1 2 4 0",
+            "2 Invalid pattern: x", "2 zsh: command not found: rg", "1 ", "~/src ~/src/nested file.rs 1 1", "gone: Path not found: gone",
+            "a/b 3 6 1 1", "abcd 3 6 1 1", "short 3 6 0 1", "three.rs: File not found",
+        ]
+        assert out == std.text.join(want, "\n")
+    }
+}
+
+/// What a scripted Cursor server over HTTP/1 has seen.
+priv struct CursorSeen {
+    /// The path of each request.
+    paths: Vec<str> = []
+    /// Each message of the client but the heartbeats.
+    messages: Vec<Vec<u8>> = []
+    beats: u64 = 0
+    tool_beats: u64 = 0
+    problems: Vec<str> = []
+}
+
+/// Reads one request: its head and its body.
+priv fn read_raw_request(fd: std.os.Fd) -> (str, Vec<u8>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let rx = std.bytes.Bytes.new()
+    loop {
+        let text = std.text.from_utf8_lossy(rx)
+        if (try text.find("\r\n\r\n")).ok() is .Some(end) {
+            let head = text[..end].clone()
+            let want = std.num.parse_u64(net.header_in(head, "content-length")) ?? 0
+            while rx.len() < end + 4 + want { if std.sys.Net.recv(fd, mut rx)? == 0 { break } }
+            return (head, rx.view_range(end + 4, rx.len()).to_vec())
+        }
+        if std.sys.Net.recv(fd, mut rx)? == 0 { return ("", []) }
+    }
+}
+
+priv fn send_chunk(fd: std.os.Fd, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("${std.text.fmt_hex_u64(body.len(), 1)}\r\n")
+    out.push_bytes(body)
+    out.push_str("\r\n")
+    std.sys.Net.send(fd, out)?
+}
+
+/// Ends the script, if it still runs. Nobody may be there to answer.
+priv fn stop_cursor(port: u16) needs { std.sys.Net } {
+    if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
+/// Plays Cursor over HTTP/1. The first step goes out after the first message of the client, and the
+/// next ones after each answer that ends an exchange. The script ends after its last step, or when a
+/// client leaves without a request.
+priv fn serve_cursor(listener: std.os.Fd, default_model: str, refuse_append: bool, steps: Vec<Vec<u8>>, seen: Mutex<CursorSeen>) needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let (head, body) = read_raw_request(fd)?
+        if head.is_empty() { return }
+        if head.contains("/RunSSE ") {
+            serve_cursor_run(listener, fd, body, refuse_append, steps, seen)?
+            return
+        }
+        // The first requests can be the probe and the lookup of the default model. The first message
+        // of a run can also come before the request for its reply.
+        answer_cursor(fd, head, body, default_model, refuse_append, seen)?
+    }
+}
+
+priv fn serve_cursor_run(listener: std.os.Fd, sse: std.os.Fd, body: Vec<u8>, refuse_append: bool, steps: Vec<Vec<u8>>, seen: Mutex<CursorSeen>) needs { std.sys.Net } fails { std.sys.IoError } {
+    seen.with { mut s => s.paths.push("RunSSE") }
+    std.sys.Net.send(sse, "HTTP/1.1 200 OK\r\nContent-Type: application/connect+proto\r\nTransfer-Encoding: chunked\r\n\r\n")?
+    let run_id = pb_string(pb_at(body[std.num.min(body.len(), 5)..], []), 1)
+    let step: u64 = 0
+    while step < steps.len() {
+        // One step for the first message, and one for each answer.
+        if step < seen.with({ s => cursor_exchanges(s) }) {
+            send_chunk(sse, steps[step])?
+            step += 1
+            continue
+        }
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        let (more, data) = read_raw_request(fd)?
+        if more.is_empty() { return }
+        if pb_string(pb_at(data, [2]), 1) != run_id { seen.with { mut s => s.problems.push("another run ID") } }
+        answer_cursor(fd, more, data, "", refuse_append, seen)?
+    }
+    std.sys.Net.send(sse, "0\r\n\r\n")?
+}
+
+/// How many exchanges the client has finished: the first message, a closed or refused tool, an answer
+/// to a question, or a blob.
+priv fn cursor_exchanges(s: CursorSeen) -> u64 {
+    let count: u64 = 0
+    for m in s.messages { if pb_which(pb_at(m, []), [1, 2, 3, 5, 6]) != 2 { count += 1 } }
+    count
+}
+
+priv fn answer_cursor(fd: std.os.Fd, head: str, body: Vec<u8>, default_model: str, refuse_append: bool, seen: Mutex<CursorSeen>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let path = head.split(" ")[1]
+    let name = path.split("/")[path.split("/").len() - 1].clone()
+    let bad = net.header_in(head, "authorization") != "Bearer test-key" || !head.lines()[0].ends_with("HTTP/1.1")
+    let reply = std.bytes.Bytes.new()
+    if name == "GetDefaultModelForCli" && !default_model.is_empty() { pb_bytes(mut reply, 1, text_delta(default_model)) }
+    if name == "BidiAppend" {
+        let m = pb_at(body, [])
+        let data = pb_raw(m, 4) ?? []
+        seen.with { mut s =>
+            let sent = s.messages.len() + s.beats + s.tool_beats
+            if (pb_int(m, 3) ?? 0) != sent.to_i64() { s.problems.push("sequence ${pb_int(m, 3) ?? 0}, not $sent") }
+            if data == [0x3au8, 0x00] { s.beats += 1 } else if data.len() == 6 && data[..5].to_vec() == [0x2au8, 0x04, 0x1a, 0x02, 0x08] { s.tool_beats += 1 } else { s.messages.push(data.clone()) }
+        }
+    } else {
+        seen.with { mut s => s.paths.push(name.clone()) }
+        if body.len() > 0 { bad = true }
+    }
+    if bad { seen.with { mut s => s.problems.push("a wrong request: ${head.lines()[0]}") } }
+    let status = if refuse_append && name == "BidiAppend" { "400 Bad Request" } else { "200 OK" }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status\r\nContent-Length: ${reply.len()}\r\nConnection: close\r\n\r\n")
+    out.push_bytes(reply)
+    std.sys.Net.send(fd, out)?
+}
+
+priv fn frames_of(messages: Vec<Vec<u8>>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for m in messages { out.push_bytes(cursor_frame(m)) }
+    out.into_vec()
+}
+
+/// The bytes that upstream Cursor sends, written out by hand: a request for the context.
+priv const CONTEXT_REQUEST: str = "120f08087a09636f6e746578742d385200"
+/// `http1 ok` and the end of the turn.
+priv fn good_end() -> Vec<u8> { frames_of([pb_wrap(1, pb_wrap(1, text_delta("http1 ok"))).into_vec(), pb_wrap(1, pb_wrap(14, [])).into_vec()]) }
+
+priv fn from_hex(text: str) -> Vec<u8> { std.enc.hex_decode_vec(text.replace(" ", "")) ?? [] }
+
+/// Runs a prompt against the scripted server. When Cursor asks for a tool, `result` is its answer and
+/// a second turn follows. Answers what the user sees of each turn, and what the server saw.
+priv fn cursor_turns(model_id: str, default_model: str, tool: str, steps: Vec<Vec<u8>>, result: ToolResultMessage, refuse_append: bool) -> (str, CursorSeen) needs { Io, std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let env = Environment.empty("/nonexistent/kiss-test")
+    env.cwd = .Some("/work/space")
+    let c = Client.new(move env)
+    defer c.release()
+    let m = cursor_model(model_id)
+    m.base_url = "http://127.0.0.1:$port"
+    let context = Context { system_prompt: .Some("Follow KISS instructions"), messages: [Message.user("hi", 0)], tools: [plain_tool(tool)] }
+    let options = StreamOptions { credential: .Some(.ApiKey("test-key")) }
+    let seen: Mutex<CursorSeen> = Mutex.new(CursorSeen {})
+    let lines: Vec<str> = []
+    scope {
+        let server = fork { try serve_cursor(listener, default_model, refuse_append, steps, seen) }
+        let first = stream(c, m, context, options, { e => lines.push(event_line(e)) })
+        if first.stop_reason is .ToolUse {
+            context.messages.push(.Assistant(first.clone()))
+            context.messages.push(.ToolResult(result.clone()))
+            let _ = stream(c, m, context, options, { e => lines.push(event_line(e)) })
+        }
+        stop_cursor(port)
+        let _ = server.join_ok()
+    }
+    (std.text.join(lines, "|"), Mutex.into_inner(move seen))
+}
+
+/// The tool request with ID 9 and `exec-9`, whose field `kind` holds `args`.
+priv fn tool_request(kind: u64, args: [u8]) -> Vec<u8> {
+    let inner = std.bytes.Bytes.new()
+    pb_number(mut inner, 1, 9)
+    pb_bytes(mut inner, kind, args)
+    pb_text(mut inner, 15, "exec-9")
+    pb_wrap(2, inner).into_vec()
+}
+
+/// The answers of the client to the tool request, after the context and its close.
+priv fn tool_answers(seen: CursorSeen) -> Vec<Vec<u8>> {
+    assert seen.problems == []
+    if seen.messages.len() < 3 { return [] }
+    seen.messages[3..].to_vec()
+}
+
+test "http1 runs preserve tools append errors and cancellation" {
+    provide { Io, std.sys.Net.Live } {
+        let result = cursor_output("file data", false)
+        // The numbers are doubles on the wire: 60000, 1.5 and -2.
+        let mcp = std.bytes.Bytes.new()
+        pb_text(mut mcp, 1, "read")
+        for pair in [("timeout_ms", "1100000000004ced40"), ("fraction", "11000000000000f83f"), ("offset", "1100000000000000c0")] {
+            let entry = std.bytes.Bytes.new()
+            pb_text(mut entry, 1, pair.0)
+            pb_bytes(mut entry, 2, from_hex(pair.1))
+            pb_bytes(mut mcp, 2, entry)
+        }
+        pb_text(mut mcp, 3, "call-1")
+        let steps: Vec<Vec<u8>> = [frames_of([from_hex(CONTEXT_REQUEST)]), frames_of([tool_request(11, mcp)]), good_end()]
+        for id in ["auto", "cursor-grok-4.5-high"] {
+            let (out, seen) = cursor_turns(id, "cursor-grok-4.5-high", "read", steps, result, false)?
+            assert out == "start|call+ 0 read|call- 0 {\"timeout_ms\":60000,\"fraction\":1.5,\"offset\":-2}|done toolUse|start|text+ 0|text 0 http1 ok|text- 0 http1 ok|done stop"
+            assert std.text.join(seen.paths, " ") == if id == "auto" { "GetUsableModels GetDefaultModelForCli RunSSE" } else { "GetUsableModels RunSSE" }
+            // The concrete model goes out in both places.
+            assert pb_string(pb_at(seen.messages[0], [1, 3]), 1) == "cursor-grok-4.5-high" && pb_string(pb_at(seen.messages[0], [1, 9]), 1) == "cursor-grok-4.5-high"
+            let context = pb_at(seen.messages[1], [2, 10, 1, 1])
+            assert pb_int(pb_at(seen.messages[1], [2]), 1) == .Some(8) && pb_string(pb_at(seen.messages[1], [2]), 15) == "context-8"
+            assert pb_string(pb_message(context, 2)?, 2) == "Follow KISS instructions" && pb_int(pb_message(context, 2)?, 4) == .Some(2)
+            assert pb_raw(pb_message(pb_message(context, 2)?, 3)?, 1) == .Some([]) && pb_string(pb_message(context, 7)?, 5) == "read"
+            // Cursor reports the workspace as `none` when this is empty.
+            assert pb_string(pb_message(context, 4)?, 2) == "/work/space"
+            let answers = tool_answers(seen)
+            assert pb_string(pb_at(answers[0], [2, 11, 1, 1, 1]), 1) == "file data" && answers[1] == from_hex("2a040a020809")
+        }
+
+        let (refused, _) = cursor_turns("m", "", "read", steps, result, true)?
+        assert refused == "start|error error Cursor request failed: Cursor BidiAppend returned HTTP 400 Bad Request: . Check that the endpoint and proxy permit Cursor HTTP/1 requests"
+        let (missing, unsent) = cursor_turns("auto", "", "read", steps, result, false)?
+        assert missing.contains("Cursor returned no valid default model for cursor/auto") && unsent.messages.len() == 0
+    }
+}
+
+test "cursor native tools run as kiss tools" {
+    provide { Io, std.sys.Net.Live } {
+        // Each request is written out by hand from the field numbers of upstream Cursor.
+        let shell = "0a0464617465 1209776f726b7370616365 18dc0b 220663616c6c2d31"
+        let cases: Vec<(str, u64, str, str, bool, str)> = [
+            ("bash", 2, shell.clone(), "bash {\"command\":\"date\",\"cwd\":\"workspace\",\"timeout\":1.5}", false, "2{1{1:date 2:workspace 5:file data}}")
+            ("bash", 14, shell.clone(), "bash {\"command\":\"date\",\"cwd\":\"workspace\",\"timeout\":1.5}", false, "14{4{}}14{1{1:file data}}14{3{2:workspace}}2{1{1:date 2:workspace 5:file data}}")
+            ("bash", 2, shell.clone(), "bash {\"command\":\"date\",\"cwd\":\"workspace\",\"timeout\":1.5}", true, "2{2{1:date 2:workspace 3=1 6:file data}}")
+            ("read", 7, "0a0766696c652e7273 120663616c6c2d31 2002 2803", "read {\"path\":\"file.rs\",\"offset\":2,\"limit\":3}", false, "7{1{1:file.rs 2:file data 8=1}}")
+            ("write", 3, "0a076f75742e747874 120668656c6c6f0a 1a0663616c6c2d31", "write {\"path\":\"out.txt\",\"content\":\"hello\\n\"}", false, "3{1{1:out.txt 2=1 3=6}}")
+            ("bash", 8, "0a0173 1a0663616c6c2d31", "bash {\"command\":\"ls -1Ap -- 's'\"}", false, "8{1{1{1:/work/space/s 3{1:file data}4=1 6=1}}}")
+        ]
+        for row in cases {
+            let steps: Vec<Vec<u8>> = [frames_of([from_hex(CONTEXT_REQUEST)]), frames_of([tool_request(row.1, from_hex(row.2))]), good_end()]
+            let (out, seen) = cursor_turns("m", "", row.0, steps, cursor_output("file data", row.4), false)?
+            let words = row.3.split(" ")
+            assert out.starts_with("start|call+ 0 ${words[0]}|call- 0 ${row.3[words[0].len() + 1..]}|done toolUse|start|text+ 0")
+            let shown = ""
+            for answer in tool_answers(seen) { if pb_which(pb_at(answer, []), [2, 5]) == 2 { shown.push(pb_shape(pb_raw(pb_at(answer, []), 2) ?? [], true)) } }
+            assert shown == row.5
+        }
+    }
+}
+
+/// A message as text: `number{...}` for a message, `number:text` and `number=value`. `outer` leaves
+/// out the ID and the exec ID of an answer.
+priv fn pb_shape(raw: [u8], outer: bool) -> str {
+    let out: Vec<str> = []
+    let m = read_pb(raw) ?? Pb { fields: [] }
+    for f in m.fields {
+        if outer && (f.number == 1 || f.number == 15) { continue }
+        if !f.sized {
+            out.push("${f.number}=${f.value} ")
+            continue
+        }
+        let text = std.text.from_utf8_lossy(f.bytes)
+        let printable = f.bytes.len() > 0 && !f.bytes.any({ b => b < 32 })
+        out.push(if printable { "${f.number}:$text " } else { "${f.number}{${pb_shape(f.bytes, false).trim()}}" })
+    }
+    std.text.join(out, "").trim()
+}
+
+test "cursor refuses what kiss cannot run" {
+    provide { Io, std.sys.Net.Live } {
+        let failed = std.bytes.Bytes.new()
+        failed.push_byte(2)
+        let text = "{\"error\":{\"message\":\"disabled bash\"}}"
+        failed.push_u32_be(text.len().to_u32())
+        failed.push_str(text)
+        let steps: Vec<Vec<u8>> = [frames_of([tool_request(2, from_hex("0a0464617465"))]), failed.into_vec()]
+        let (out, seen) = cursor_turns("m", "", "read", steps, cursor_output("", false), false)?
+        assert out == "start|error error Cursor request failed: stream ended: {\"error\":{\"message\":\"disabled bash\"}}"
+        assert pb_string(pb_at(seen.messages[1], [5, 2]), 2) == "Cursor requested bash, but this KISS tool is disabled. Enable it with --tools bash or select an enabled tool"
+        let unknown: Vec<Vec<u8>> = [frames_of([tool_request(4, [])]), good_end()]
+        let (_, asked) = cursor_turns("m", "", "read", unknown, cursor_output("", false), false)?
+        assert pb_string(pb_at(asked.messages[1], [5, 2]), 2).starts_with("This Cursor-native tool is not supported by KISS.")
+        // The model looks at KISS's server before it calls the tools.
+        let state: Vec<Vec<u8>> = [frames_of([tool_request(36, from_hex("0a046b697373"))]), good_end()]
+        let (_, servers) = cursor_turns("m", "", "read", state, cursor_output("", false), false)?
+        assert pb_string(pb_at(servers.messages[1], [2, 36, 1, 1]), 2) == "kiss" && pb_string(pb_at(servers.messages[1], [2, 36, 1, 1, 5]), 5) == "read"
+    }
+}
+
+test "cursor interactions are approved or refused" {
+    provide { Io, std.sys.Net.Live } {
+        for field in [2u64, 3, 4, 5, 6, 7, 8, 9, 10] {
+            // The query ID 0 is not on the wire, and the query still needs an answer.
+            let query = pb_wrap(7, pb_wrap(field, [])).into_vec()
+            let (out, seen) = cursor_turns("m", "", "read", [frames_of([query]), good_end()], cursor_output("", false), false)?
+            if field == 8 || field == 10 {
+                assert out.contains(if field == 8 { "VM setup" } else { "unknown interaction type" }) && out.contains("mcp_kiss tools")
+                continue
+            }
+            assert out == "start|text+ 0|text 0 http1 ok|text- 0 http1 ok|done stop"
+            let path: Vec<u64> = match field {
+                3 => [6, 3, 1, 3]
+                4 => [6, 4, 2]
+                7 => [6, 7, 1, 2]
+                _ => [6, field]
+            }
+            let answer = pb_at(seen.messages[1], path)
+            if field == 3 || field == 4 || field == 7 { assert pb_string(answer, 1).contains("KISS cannot perform") } else { assert pb_raw(answer, 1) == .Some([]) }
+        }
+        let numbered = std.bytes.Bytes.new()
+        pb_number(mut numbered, 1, 42)
+        pb_bytes(mut numbered, 9, [])
+        let (_, seen) = cursor_turns("m", "", "read", [frames_of([pb_wrap(7, numbered).into_vec()]), good_end()], cursor_output("", false), false)?
+        assert seen.messages[1] == from_hex("3206082a4a020a00")
+    }
+}
+
+/// Parks a run of `session` that waits for `call-1`, and hands the client over to `f`.
+priv fn with_parked_run(session: Option<str>, last: Vec<u8>, f: (Client, Model, Context, StreamOptions, Mutex<CursorSeen>) -> str) -> str needs { Io, std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let c = bare_client()
+    defer c.release()
+    let m = cursor_model("m")
+    m.base_url = "http://127.0.0.1:$port"
+    let context = Context { messages: [Message.user("hi", 0)], tools: [plain_tool("read")] }
+    let options = StreamOptions { credential: .Some(.ApiKey("test-key")), session_id: session.clone() }
+    let args = std.bytes.Bytes.new()
+    pb_text(mut args, 1, "read")
+    pb_text(mut args, 3, "call-1")
+    let steps: Vec<Vec<u8>> = [frames_of([tool_request(11, args)]), last.clone()]
+    let seen: Mutex<CursorSeen> = Mutex.new(CursorSeen {})
+    let out = ""
+    scope {
+        let server = fork { try serve_cursor(listener, "", false, steps, seen) }
+        context.messages.push(.Assistant(stream(c, m, context, options, { _ => {} })))
+        out = f(c, m, context, options, seen)
+        stop_cursor(port)
+        let _ = server.join_ok()
+    }
+    let _ = Mutex.into_inner(move seen)
+    out
+}
+
+test "response id resumes a parked tool stream without a new request" {
+    provide { Io, std.sys.Net.Live } {
+        let out = with_parked_run(.None, good_end()) { c, m, context, options, seen =>
+            let next = context.clone()
+            next.messages.push(.ToolResult(cursor_output("file data", false)))
+            let reply = stream(c, m, next, options, { _ => {} })
+            "${join_text(reply.content, "")} ${seen.with({ s => std.text.join(s.paths, " ") })}"
+        }?
+        assert out == "http1 ok GetUsableModels RunSSE"
+    }
+}
+
+test "a new prompt ends a parked tool stream instead of resuming it" {
+    provide { Io, std.sys.Net.Live } {
+        let out = with_parked_run(.Some("session"), good_end()) { c, m, context, _, _ =>
+            let next = context.clone()
+            next.messages.push(Message.user("a new prompt", 1))
+            // Without a credential the new run cannot begin, which leaves only the end of the old one.
+            let reply = stream(c, m, next, StreamOptions { session_id: .Some("session") }, { _ => {} })
+            let left = c.cursor_runs.with { runs => runs.parked.view_linear().len() }
+            "$left ${reply.error_message ?? ""}"
+        }?
+        assert out.starts_with("0 Cursor authentication is required.")
+    }
+}
+
+/// Lets the upkeep work on the parked run for a while, and then goes on with it.
+priv fn tended_turn(c: Client, m: Model, context: Context, options: StreamOptions, seen: Mutex<CursorSeen>) -> str needs { Io } {
+    let reply = ""
+    scope {
+        let upkeep = fork { c.upkeep() }
+        // The first sign for the tool goes out at once. This makes one for the connection due now.
+        if move (take_cursor_run(c, "session", "")) is .Some(run) {
+            run.next_beat = 0
+            c.cursor_runs.with { mut runs => runs.parked.push_linear(move run) }
+            wake_upkeep(c)
+        }
+        for _ in 0..400u64 {
+            if seen.with({ s => s.beats >= 2 && s.tool_beats >= 1 }) { break }
+            let _ = try std.tasks.sleep(std.time.millis(5))
+        }
+        let next = context.clone()
+        next.messages.push(.ToolResult(cursor_output("file data", false)))
+        reply = join_text(stream(c, m, next, options, { _ => {} }).content, "")
+        upkeep.cancel()
+    }
+    seen.with { s => "$reply ${s.beats >= 2} ${s.tool_beats >= 1} ${s.problems.len()}" }
+}
+
+test "a parked run stays alive while its tool runs" {
+    provide { Io, std.sys.Net.Live } {
+        let out = with_parked_run(.Some("session"), good_end()) { c, m, context, options, seen => tended_turn(c, m, context, options, seen) }?
+        assert out == "http1 ok true true 0"
+    }
+}
+
+test "cancelling a cursor run ends it as aborted" {
+    provide { Io, std.sys.Net.Live } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let c = bare_client()
+        defer c.release()
+        let m = cursor_model("m")
+        m.base_url = "http://127.0.0.1:$port"
+        let seen: Mutex<CursorSeen> = Mutex.new(CursorSeen {})
+        let cancel = core.Cancel.new()
+        defer cancel.release()
+        let last = ""
+        // A checkpoint needs no answer, so the end never goes out.
+        let steps: Vec<Vec<u8>> = [frames_of([pb_wrap(3, []).into_vec()]), good_end()]
+        scope {
+            let server = fork { try serve_cursor(listener, "", false, steps, seen) }
+            let user = fork { cancel_when_sent(seen, cancel) }
+            cancel.run() { let _ = stream(c, m, Context { messages: [Message.user("hi", 0)] }, StreamOptions { credential: .Some(.ApiKey("test-key")) }, { e => { last = event_line(e) } }) }
+            user.join_ok()
+            stop_cursor(port)
+            let _ = server.join_ok()
+        }
+        let _ = Mutex.into_inner(move seen)
+        assert last == "error aborted Cursor request failed: request cancelled"
+    }
+}
+
+priv fn cancel_when_sent(seen: Mutex<CursorSeen>, cancel: core.Cancel) needs { std.tasks.Tasks } {
+    while seen.with({ s => s.beats == 0 }) { std.tasks.sleep(std.time.millis(5)) ?? break }
+    cancel.cancel()
+}
+
+test "discovery accepts http1" {
+    provide { Io, std.sys.Net.Live } {
+        let rows = std.bytes.Bytes.new()
+        for row in [("m-1", "", "One", ""), ("m-2", "auto", "", "Two"), (" ", "", "x", "")] {
+            let one = std.bytes.Bytes.new()
+            pb_text(mut one, 1, row.0)
+            if row.0 == "m-1" { pb_bytes(mut one, 2, []) }
+            pb_text(mut one, 3, row.3)
+            pb_text(mut one, 4, row.2)
+            pb_text(mut one, 6, row.1)
+            pb_bytes(mut rows, 1, one)
+        }
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: ${rows.len()}\r\nConnection: close\r\n\r\n"
+        let reply: Vec<net.Step> = [.Send(head), .Bytes(rows.into_vec()), .Hangup]
+        let (out, seen) = against_with([("KISS_CURSOR_URL", "URL/")], [reply]) { c, url => try {
+            let lines: Vec<str> = []
+            for m in discover_cursor_models(c, "secret")? { lines.push("${m.id}=${m.name} ${m.reasoning} ${m.base_url == url}") }
+            // The reply also decided how the runs go out.
+            "${std.text.join(lines, ", ")} ${select_cursor_transport(c, "", "secret")? is .Http1}"
+        } catch { e => e.full() } }?
+        assert out == "m-1=One true true, auto=Two false true true"
+        assert seen.len() == 1 && seen[0].starts_with("POST /agent.v1.AgentService/GetUsableModels HTTP/1.1\r\n")
+    }
+}
+
+test "transport uses native connect headers" {
+    provide { Io } {
+        let callee = CursorCallee { base_url: "https://cursor.example", token: "secret", version: "v", transport: .Http2 }
+        let req = cursor_http(callee, "/run", true, "", [])
+        assert req.http2_only && !req.http1 && req.redirects == 0
+        assert (req.headers.get("content-type") ?? "") == "application/connect+proto" && (req.headers.get("connect-protocol-version") ?? "") == "1"
+        assert (req.headers.get("authorization") ?? "") == "Bearer secret"
+        let env = Environment.empty("/nonexistent/kiss-test")
+        env.vars.insert("KISS_CURSOR_TRANSPORT", "http3")
+        assert (try cursor_transport(env)) is .Err(e) && e.text.starts_with("KISS_CURSOR_TRANSPORT is 'http3'. Use auto, http1, or http2.")
+    }
+}
