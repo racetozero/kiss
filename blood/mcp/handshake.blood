@@ -1,0 +1,119 @@
+/// The first exchange of a connection, without I/O: a transport sends what [[handshake_hello]] and
+/// [[handshake_next]] say and hands over each message that arrives.
+///
+/// Servers of earlier versions expect `initialize` first, and some stop answering after a request
+/// that they do not know. Only a server that refuses `initialize` with an error is asked again, on
+/// a new connection, with `server/discover`.
+namespace mcp
+
+@derive(Copy, Eq)
+priv enum Mode { Initialize, Discover }
+
+priv struct Handshake {
+    mode: Mode
+    /// The id of the request whose answer decides, and also how many requests went out before it.
+    id: u64 = 0
+}
+
+/// Why a handshake failed, in the words of `rmcp`.
+priv struct Refusal {
+    text: str
+    /// The server understood the message and answered with an error.
+    is_rejected: bool = false
+    /// The header in which an HTTP server asks for a sign-in.
+    challenge: Option<str> = .None
+}
+
+priv enum HandshakeStep {
+    Wait
+    Send(core.Json)
+    /// The server agreed on `version`. `last` goes out before the first request.
+    Done { version: str, last: Option<core.Json> }
+    Failed(Refusal)
+}
+
+/// How an attempt to connect ended.
+priv enum Attempt {
+    /// The connection was open, and is closed again.
+    Ran
+    Refused(Refusal)
+    /// The transport did not start.
+    Failed(ai.Error)
+    /// The time limit passed, or the scope was cancelled.
+    Stopped
+}
+
+/// The request that begins the handshake.
+priv fn handshake_hello(h: Handshake) -> core.Json {
+    if h.mode is .Initialize { initialize_request(h.id) } else { discover_request(h.id) }
+}
+
+/// What the transport was doing when the connection ended, for its error text.
+priv fn handshake_lost(h: Handshake) -> Refusal {
+    Refusal { text: if h.mode is .Initialize { "connection closed: initialize response" } else { "connection closed: discover response" } }
+}
+
+priv fn handshake_unsent(h: Handshake, transport_error: str) -> Refusal {
+    Refusal { text: "Send message error $transport_error, when send ${if h.mode is .Initialize { "initialize" } else { "discover" }} request" }
+}
+
+priv fn handshake_next(mut h: Handshake, m: Incoming) -> HandshakeStep {
+    match m {
+        .Notification { .. } => .Wait
+        .Request { id, method, .. } => {
+            if method == "ping" && h.mode is .Initialize { .Send(result_message(id, core.Json.object())) } else { .Wait }
+        }
+        .Response { id, result } => {
+            if own_id(id) != .Some(h.id) { return .Failed(Refusal { text: "conflict initialized response id: expected ${h.id}, got ${id_text(id)}" }) }
+            let got = classify(result)
+            if h.mode is .Initialize && got.kind is .Initialize {
+                return .Done { version: (got.value.get_str("protocolVersion") ?? "").to_owned(), last: .Some(initialized_notification()) }
+            }
+            if h.mode is .Discover && got.kind is .Discover {
+                let versions = versions_of(got.value.get("supportedVersions") ?? core.Json.Null)
+                if versions.contains(STATELESS_VERSION) { return .Done { version: STATELESS_VERSION, last: .None } }
+                return .Failed(no_common_version(versions))
+            }
+            .Failed(Refusal { text: "expect initialized result, but received: Some(${debug_result(got)})" })
+        }
+        .Error { id, error } => {
+            if id is .Some(given) && own_id(given) != .Some(h.id) {
+                return .Failed(Refusal { text: "uncorrelated error response: expected id ${h.id}, error response carried ${id_text(given)}", is_rejected: true })
+            }
+            if h.mode is .Discover && error.code == UNSUPPORTED_VERSION {
+                let versions = versions_of(error.data.get("supported") ?? core.Json.Null)
+                // The server may not have known the first message; it names our version, so ask once more.
+                if h.id > 0 || !versions.contains(STATELESS_VERSION) { return .Failed(no_common_version(versions)) }
+                h.id += 1
+                return .Send(handshake_hello(h))
+            }
+            .Failed(Refusal { text: "JSON-RPC error: $error", is_rejected: true })
+        }
+    }
+}
+
+priv fn id_text(id: core.Json) -> str { if id is .Str(s) { s.clone() } else { id.dump() } }
+
+/// A list of versions, or nothing when it is not a list of texts.
+priv fn versions_of(v: core.Json) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Array(items) {
+        for item in items { if item is .Str(s) { out.push(s.clone()) } else { return [] } }
+    }
+    out
+}
+
+priv fn no_common_version(server: Vec<str>) -> Refusal {
+    let names: Vec<str> = []
+    for v in server { names.push("ProtocolVersion(${core.Json.str(v).dump()})") }
+    Refusal { text: "no compatible protocol version (client: [ProtocolVersion(\"$STATELESS_VERSION\")], server: [${std.text.join(names, ", ")}])" }
+}
+
+/// A result as Rust's `Debug` prints it. Only results of no known type are printed in full.
+priv fn debug_result(c: Classified) -> str {
+    match c.kind {
+        .Empty => "EmptyResult(EmptyObject)"
+        .Custom => "CustomResult(CustomResult(${debug_json(c.value)}))"
+        _ => "another result: ${c.value.dump()}"
+    }
+}

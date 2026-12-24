@@ -18,7 +18,7 @@ pub shareable extern service Sys {
 /// What the package needs from its caller.
 pub bundle Io = { ai.Io, Sys, std.sys.Dns.Live }
 
-/// A running server. It goes back with [[Child.finish]] or [[Child.kill]].
+/// A running server. It goes back with [[child_finish]] or [[child_kill]].
 priv linear struct Child {
     pid: i32
     /// The server's standard input, or -1 when it is closed.
@@ -105,7 +105,7 @@ priv fn Child.ended_within(c: Child, limit_ms: u64) -> bool needs { Sys, std.tas
 
 /// Ends the server as the protocol asks: close its input, wait, terminate, wait, kill. Whatever it
 /// started gets the terminate signal too, also when the server is gone already.
-priv fn Child.finish(move c: Child) needs { Sys, std.tasks.Tasks } {
+priv fn child_finish(move c: Child) needs { Sys, std.tasks.Tasks } {
     c.close_input()
     let gone = c.ended_within(3000)
     if !gone {
@@ -116,11 +116,11 @@ priv fn Child.finish(move c: Child) needs { Sys, std.tasks.Tasks } {
         Sys.signal(c.pid, TERMINATE)
         Sys.close(c.output)
         let Child { .. } = move c
-    } else { c.kill() }
+    } else { child_kill(move c) }
 }
 
 /// Ends the server and its helpers at once. It waits for nothing, so it works in a cancelled scope.
-priv fn Child.kill(move c: Child) needs { Sys } {
+priv fn child_kill(move c: Child) needs { Sys } {
     c.close_input()
     Sys.kill(c.pid)
     Sys.close(c.output)

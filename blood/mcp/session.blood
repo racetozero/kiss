@@ -165,7 +165,7 @@ priv enum CallFault {
 }
 
 /// The text of the failure as `rmcp` and `anyhow` print it.
-priv fn CallFault.text(f: CallFault) -> str {
+priv fn call_fault_text(f: CallFault) -> str {
     match f {
         .Cancelled => "cancelled"
         .TimedOut => "timed out"
@@ -249,10 +249,12 @@ priv fn attach(s: Slot, move waker: std.sys.Waker) {
     if move old is .Some(w) { std.sys.Waker.release(move w) }
 }
 
-/// The handshake is done. The caller that began the connection counts as active from here.
-priv fn opened(s: Slot, version: str) {
+/// The handshake is done, and it used the ids below `next_id`. The caller that began the connection
+/// counts as active from here.
+priv fn opened(s: Slot, version: str, next_id: u64) {
     s.state.with { mut st =>
         st.phase = .Open
+        st.next_id = next_id
         st.failure = .None
         st.active = 1
         st.last_used = std.perf.now_ns()
