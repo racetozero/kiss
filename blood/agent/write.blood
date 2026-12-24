@@ -21,7 +21,7 @@ pub fn write(place: Place, call: Call) -> ToolResult needs { Files, std.sys.Fs }
     with_file(full) {
         if call.cancel.is_cancelled() { fail ai.Error.new("Operation aborted") }
         let parent = std.path.parent(full) ?? "/"
-        std.sys.Fs.make_dir_all(parent) catch { e => fail ai.Error.new("Could not create parent directories for $path: ${ai.io_text(e)}") }
+        make_dirs(parent) catch { e => fail ai.Error.new("Could not create parent directories for $path: ${ai.io_text(e)}") }
         write_file(full, content) catch { e => fail ai.Error.new("Could not write file: $path. ${ai.io_text(e)}") }
     }?
     ToolResult.text("Successfully wrote ${content.len()} bytes to $path")

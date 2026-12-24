@@ -273,7 +273,7 @@ priv fn run_parallel(calls: Vec<Asked>, prepared: Vec<Prepared>, limit: u64, can
                 }
             }
             if active > 0 {
-                let ended = done.recv() catch { _ => break }
+                let ended = done.recv() catch { std.sync.ChannelClosed { .. } => break }
                 let (i, result) = move ended
                 active -= 1
                 results[i] = move result

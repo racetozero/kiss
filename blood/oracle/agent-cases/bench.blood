@@ -1,0 +1,77 @@
+/// The same measurements as `bench` in `blood/oracle/rust-agent`.
+namespace oracle.agent
+
+/// Answers with `turns` calls of `echo`, or with one batch of 200 calls of `wait`.
+struct Machine {
+    turns: u64
+    is_batch: bool
+    asked: std.sync.Atomic<u64>
+}
+
+layer MachineHost(m: Machine): agent.Host needs { std.sys.Clock } {
+    fn stream(model: ai.Model, context: ai.Context, options: ai.StreamOptions, emit: ai.Event -> ()) -> Option<ai.AssistantMessage> {
+        let turn = m.asked.fetch_add(1, .SeqCst)
+        let answer = ai.AssistantMessage.empty("fake", "fake", "m1")
+        answer.stop_reason = .Stop
+        if turn < m.turns {
+            answer.stop_reason = .ToolUse
+            for i in 0..(if m.is_batch { 200u64 } else { 1 }) {
+                let args = core.Json.object()
+                args.set_str("value", "x")
+                args.set("ms", .Int(10))
+                answer.content.push(.ToolCall(ai.ToolCall { id: "call_$turn-$i", name: if m.is_batch { "wait" } else { "echo" }, arguments: move args }))
+            }
+        }
+        emit(.Start(answer))
+        .Some(answer)
+    }
+    fn event(e: agent.Event) {}
+}
+
+fn run_machine(m: Machine, history: Vec<agent.AgentMessage>, cancel: core.Cancel) -> u64 needs { agent.Io } {
+    let context = agent.Context { messages: history.clone(), tools: script_specs(core.parse_json("[\"echo\",\"wait\"]") ?? .Null) }
+    provide { MachineHost(m), agent.Tools.None, ScriptTools } {
+        agent.run([agent.AgentMessage.user("go")], move context, agent.Config { model: fake_model("m1", "M", "fake") }, cancel).len()
+    }
+}
+
+/// The best of `rounds` runs, in microseconds.
+fn best(name: str, rounds: u64, run: () -> ()) needs { std.sys.Stdio } {
+    let fastest = std.u64.MAX
+    for _ in 0..rounds {
+        let started = std.perf.now_ns()
+        run()
+        fastest = std.num.min(fastest, std.perf.now_ns() - started)
+    }
+    line("$name\t${std.text.fmt_f64_fixed(fastest.to_f64() / 1000.0, 1)}")
+}
+
+fn bench_tool(tools: agent.BasicTools, name: str, rounds: u64, call: str, cancel: core.Cancel) needs { agent.Io, std.sys.Stdio } {
+    let parsed = core.parse_json(call) ?? .Null
+    best(name, rounds) {
+        let r = run_call(tools, parsed, cancel)
+        if r.details.get_str("fullOutputPath") is .Some(path) { std.sys.Fs.remove(path) ?? () }
+    }
+}
+
+fn bench(root: str, env: ai.Environment) needs { agent.Io, std.sys.Stdio } {
+    let cancel = core.Cancel.new()
+    defer core.Cancel.release(move cancel)
+    let history = [agent.AgentMessage.user("message $i ${"word ".repeat(100)}") for i in 0u64..1000]
+    best("agent_200_turns_1000_history", 5) {
+        let m = Machine { turns: 200, is_batch: false, asked: Atomic.new(0) }
+        let _ = run_machine(m, history, cancel)
+    }
+    best("agent_batch_200_calls_10ms", 5) {
+        let m = Machine { turns: 1, is_batch: true, asked: Atomic.new(0) }
+        let _ = run_machine(m, [], cancel)
+    }
+    let row = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+    put_file("$root/large.txt", std.bytes.of_str(row.repeat(200_000)))
+    let tools = agent.BasicTools { place: agent.Place.new(env, root), shell: agent.Shell.new(env, .None, .None) }
+    bench_tool(tools, "read_offset_13mb", 11, r#"{"tool":"read","args":{"path":"large.txt","offset":190000,"limit":50}}"#, cancel)
+    bench_tool(tools, "read_head_13mb", 11, r#"{"tool":"read","args":{"path":"large.txt","offset":1,"limit":50}}"#, cancel)
+    bench_tool(tools, "bash_true", 21, r#"{"tool":"bash","args":{"command":"true"}}"#, cancel)
+    bench_tool(tools, "bash_cat_13mb", 11, r#"{"tool":"bash","args":{"command":"cat large.txt"}}"#, cancel)
+    bench_tool(tools, "bash_cat_130mb", 5, r#"{"tool":"bash","args":{"command":"for i in 1 2 3 4 5 6 7 8 9 10; do cat large.txt; done"}}"#, cancel)
+}

@@ -80,7 +80,10 @@ priv fn need_struct(v: core.Json, key: str, owner: str) -> view core.Json fails 
 
 /// `owner` is the name of the Rust type and how many members it has.
 priv fn check_struct(v: core.Json, owner: str) fails { Error } {
-    if v.is_array() && v.count() == 0 { fail Error { text: "invalid length 0, expected struct $owner elements" } }
+    // serde reads a list as the members in order. All the first ones are numbers.
+    if v is .Array(items) && items.all({ x => x.as_u64() is .Some(_) }) {
+        fail Error { text: "invalid length ${items.len()}, expected struct $owner elements" }
+    }
     if !v.is_object() { fail wrong_type(v, "struct ${owner.split(" ")[0]}") }
 }
 
@@ -303,6 +306,7 @@ pub fn StopReason.parse(s: str) -> StopReason fails { Error } {
 pub fn StopReason.from_json(v: core.Json) -> StopReason fails { Error } {
     match v {
         .Str(s) => StopReason.parse(s)?
+        .Object(o) if o.len() == 1 => StopReason.parse(o.key_at(0).to_owned())?
         .Object(_) => fail Error { text: "invalid value: map, expected map with a single key" }
         _ => fail wrong_type(v, "string or map")
     }
