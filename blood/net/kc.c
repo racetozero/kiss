@@ -273,7 +273,10 @@ static int add_certificates(struct bytes *out, const char *path) {
     const char *last = memmem(p, (size_t)(stop - p), END, sizeof END - 1);
     if (!last) break;
     last += sizeof END - 1;
-    count += push(out, p, (size_t)(last - p)) && push(out, "\n", 1);
+    /* A file is often in one of the directories too, and the LibreSSL of macOS refuses a list that
+     * has a certificate twice. */
+    int again = out->len && memmem(out->data, out->len, p, (size_t)(last - p)) != NULL;
+    count += again || (push(out, p, (size_t)(last - p)) && push(out, "\n", 1));
     p = last;
   }
   free(all.data);
