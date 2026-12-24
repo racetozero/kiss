@@ -1,6 +1,201 @@
-/// `kiss mcp`.
+/// `kiss mcp`: the configuration of tool servers, their sign-in, and a test of one server.
 namespace kiss
 
-priv fn run_mcp(_run: Run, _c: ai.Client, _command: cmdline.McpCommand) -> u8 needs { Io, Console } fails { ai.Error } {
-    fail ai.Error.new("this build of kiss has no MCP client yet. Use the Rust build for `kiss mcp`")
+priv fn run_mcp(run: Run, c: ai.Client, command: cmdline.McpCommand) needs { Io, Console } fails { ai.Error } {
+    let loaded = mcp.load_config(c.env, run.cwd, true)?
+    match command {
+        .List(json) => list_servers(loaded, json)
+        .Get { name, .. } => say(server_report(loaded, name, configured(loaded, name)?).dump_pretty())
+        .Add { name, scope, server } => {
+            let entry = mcp.ServerEntry {}
+            apply_server_args(mut entry, server, true)?
+            refuse_project_login(name, scope, entry)?
+            mcp.add_server(loaded.paths, file_scope(scope), name, entry)?
+            say("Added MCP server `$name` to ${scope_label(scope)}.")
+        }
+        .Update { name, scope, server } => {
+            mcp.edit_server(loaded.paths, file_scope(scope), name, known_server(loaded, name)) { mut entry =>
+                apply_server_args(mut entry, server, false)?
+                refuse_project_login(name, scope, entry)?
+            }?
+            say("Updated MCP server `$name` in ${scope_label(scope)}.")
+        }
+        .Remove { name, scope } => {
+            let is_removed = mcp.remove_server(loaded.paths, file_scope(scope), name)?
+            say(if is_removed { "Removed MCP server `$name` from ${scope_label(scope)}." } else { "MCP server `$name` is not present in ${scope_label(scope)}." })
+        }
+        .Enable { name, scope } => switch_server(loaded, name, scope, false)?
+        .Disable { name, scope } => switch_server(loaded, name, scope, true)?
+        .Login { name, no_browser } => {
+            sign_in_to_server(c, loaded, name, no_browser)?
+            say("Saved OAuth credentials for MCP server `$name`.")
+        }
+        .Logout(name) => {
+            let was_saved = mcp.logout(c, name, http_url(loaded, name)?)?
+            say(if was_saved { "Removed OAuth credentials for MCP server `$name`." } else { "No OAuth credentials are saved for MCP server `$name`." })
+        }
+        .Test(name) => test_server(run, c, loaded, name)?
+    }
+}
+
+priv fn known_server(loaded: mcp.LoadedConfig, name: str) -> Option<mcp.ServerEntry> {
+    if loaded.config.servers.get(name) is .Some(found) { .Some(found.to_owned()) } else { .None }
+}
+
+priv fn configured(loaded: mcp.LoadedConfig, name: str) -> mcp.ServerEntry fails { ai.Error } {
+    known_server(loaded, name) ?? fail ai.Error.new("MCP server `$name` is not configured")
+}
+
+priv fn http_url(loaded: mcp.LoadedConfig, name: str) -> str fails { ai.Error } {
+    configured(loaded, name)?.url ?? fail ai.Error.new("MCP server `$name` is a stdio server and does not use OAuth")
+}
+
+priv fn list_servers(loaded: mcp.LoadedConfig, json: bool) needs { std.sys.Stdio } {
+    let servers = loaded.config.servers.entries
+    if json {
+        let all = core.Json.array()
+        for pair in servers { all.push(server_report(loaded, pair.0, pair.1)) }
+        say(all.dump_pretty())
+        return
+    }
+    if servers.is_empty() { say("No MCP servers are configured.") }
+    for pair in servers {
+        let transport = if pair.1.url is .Some(url) { "HTTP ${mcp.redact_url(url)}" } else { "stdio ${pair.1.command ?? ""}" }
+        let line = "${pair.0}\t${if pair.1.disabled { "disabled" } else { "enabled" }}\t$transport"
+        say(if pair.1.description is .Some(text) { "$line\t$text" } else { line })
+    }
+}
+
+/// A server as `--json` shows it, without its secrets.
+priv fn server_report(loaded: mcp.LoadedConfig, name: str, server: mcp.ServerEntry) -> core.Json {
+    let v = core.Json.object()
+    v.set_str("name", name)
+    v.set("server", server.redacted().to_json())
+    let sources = core.Json.array()
+    for label in loaded.source_labels(name) { sources.push(core.Json.str(label)) }
+    v.set("sources", move sources)
+    v
+}
+
+priv fn switch_server(loaded: mcp.LoadedConfig, name: str, scope: cmdline.McpScope, disabled: bool) needs { Io, std.sys.Stdio } fails { ai.Error } {
+    try { mcp.edit_server(loaded.paths, file_scope(scope), name, known_server(loaded, name)) { mut entry => entry.disabled = disabled }? } catch { e => fail e }
+    say("${if disabled { "Disabled" } else { "Enabled" }} MCP server `$name` in ${scope_label(scope)}.")
+}
+
+priv fn refuse_project_login(name: str, scope: cmdline.McpScope, server: mcp.ServerEntry) fails { ai.Error } {
+    if scope is .Project && server.auth_provider() is .Some(provider) {
+        fail ai.Error.new("MCP server `$name` uses the `$provider` login token, which a project config must not send. Add it with --scope user")
+    }
+}
+
+priv fn file_scope(scope: cmdline.McpScope) -> mcp.Scope { if scope is .User { .User } else { .Project } }
+
+priv fn scope_label(scope: cmdline.McpScope) -> str { if scope is .User { "the user configuration" } else { ".mcp.json" } }
+
+/// Changes what the options name. A new server needs a URL or a command.
+priv fn apply_server_args(mut s: mcp.ServerEntry, args: cmdline.McpServerArgs, creating: bool) fails { ai.Error } {
+    if args.url is .Some(url) {
+        s.url = .Some(url.clone())
+        s.command = .None
+        s.args = []
+    } else if !args.stdio.is_empty() {
+        s.command = .Some(args.stdio[0].clone())
+        s.args = args.stdio[1..].to_vec()
+        s.url = .None
+        s.headers = ai.Dict { entries: [] }
+        s.auth = .None
+        s.oauth = .None
+        s.bearer_token = .None
+        s.bearer_token_env = .None
+    } else if creating { fail ai.Error.new("MCP server needs --url URL or a stdio command after `--`") }
+    if !args.env.is_empty() { s.env = mcp.parse_pairs(args.env, "MCP environment value")? }
+    if !args.headers.is_empty() { s.headers = mcp.parse_pairs(args.headers, "MCP header")? }
+    if args.cwd is .Some(cwd) { s.cwd = .Some(cwd.clone()) }
+    if args.description is .Some(text) { s.description = if ai.trim(text).is_empty() { .None } else { .Some(text.clone()) } }
+    if args.auth_provider is .Some(provider) {
+        s.auth = .Some(.Provider(provider.clone()))
+        s.oauth = .None
+        s.bearer_token = .None
+        s.bearer_token_env = .None
+    }
+    if args.auth is .Some(auth) {
+        s.auth = .Some(match auth {
+            "oauth" => mcp.AuthSetting.Mode(.OAuth)
+            "bearer" => mcp.AuthSetting.Mode(.Bearer)
+            "none" => mcp.AuthSetting.Disabled(false)
+            _ => fail ai.Error.new("MCP auth must be oauth, bearer, or none")
+        })
+    }
+    if args.bearer_token is .Some(token) {
+        s.bearer_token = .Some(token.clone())
+        s.bearer_token_env = .None
+    }
+    if args.bearer_token_env is .Some(name) {
+        s.bearer_token_env = .Some(name.clone())
+        s.bearer_token = .None
+    }
+    apply_oauth_args(mut s, args)
+    if args.timeout_ms is .Some(timeout) {
+        if timeout == 0 { fail ai.Error.new("MCP timeout must be more than zero") }
+        s.request_timeout_ms = .Some(timeout)
+    }
+}
+
+priv fn apply_oauth_args(mut s: mcp.ServerEntry, args: cmdline.McpServerArgs) {
+    let is_changed = args.client_credentials || args.oauth_scope is .Some(_) || args.client_id is .Some(_) || args.client_secret is .Some(_)
+        || args.redirect_uri is .Some(_) || args.oauth_client_name is .Some(_) || args.auth_server_metadata_url is .Some(_)
+        || args.client_metadata_url is .Some(_) || args.oauth_client_registration is .Some(_)
+    if !is_changed && !(s.auth is .Some(.Mode(.OAuth))) { return }
+    let o = if s.oauth is .Some(own) { own.clone() } else { mcp.OAuthConfig {} }
+    if args.oauth_scope is .Some(x) { o.scope = .Some(x.clone()) }
+    if args.client_id is .Some(x) { o.client_id = .Some(x.clone()) }
+    if args.client_secret is .Some(x) { o.client_secret = .Some(x.clone()) }
+    if args.client_credentials { o.grant_type = .ClientCredentials }
+    if args.redirect_uri is .Some(x) { o.redirect_uri = .Some(x.clone()) }
+    if args.oauth_client_name is .Some(x) { o.client_name = .Some(x.clone()) }
+    if args.auth_server_metadata_url is .Some(x) { o.auth_server_metadata_url = .Some(x.clone()) }
+    if args.client_metadata_url is .Some(x) { o.client_metadata_url = .Some(x.clone()) }
+    if args.oauth_client_registration is .Some(mode) {
+        o.client_registration = match mode {
+            "dcr" => .Dcr
+            "cimd" => .Cimd
+            _ => .Auto
+        }
+    }
+    s.oauth = .Some(o)
+}
+
+priv fn sign_in_to_server(c: ai.Client, loaded: mcp.LoadedConfig, name: str, no_browser: bool) needs { Io, std.sys.Stdio } fails { ai.Error } {
+    let _ = http_url(loaded, name)?
+    let .Some(pending) = parts.begin_mcp_login(c, name, configured(loaded, name)?, "kiss login")? else { return }
+    say("Open this URL to sign in:\n${pending.authorization_url}")
+    let listener = if no_browser { Option<std.os.Fd>.None } else { parts.callback_listener(pending.redirect_uri)? }
+    if !no_browser && !parts.open_browser(c.env, pending.authorization_url) { std.sys.Stdio.eprintln("The browser did not open. Open the URL manually.") }
+    let callback = if move listener is .Some(fd) {
+        defer std.sys.Net.close_quiet(move fd)
+        parts.receive_callback(fd, pending.redirect_uri)?
+    } else { prompt_line("Paste the full redirect URL: ")? }
+    mcp.finish_login(c, move pending, callback)?
+}
+
+/// Starts one server and counts its tools. A server of the project starts only when the project is
+/// trusted.
+priv fn test_server(run: Run, c: ai.Client, loaded: mcp.LoadedConfig, name: str) needs { Io, std.sys.Stdio } fails { ai.Error } {
+    let is_trusted = coding.is_trusted(c.env, run.cwd, run.args.trust_override())
+    let config = mcp.load_config(c.env, run.cwd, is_trusted)?
+    if !is_trusted && loaded.config.servers.contains(name) && !config.config.servers.contains(name) {
+        fail ai.Error.new("MCP server `$name` comes from this project's configuration, and this project is not trusted. Run `kiss --approve mcp test $name` to start it once, or trust the project with /trust in kiss.")
+    }
+    let manager = mcp.Manager.new(c.env, move config)?
+    defer manager.release()
+    scope {
+        let serving = fork { manager.run(c) }
+        let listed = try manager.list_tools(.Some(name.clone()))
+        manager.close()
+        serving.join_ok()
+        match listed {
+            .Ok(found) => say("Connected to MCP server `$name`. Found ${found.tools.len()} tools.")
+            .Err(e) => fail e.clone()
+        }
+    }
 }

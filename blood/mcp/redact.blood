@@ -1,0 +1,37 @@
+/// Hides secrets in errors.
+namespace mcp
+
+/// The secret values that a server's settings expand (`$${NAME}` references, `bearerTokenEnv`, the
+/// bearer token), the longest first, each with the text to show in its place.
+priv fn secrets_of(env: ai.Environment, server: ServerEntry) -> Vec<(str, str)> {
+    let names: Vec<str> = []
+    let config = server.to_json().dump()
+    let from: u64 = 0
+    while (try config.find_from("$${", from)).ok() is .Some(at) {
+        // Each reference is read on its own, up to the next one.
+        let next = config.find_from("$${", at + 2) ?? config.len()
+        let end = config.find_from("}", at + 2) ?? config.len()
+        if end < next { names.push(config[at + 2..end].clone()) }
+        from = next
+        if from >= config.len() { break }
+    }
+    if server.bearer_token_env is .Some(name) { names.push(name.clone()) }
+    let out: Vec<(str, str)> = []
+    for name in names {
+        if env.vars.get_view(name) is .Some(value) { out.push((value.to_owned(), "$${$name}")) }
+    }
+    if server.bearer_token is .Some(token) { out.push((expand_env(env, token), "<bearer token>")) }
+    // Short values such as `1` or `true` are not secrets, and replacing them would garble the
+    // message.
+    out.retain { pair => pair.0.len() >= 8 }
+    out.sort_by { a, b => b.0.len().cmp(a.0.len()) }
+    out
+}
+
+/// `text` with the reference in place of each secret, so that an error that quotes a URL or a header
+/// shows the reference.
+priv fn hide_secrets(secrets: Vec<(str, str)>, text: str) -> str {
+    let out = text.clone()
+    for pair in secrets { out = out.replace(pair.0, pair.1) }
+    out
+}

@@ -1,0 +1,291 @@
+/// One HTTP exchange of the streamable HTTP transport, with the checks and the error texts of
+/// `rmcp`'s client over `reqwest`.
+namespace mcp
+
+/// The largest JSON reply, and how much of an error page is read.
+priv const MAX_REPLY: u64 = 16 << 20
+priv const MAX_ERROR_PAGE: u64 = 64 << 10
+
+priv enum LinkAuth {
+    None
+    Token(str)
+    /// The login of this KISS provider. Its token is looked up for every request, so that a refresh
+    /// applies at once.
+    Provider(str)
+    /// A sign-in that kiss saved for this server.
+    Login(SignIn)
+}
+
+/// Where the messages of one connection go, and what goes with each.
+priv struct Endpoint {
+    url: str
+    /// One task at a time reads or refreshes the saved sign-in.
+    gate: std.sync.Semaphore = std.sync.Semaphore.new(1)
+    auth: LinkAuth
+    custom: Vec<(str, str)>
+    /// The transport type as `rmcp` names it in errors.
+    name: str
+}
+
+@derive(Eq, Copy)
+priv enum FaultKind {
+    Other
+    /// The session is gone (404).
+    Expired
+    /// The server wants a sign-in, or another scope.
+    Challenge
+    /// The server has no stream for this (405).
+    Unsupported
+    Cancelled
+}
+
+priv struct HttpFault {
+    kind: FaultKind = .Other
+    text: str
+    /// What `anyhow` prints after the text, with the colon in front of it.
+    chain: str = ""
+    challenge: Option<str> = .None
+}
+
+priv fn other_fault(text: str) -> HttpFault { HttpFault { text: text.clone() } }
+priv fn expired_fault() -> HttpFault { HttpFault { kind: .Expired, text: "Session expired (HTTP 404)" } }
+
+@derive(Eq, Copy)
+priv enum Verb { Post, Get, Delete }
+
+priv struct HttpCall {
+    verb: Verb
+    /// The message of a POST.
+    message: core.Json = .Null
+    session: Option<str> = .None
+    last_event: Option<str> = .None
+    headers: Vec<(str, str)> = []
+    /// The limit for the whole exchange, or 0.
+    limit_ms: u64 = 0
+}
+
+/// How a server answered. A stream is still open.
+priv enum Reached {
+    Accepted
+    Answer { message: Incoming, session: Option<str> }
+    Stream { exchange: net.Exchange, session: Option<str> }
+}
+
+priv fn endpoint_token(client: ai.Client, e: Endpoint) -> Option<str> needs { Io } fails { HttpFault } {
+    match e.auth {
+        .None => .None
+        .Token(t) => .Some(t.clone())
+        .Provider(provider) => {
+            let none: ai.Dict<str> = ai.Dict { entries: [] }
+            let found = client.resolve_credential(provider, none) catch { why =>
+                fail auth_fault("Internal error: could not get the `$provider` login token for the MCP server: ${why.full()}")
+            }
+            let .Some(credential) = found else {
+                fail auth_fault("Internal error: the MCP server uses the `$provider` login, but you are not signed in to `$provider`. Run /login $provider, or kiss login $provider")
+            }
+            .Some(credential.value().to_owned())
+        }
+        .Login(s) => login_token(client, e, s, false)?
+    }
+}
+
+/// The token of a saved sign-in, or `.None` when only a new login helps.
+priv fn login_token(client: ai.Client, e: Endpoint, s: SignIn, must_refresh: bool) -> Option<str> needs { Io } fails { HttpFault } {
+    // The wait on the gate does not end with the scope by itself.
+    while !e.gate.acquire_timeout(1, std.time.millis(50)) {
+        if std.tasks.scope_cancelled() { fail HttpFault { kind: .Cancelled, text: "request cancelled" } }
+    }
+    defer e.gate.release(1)
+    let got = try { if must_refresh { refresh_login(client, s)? } else { current_token(client, s)? } } catch {
+        LoginFault.Required => return .None
+        LoginFault.Other(why) => fail auth_fault(why.full())
+    }
+    .Some(got)
+}
+
+priv fn auth_fault(why: str) -> HttpFault { HttpFault { text: "Auth error: $why", chain: ": $why" } }
+
+/// Sends one request. A stream comes back open; everything else is read to its end.
+priv fn perform(client: ai.Client, e: Endpoint, call: HttpCall) -> Reached needs { Io } fails { HttpFault } {
+    let token = endpoint_token(client, e)?
+    let r = try perform_with(client, e, call, token)
+    match move r {
+        .Ok(got) => move got
+        .Err(why) => {
+            // A server may refuse a token before its time is over. A new one gets one more try.
+            if e.auth is .Login(s) && token is .Some(sent) && why.text == "Auth required" {
+                let fresh = login_token(client, e, s, true)?
+                if fresh is .Some(next) && next != sent { return perform_with(client, e, call, fresh)? }
+            }
+            fail why
+        }
+    }
+}
+
+priv fn perform_with(client: ai.Client, e: Endpoint, call: HttpCall, token: Option<str>) -> Reached needs { Io } fails { HttpFault } {
+    if reserved_header(call.headers) is .Some(name) { fail other_fault("Header name '$name' is reserved and conflicts with default headers") }
+    let req = if call.verb is .Post { net.Request.post(e.url, std.bytes.of_str(call.message.dump())) } else { net.Request.get(e.url) }
+    if call.verb is .Delete { req.method = "DELETE" } else { req.headers.push("accept", "text/event-stream, application/json") }
+    if token is .Some(t) { req.headers.push("authorization", "Bearer $t") }
+    let has_type = false
+    for h in call.headers {
+        if h.0 == "content-type" { has_type = true }
+        req.headers.push(h.0, h.1)
+    }
+    if call.session is .Some(id) { req.headers.push("mcp-session-id", id) }
+    if call.last_event is .Some(id) { req.headers.push("last-event-id", id) }
+    if call.verb is .Post && !has_type { req.headers.push("content-type", "application/json") }
+    req.total_ms = call.limit_ms
+    let x = client.pool.open(move req) catch { why => fail net_fault(why) }
+    if call.verb is .Post { read_post(client, call, move x)? } else { read_other(client, call, move x)? }
+}
+
+/// Rust's transport error without its cause.
+priv fn net_fault(e: net.Error) -> HttpFault {
+    if e.kind is .Cancelled { return HttpFault { kind: .Cancelled, text: "request cancelled" } }
+    let text = match e.kind {
+        .Body => "error decoding response body"
+        .Redirect => "error following redirect for url (${e.url})"
+        _ => "error sending request for url (${e.url})"
+    }
+    other_fault("Client error: $text")
+}
+
+/// The sign-in that a 401 or 403 asks for.
+priv fn challenge_of(status: u16, headers: net.Headers) -> Option<HttpFault> {
+    if !(status is 401 | 403) { return .None }
+    let .Some(asked) = headers.get("www-authenticate") else { return .None }
+    let header = asked.to_owned()
+    if status == 401 {
+        return .Some(HttpFault { kind: .Challenge, text: "Auth required", chain: ": authorization required: $header", challenge: .Some(header) })
+    }
+    .Some(HttpFault { kind: .Challenge, text: "Insufficient scope", chain: ": insufficient scope: $header", challenge: .Some(header) })
+}
+
+/// Reads the rest of a reply, at most `limit` bytes. `.None` means that it is longer.
+priv fn read_limited(client: ai.Client, move x: net.Exchange, limit: u64, cut: bool) -> Option<std.bytes.Bytes> needs { Io } fails { HttpFault } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let is_more = x.read(mut out) catch { why => {
+            x.close()
+            fail net_fault(why)
+        } }
+        if out.len() > limit || cut && out.len() == limit {
+            x.close()
+            if !cut { return .None }
+            out.truncate(limit)
+            return .Some(out)
+        }
+        if !is_more { break }
+    }
+    client.pool.finish(move x)
+    .Some(out)
+}
+
+priv fn drop_reply(client: ai.Client, move x: net.Exchange) needs { Io } { let _ = read_limited(client, move x, 4096, false) ?? .None }
+
+priv fn read_post(client: ai.Client, call: HttpCall, move x: net.Exchange) -> Reached needs { Io } fails { HttpFault } {
+    let status = x.status
+    let headers = x.headers.clone()
+    if challenge_of(status, headers) is .Some(why) {
+        drop_reply(client, move x)
+        fail why
+    }
+    if status is 202 | 204 {
+        drop_reply(client, move x)
+        return .Accepted
+    }
+    if status == 404 && call.session is .Some(_) {
+        drop_reply(client, move x)
+        fail expired_fault()
+    }
+    let media: Option<str> = if headers.get("content-type") is .Some(t) { .Some(t.to_owned()) } else { .None }
+    let is_json = is_media_type(media ?? "", "application/json")
+    let is_success = status >= 200 && status < 300
+    // Only a request gets a reply that matters.
+    let is_request = call.message.get("method") is .Some(_) && call.message.get("id") is .Some(_)
+    let has_own_error = status == 429 || status >= 500 && status < 600
+    if has_own_error && (!is_json || status == 429) {
+        drop_reply(client, move x)
+        fail other_fault("HTTP $status")
+    }
+    let session: Option<str> = if headers.get("mcp-session-id") is .Some(id) { .Some(id.to_owned()) } else { .None }
+    if is_success && !is_request && headers.get("content-length") is .Some(n) && n == "0" {
+        drop_reply(client, move x)
+        return .Accepted
+    }
+    if !is_success { return read_refusal(client, call, move x, is_json, has_own_error)? }
+    if is_media_type(media ?? "", "text/event-stream") { return .Stream { exchange: move x, session } }
+    if is_json {
+        let .Some(body) = read_limited(client, move x, MAX_REPLY, false)? else { fail other_fault("HTTP response body exceeded the maximum size of $MAX_REPLY bytes") }
+        let why = "unrecognized JSON-RPC message"
+        try {
+            if read_message(core.parse_json_bytes(body)?) is .Some(message) { return .Answer { message, session } }
+        } catch { e => { why = "$e" } }
+        if !is_request { return .Accepted }
+        fail other_fault("unexpected server response: could not parse JSON response as ServerJsonRpcMessage: $why: ${preview(body)}")
+    }
+    drop_reply(client, move x)
+    if !is_request { return .Accepted }
+    fail other_fault("Unexpected content type: ${if media is .Some(t) { "Some(${core.Json.str(t).dump()})" } else { "None" }}")
+}
+
+/// The start of a reply that is not a message, for an error.
+priv fn preview(body: std.bytes.Bytes) -> str {
+    if body.len() == 0 { return "<empty>" }
+    let text = std.text.from_utf8_lossy(body)
+    if text.len() <= 256 { text } else { text[..text.floor_char_boundary(256)].clone() }
+}
+
+/// Reads a reply with an error status. It can still hold a JSON-RPC error for the request.
+priv fn read_refusal(client: ai.Client, call: HttpCall, move x: net.Exchange, is_json: bool, has_own_error: bool) -> Reached needs { Io } fails { HttpFault } {
+    let status = x.status
+    let is_whole = is_json && !(status is 401 | 403)
+    let limit = if is_whole { MAX_REPLY } else { MAX_ERROR_PAGE }
+    let read = read_limited(client, move x, limit, !is_whole) catch { why =>
+        if why.kind is .Cancelled { fail why } else { .Some(std.bytes.Bytes.from_vec(std.bytes.of_str("<failed to read response body>"))) }
+    }
+    let .Some(body) = read else {
+        fail other_fault(if has_own_error { "HTTP $status" } else { "HTTP response body exceeded the maximum size of $MAX_REPLY bytes" })
+    }
+    let text = std.text.from_utf8_lossy(body)
+    let error: Option<RpcError> = .None
+    if (try core.parse_json(text)).ok() is .Some(v) && read_message(v) is .Some(.Error { error: found, id }) {
+        error = .Some(found.clone())
+        if is_whole && !is_discover(call, status) { return .Answer { message: .Error { id: id.clone(), error: found.clone() }, session: .None } }
+    }
+    if text.len() > MAX_ERROR_PAGE { text = text[..text.floor_char_boundary(MAX_ERROR_PAGE)].clone() }
+    if is_discover(call, status) {
+        // An older server refuses the unknown request. This counts as an answer to it.
+        let why = error ?? RpcError { code: INVALID_REQUEST, message: "server/discover rejected with HTTP ${status_text(status)}: $text" }
+        return .Answer { message: .Error { id: .Some((call.message.get("id") ?? core.Json.Null).to_owned()), error: why }, session: .None }
+    }
+    fail other_fault(if has_own_error { "HTTP $status" } else { "unexpected server response: HTTP ${status_text(status)}: $text" })
+}
+
+priv fn is_discover(call: HttpCall, status: u16) -> bool {
+    call.session is .None && status >= 400 && status < 500 && !(status is 401 | 403) && call.message.get_str("method") == .Some("server/discover")
+}
+
+/// Reads the head of a reply to a GET or a DELETE.
+priv fn read_other(client: ai.Client, call: HttpCall, move x: net.Exchange) -> Reached needs { Io } fails { HttpFault } {
+    let status = x.status
+    let headers = x.headers.clone()
+    let is_success = status >= 200 && status < 300
+    if call.verb is .Delete {
+        drop_reply(client, move x)
+        return .Accepted
+    }
+    let media = (headers.get("content-type") ?? "").to_owned()
+    let why: Option<HttpFault> = if status == 405 { .Some(HttpFault { kind: .Unsupported, text: "Server does not support SSE" }) }
+        else if status == 404 && call.session is .Some(_) { .Some(expired_fault()) }
+        else if challenge_of(status, headers) is .Some(asked) { .Some(asked) }
+        else if !is_success { .Some(other_fault("HTTP $status")) }
+        else if !is_media_type(media, "text/event-stream") && !is_media_type(media, "application/json") { .Some(other_fault("Unexpected content type")) }
+        else { .None }
+    if why is .Some(f) {
+        drop_reply(client, move x)
+        fail f
+    }
+    .Stream { exchange: move x, session: .None }
+}

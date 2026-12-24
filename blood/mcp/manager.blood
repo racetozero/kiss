@@ -1,0 +1,584 @@
+/// One lazily started connection per server, and the operations on servers.
+///
+/// The program forks [[Manager.run]] once. It owns every connection: each one is a task in its
+/// scope, so no server outlives it. The other functions can be called from any task. They end when
+/// the scope of the caller is cancelled, and tell the server that nobody waits any more.
+namespace mcp
+
+priv const DEFAULT_TIMEOUT_MS: u64 = 60_000
+/// Bounds `server/discover` after a rejected `initialize`, so that an older server that ignores the
+/// request does not hold up the error.
+priv const DISCOVER_SECONDS: u64 = 10
+
+@derive(Copy)
+priv enum Job {
+    /// Start a connection for a server.
+    Connect { slot: u64, epoch: u64 }
+    /// The caller that began this connection is gone.
+    Stop { slot: u64, epoch: u64 }
+    /// The task of a connection has ended.
+    Done { slot: u64, epoch: u64 }
+}
+
+pub struct Manager {
+    pub config: LoadedConfig
+    priv slots: Vec<Slot>
+    priv jobs: std.sync.Channel<Job>
+    priv cache: Mutex<ai.Dict<ServerCache>>
+    priv cache_path: str
+    priv credential_path: str
+}
+
+/// A manager with the files of the agent directory.
+pub fn Manager.new(env: ai.Environment, move config: LoadedConfig) -> Manager needs { std.sys.Fs } fails { ai.Error } {
+    let .Some(dir) = env.agent_dir() else { fail ai.Error { text: "no home directory" } }
+    Manager.with_paths(env, move config, std.path.join(dir, "mcp-cache.json"), std.path.join(dir, "mcp-oauth.json"))
+}
+
+pub fn Manager.with_paths(env: ai.Environment, move config: LoadedConfig, cache_path: str, credential_path: str) -> Manager needs { std.sys.Fs } {
+    let slots = Vec.new_linear<Slot>()
+    for pair in config.config.servers.entries { slots.push_linear(slot_new(pair.0, pair.1, secrets_of(env, pair.1))) }
+    let cache = load_cache(cache_path, config.config.servers)
+    Manager {
+        config: move config, slots: move slots, jobs: std.sync.Channel.new<Job>(0), cache: Mutex.new(move cache)
+        cache_path: cache_path.clone(), credential_path: credential_path.clone()
+    }
+}
+
+/// Call it after [[Manager.run]] has returned.
+pub fn Manager.release(move m: Manager) {
+    let Manager { slots, jobs, cache, .. } = move m
+    Vec.drain_with(move slots) { move s => slot_release(move s) }
+    std.sync.Channel.release(move jobs)
+    let _ = Mutex.into_inner(move cache)
+}
+
+priv linear struct Worker {
+    slot: u64
+    epoch: u64
+    task: std.tasks.Task<(), std.tasks.NoError>
+}
+
+/// Serves connections until [[Manager.close]] or until its scope is cancelled. It returns when every
+/// server has ended. A cancelled scope kills them; a close lets them finish.
+pub fn Manager.run(m: Manager, client: ai.Client) needs { Io } {
+    scope {
+        let workers = Vec.new_linear<Worker>()
+        while (try m.jobs.recv()).ok() is .Some(job) {
+            match job {
+                .Connect { slot, epoch } => workers.push_linear(Worker { slot, epoch, task: fork { connection(m, client, slot, epoch) } })
+                .Stop { slot, epoch } => if take_worker(mut workers, slot, epoch) is .Some(t) { std.tasks.Task.cancel(move t) }
+                .Done { slot, epoch } => if take_worker(mut workers, slot, epoch) is .Some(t) { t.join_ok() }
+            }
+        }
+        Vec.drain_with(move workers) { move w =>
+            let Worker { task, .. } = move w
+            task.join_ok()
+        }
+    }
+}
+
+priv fn take_worker(mut workers: Vec<Worker>, slot: u64, epoch: u64) -> Option<std.tasks.Task<(), std.tasks.NoError>> {
+    let .Some(at) = workers.find_index { w => w.slot == slot && w.epoch == epoch } else { return .None }
+    let found = (try workers.remove(at)).ok()
+    let .Some(w) = move found else { return .None }
+    let Worker { task, .. } = move w
+    .Some(move task)
+}
+
+/// Asks every connection to end, and [[Manager.run]] to return after them. Later calls fail.
+pub fn Manager.close(m: Manager) {
+    std.sync.Channel.close(m.jobs)
+    for i in 0..m.slots.len() { m.slots[i].state.with { mut st => post(mut st, .Close) } }
+}
+
+/// The task of one connection.
+priv fn connection(m: Manager, client: ai.Client, slot: u64, epoch: u64) needs { Io } {
+    let why = connect(m, client, m.slots[slot])
+    ended(m.slots[slot], why)
+    let _ = m.jobs.try_send(.Done { slot, epoch })
+}
+
+/// Connects, serves the connection to its end, and answers why it never opened.
+priv fn connect(m: Manager, client: ai.Client, s: Slot) -> Option<ai.Error> needs { Io } {
+    let name = s.name.clone()
+    if s.entry.protocol == .Some(STATELESS_VERSION) {
+        return match attempt(m, client, s, .Discover, .None) {
+            .Ran | .Stopped => .None
+            .Failed(e) => .Some(e.clone())
+            .Refused(why) => .Some(ai.Error {
+                text: "MCP server `$name` did not accept `server/discover` of MCP 2026-07-28, which its `\"protocol\": \"2026-07-28\"` setting requires. Remove `protocol`, or set it to \"auto\" to start with `initialize`"
+                cause: why.text.clone()
+            })
+        }
+    }
+    let rejection = match attempt(m, client, s, .Initialize, .None) {
+        .Ran | .Stopped => return .None
+        .Failed(e) => return .Some(e.clone())
+        .Refused(why) => {
+            if !why.is_rejected { return .Some(ai.Error { text: why.text.clone() }) }
+            why.text.clone()
+        }
+    }
+    let second = match attempt(m, client, s, .Discover, .Some(std.perf.now_ns() + DISCOVER_SECONDS * 1_000_000_000)) {
+        .Ran => return .None
+        .Stopped => {
+            if std.tasks.scope_cancelled() { return .None }
+            "no answer in $DISCOVER_SECONDS s"
+        }
+        .Failed(e) => e.full()
+        .Refused(why) => why.text.clone()
+    }
+    .Some(ai.Error { text: "MCP server `$name` rejected `initialize` ($rejection), and `server/discover` of MCP 2026-07-28 failed too ($second). Check that the server speaks an MCP revision from 2024-11-05 to 2026-07-28, and read its log for the cause" })
+}
+
+priv fn attempt(m: Manager, client: ai.Client, s: Slot, mode: Mode, end: Option<u64>) -> Attempt needs { Io } {
+    if s.entry.command is .Some(_) { run_stdio(client.env, s, mode, end) } else { run_http(m, client, s, mode, end) }
+}
+
+// The operations.
+
+priv fn Manager.slot(m: Manager, name: str) -> u64 fails { ai.Error } {
+    for i in 0..m.slots.len() { if m.slots[i].name == name { return i } }
+    fail ai.Error { text: "MCP server `$name` is not configured" }
+}
+
+priv enum Door {
+    In(u64)
+    /// Something changes when the channel closes.
+    Wait(std.sync.Channel<()>)
+    Begin { epoch: u64, outcome: std.sync.Channel<Option<ai.Error>> }
+}
+
+priv fn wait_for_change(mut st: State) -> std.sync.Channel<()> {
+    let bell = std.sync.Channel.new<()>(1)
+    st.waiters.push_linear(bell.sink())
+    move bell
+}
+
+/// Gets a connection to server `i`, started when there is none, and counts the caller as active on
+/// it. [[leave]] ends the use.
+priv fn Manager.enter(m: Manager, i: u64) -> u64 fails { ai.Error, CallFault } {
+    let s: view Slot = m.slots[i]
+    if s.entry.disabled { fail ai.Error { text: "MCP server `${s.name}` is disabled" } }
+    loop {
+        let door: Door = s.state.with { mut st =>
+            match st.phase {
+                .Open => {
+                    st.active += 1
+                    Door.In(st.epoch)
+                }
+                .Idle => {
+                    let outcome = std.sync.Channel.new<Option<ai.Error>>(1)
+                    st.phase = .Connecting
+                    st.epoch += 1
+                    st.era = 0
+                    st.next_id = 0
+                    st.next_token = 0
+                    st.cache = PageCache {}
+                    st.events.clear()
+                    let old = std.mem.replace(mut st.attempt, .Some(outcome.sink()))
+                    if move old is .Some(sink) { std.sync.Sink.release(move sink) }
+                    Door.Begin { epoch: st.epoch, outcome: move outcome }
+                }
+                _ => Door.Wait(wait_for_change(mut st))
+            }
+        }
+        match move door {
+            .In(epoch) => return epoch
+            .Wait(bell) => {
+                bell.recv() ?? ()
+                std.sync.Channel.release(move bell)
+                if std.tasks.scope_cancelled() { fail CallFault.Cancelled }
+            }
+            .Begin { epoch, outcome } => {
+                let is_open = m.jobs.try_send(.Connect { slot: i, epoch }).is_ok()
+                if !is_open { ended(s, .None) }
+                let got = (try outcome.recv()).ok()
+                std.sync.Channel.release(move outcome)
+                if !is_open { fail ai.Error { text: "MCP client is not connected" } }
+                if got is .Some(.Some(e)) { fail e.clone() }
+                if std.tasks.scope_cancelled() {
+                    leave(s, epoch)
+                    let _ = m.jobs.try_send(.Stop { slot: i, epoch })
+                    fail CallFault.Cancelled
+                }
+                return epoch
+            }
+        }
+    }
+}
+
+/// Runs `work` with a connection to server `name`: it gets the slot, the connection and the time
+/// limit of the request. An error shows no secret of the server's settings.
+priv fn Manager.request<R>(m: Manager, name: str, label: str, work: (Slot, u64, u64) -> Result<R, CallFault>) -> R fails { ai.Error } {
+    let i = m.slot(name)?
+    let s: view Slot = m.slots[i]
+    let ms = s.entry.request_timeout_ms ?? 0
+    if ms == 0 { ms = DEFAULT_TIMEOUT_MS }
+    let epoch = try { m.enter(i)? } catch {
+        ai.Error { text, cause, busy } => fail ai.Error { text: hide_secrets(s.secrets, ai.Error { text, cause, busy }.full()) }
+        CallFault.Cancelled => fail ai.Error { text: "$label cancelled" }
+        _ => fail ai.Error { text: "MCP client is not connected" }
+    }
+    let got = work(s, epoch, std.perf.now_ns().saturating_add(ms.saturating_mul(1_000_000)))
+    leave(s, epoch)
+    match move got {
+        .Ok(v) => v
+        .Err(why) => fail ai.Error { text: match why {
+            .Cancelled => "$label cancelled"
+            .TimedOut => "$label timed out after $ms ms"
+            _ => hide_secrets(s.secrets, call_fault_text(why))
+        } }
+    }
+}
+
+/// One request whose result must be of `kind`. With a `key`, a result that the server lets us keep
+/// is used again.
+priv fn fetch(s: Slot, epoch: u64, end: u64, method: str, params: core.Json, kind: ResultKind, key: Option<str>) -> core.Json fails { CallFault } {
+    let age: u64 = 0
+    if key is .Some(k) {
+        let kept = s.state.with { mut st =>
+            age = st.cache.age
+            cache_find(st.cache, k, false)
+        }
+        if kept is .Some(v) { return v }
+    }
+    let raw = ask(s, epoch, method, params, end) catch { why => {
+        if key is .Some(k) {
+            // A later page depends on the ones before it, so its failure makes the whole list invalid.
+            let is_later_page = params.get("cursor") is .Some(_)
+            let is_unreachable = if why is .NotSent(e) { !e.auth } else { why is .Closed }
+            let old = s.state.with { mut st =>
+                if is_later_page { cache_forget_all(mut st.cache, "$method:") }
+                else if !is_unreachable && (why is .Refused(_) || why is .NotSent(_)) { cache_forget(mut st.cache, k) }
+                if is_unreachable && !is_later_page { cache_find(st.cache, k, true) } else { Option<core.Json>.None }
+            }
+            if old is .Some(v) { return v }
+        }
+        fail why
+    } }
+    let got = classify(raw)
+    if got.kind != kind { fail .Unexpected }
+    if key is .Some(k) { s.state.with { mut st => cache_keep(mut st.cache, k, got.value, age) } }
+    got.value.clone()
+}
+
+/// Every item of a list, page by page.
+priv fn fetch_all(s: Slot, epoch: u64, end: u64, method: str, items: str, kind: ResultKind) -> Vec<core.Json> fails { CallFault } {
+    let out: Vec<core.Json> = []
+    let params = core.Json.object()
+    let cursor: core.Json = .Null
+    for _ in 0..MAX_PAGES {
+        let v = fetch(s, epoch, end, method, params, kind, .Some(page_key(method, cursor)))?
+        if v.get(items) is .Some(.Array(list)) { for x in list { out.push(x.clone()) } }
+        let .Some(next) = v.get("nextCursor") else { return out }
+        cursor = next.to_owned()
+        params.set("cursor", cursor.clone())
+    }
+    fail .TooManyPages
+}
+
+priv fn tool_is_enabled(server: ServerEntry, name: str) -> bool {
+    (server.include_tools.len() == 0 || server.include_tools.contains(name)) && !server.exclude_tools.contains(name)
+}
+
+priv fn text_at(v: core.Json, key: str) -> Option<str> { if v.get_str(key) is .Some(t) { .Some(t.to_owned()) } else { .None } }
+
+/// Changes what the cache file says about a server.
+priv fn Manager.remember(m: Manager, name: str, change: (mut ServerCache) -> ()) needs { std.sys.Fs } {
+    let server = m.config.config.servers.get(name) ?? { return }
+    let print = fingerprint(server)
+    m.cache.with { mut cache =>
+        let entry = cache.remove(name) ?? ServerCache { fingerprint: print }
+        change(mut entry)
+        cache.set(name, move entry)
+        save_cache(m.cache_path, cache)
+    }
+}
+
+priv fn Manager.refresh_tools(m: Manager, name: str) -> Vec<ToolInfo> needs { std.sys.Fs } fails { ai.Error } {
+    let listed = m.request(name, "MCP tool list", { s, epoch, end => try fetch_all(s, epoch, end, "tools/list", "tools", .ListTools) })?
+    let server = m.slots[m.slot(name)?].entry.clone()
+    let tools: Vec<ToolInfo> = []
+    for t in listed {
+        let own = text_at(t, "name") ?? ""
+        if !tool_is_enabled(server, own) { continue }
+        tools.push(ToolInfo {
+            server: name.clone(), name: own, title: text_at(t, "title"), description: text_at(t, "description")
+            input_schema: if t.get("inputSchema") is .Some(schema) { schema.to_owned() } else { .Null }
+        })
+    }
+    m.remember(name) { mut c => c.tools = tools.clone() }
+    tools
+}
+
+/// The servers to ask: the named one, or every enabled one.
+priv fn Manager.server_names(m: Manager, one: Option<str>) -> Vec<str> fails { ai.Error } {
+    if one is .Some(name) {
+        if m.slots[m.slot(name)?].entry.disabled { fail ai.Error { text: "MCP server `$name` is disabled" } }
+        return [name.clone()]
+    }
+    let out: Vec<str> = []
+    for i in 0..m.slots.len() { if !m.slots[i].entry.disabled { out.push(m.slots[i].name.clone()) } }
+    out
+}
+
+/// The tools of one server, or of every enabled server. A named server that fails is an error; when
+/// all are listed, a failing one is in [[ToolListing.unavailable]].
+pub fn Manager.list_tools(m: Manager, server: Option<str>) -> ToolListing needs { std.sys.Fs } fails { ai.Error } {
+    m.collect_tools(server, m.server_names(server)?)?
+}
+
+priv fn Manager.collect_tools(m: Manager, server: Option<str>, names: Vec<str>) -> ToolListing needs { std.sys.Fs } fails { ai.Error } {
+    let listing = ToolListing {}
+    for name in names {
+        match try m.refresh_tools(name) {
+            .Ok(tools) => { for t in tools { listing.tools.push(t.clone()) } }
+            .Err(e) => {
+                if server is .Some(_) || std.tasks.scope_cancelled() { fail e.clone() }
+                listing.unavailable.set(name, e.full())
+            }
+        }
+    }
+    listing
+}
+
+/// The tools whose text contains every word of `query`, best matches first. Servers whose tools are
+/// not known yet are asked.
+pub fn Manager.search_tools(m: Manager, query: str, server: Option<str>) -> ToolListing needs { std.sys.Fs } fails { ai.Error } {
+    let known: Vec<ToolInfo> = []
+    let missing: Vec<str> = []
+    for name in m.server_names(server)? {
+        let found: Option<Vec<ToolInfo>> = m.cache.with { mut c => if c.get(name) is .Some(entry) { Option.Some(entry.tools.clone()) } else { Option.None } }
+        if found is .Some(tools) { for t in tools { known.push(t.clone()) } } else { missing.push(name.clone()) }
+    }
+    let listing = m.collect_tools(server, missing)?
+    for t in listing.tools { known.push(t.clone()) }
+    listing.tools = rank_tools(known, query, m.config.config.servers)
+    listing
+}
+
+/// One tool with its schema, from the cache when it is there.
+pub fn Manager.describe_tool(m: Manager, server: str, tool: str) -> ToolInfo needs { std.sys.Fs } fails { ai.Error } {
+    let known: Option<ToolInfo> = m.cache.with { mut c =>
+        let found: Option<ToolInfo> = .None
+        if c.get(server) is .Some(entry) {
+            for i in 0..entry.tools.len() { if found is .None && entry.tools[i].name == tool { found = .Some(entry.tools[i].clone()) } }
+        }
+        found
+    }
+    if known is .Some(t) { return t }
+    for t in m.refresh_tools(server)? { if t.name == tool { return t.clone() } }
+    fail ai.Error { text: "MCP tool `$server/$tool` was not found" }
+}
+
+/// What a finished tool call answered, with only the members that the protocol knows.
+pub struct CallResult {
+    /// The content blocks as the server wrote them.
+    pub content: Vec<core.Json> = []
+    pub structured_content: core.Json = .Null
+    pub meta: core.Json = .Null
+    pub is_error: bool = false
+}
+
+priv fn object_or_empty(v: core.Json, what: str) -> core.Json fails { ai.Error } {
+    if v.is_null() { return core.Json.object() }
+    if !v.is_object() { fail ai.Error { text: "MCP $what arguments must be a JSON object" } }
+    v.clone()
+}
+
+/// Calls a tool. `arguments` is an object, or `null` for none.
+pub fn Manager.call_tool(m: Manager, server: str, tool: str, arguments: core.Json) -> CallResult fails { ai.Error } {
+    let args = object_or_empty(arguments, "tool")?
+    if m.config.config.servers.get(server) is .Some(entry) && !tool_is_enabled(entry, tool) {
+        fail ai.Error { text: "MCP tool `$server/$tool` is turned off by this server's includeTools or excludeTools setting. Call a tool that `list` shows, or change that setting in the MCP configuration." }
+    }
+    let params = core.Json.object()
+    params.set_str("name", tool)
+    params.set("arguments", move args)
+    let raw = m.request(server, "MCP tool call", { s, epoch, end => try call_once(s, epoch, end, params) })?
+    match raw.kind {
+        .InputRequired => fail ai.Error { text: "MCP tool `$server/$tool` asked KISS for more input (MCP 2026-07-28 elicitation, sampling, or roots), which KISS does not support. Call the tool with arguments that need no input, or use a client that supports input requests" }
+        .CreateTask => fail ai.Error { text: "MCP tool `$server/$tool` answered with a result type that KISS does not support, such as a task. KISS supports only complete tool results. Call a tool that returns its result at once" }
+        _ => {}
+    }
+    let v = raw.value
+    let out = CallResult { is_error: v.get_bool("isError") ?? false }
+    if v.get("content") is .Some(.Array(blocks)) { out.content = blocks.clone() }
+    if v.get("structuredContent") is .Some(x) { out.structured_content = x.to_owned() }
+    if v.get("_meta") is .Some(x) { out.meta = x.to_owned() }
+    out
+}
+
+priv fn call_once(s: Slot, epoch: u64, end: u64, params: core.Json) -> Classified fails { CallFault } {
+    let got = classify(ask(s, epoch, "tools/call", params, end)?)
+    if !(got.kind is .CallTool | .InputRequired | .CreateTask) && !is_contentless(got) { fail .Unexpected }
+    got
+}
+
+pub fn Manager.list_resources(m: Manager, server: str) -> Vec<ResourceInfo> needs { std.sys.Fs } fails { ai.Error } {
+    let listed = m.request(server, "MCP resource list", { s, epoch, end => try fetch_all(s, epoch, end, "resources/list", "resources", .ListResources) })?
+    let out: Vec<ResourceInfo> = []
+    for r in listed {
+        out.push(ResourceInfo {
+            server: server.clone(), uri: text_at(r, "uri") ?? "", name: text_at(r, "name") ?? ""
+            description: text_at(r, "description"), mime_type: text_at(r, "mimeType")
+        })
+    }
+    m.remember(server) { mut c => c.resources = out.clone() }
+    out
+}
+
+pub fn Manager.read_resource(m: Manager, server: str, uri: str) -> core.Json fails { ai.Error } {
+    let params = core.Json.object()
+    params.set_str("uri", uri)
+    let key = page_key("resources/read", core.Json.str(uri))
+    m.request(server, "MCP resource read", { s, epoch, end => try fetch(s, epoch, end, "resources/read", params, .ReadResource, .Some(key.clone())) })?
+}
+
+pub fn Manager.list_prompts(m: Manager, server: str) -> Vec<PromptInfo> needs { std.sys.Fs } fails { ai.Error } {
+    let listed = m.request(server, "MCP prompt list", { s, epoch, end => try fetch_all(s, epoch, end, "prompts/list", "prompts", .ListPrompts) })?
+    let out: Vec<PromptInfo> = []
+    for p in listed {
+        out.push(PromptInfo {
+            server: server.clone(), name: text_at(p, "name") ?? "", title: text_at(p, "title"), description: text_at(p, "description")
+            arguments: if p.get("arguments") is .Some(list) { list.to_owned() } else { .Null }
+        })
+    }
+    m.remember(server) { mut c => c.prompts = out.clone() }
+    out
+}
+
+/// `arguments` is an object, or `null` for none.
+pub fn Manager.get_prompt(m: Manager, server: str, prompt: str, arguments: core.Json) -> core.Json fails { ai.Error } {
+    let args = object_or_empty(arguments, "prompt")?
+    let params = core.Json.object()
+    params.set_str("name", prompt)
+    params.set("arguments", move args)
+    m.request(server, "MCP prompt request", { s, epoch, end => try fetch(s, epoch, end, "prompts/get", params, .GetPrompt, .None) })?
+}
+
+/// Ends the connection to a server and waits until it is gone. Answers whether there was one.
+pub fn Manager.disconnect(m: Manager, name: str) -> bool fails { ai.Error } {
+    let s: view Slot = m.slots[m.slot(name)?]
+    let was_open = false
+    loop {
+        let bell: Option<std.sync.Channel<()>> = s.state.with { mut st =>
+            if st.phase is .Idle { Option<std.sync.Channel<()>>.None } else {
+                if st.phase is .Open {
+                    if !was_open { post(mut st, .Close) }
+                    was_open = true
+                }
+                Option<std.sync.Channel<()>>.Some(wait_for_change(mut st))
+            }
+        }
+        let .Some(b) = move bell else { return was_open }
+        b.recv() ?? ()
+        std.sync.Channel.release(move b)
+        if std.tasks.scope_cancelled() { return was_open }
+    }
+}
+
+pub fn Manager.disconnect_all(m: Manager) {
+    // All at once, so that slow servers do not wait for each other.
+    for i in 0..m.slots.len() { m.slots[i].state.with { mut st => if st.phase is .Open { post(mut st, .Close) } } }
+    for i in 0..m.slots.len() { let _ = m.disconnect(m.slots[i].name) ?? false }
+}
+
+@derive(Eq, Copy)
+pub enum ServerState { Disabled, NotConnected, Cached, Connected, Failed }
+
+pub fn ServerState.as_str(s: ServerState) -> str {
+    match s {
+        .Disabled => "disabled"
+        .NotConnected => "not-connected"
+        .Cached => "cached"
+        .Connected => "connected"
+        .Failed => "failed"
+    }
+}
+
+@derive(Eq)
+pub struct ServerStatus {
+    pub name: str
+    pub description: Option<str>
+    pub state: ServerState
+    pub tools: u64
+    pub resources: u64
+    pub prompts: u64
+    pub error: Option<str>
+}
+
+pub fn ServerStatus.to_json(s: ServerStatus) -> core.Json {
+    let v = core.Json.object()
+    v.set_str("name", s.name)
+    set_text(mut v, "description", s.description)
+    v.set_str("state", s.state.as_str())
+    v.set("tools", core.Json.from_u64(s.tools))
+    v.set("resources", core.Json.from_u64(s.resources))
+    v.set("prompts", core.Json.from_u64(s.prompts))
+    v.set("error", text_or_null(s.error))
+    v
+}
+
+/// What is known about each server. It starts nothing and waits for nothing.
+pub fn Manager.status(m: Manager) -> Vec<ServerStatus> {
+    let out: Vec<ServerStatus> = []
+    for i in 0..m.slots.len() {
+        let s: view Slot = m.slots[i]
+        let (is_open, failure) = s.state.with { mut st => (st.phase == .Open, st.failure.clone()) }
+        let known: Option<(u64, u64, u64)> = m.cache.with { mut c =>
+            if c.get(s.name) is .Some(e) { Option<(u64, u64, u64)>.Some((e.tools.len(), e.resources.len(), e.prompts.len())) } else { Option<(u64, u64, u64)>.None }
+        }
+        let state: ServerState = if s.entry.disabled { .Disabled } else if is_open { .Connected } else if failure is .Some(_) { .Failed } else if known is .Some(_) { .Cached } else { .NotConnected }
+        let counts = known ?? (0, 0, 0)
+        out.push(ServerStatus {
+            name: s.name.clone(), description: s.entry.description.clone(), state
+            tools: counts.0, resources: counts.1, prompts: counts.2, error: failure
+        })
+    }
+    out
+}
+
+/// The tools of every server as the cache knows them.
+pub fn Manager.cached_tools(m: Manager) -> Vec<ToolInfo> {
+    m.cache.with { mut c =>
+        let out: Vec<ToolInfo> = []
+        for pair in c.entries { for t in pair.1.tools { out.push(t.clone()) } }
+        out
+    }
+}
+
+/// Keeps the tools whose text contains every word of the query. Exact names come first, then tools
+/// whose server and tool name are both words of the query (`peekaboo app`), then tools whose own
+/// text has every word, then those that match only through the description of their server.
+priv fn rank_tools(tools: Vec<ToolInfo>, query: str, servers: ai.Dict<ServerEntry>) -> Vec<ToolInfo> {
+    let whole = ai.trim(query).to_owned().lower()
+    let terms = std.text.split_whitespace(query.lower())
+    let kept: Vec<(u64, ToolInfo)> = []
+    for t in tools {
+        let own = "${t.server} ${t.name} ${t.title ?? ""} ${t.description ?? ""}".lower()
+        let about = ""
+        if servers.get(t.server) is .Some(server) { about = (server.description ?? "").lower() }
+        let is_own = true
+        let is_found = true
+        for term in terms {
+            if own.contains(term) { continue }
+            is_own = false
+            if !"$own $about".contains(term) { is_found = false }
+        }
+        if !is_found { continue }
+        let rank: u64 = 0
+        if t.name.lower() != whole { rank += 4 }
+        if !(terms.contains(t.server.lower()) && terms.contains(t.name.lower())) { rank += 2 }
+        if !is_own { rank += 1 }
+        kept.push((rank, t.clone()))
+    }
+    kept.sort_by { a, b =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1.server != b.1.server { a.1.server.cmp(b.1.server) } else { a.1.name.cmp(b.1.name) }
+    }
+    let out: Vec<ToolInfo> = []
+    for pair in kept { out.push(pair.1.clone()) }
+    out
+}

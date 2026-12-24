@@ -2,7 +2,7 @@
 namespace parts
 
 /// What this package needs from the program root.
-pub bundle Io = { coding.Io, std.sys.Net.Live, std.sys.Dns.Live }
+pub bundle Io = { coding.Io, mcp.Io, std.sys.Net.Live }
 
 /// Signs in to `provider` in the browser and stores the login. `show` gets the URL. The login ends
 /// with an error when the scope is cancelled.
@@ -39,6 +39,54 @@ pub fn open_browser(env: ai.Environment, url: str) -> bool needs { std.sys.Proce
             false
         }
     }
+}
+
+/// Starts the sign-in to a tool server. A program that signs in with its own secret is done after
+/// that, and the answer is `.None`; otherwise the user goes on in the browser. `login_command` is how
+/// the user signs in to a provider.
+pub fn begin_mcp_login(c: ai.Client, name: str, server: mcp.ServerEntry, login_command: str) -> Option<mcp.PendingLogin> needs { Io } fails { ai.Error } {
+    if server.auth_provider() is .Some(provider) {
+        fail ai.Error.new("MCP server `$name` uses your `$provider` login and has no separate OAuth sign-in. Run $login_command $provider instead")
+    }
+    let url = server.url ?? fail ai.Error.new("MCP server `$name` is a stdio server and does not use OAuth")
+    let oauth = if server.oauth is .Some(own) { own.clone() } else { mcp.OAuthConfig {} }
+    if oauth.grant_type is .ClientCredentials {
+        mcp.login_client_credentials(c, name, url, oauth)?
+        return .None
+    }
+    .Some(mcp.begin_login(c, name, url, oauth, probe_challenge(c, server)?)?)
+}
+
+priv const PROBE_WAIT_NS: u64 = 15_000_000_000
+
+/// [[mcp.probe_oauth_challenge]] with a time limit.
+priv fn probe_challenge(c: ai.Client, server: mcp.ServerEntry) -> Option<str> needs { Io } fails { ai.Error } {
+    let slot = std.sync.IoSlot.new()
+    defer { slot.close() ?? () }
+    let inbox = slot.inbox()
+    let .Some(done) = slot.inbox_signal(inbox) else { fail ai.Error.new("cancelled") }
+    defer done.release()
+    scope {
+        let probe = fork { probe_and_tell(c, server, done) }
+        let first = std.sync.wait_any(mut slot, [inbox], .Some(std.sync.wait_clock_ns() + PROBE_WAIT_NS)) catch { _ => {
+            probe.cancel()
+            fail ai.Error.new("cancelled")
+        } }
+        if first is .None {
+            probe.cancel()
+            fail ai.Error { text: "MCP OAuth discovery timed out", cause: "deadline has elapsed" }
+        }
+        match probe.join_ok() {
+            .Ok(challenge) => challenge.clone()
+            .Err(e) => fail e.clone()
+        }
+    }
+}
+
+priv fn probe_and_tell(c: ai.Client, server: mcp.ServerEntry, done: std.sync.InboxSignal) -> Result<Option<str>, ai.Error> needs { Io } {
+    let result = try mcp.probe_oauth_challenge(c, server)
+    let _ = done.signal()
+    result
 }
 
 /// A listener for an OAuth redirect to this machine, or `.None` when the redirect goes elsewhere and

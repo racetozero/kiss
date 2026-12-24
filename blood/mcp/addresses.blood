@@ -1,0 +1,107 @@
+/// Which hosts the sign-in may contact. A server's metadata names other URLs, and a hostile server
+/// could name one inside the user's network. So private, loopback and link-local addresses are
+/// refused, unless the server itself is at such an address.
+namespace mcp
+
+@derive(Eq, Copy)
+priv enum AddressClass {
+    Public
+    Loopback
+    Private
+    /// Link-local, multicast, reserved: never allowed.
+    Blocked
+}
+
+priv fn class_of_v4(a: u8, b: u8, c: u8, d: u8) -> AddressClass {
+    if a == 127 { return .Loopback }
+    if a == 10 || a == 172 && b >= 16 && b <= 31 || a == 192 && b == 168 || a == 100 && b >= 64 && b <= 127 { return .Private }
+    let is_broadcast = a == 255 && b == 255 && c == 255 && d == 255
+    if a == 0 || a == 169 && b == 254 || is_broadcast || a >= 224 && a <= 239 || a == 198 && (b == 18 || b == 19) { return .Blocked }
+    .Public
+}
+
+priv fn class_of_v6(o: [u8; 16]) -> AddressClass {
+    let words = [0u32; 8]
+    for i in 0u64..8 { words[i] = o[i * 2].to_u32() << 8 | o[i * 2 + 1].to_u32() }
+    let head_is_zero = words[0] == 0 && words[1] == 0 && words[2] == 0 && words[3] == 0 && words[4] == 0
+    let is_loopback = head_is_zero && words[5] == 0 && words[6] == 0 && words[7] == 1
+    let is_unset = head_is_zero && words[5] == 0 && words[6] == 0 && words[7] == 0
+    // Forms that carry an IPv4 address count as that address.
+    let is_nat64 = words[0] == 0x64 && words[1] == 0xff9b && words[2] == 0 && words[3] == 0 && words[4] == 0 && words[5] == 0
+    if head_is_zero && words[5] == 0xffff || is_nat64 || head_is_zero && words[5] == 0 && !is_loopback && !is_unset {
+        return class_of_v4(o[12], o[13], o[14], o[15])
+    }
+    if words[0] == 0x2002 { return class_of_v4(o[2], o[3], o[4], o[5]) }
+    if is_loopback { return .Loopback }
+    if words[0] & 0xfe00 == 0xfc00 { return .Private }
+    let is_teredo = words[0] == 0x2001 && words[1] == 0
+    let is_local_nat64 = words[0] == 0x64 && words[1] == 0xff9b && words[2] == 1
+    if is_unset || words[0] & 0xff00 == 0xff00 || words[0] & 0xffc0 == 0xfe80 || is_teredo || is_local_nat64 { return .Blocked }
+    .Public
+}
+
+/// The class of a host that is an address, or `.None` for a name.
+priv fn literal_class(host: str) -> Option<AddressClass> {
+    let bare: str = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    let ip = std.sys.IpAddr.parse(bare) ?? { return .None }
+    match ip {
+        .V4(v4) => {
+            let o = v4.octets()
+            .Some(class_of_v4(o[0], o[1], o[2], o[3]))
+        }
+        .V6(v6) => .Some(class_of_v6(v6.octets()))
+    }
+}
+
+priv fn plain_host(host: str) -> str {
+    let end = host.len()
+    while end > 0 && host.byte(end - 1) == '.' { end -= 1 }
+    host[..end].clone().lower()
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    if literal_class(host) is .Some(c) { return c == .Loopback }
+    let name = plain_host(host)
+    name == "localhost" || name.ends_with(".localhost")
+}
+
+/// The class that addresses may have besides public ones, from the address of the server itself.
+priv fn own_class(base: std.url.Url) -> AddressClass {
+    literal_class(base.host) ?? if is_loopback_host(base.host) { .Loopback } else { .Public }
+}
+
+priv fn is_allowed_class(c: AddressClass, own: AddressClass) -> bool { c == .Public || c != .Blocked && c == own }
+
+/// Whether metadata of the server at `base` may name `u`. `allow_private` is for a sign-in server at
+/// the same origin.
+priv fn is_allowed_url(base: std.url.Url, u: std.url.Url, allow_private: bool) -> bool {
+    if !(u.scheme is "http" | "https") || u.host.is_empty() { return false }
+    if literal_class(u.host) is .Some(c) {
+        if c == .Public || allow_private && c == .Private { return true }
+    } else {
+        let name = plain_host(u.host)
+        let is_inside = name == "localhost" || name.ends_with(".localhost") || name is "metadata" | "metadata.google.internal" | "metadata.azure.internal"
+        if !is_inside { return true }
+    }
+    is_loopback_host(base.host) && is_loopback_host(u.host)
+}
+
+/// Looks up the host of `u` and keeps the addresses that a request for `base` may use, in the form
+/// of [[net.Request.pin]]. It is empty when the host is an address or a proxy does the lookup.
+priv fn checked_pin(route: net.Route, base: std.url.Url, u: std.url.Url) -> str needs { std.sys.Dns, net.Kc } fails { ai.Error } {
+    let own = own_class(base)
+    if literal_class(u.host) is .Some(c) {
+        if u.host != base.host && !is_allowed_class(c, own) { fail ai.Error { text: "OAuth request to `${u.text}` rejected: address not allowed for this resource" } }
+        return ""
+    }
+    if !route.proxy_for(u.text).is_empty() { return "" }
+    let found = std.sys.Dns.resolve(u.host) ?? { fail ai.Error { text: "error sending request for url (${u.text})", cause: "client error (Connect): dns error" } }
+    let good: Vec<str> = []
+    for a in found {
+        if literal_class(a) is .Some(c) && is_allowed_class(c, own) { good.push(if a.contains(":") { "[$a]" } else { a.clone() }) }
+    }
+    if good.len() == 0 {
+        fail ai.Error { text: "error sending request for url (${u.text})", cause: "client error (Connect): dns error: no address of `${plain_host(u.host)}` is allowed for OAuth requests from this resource" }
+    }
+    "${u.host}:${port_of(u)}:${std.text.join(good, ",")}"
+}

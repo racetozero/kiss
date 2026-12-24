@@ -1,0 +1,432 @@
+/// MCP configuration: which files hold it, how they merge, what a valid server looks like, and safe
+/// edits of one file at a time.
+namespace mcp
+
+@derive(Eq, Copy)
+pub enum Scope { User, Project }
+
+/// The files that can configure servers. A later one wins in the order of [[ConfigPaths.sources]].
+pub struct ConfigPaths {
+    pub shared_global: str
+    pub agents_global: str
+    pub agents_nested_global: str
+    pub kiss_global: str
+    pub shared_project: str
+    pub kiss_project: str
+}
+
+pub fn ConfigPaths.discover(env: ai.Environment, cwd: str) -> ConfigPaths fails { ai.Error } {
+    let .Some(home) = env.home else { fail ai.Error { text: "no home directory" } }
+    ConfigPaths.for_home(home, cwd)
+}
+
+pub fn ConfigPaths.for_home(home: str, cwd: str) -> ConfigPaths {
+    ConfigPaths {
+        shared_global: std.path.join(home, ".config/mcp/mcp.json")
+        agents_global: std.path.join(home, ".agents/mcp.json")
+        agents_nested_global: std.path.join(home, ".agents/mcp/mcp.json")
+        kiss_global: std.path.join(ai.agent_dir_in(home), "mcp.json")
+        shared_project: std.path.join(cwd, ".mcp.json")
+        kiss_project: std.path.join(cwd, ".kiss/mcp.json")
+    }
+}
+
+/// The file that an edit in `scope` changes.
+pub fn ConfigPaths.write_path(p: ConfigPaths, scope: Scope) -> view str {
+    match scope {
+        .User => p.kiss_global
+        .Project => p.shared_project
+    }
+}
+
+@derive(Eq)
+pub struct ConfigSource {
+    pub label: str
+    pub path: str
+    pub project: bool
+}
+
+/// Every file that is read, in merge order. The files of an untrusted project are not read.
+pub fn ConfigPaths.sources(p: ConfigPaths, trusted_project: bool) -> Vec<ConfigSource> {
+    let out: Vec<ConfigSource> = [
+        ConfigSource { label: "shared global", path: p.shared_global.clone(), project: false },
+        ConfigSource { label: "agents global", path: p.agents_global.clone(), project: false },
+        ConfigSource { label: "agents nested global", path: p.agents_nested_global.clone(), project: false },
+        ConfigSource { label: "KISS global", path: p.kiss_global.clone(), project: false },
+    ]
+    if trusted_project {
+        out.push(ConfigSource { label: "project .mcp.json", path: p.shared_project.clone(), project: true })
+        out.push(ConfigSource { label: "project KISS MCP", path: p.kiss_project.clone(), project: true })
+    }
+    out
+}
+
+@derive(Eq, Copy, Show)
+pub enum AuthMode { OAuth, Bearer }
+
+@derive(Eq)
+pub enum AuthSetting {
+    Mode(AuthMode)
+    Disabled(bool)
+    /// Send the current token of a KISS provider login as the bearer token.
+    Provider(str)
+}
+
+/// How KISS identifies itself to an authorization server without `clientId`.
+@derive(Eq, Copy)
+pub enum ClientRegistration {
+    /// The Client ID Metadata Document at `clientMetadataUrl` when the authorization server
+    /// supports it, otherwise dynamic registration. `clientName` or `redirectUri` selects dynamic
+    /// registration.
+    Auto
+    /// Always dynamic client registration.
+    Dcr
+    /// Always the Client ID Metadata Document at `clientMetadataUrl`.
+    Cimd
+}
+
+@derive(Eq, Copy)
+pub enum GrantType { AuthorizationCode, ClientCredentials }
+
+pub struct OAuthConfig {
+    pub grant_type: GrantType = .AuthorizationCode
+    pub client_id: Option<str> = .None
+    pub client_secret: Option<str> = .None
+    pub scope: Option<str> = .None
+    pub authorization_params: ai.Dict<str> = ai.Dict { entries: [] }
+    pub redirect_uri: Option<str> = .None
+    pub client_name: Option<str> = .None
+    pub client_uri: Option<str> = .None
+    pub logo_uri: Option<str> = .None
+    pub skip_issuer_metadata_validation: bool = false
+    pub client_registration: ClientRegistration = .Auto
+    /// HTTPS URL of the Client ID Metadata Document for `cimd` registration.
+    pub client_metadata_url: Option<str> = .None
+    /// Authorization server metadata to use instead of discovery.
+    pub auth_server_metadata_url: Option<str> = .None
+    pub extra: ai.Dict<core.Json> = ai.Dict { entries: [] }
+}
+
+/// One server's settings. Empty fields are not written, so an entry that sets only some fields,
+/// such as `disabled`, overlays the same server in an earlier file instead of clearing its other
+/// fields.
+pub struct ServerEntry {
+    /// One line that tells the model what the server is for.
+    pub description: Option<str> = .None
+    pub command: Option<str> = .None
+    pub args: Vec<str> = []
+    pub env: ai.Dict<str> = ai.Dict { entries: [] }
+    pub cwd: Option<str> = .None
+    pub url: Option<str> = .None
+    pub headers: ai.Dict<str> = ai.Dict { entries: [] }
+    pub auth: Option<AuthSetting> = .None
+    pub bearer_token: Option<str> = .None
+    pub bearer_token_env: Option<str> = .None
+    pub oauth: Option<OAuthConfig> = .None
+    pub lifecycle: Option<str> = .None
+    /// `"auto"` (the default) or `"2026-07-28"` to speak only the stateless MCP revision.
+    pub protocol: Option<str> = .None
+    /// Minutes.
+    pub idle_timeout: Option<u64> = .None
+    pub request_timeout_ms: Option<u64> = .None
+    pub include_tools: Vec<str> = []
+    pub exclude_tools: Vec<str> = []
+    pub disabled: bool = false
+    pub extra: ai.Dict<core.Json> = ai.Dict { entries: [] }
+}
+
+pub struct Config {
+    pub servers: ai.Dict<ServerEntry> = ai.Dict { entries: [] }
+    pub extra: ai.Dict<core.Json> = ai.Dict { entries: [] }
+}
+
+pub fn ServerEntry.validate(s: ServerEntry, name: str) fails { ai.Error } {
+    validate_server_name(name)?
+    if s.command is .Some(_) && s.url is .Some(_) { fail ai.Error { text: "MCP server `$name` must use either command or url, not both" } }
+    if s.url is .Some(url) {
+        let u = try { parse_url(url)? } catch { e => fail e.context("MCP server `$name` has an invalid URL") }
+        if !(u.scheme is "http" | "https") { fail ai.Error { text: "MCP server `$name` URL must use http or https" } }
+    } else if ai.trim(s.command ?? "").is_empty() {
+        fail ai.Error { text: "MCP server `$name` must define command or url" }
+    }
+    if s.auth is .Some(.Disabled(true)) {
+        fail ai.Error { text: "MCP server `$name` uses invalid auth value true. Use false to disable auth" }
+    }
+    let has_bearer = s.bearer_token is .Some(_) || s.bearer_token_env is .Some(_)
+    if s.command is .Some(_) && (s.auth is .Some(_) || s.oauth is .Some(_) || has_bearer) {
+        fail ai.Error { text: "MCP server `$name` can use HTTP authentication only with url" }
+    }
+    if s.oauth is .Some(oauth) {
+        if oauth.grant_type is .ClientCredentials && ((oauth.client_id ?? "").is_empty() || (oauth.client_secret ?? "").is_empty()) {
+            fail ai.Error { text: "MCP server `$name` client_credentials needs clientId and clientSecret" }
+        }
+        oauth.validate(name)?
+    }
+    if s.protocol is .Some(protocol) && !(protocol is "auto" | "2026-07-28") {
+        fail ai.Error { text: "MCP server `$name` has protocol \"$protocol\". Use \"auto\" to start with `initialize`, or \"2026-07-28\" to speak only the stateless MCP revision" }
+    }
+    if s.auth is .Some(.Provider(provider)) {
+        if ai.trim(provider).is_empty() {
+            fail ai.Error { text: "MCP server `$name` has an empty auth.provider. Name a KISS provider that you signed in to, for example {\"provider\": \"radius\"}" }
+        }
+        if s.oauth is .Some(_) || has_bearer {
+            fail ai.Error { text: "MCP server `$name` sets auth.provider together with oauth or a bearer token. Keep only one authentication method" }
+        }
+        if s.url is .Some(url) && !secure_url(url) {
+            fail ai.Error { text: "MCP server `$name` sends the `$provider` login token to $url, which is not https. Use an https URL, or http only on localhost, 127.0.0.1, or [::1]" }
+        }
+    }
+}
+
+/// The KISS provider whose login token authenticates this server.
+pub fn ServerEntry.auth_provider(s: ServerEntry) -> Option<str> {
+    if s.auth is .Some(.Provider(provider)) { .Some(ai.canonical_provider_id(provider)) } else { .None }
+}
+
+pub fn ServerEntry.auth_mode(s: ServerEntry) -> Option<AuthMode> {
+    if s.auth is .Some(.Mode(mode)) { return .Some(mode) }
+    if s.oauth is .Some(_) { return .Some(.OAuth) }
+    if s.bearer_token is .Some(_) || s.bearer_token_env is .Some(_) { .Some(.Bearer) } else { .None }
+}
+
+/// The settings with every secret replaced, for showing them.
+pub fn ServerEntry.redacted(s: ServerEntry) -> ServerEntry {
+    let copy = s.clone()
+    if s.url is .Some(url) { copy.url = .Some(redact_url(url)) }
+    if s.bearer_token is .Some(_) { copy.bearer_token = .Some("[REDACTED]") }
+    if s.oauth is .Some(oauth) && oauth.client_secret is .Some(_) {
+        copy.oauth = .Some(OAuthConfig { client_secret: .Some("[REDACTED]"), ..oauth.clone() })
+    }
+    for i in 0..s.headers.len() {
+        let pair = s.headers.entries[i]
+        let low = pair.1.lower()
+        if secret_name(pair.0) || low.starts_with("bearer ") || low.starts_with("basic ") { copy.headers.entries[i].1 = "[REDACTED]" }
+    }
+    for i in 0..s.env.len() { if secret_name(s.env.entries[i].0) { copy.env.entries[i].1 = "[REDACTED]" } }
+    copy
+}
+
+priv fn OAuthConfig.validate(o: OAuthConfig, name: str) fails { ai.Error } {
+    if o.auth_server_metadata_url is .Some(url) && !secure_url(url) {
+        fail ai.Error { text: "MCP server `$name` has oauth.authServerMetadataUrl `$url`. Use an https URL, or http only on localhost, 127.0.0.1, or [::1]" }
+    }
+    let given = o.client_metadata_url is .Some(_)
+    let valid = if o.client_metadata_url is .Some(url) { is_document_url(url) } else { false }
+    match o.client_registration {
+        .Cimd => {
+            if o.client_id is .Some(_) || o.client_name is .Some(_) {
+                fail ai.Error { text: "MCP server `$name` sets oauth.clientRegistration \"cimd\" together with oauth.clientId or oauth.clientName. Remove clientId and clientName, because the metadata document identifies the client" }
+            }
+            if !valid {
+                fail ai.Error { text: "MCP server `$name` sets oauth.clientRegistration \"cimd\" but oauth.clientMetadataUrl is missing or invalid. Set it to the https URL of your Client ID Metadata Document, for example https://example.com/kiss/client.json" }
+            }
+        }
+        .Auto => if given && !valid {
+            fail ai.Error { text: "MCP server `$name` has an invalid oauth.clientMetadataUrl. Set it to the https URL of your Client ID Metadata Document, for example https://example.com/kiss/client.json" }
+        }
+        .Dcr => if given {
+            fail ai.Error { text: "MCP server `$name` sets oauth.clientMetadataUrl with oauth.clientRegistration \"dcr\", which never uses it. Remove clientMetadataUrl, or set clientRegistration to \"auto\" or \"cimd\"" }
+        }
+    }
+}
+
+/// An `https` URL that names a document, not only a host.
+priv fn is_document_url(text: str) -> bool {
+    let u = std.url.parse(text) ?? { return false }
+    u.scheme == "https" && u.path != "/"
+}
+
+priv fn secret_name(name: str) -> bool {
+    let low = name.lower()
+    for part in ["auth", "cookie", "key", "token", "secret", "password"] { if low.contains(part) { return true } }
+    false
+}
+
+/// `value` with the values of secret-looking query parameters replaced by `[REDACTED]`, for showing
+/// a server URL. A value that is not a URL is returned unchanged.
+pub fn redact_url(value: str) -> str {
+    let u = std.url.parse(value) ?? { return value.clone() }
+    let pairs = query_pairs(u.query)
+    if pairs.len() == 0 { return u.text.replace("%5BREDACTED%5D", "[REDACTED]") }
+    let query = ""
+    for pair in pairs { push_pair(mut query, pair.0, if secret_name(pair.0) { "[REDACTED]" } else { pair.1.clone() }) }
+    with_query(u, .Some(query)).replace("%5BREDACTED%5D", "[REDACTED]")
+}
+
+/// The merged configuration, and which files define each server.
+pub struct LoadedConfig {
+    pub config: Config
+    pub sources: ai.Dict<Vec<ConfigSource>>
+    pub paths: ConfigPaths
+}
+
+pub fn LoadedConfig.enabled_server_count(c: LoadedConfig) -> u64 {
+    let n: u64 = 0
+    for pair in c.config.servers.entries { if !pair.1.disabled { n += 1 } }
+    n
+}
+
+/// The scope whose file defines `name` and wins the merge, when that file is one kiss edits. A
+/// server whose winning definition is in another file has none.
+pub fn LoadedConfig.writable_scope(c: LoadedConfig, name: str) -> Option<Scope> {
+    let .Some(found) = c.sources.get(name) else { return .None }
+    if found.len() == 0 { return .None }
+    let winner = found[found.len() - 1].path.clone()
+    if winner == c.paths.shared_project { return .Some(.Project) }
+    if winner == c.paths.kiss_global { .Some(.User) } else { .None }
+}
+
+pub fn LoadedConfig.source_labels(c: LoadedConfig, name: str) -> Vec<str> {
+    let .Some(found) = c.sources.get(name) else { return [] }
+    let out: Vec<str> = []
+    for i in 0..found.len() { out.push("${found[i].label} (${found[i].path})") }
+    out
+}
+
+pub fn load_config(env: ai.Environment, cwd: str, trusted_project: bool) -> LoadedConfig needs { std.sys.Fs } fails { ai.Error } {
+    load_config_at(ConfigPaths.discover(env, cwd)?, trusted_project)?
+}
+
+pub fn load_config_at(move paths: ConfigPaths, trusted_project: bool) -> LoadedConfig needs { std.sys.Fs } fails { ai.Error } {
+    let merged = core.Json.object()
+    let sources: ai.Dict<Vec<ConfigSource>> = ai.Dict { entries: [] }
+    for source in paths.sources(trusted_project) {
+        let .Some(value) = read_config_value(source.path)? else { continue }
+        if value.get("mcpServers") is .Some(.Object(servers)) {
+            for i in 0..servers.len() {
+                if source.project && servers.value_at(i).get("auth") is .Some(.Object(_)) {
+                    fail ai.Error { text: "MCP server `${servers.key_at(i)}` in ${source.path} uses auth.provider, which would send your login token to a server that the project chose. Move this server to your user MCP config (${paths.kiss_global})" }
+                }
+            }
+            for i in 0..servers.len() {
+                let name = servers.key_at(i).to_owned()
+                let known = sources.remove(name) ?? []
+                known.push(source.clone())
+                sources.set(name, move known)
+            }
+        }
+        ai.deep_merge(mut merged, move value)
+    }
+    let config = try { Config.from_json(merged)? } catch { e => fail e.context("invalid merged MCP config") }
+    for pair in config.servers.entries { pair.1.validate(pair.0)? }
+    LoadedConfig { config: move config, sources: move sources, paths: move paths }
+}
+
+/// The configuration of one scope's own file, without the others.
+pub fn read_scope(paths: ConfigPaths, scope: Scope) -> Config needs { std.sys.Fs } fails { ai.Error } {
+    let .Some(value) = read_config_value(paths.write_path(scope))? else { return Config {} }
+    try { Config.from_json(value)? } catch { e => fail e.context("invalid MCP config") }
+}
+
+pub fn add_server(paths: ConfigPaths, scope: Scope, name: str, server: ServerEntry) needs { std.sys.Fs } fails { ai.Error } {
+    server.validate(name)?
+    let path = paths.write_path(scope).to_owned()
+    ai.with_lock(path) {
+        let config = read_scope(paths, scope)?
+        if config.servers.contains(name) { fail ai.Error { text: "MCP server `$name` already exists in this scope. Use update" } }
+        config.servers.set(name, server.clone())
+        ai.write_private_json(path, config.to_json())?
+    }?
+}
+
+/// Whether the scope's file defined the server.
+pub fn remove_server(paths: ConfigPaths, scope: Scope, name: str) -> bool needs { std.sys.Fs } fails { ai.Error } {
+    let path = paths.write_path(scope).to_owned()
+    ai.with_lock(path) {
+        let config = read_scope(paths, scope)?
+        let removed = config.servers.remove(name) is .Some(_)
+        if removed { ai.write_private_json(path, config.to_json())? }
+        removed
+    }?
+}
+
+/// Changes server `name` in the scope's own file. When that file defines the server, its entry is
+/// edited. When the server comes from another file, `merged` is its merged entry, and only the
+/// changed fields are written, as an overlay. Values from other files, such as a user's tokens, are
+/// never copied into this one.
+pub fn edit_server(paths: ConfigPaths, scope: Scope, name: str, merged: Option<ServerEntry>, change: (mut ServerEntry) -> () fails E) needs { std.sys.Fs } fails { ai.Error, E } {
+    let path = paths.write_path(scope).to_owned()
+    ai.with_lock(path) {
+        let config = read_scope(paths, scope)?
+        let entry = if config.servers.remove(name) is .Some(own) { own } else {
+            let .Some(below) = merged else {
+                fail ai.Error { text: "MCP server `$name` is not configured. Add it with `kiss mcp add $name`." }
+            }
+            ServerEntry { disabled: below.disabled }
+        }
+        change(mut entry)?
+        // This file's entry may be an overlay, so check the server as the merge will see it.
+        let effective = if merged is .Some(below) { below.to_json() } else { core.Json.object() }
+        ai.deep_merge(mut effective, entry.to_json())
+        ServerEntry.from_json(effective)?.validate(name)?
+        config.servers.set(name, move entry)
+        ai.write_private_json(path, config.to_json())?
+    }?
+}
+
+pub fn validate_server_name(name: str) fails { ai.Error } {
+    let b: [u8] = name
+    let good = b.len() > 0
+    for c in b { if !(core.is_alnum(c) || c == '.' || c == '_' || c == '-') { good = false } }
+    if !good { fail ai.Error { text: "MCP server name must use letters, numbers, dot, underscore, or hyphen" } }
+}
+
+/// Reads `KEY=VALUE` arguments. `label` names the option in an error.
+pub fn parse_pairs(values: Vec<str>, label: str) -> ai.Dict<str> fails { ai.Error } {
+    let pairs: ai.Dict<str> = ai.Dict { entries: [] }
+    for value in values {
+        let at = value.find("=") ?? { fail ai.Error { text: "$label must use KEY=VALUE: `$value`" } }
+        let key = ai.trim(value[..at]).to_owned()
+        if key.is_empty() { fail ai.Error { text: "$label key cannot be empty" } }
+        pairs.set(key, value[at + 1..].clone())
+    }
+    pairs
+}
+
+priv fn read_config_value(path: str) -> Option<core.Json> needs { std.sys.Fs } fails { ai.Error } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { path: at, kind } => fail ai.Error { text: "read $path", cause: ai.io_text(std.sys.IoError { path: at, kind }) }
+        std.Malformed { .. } => fail ai.Error { text: "read $path", cause: "stream did not contain valid UTF-8" }
+    }
+    // Windows PowerShell 5.1 writes a UTF-8 byte order mark.
+    let body: view str = if text.starts_with("\u{feff}") { text[3..] } else { text }
+    try { .Some(core.parse_json(strip_comments(body))?) } catch { e => fail ai.Error { text: "parse MCP config $path", cause: "$e" } }
+}
+
+/// `text` without `//` and `/* */` comments. Line breaks stay, so that errors name the right line.
+priv fn strip_comments(text: str) -> str {
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let i: u64 = 0
+    let in_string = false
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if in_string {
+            out.push_byte(c)
+            if c == '\\' && i < b.len() {
+                out.push_byte(b[i])
+                i += 1
+            } else if c == '"' { in_string = false }
+            continue
+        }
+        if c == '/' && i < b.len() && b[i] == '/' {
+            while i < b.len() && b[i] != '\n' { i += 1 }
+        } else if c == '/' && i < b.len() && b[i] == '*' {
+            i += 1
+            let previous: u8 = 0
+            while i < b.len() {
+                let next = b[i]
+                i += 1
+                if next == '\n' { out.push_byte('\n') }
+                if previous == '*' && next == '/' { break }
+                previous = next
+            }
+        } else {
+            if c == '"' { in_string = true }
+            out.push_byte(c)
+        }
+    }
+    out.into_str_lossy()
+}

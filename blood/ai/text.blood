@@ -14,6 +14,7 @@ pub fn trim(s: str) -> view str {
     s[from..end.len()]
 }
 
+/// `s` without the spaces after it, as Rust trims.
 pub fn trim_end(s: str) -> view str {
     let end = s.len()
     while end > 0 {

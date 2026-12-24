@@ -10,7 +10,10 @@ HOSTS = [
     "api.github.com", "github.com", "raw.githubusercontent.com", "auth.openai.com", "chatgpt.com", "api.openai.com", "claude.ai", "platform.claude.com",
     "api.anthropic.com", "openrouter.ai", "api2.cursor.sh", "cursor.com", "auth.kimi.com", "auth.meta.com", "api.meta.ai", "auth.x.ai", "accounts.x.ai",
     "radius.pi.dev", "company.ghe.com", "api.company.ghe.com", "copilot-api.company.ghe.com", "api.individual.githubcopilot.com", "oauth2.googleapis.com", "accounts.google.com",
+    "mcp.example.com",
 ]
+# The port of the local server; `run.py` sets it before it asks for the cases.
+PORT = 0
 Routes = Callable[[str, str, str, bytes, int], "tuple | None"]
 
 
@@ -292,6 +295,103 @@ def oauth_cases() -> Iterator[Case]:
     yield Case("oauth no device flow", ["login", "openai", "--device-auth"])
 
 
+SERVERS = ".kiss/agent/mcp.json"
+REMOTE = "https://mcp.example.com/mcp"
+MCP_SERVER = str(Path(__file__).resolve().parent / "mcp_server.py")
+
+
+def demo(*args: str, **more: object) -> dict:
+    return {"command": "/usr/bin/python3", "args": ["-B", MCP_SERVER, *args], **more}
+
+
+def mcp_cases() -> Iterator[Case]:
+    secrets = {"command": "tool", "args": ["--x"], "env": {"API_KEY": "k", "MODE": "fast"}, "description": "Local tool"}
+    remote = {"url": "https://mcp.example.com/mcp?api_key=1&x=2", "headers": {"Authorization": "Bearer t", "X-A": "b", "X-B": "Basic q"}, "bearerToken": "t", "disabled": True, "unknown": [1.5, None]}
+    everywhere = {
+        SERVERS: {"mcpServers": {"tool": secrets, "remote": remote}}, ".config/mcp/mcp.json": {"mcpServers": {"tool": {"description": "Shared"}, "old": {"command": "old"}}},
+        "work/.mcp.json": "// shared by the team\n" + json.dumps({"mcpServers": {"team": {"command": "team"}, "remote": {"disabled": False}}}), "work/.kiss/mcp.json": {"mcpServers": {"tool": {"args": ["--y"]}}},
+    }
+    login = {"mcpServers": {"site": {"url": REMOTE}, "tool": secrets}}
+    for command in (["list"], ["list", "--json"], ["get", "tool"], ["get", "remote", "--json"], ["get", "nobody"]):
+        yield Case(f"mcp {' '.join(command)}", ["mcp", *command], files(everywhere))
+    yield Case("mcp list empty", ["mcp", "list"])
+    yield Case("mcp list empty json", ["mcp", "list", "--json"])
+    for name, text in {"broken": "{", "list": "[]", "wrong server": '{"mcpServers": {"a": 3}}', "wrong field": '{"mcpServers": {"a": {"command": 3}}}', "both": '{"mcpServers": {"a": {"command": "x", "url": "https://x"}}}', "empty": "", "comments": '/* a */ {"mcpServers": {} // b\n}'}.items():
+        yield Case(f"mcp list {name}", ["mcp", "list"], files({SERVERS: text}))
+        yield Case(f"mcp add to {name}", ["mcp", "add", "demo", "--", "x"], files({SERVERS: text}))
+    site = ["--url", REMOTE]
+    full = ["--oauth-scope", "a b", "--client-id", "id", "--client-secret", "s", "--redirect-uri", "http://127.0.0.1:9/x", "--oauth-client-name", "Me", "--auth-server-metadata-url", "https://auth.example.com/.well-known/oauth-authorization-server", "--timeout-ms", "10"]
+    for name, line in {
+        "stdio": ["--env", "A=b=c", "--env", "K=", "--cwd", "/tmp", "--description", "Two words", "--", "server", "--flag", "x"], "url": site + ["--header", "X-A= b", "--bearer-token-env", "TOKEN"], "oauth": site + ["--auth", "oauth"],
+        "all oauth": site + full, "credentials": site + ["--client-credentials", "--client-id", "i", "--client-secret", "s"], "credentials without id": site + ["--client-credentials"], "none": site + ["--auth", "none"], "bearer": site + ["--auth", "bearer", "--bearer-token", "t"],
+        "provider": site + ["--auth-provider", "radius"], "provider http": ["--url", "http://x.example", "--auth-provider", "radius"], "nothing": [], "bad auth": site + ["--auth", "digest"], "bad pair": ["--env", "A", "--", "x"], "no key": site + ["--header", "=x"],
+        "zero timeout": site + ["--timeout-ms", "0"], "bad url": ["--url", "nonsense"], "ftp": ["--url", "ftp://x"], "stdio with token": ["--bearer-token", "t", "--", "x"], "blank description": ["--description", " ", "--", "x"],
+        "document": site + ["--client-metadata-url", "https://example.com/kiss.json", "--oauth-client-registration", "cimd"], "dcr": site + ["--oauth-client-registration", "dcr"], "bad document": site + ["--client-metadata-url", "https://example.com"], "both": site + ["--", "x"],
+    }.items():
+        yield Case(f"mcp add {name}", ["mcp", "add", "demo", *line])
+        yield Case(f"mcp add project {name}", ["mcp", "add", "demo", "--scope", "project", *line])
+        yield Case(f"mcp update {name}", ["mcp", "update", "tool", *line], files(everywhere))
+    yield Case("mcp add again", ["mcp", "add", "tool", "--", "x"], files(everywhere))
+    yield Case("mcp add bad name", ["mcp", "add", "a b", "--", "x"])
+    for command in ("remove", "enable", "disable"):
+        for scope in ("user", "project"):
+            for server in ("tool", "team", "old", "nobody"):
+                yield Case(f"mcp {command} {scope} {server}", ["mcp", command, server, "--scope", scope], files(everywhere))
+    yield Case("mcp update unknown", ["mcp", "update", "nobody", "--description", "x"], files(everywhere))
+    saved = {".kiss/agent/mcp-oauth.json": {"site": {"url": REMOTE, "credentials": {"client_id": "c", "token_response": {"access_token": "a", "token_type": "bearer"}, "granted_scopes": [], "token_received_at": 1}}}}
+    yield Case("mcp logout nothing", ["mcp", "logout", "site"], files({SERVERS: login}))
+    yield Case("mcp logout", ["mcp", "logout", "site"], files({SERVERS: login} | saved))
+    for command in ("login", "logout", "test"):
+        yield Case(f"mcp {command} unknown", ["mcp", command, "nobody"], files({SERVERS: login}))
+    yield Case("mcp login stdio", ["mcp", "login", "tool"], files({SERVERS: login}))
+    yield Case("mcp login provider", ["mcp", "login", "site"], files({SERVERS: {"mcpServers": {"site": {"url": REMOTE, "auth": {"provider": "radius"}}}}}))
+
+    # The OAuth client of the Rust program does not read SSL_CERT_FILE, so these servers have no TLS.
+    base = f"http://127.0.0.1:{PORT}"
+    local = f"{base}/mcp"
+    login = {"mcpServers": {"site": {"url": local}, "tool": secrets}}
+    server = {"issuer": base, "authorization_endpoint": f"{base}/authorize", "token_endpoint": f"{base}/token", "registration_endpoint": f"{base}/register", "response_types_supported": ["code"], "code_challenge_methods_supported": ["S256"], "scopes_supported": ["read"]}
+
+    def sign_in(**changes: object) -> Routes:
+        def routes(method: str, host: str, path: str, body: bytes, n: int) -> Reply | None:
+            if path == "/mcp":
+                return Reply(401, b"", {"www-authenticate": f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp"'})
+            if "oauth-protected-resource" in path:
+                return js({"resource": local, "authorization_servers": [base]})
+            if path == "/.well-known/oauth-authorization-server":
+                return js({k: v for k, v in (server | changes).items() if v is not None})
+            if path == "/register":
+                return js(json.loads(body) | {"client_id": "client-1"}, 201)
+            if path == "/token":
+                return js({"access_token": "access-1", "token_type": "Bearer", "refresh_token": "refresh-1", "expires_in": 3600})
+            return None
+
+        return routes
+
+    # The time of the login is in seconds.
+    seconds = [(r'("(?:token_)?received_at": ?)\d+', r"\1<S>")]
+    start = files({SERVERS: login})
+    yield Case("mcp login browser", ["mcp", "login", "site"], start, routes=sign_in(), waits_for_calls=True, normal=seconds)
+    yield Case("mcp login denied", ["mcp", "login", "site"], start, env={"KISS_ORACLE_DENY": "1"}, routes=sign_in(), waits_for_calls=True, normal=seconds)
+    yield Case("mcp login no registration", ["mcp", "login", "site"], start, routes=sign_in(registration_endpoint=None))
+    yield Case("mcp login bad endpoint", ["mcp", "login", "site"], start, routes=sign_in(authorization_endpoint="file:///etc/passwd"))
+    yield Case("mcp login paste nonsense", ["mcp", "login", "site", "--no-browser"], start, stdin=b"nonsense\n", routes=sign_in())
+    yield Case("mcp login paste other state", ["mcp", "login", "site", "--no-browser"], start, stdin=b"http://127.0.0.1:3118/callback?code=c&state=other\n", routes=sign_in())
+    program = {"mcpServers": {"site": {"url": local, "oauth": {"grantType": "client_credentials", "clientId": "i", "clientSecret": "s"}}}}
+    yield Case("mcp login program", ["mcp", "login", "site"], files({SERVERS: program}), routes=sign_in(), normal=seconds)
+    yield Case("mcp login elsewhere", ["mcp", "login", "site"], files({SERVERS: {"mcpServers": {"site": {"url": local, "oauth": {"redirectUri": "https://app.example.com/done"}}}}}), stdin=b"nonsense\n", routes=sign_in(), waits_for_calls=True)
+
+    stamps = [(r'("(?:savedAt|fetchedAt|updatedAt|cachedAt)": ?)\d+', r"\1<TIME>")]
+    yield Case("mcp test", ["mcp", "test", "demo"], files({SERVERS: {"mcpServers": {"demo": demo(env={"EXTRA": "four"})}}}), normal=stamps)
+    yield Case("mcp test dead", ["mcp", "test", "demo"], files({SERVERS: {"mcpServers": {"demo": demo("die")}}}))
+    yield Case("mcp test missing", ["mcp", "test", "demo"], files({SERVERS: {"mcpServers": {"demo": {"command": "no-such-server"}}}}))
+    yield Case("mcp test disabled", ["mcp", "test", "demo"], files({SERVERS: {"mcpServers": {"demo": demo(disabled=True)}}}))
+    yield Case("mcp test refused", ["mcp", "test", "site"], files({SERVERS: login}), routes=sign_in())
+    project = files({"work/.mcp.json": {"mcpServers": {"demo": demo()}}})
+    yield Case("mcp test untrusted", ["mcp", "test", "demo"], project)
+    yield Case("mcp test approved", ["--approve", "mcp", "test", "demo"], project, normal=stamps)
+
+
 def stamp(r: random.Random) -> str:
     return f"2026-0{r.randrange(1, 9)}-1{r.randrange(9)}T0{r.randrange(9)}:0{r.randrange(9)}:00.{r.randrange(1000):03}Z"
 
@@ -326,7 +426,7 @@ def session_cases(r: random.Random) -> Iterator[Case]:
     folder = ".kiss/agent/sessions/--work--"
     many = {f"{folder}/{i:03}_x.jsonl": session(r, i) for i in range(12)}
     many[f"{folder}/dup_x.jsonl"] = many[f"{folder}/003_x.jsonl"].replace('"timestamp": "2026-0', '"timestamp": "2026-0', 1)
-    first = json.loads(many[f"{folder}/003_x.jsonl"].split("\n")[0])["id"]
+    first = json.loads(many[f"{folder}/005_x.jsonl"].split("\n")[0])["id"]
     # Sessions that changed at the same time have no order.
     yield Case("usage none", ["cache-usage"])
     yield Case("usage all", ["cache-usage"], files(many))
@@ -358,5 +458,5 @@ def other_cases() -> Iterator[Case]:
 
 
 def all_cases(r: random.Random) -> Iterator[Case]:
-    for group in (provider_cases(), login_cases(), auth_cases(), catalog_cases(), doctor_cases(), update_cases(), oauth_cases(), session_cases(r), other_cases()):
+    for group in (provider_cases(), login_cases(), auth_cases(), catalog_cases(), doctor_cases(), update_cases(), oauth_cases(), mcp_cases(), session_cases(r), other_cases()):
         yield from group

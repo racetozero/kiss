@@ -1,0 +1,269 @@
+/// JSON-RPC messages as `rmcp` writes and reads them.
+namespace mcp
+
+/// The version that `initialize` offers: the newest one that has this request.
+priv const LEGACY_VERSION: str = "2025-11-25"
+/// The version without sessions and without `initialize`. A string comparison orders versions.
+priv const STATELESS_VERSION: str = "2026-07-28"
+
+priv const INVALID_REQUEST: i64 = -32600
+priv const METHOD_NOT_FOUND: i64 = -32601
+priv const INVALID_PARAMS: i64 = -32602
+priv const INTERNAL_ERROR: i64 = -32603
+priv const UNSUPPORTED_VERSION: i64 = -32022
+
+/// An error that a server answered with.
+priv struct RpcError {
+    code: i64
+    message: str
+    data: core.Json = .Null
+}
+
+impl std.Show for RpcError {
+    fn show(e: Self, mut s: str) {
+        s.push("${e.code}: ${e.message}")
+        if !e.data.is_null() { s.push("(${e.data.dump()})") }
+    }
+}
+
+priv enum Incoming {
+    Request { id: core.Json, method: str, params: core.Json }
+    Response { id: core.Json, result: core.Json }
+    Error { id: Option<core.Json>, error: RpcError }
+    Notification { method: str, params: core.Json }
+}
+
+/// What a line or an event was.
+priv enum Parsed {
+    Message(Incoming)
+    /// Not JSON, or a notification of another protocol.
+    Ignored
+    /// JSON that is not a message.
+    Invalid
+}
+
+/// An id as `rmcp` keeps it: an integer or a text.
+priv fn read_id(v: core.Json) -> Option<core.Json> {
+    match v {
+        .Int(n) => .Some(.Int(n))
+        .Str(s) => .Some(core.Json.str(s))
+        .Float(x) => if x.to_i64().to_f64() == x && x < 9007199254740992.0 && x > -9007199254740992.0 { .Some(.Int(x.to_i64())) } else { .None }
+        _ => .None
+    }
+}
+
+/// The number of a response's id. A text that holds a number counts, as some servers answer so.
+priv fn own_id(id: core.Json) -> Option<u64> {
+    match id {
+        .Int(n) if n >= 0 => .Some(n.to_u64())
+        .Str(s) => {
+            let digits: view str = if s.starts_with("+") { s[1..] } else { s }
+            (try std.num.parse_u64(digits)).ok()
+        }
+        _ => .None
+    }
+}
+
+/// The parameters of a request or a notification, or nothing when they are not an object.
+priv fn read_params(v: core.Json) -> Option<core.Json> {
+    let .Some(p) = v.get("params") else { return .Some(.Null) }
+    if p.is_null() { return .Some(.Null) }
+    if !p.is_object() { return .None }
+    if p.get("_meta") is .Some(meta) && !meta.is_object() && !meta.is_null() { return .None }
+    .Some(p.to_owned())
+}
+
+priv fn read_error(v: core.Json) -> Option<RpcError> {
+    let .Some(code) = v.get("code") else { return .None }
+    let .Some(n) = code.as_i64() else { return .None }
+    let .Some(message) = v.get_str("message") else { return .None }
+    if n < -2147483648 || n > 2147483647 { return .None }
+    .Some(RpcError { code: n, message: message.to_owned(), data: if v.get("data") is .Some(d) { d.to_owned() } else { .Null } })
+}
+
+priv fn read_message(v: core.Json) -> Option<Incoming> {
+    if v.get_str("jsonrpc") != .Some("2.0") { return .None }
+    let id = v.get("id")
+    let method = v.get("method") is .Some(_)
+    let result = v.get("result") is .Some(_)
+    let error = v.get("error") is .Some(_)
+    if method && !result && !error {
+        let .Some(name) = v.get_str("method") else { return .None }
+        let .Some(params) = read_params(v) else { return .None }
+        let .Some(given) = id else { return .Some(.Notification { method: name.to_owned(), params }) }
+        let .Some(own) = read_id(given) else { return .None }
+        return .Some(.Request { id: own, method: name.to_owned(), params })
+    }
+    if !method && result && !error {
+        let .Some(given) = id else { return .None }
+        let .Some(own) = read_id(given) else { return .None }
+        let .Some(value) = v.get("result") else { return .None }
+        return .Some(.Response { id: own, result: value.to_owned() })
+    }
+    if !method && error && !result {
+        let .Some(raw) = v.get("error") else { return .None }
+        let .Some(why) = read_error(raw) else { return .None }
+        let .Some(given) = id else { return .Some(.Error { id: .None, error: why }) }
+        if given.is_null() { return .Some(.Error { id: .None, error: why }) }
+        let .Some(own) = read_id(given) else { return .None }
+        return .Some(.Error { id: .Some(own), error: why })
+    }
+    .None
+}
+
+/// Reads one line of a server's output.
+priv fn parse_line(text: str) -> Parsed {
+    let body: view str = if text.starts_with("\u{feff}") { text[3..] } else { text }
+    let v = core.parse_json(body) ?? { return .Ignored }
+    if read_message(v) is .Some(m) { return .Message(m) }
+    let method = (v.get_str("method") ?? "").to_owned()
+    if v.get_str("method") is .Some(_) {
+        let standard = is_standard_notification(method)
+        if v.get("id") is .None && !standard && !is_standard_request(method) { return .Ignored }
+        if method.starts_with("notifications/") && !standard { return .Ignored }
+    }
+    .Invalid
+}
+
+priv fn is_standard_request(method: str) -> bool {
+    method is "initialize" | "ping" | "server/discover" | "prompts/get" | "prompts/list" | "resources/list" | "resources/read" | "resources/subscribe" | "resources/unsubscribe" | "resources/templates/list" | "subscriptions/listen" | "tools/call" | "tools/list" | "completion/complete" | "elicitation/create" | "logging/setLevel" | "roots/list" | "sampling/createMessage"
+}
+
+priv fn is_standard_notification(method: str) -> bool {
+    method is "notifications/cancelled" | "notifications/initialized" | "notifications/message" | "notifications/progress" | "notifications/prompts/list_changed" | "notifications/resources/list_changed" | "notifications/resources/updated" | "notifications/roots/list_changed" | "notifications/subscriptions/acknowledged" | "notifications/tools/list_changed"
+}
+
+/// An empty message of version 2.0.
+priv fn envelope() -> core.Json {
+    let v = core.Json.object()
+    v.set_str("jsonrpc", "2.0")
+    v
+}
+
+priv fn client_info() -> core.Json {
+    let v = core.Json.object()
+    v.set_str("name", "rmcp")
+    v.set_str("version", "3.12.1")
+    v
+}
+
+/// The members of `_meta` that describe the client in a version without `initialize`.
+priv fn client_meta(version: str) -> core.Json {
+    let v = core.Json.object()
+    v.set_str("io.modelcontextprotocol/protocolVersion", version)
+    v.set("io.modelcontextprotocol/clientInfo", client_info())
+    v.set("io.modelcontextprotocol/clientCapabilities", core.Json.object())
+    v
+}
+
+priv fn initialize_request(id: u64) -> core.Json {
+    let params = core.Json.object()
+    params.set_str("protocolVersion", LEGACY_VERSION)
+    params.set("capabilities", core.Json.object())
+    params.set("clientInfo", client_info())
+    let v = envelope()
+    v.set("id", core.Json.from_u64(id))
+    v.set_str("method", "initialize")
+    v.set("params", move params)
+    v
+}
+
+priv fn discover_request(id: u64) -> core.Json {
+    let params = core.Json.object()
+    params.set("_meta", client_meta(STATELESS_VERSION))
+    let v = envelope()
+    v.set("id", core.Json.from_u64(id))
+    v.set_str("method", "server/discover")
+    v.set("params", move params)
+    v
+}
+
+/// A request with its `_meta` in front of the other parameters. `version` is the version that each
+/// request names when the connection has no `initialize`.
+priv fn request(id: u64, token: u64, method: str, params: core.Json, version: Option<str>) -> core.Json {
+    let meta = if version is .Some(named) { client_meta(named) } else { core.Json.object() }
+    meta.set("progressToken", core.Json.from_u64(token))
+    let all = core.Json.object()
+    all.set("_meta", move meta)
+    if params is .Object(o) { for i in 0..o.len() { all.set(o.key_at(i), o.value_at(i).to_owned()) } }
+    let v = envelope()
+    v.set("id", core.Json.from_u64(id))
+    v.set_str("method", method)
+    v.set("params", move all)
+    v
+}
+
+priv fn initialized_notification() -> core.Json {
+    let v = envelope()
+    v.set_str("method", "notifications/initialized")
+    v
+}
+
+/// Tells the server that nobody waits for the reply to `id` any more.
+priv fn cancelled_notification(id: u64) -> core.Json {
+    let params = core.Json.object()
+    params.set("requestId", core.Json.from_u64(id))
+    params.set_str("reason", "request abandoned by the caller")
+    let v = envelope()
+    v.set_str("method", "notifications/cancelled")
+    v.set("params", move params)
+    v
+}
+
+priv fn error_message(id: Option<core.Json>, code: i64, message: str) -> core.Json {
+    let e = core.Json.object()
+    e.set("code", .Int(code))
+    e.set_str("message", message)
+    let v = envelope()
+    if id is .Some(given) { v.set("id", given.clone()) }
+    v.set("error", move e)
+    v
+}
+
+priv fn result_message(id: core.Json, move result: core.Json) -> core.Json {
+    let v = envelope()
+    v.set("id", id.clone())
+    v.set("result", move result)
+    v
+}
+
+/// The answer to a request of the server. `foreign` is true when a server of the stateless version
+/// asks for something outside a request of ours, which its rules forbid.
+priv fn answer(id: core.Json, method: str, params: core.Json, foreign: bool) -> core.Json {
+    let elicits = method == "elicitation/create" && is_elicitation(params)
+    if foreign && (elicits || method is "roots/list" | "sampling/createMessage") {
+        return error_message(.Some(id.clone()), INVALID_PARAMS, "SEP-2260: server-to-client requests must be associated with an in-flight client request")
+    }
+    let result = core.Json.object()
+    if method == "roots/list" { result.set("roots", core.Json.array()) }
+    else if elicits { result.set_str("action", "decline") }
+    else if method != "ping" { return error_message(.Some(id.clone()), METHOD_NOT_FOUND, method) }
+    result_message(id, move result)
+}
+
+/// Whether the parameters are those of a question to the user.
+priv fn is_elicitation(p: core.Json) -> bool {
+    if p.get_str("message") is .None { return false }
+    if p.get_str("mode") == .Some("url") { return p.get_str("url") is .Some(_) }
+    let .Some(schema) = p.get("requestedSchema") else { return false }
+    schema.get_str("type") == .Some("object") && schema.get("properties") is .Some(.Object(_))
+}
+
+/// `v` as Rust's `Debug` prints a `serde_json::Value`.
+priv fn debug_json(v: core.Json) -> str {
+    match v {
+        .Null => "Null"
+        .Bool(b) => "Bool($b)"
+        .Str(_) => "String(${v.dump()})"
+        .Array(items) => "Array [${std.text.join([debug_json(x) for x in items], ", ")}]"
+        .Object(o) => {
+            let parts: Vec<str> = []
+            for i in 0..o.len() {
+                let key = core.Json.str(o.key_at(i).to_owned())
+                parts.push("${key.dump()}: ${debug_json(o.value_at(i))}")
+            }
+            "Object {${std.text.join(parts, ", ")}}"
+        }
+        _ => "Number(${v.dump()})"
+    }
+}

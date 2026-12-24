@@ -77,7 +77,7 @@ priv fn run_command(run: Run, move env: ai.Environment, command: cmdline.KissCom
             std.sys.Stdio.eprintln("Checking for a KISS update...")
             say(parts.update(c, run.cwd, .Terminal)?)
         }
-        .Mcp(mcp) => return run_mcp(run, c, mcp)?
+        .Mcp(servers) => run_mcp(run, c, servers)?
         .Provider(provider) => run_provider(c, provider)?
         .Login(login) => run_login(c, login)?
         .Logout(provider) => say(if c.remove_api_key(provider)? { "Removed saved credentials for $provider." } else { "No saved credentials for $provider." })

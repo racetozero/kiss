@@ -1,0 +1,338 @@
+/// The result types of the protocol, as `rmcp` reads and writes them.
+///
+/// `rmcp` reads a result into the first type that accepts it, drops the members it does not know,
+/// and writes the others in the order of the declaration. The model sees both effects, so results
+/// go through [[classify]] and [[shape]] before anything uses them.
+namespace mcp
+
+@derive(Copy)
+priv enum Type {
+    Icon, Annotations, Tool, ToolHints, Resource, Template, Prompt, PromptArgument, PromptMessage
+    Text, Image, Audio, Embedded, TextContents, BlobContents, Implementation, Capabilities, Changes
+    Completion, Skill, Task
+}
+
+@derive(Copy)
+priv enum Kind {
+    Text, Flag, Count, Any
+    /// A number that `rmcp` keeps as an `f32`.
+    Small
+    /// An object of any members.
+    Map
+    /// An object whose members are objects.
+    Maps
+    /// Milliseconds: any number, also a negative one, which counts as 0.
+    Ttl
+    CacheScope, Role, Theme
+    Texts, Roles
+    One(Type)
+    Many(Type)
+    /// One of the blocks of a tool result or a prompt.
+    Block, Blocks
+    Contents, ManyContents
+}
+
+priv struct Member { name: str, kind: Kind, need: bool = false }
+
+priv const ICON: [Member; 4] = [
+    Member { name: "src", kind: .Text, need: true }, Member { name: "mimeType", kind: .Text },
+    Member { name: "sizes", kind: .Texts }, Member { name: "theme", kind: .Theme },
+]
+priv const ANNOTATIONS: [Member; 3] = [
+    Member { name: "audience", kind: .Roles }, Member { name: "priority", kind: .Small }, Member { name: "lastModified", kind: .Text },
+]
+priv const TOOL: [Member; 8] = [
+    Member { name: "name", kind: .Text, need: true }, Member { name: "title", kind: .Text }, Member { name: "description", kind: .Text },
+    Member { name: "inputSchema", kind: .Map, need: true }, Member { name: "outputSchema", kind: .Map },
+    Member { name: "annotations", kind: .One(.ToolHints) }, Member { name: "icons", kind: .Many(.Icon) }, Member { name: "_meta", kind: .Map },
+]
+priv const TOOL_HINTS: [Member; 5] = [
+    Member { name: "title", kind: .Text }, Member { name: "readOnlyHint", kind: .Flag }, Member { name: "destructiveHint", kind: .Flag },
+    Member { name: "idempotentHint", kind: .Flag }, Member { name: "openWorldHint", kind: .Flag },
+]
+priv const RESOURCE: [Member; 9] = [
+    Member { name: "uri", kind: .Text, need: true }, Member { name: "name", kind: .Text, need: true }, Member { name: "title", kind: .Text },
+    Member { name: "description", kind: .Text }, Member { name: "mimeType", kind: .Text }, Member { name: "size", kind: .Count },
+    Member { name: "icons", kind: .Many(.Icon) }, Member { name: "_meta", kind: .Map }, Member { name: "annotations", kind: .One(.Annotations) },
+]
+priv const TEMPLATE: [Member; 8] = [
+    Member { name: "uriTemplate", kind: .Text, need: true }, Member { name: "name", kind: .Text, need: true }, Member { name: "title", kind: .Text },
+    Member { name: "description", kind: .Text }, Member { name: "mimeType", kind: .Text },
+    Member { name: "icons", kind: .Many(.Icon) }, Member { name: "_meta", kind: .Map }, Member { name: "annotations", kind: .One(.Annotations) },
+]
+priv const PROMPT: [Member; 6] = [
+    Member { name: "name", kind: .Text, need: true }, Member { name: "title", kind: .Text }, Member { name: "description", kind: .Text },
+    Member { name: "arguments", kind: .Many(.PromptArgument) }, Member { name: "icons", kind: .Many(.Icon) }, Member { name: "_meta", kind: .Map },
+]
+priv const PROMPT_ARGUMENT: [Member; 4] = [
+    Member { name: "name", kind: .Text, need: true }, Member { name: "title", kind: .Text }, Member { name: "description", kind: .Text }, Member { name: "required", kind: .Flag },
+]
+priv const PROMPT_MESSAGE: [Member; 2] = [Member { name: "role", kind: .Role, need: true }, Member { name: "content", kind: .Block, need: true }]
+priv const TEXT: [Member; 3] = [Member { name: "text", kind: .Text, need: true }, Member { name: "_meta", kind: .Map }, Member { name: "annotations", kind: .One(.Annotations) }]
+priv const MEDIA: [Member; 4] = [
+    Member { name: "data", kind: .Text, need: true }, Member { name: "mimeType", kind: .Text, need: true },
+    Member { name: "_meta", kind: .Map }, Member { name: "annotations", kind: .One(.Annotations) },
+]
+priv const EMBEDDED: [Member; 3] = [Member { name: "resource", kind: .Contents, need: true }, Member { name: "_meta", kind: .Map }, Member { name: "annotations", kind: .One(.Annotations) }]
+priv const TEXT_CONTENTS: [Member; 4] = [
+    Member { name: "uri", kind: .Text, need: true }, Member { name: "mimeType", kind: .Text }, Member { name: "text", kind: .Text, need: true }, Member { name: "_meta", kind: .Map },
+]
+priv const BLOB_CONTENTS: [Member; 4] = [
+    Member { name: "uri", kind: .Text, need: true }, Member { name: "mimeType", kind: .Text }, Member { name: "blob", kind: .Text, need: true }, Member { name: "_meta", kind: .Map },
+]
+priv const IMPLEMENTATION: [Member; 6] = [
+    Member { name: "name", kind: .Text, need: true }, Member { name: "title", kind: .Text }, Member { name: "version", kind: .Text, need: true },
+    Member { name: "description", kind: .Text }, Member { name: "icons", kind: .Many(.Icon) }, Member { name: "websiteUrl", kind: .Text },
+]
+priv const CAPABILITIES: [Member; 7] = [
+    Member { name: "experimental", kind: .Maps }, Member { name: "extensions", kind: .Maps }, Member { name: "logging", kind: .Map }, Member { name: "completions", kind: .Map },
+    Member { name: "prompts", kind: .One(.Changes) }, Member { name: "resources", kind: .One(.Changes) }, Member { name: "tools", kind: .One(.Changes) },
+]
+priv const CHANGES: [Member; 2] = [Member { name: "subscribe", kind: .Flag }, Member { name: "listChanged", kind: .Flag }]
+priv const COMPLETION: [Member; 3] = [Member { name: "values", kind: .Texts, need: true }, Member { name: "total", kind: .Count }, Member { name: "hasMore", kind: .Flag }]
+priv const SKILL: [Member; 3] = [Member { name: "uri", kind: .Text, need: true }, Member { name: "frontmatter", kind: .Map, need: true }, Member { name: "resources", kind: .Any, need: true }]
+priv const TASK: [Member; 7] = [
+    Member { name: "taskId", kind: .Text, need: true }, Member { name: "status", kind: .Text, need: true }, Member { name: "statusMessage", kind: .Text },
+    Member { name: "createdAt", kind: .Text, need: true }, Member { name: "lastUpdatedAt", kind: .Text, need: true }, Member { name: "ttlMs", kind: .Count }, Member { name: "pollIntervalMs", kind: .Count },
+]
+
+/// `v` rebuilt as a `t`, or `.None` when it is not one.
+priv fn shape(v: core.Json, t: Type) -> Option<core.Json> {
+    match t {
+        .Icon => fill(v, ICON)
+        .Annotations => fill(v, ANNOTATIONS)
+        .Tool => fill(v, TOOL)
+        .ToolHints => fill(v, TOOL_HINTS)
+        .Resource => fill(v, RESOURCE)
+        .Template => fill(v, TEMPLATE)
+        .Prompt => fill(v, PROMPT)
+        .PromptArgument => fill(v, PROMPT_ARGUMENT)
+        .PromptMessage => fill(v, PROMPT_MESSAGE)
+        .Text => fill(v, TEXT)
+        .Image | .Audio => fill(v, MEDIA)
+        .Embedded => fill(v, EMBEDDED)
+        .TextContents => fill(v, TEXT_CONTENTS)
+        .BlobContents => fill(v, BLOB_CONTENTS)
+        .Implementation => fill(v, IMPLEMENTATION)
+        .Capabilities => fill(v, CAPABILITIES)
+        .Changes => fill(v, CHANGES)
+        .Completion => fill(v, COMPLETION)
+        .Skill => fill(v, SKILL)
+        .Task => fill(v, TASK)
+    }
+}
+
+priv fn fill(v: core.Json, members: [Member]) -> Option<core.Json> {
+    if !v.is_object() { return .None }
+    let out = core.Json.object()
+    if !fill_into(v, members, mut out) { return .None }
+    .Some(move out)
+}
+
+/// Adds the `members` that `v` has to `out`, and answers whether each of them is as declared.
+priv fn fill_into(v: core.Json, members: [Member], mut out: core.Json) -> bool {
+    for m in members {
+        let .Some(x) = v.get(m.name) else {
+            if m.need { return false }
+            continue
+        }
+        if x.is_null() && !m.need { continue }
+        let .Some(kept) = keep(x, m.kind) else { return false }
+        // An empty cache scope counts as absent.
+        if m.kind is .CacheScope && kept.is_null() { continue }
+        out.set(m.name, kept)
+    }
+    true
+}
+
+priv fn keep_text(x: core.Json, allowed: [str]) -> Option<core.Json> {
+    let .Str(s) = x else { return .None }
+    for a in allowed { if a == s { return .Some(core.Json.str(s)) } }
+    .None
+}
+
+priv fn keep_each(x: core.Json, kind: Kind) -> Option<core.Json> {
+    let .Array(items) = x else { return .None }
+    let out: Vec<core.Json> = []
+    for item in items {
+        let .Some(kept) = keep(item, kind) else { return .None }
+        out.push(kept)
+    }
+    .Some(.Array(move out))
+}
+
+priv fn keep(x: core.Json, kind: Kind) -> Option<core.Json> {
+    let good = match kind {
+        .Text => x.is_str()
+        .Flag => x is .Bool(_)
+        .Count => x.as_u64() is .Some(_)
+        .Any => true
+        .Map => x.is_object()
+        .Small => {
+            let .Some(n) = x.as_f64() else { return .None }
+            return .Some(.Float(n.to_f32().to_f64()))
+        }
+        .Ttl => {
+            if x.as_u64() is .Some(n) { return .Some(core.Json.from_u64(n)) }
+            let .Some(n) = x.as_f64() else { return .None }
+            return .Some(core.Json.from_u64(if n < 18446744073709551616.0 { n.to_u64() } else { 0 }))
+        }
+        .CacheScope => return if x is .Str(s) && s.is_empty() { .Some(.Null) } else { keep_text(x, ["public", "private"]) }
+        .Role => return keep_text(x, ["user", "assistant"])
+        .Theme => return keep_text(x, ["light", "dark"])
+        .Texts => return keep_each(x, .Text)
+        .Roles => return keep_each(x, .Role)
+        .Many(t) => return keep_each(x, .One(t))
+        .Blocks => return keep_each(x, .Block)
+        .ManyContents => return keep_each(x, .Contents)
+        .One(t) => return shape(x, t)
+        .Block => return shape_block(x)
+        .Contents => {
+            let text = shape(x, .TextContents)
+            return if text is .Some(_) { text } else { shape(x, .BlobContents) }
+        }
+        .Maps => {
+            let .Object(o) = x else { return .None }
+            for i in 0..o.len() { if !o.value_at(i).is_object() { return .None } }
+            true
+        }
+    }
+    if good { .Some(x.clone()) } else { .None }
+}
+
+/// The type that the tag of a content block names.
+priv fn block_type(v: core.Json) -> Option<Type> {
+    match v.get_str("type") ?? "" {
+        "text" => .Some(.Text)
+        "image" => .Some(.Image)
+        "audio" => .Some(.Audio)
+        "resource" => .Some(.Embedded)
+        "resource_link" => .Some(.Resource)
+        _ => .None
+    }
+}
+
+priv fn shape_block(v: core.Json) -> Option<core.Json> {
+    let .Some(t) = block_type(v) else { return .None }
+    let .Some(inner) = shape(v, t) else { return .None }
+    let out = core.Json.object()
+    out.set_str("type", v.get_str("type") ?? "")
+    if inner is .Object(o) { for i in 0..o.len() { out.set(o.key_at(i), o.value_at(i).to_owned()) } }
+    .Some(move out)
+}
+
+/// What a result is, in the order in which `rmcp` tries the types.
+@derive(Copy, Eq)
+priv enum ResultKind {
+    Discover, Initialize, Complete, GetPrompt, ListPrompts, ListResources, ListTemplates, ReadResource, Subscription
+    ListTools, ListSkills, GetSkill, Elicit, CreateTask, GetTask, CallTool, InputRequired, TaskAck, Empty, Custom
+}
+
+priv struct Classified { kind: ResultKind, value: core.Json }
+
+priv const PAGE: [Member; 5] = [
+    Member { name: "resultType", kind: .Text }, Member { name: "_meta", kind: .Map }, Member { name: "nextCursor", kind: .Text },
+    Member { name: "ttlMs", kind: .Ttl }, Member { name: "cacheScope", kind: .CacheScope },
+]
+priv const DISCOVER: [Member; 7] = [
+    Member { name: "resultType", kind: .Text, need: true }, Member { name: "supportedVersions", kind: .Texts, need: true }, Member { name: "capabilities", kind: .One(.Capabilities), need: true },
+    Member { name: "instructions", kind: .Text }, Member { name: "ttlMs", kind: .Ttl, need: true }, Member { name: "cacheScope", kind: .CacheScope, need: true }, Member { name: "_meta", kind: .Map },
+]
+priv const INITIALIZE: [Member; 5] = [
+    Member { name: "protocolVersion", kind: .Text, need: true }, Member { name: "capabilities", kind: .One(.Capabilities), need: true },
+    Member { name: "serverInfo", kind: .One(.Implementation), need: true }, Member { name: "instructions", kind: .Text }, Member { name: "_meta", kind: .Map },
+]
+priv const COMPLETE: [Member; 3] = [Member { name: "resultType", kind: .Text }, Member { name: "completion", kind: .One(.Completion), need: true }, Member { name: "_meta", kind: .Map }]
+priv const GET_PROMPT: [Member; 4] = [
+    Member { name: "resultType", kind: .Text }, Member { name: "description", kind: .Text }, Member { name: "messages", kind: .Many(.PromptMessage), need: true }, Member { name: "_meta", kind: .Map },
+]
+priv const READ_RESOURCE: [Member; 5] = [
+    Member { name: "resultType", kind: .Text }, Member { name: "ttlMs", kind: .Ttl }, Member { name: "cacheScope", kind: .CacheScope },
+    Member { name: "contents", kind: .ManyContents, need: true }, Member { name: "_meta", kind: .Map },
+]
+priv const CALL_TOOL: [Member; 5] = [
+    Member { name: "resultType", kind: .Text }, Member { name: "content", kind: .Blocks }, Member { name: "structuredContent", kind: .Any },
+    Member { name: "isError", kind: .Flag }, Member { name: "_meta", kind: .Map },
+]
+priv const INPUT_REQUIRED: [Member; 4] = [
+    Member { name: "resultType", kind: .Text, need: true }, Member { name: "inputRequests", kind: .Maps }, Member { name: "requestState", kind: .Text }, Member { name: "_meta", kind: .Map },
+]
+
+/// One page of a list whose items are the member `items`.
+priv fn page(v: core.Json, items: str, t: Type) -> Option<core.Json> {
+    let .Some(list) = v.get(items) else { return .None }
+    let .Some(kept) = keep(list, .Many(t)) else { return .None }
+    let out = core.Json.object()
+    if !fill_into(v, PAGE, mut out) { return .None }
+    out.set(items, kept)
+    .Some(move out)
+}
+
+priv fn has_only(v: core.Json, names: [str]) -> bool {
+    let .Object(o) = v else { return false }
+    for i in 0..o.len() {
+        let known = for n in names { if o.key_at(i) == n { break true } } else { false }
+        if !known { return false }
+    }
+    true
+}
+
+/// Reads the result of a request.
+priv fn classify(v: core.Json) -> Classified {
+    if fill(v, DISCOVER) is .Some(r) { return Classified { kind: .Discover, value: r } }
+    if fill(v, INITIALIZE) is .Some(r) { return Classified { kind: .Initialize, value: r } }
+    if fill(v, COMPLETE) is .Some(r) { return Classified { kind: .Complete, value: r } }
+    if fill(v, GET_PROMPT) is .Some(r) { return Classified { kind: .GetPrompt, value: r } }
+    if page(v, "prompts", .Prompt) is .Some(r) { return Classified { kind: .ListPrompts, value: r } }
+    if page(v, "resources", .Resource) is .Some(r) { return Classified { kind: .ListResources, value: r } }
+    if page(v, "resourceTemplates", .Template) is .Some(r) { return Classified { kind: .ListTemplates, value: r } }
+    if fill(v, READ_RESOURCE) is .Some(r) { return Classified { kind: .ReadResource, value: r } }
+    let tag = (v.get_str("resultType") ?? "").to_owned()
+    let subscribed = if v.get("_meta") is .Some(meta) { meta.get("io.modelcontextprotocol/subscriptionId") is .Some(.Str(_) | .Int(_)) } else { false }
+    if v.get("resultType") is .Some(.Str(_)) && subscribed { return Classified { kind: .Subscription, value: v.clone() } }
+    if page(v, "tools", .Tool) is .Some(r) { return Classified { kind: .ListTools, value: r } }
+    if page(v, "skills", .Skill) is .Some(r) { return Classified { kind: .ListSkills, value: r } }
+    if v.get("skill") is .Some(skill) && shape(skill, .Skill) is .Some(_) { return Classified { kind: .GetSkill, value: v.clone() } }
+    if (v.get_str("action") ?? "") is "accept" | "decline" | "cancel" { return Classified { kind: .Elicit, value: v.clone() } }
+    if shape(v, .Task) is .Some(task) && is_task(v, task.get_str("status") ?? "") {
+        return Classified { kind: if tag == "task" { .CreateTask } else { .GetTask }, value: v.clone() }
+    }
+    if as_call_result(v, tag) is .Some(r) { return Classified { kind: .CallTool, value: r } }
+    if tag == "input_required" && fill(v, INPUT_REQUIRED) is .Some(r) && (r.get("inputRequests") is .Some(_) || r.get("requestState") is .Some(_)) {
+        return Classified { kind: .InputRequired, value: r }
+    }
+    let meta_fits = if v.get("_meta") is .Some(meta) { meta.is_object() || meta.is_null() } else { true }
+    if tag == "complete" && meta_fits && has_only(v, ["resultType", "_meta"]) { return Classified { kind: .TaskAck, value: v.clone() } }
+    if v.is_object() && v.count() == 0 { return Classified { kind: .Empty, value: v.clone() } }
+    Classified { kind: .Custom, value: v.clone() }
+}
+
+priv fn is_task(v: core.Json, status: str) -> bool {
+    match status {
+        "working" | "cancelled" => true
+        "input_required" => v.get("inputRequests") is .Some(.Object(_)) || v.get_str("resultType") == .Some("task")
+        "completed" => v.get("result") is .Some(.Object(_)) || v.get_str("resultType") == .Some("task")
+        "failed" => v.get("error") is .Some(.Object(_)) || v.get_str("resultType") == .Some("task")
+        _ => false
+    }
+}
+
+/// A finished tool result. It has at least one of the three members that only it has.
+priv fn as_call_result(v: core.Json, tag: str) -> Option<core.Json> {
+    if !tag.is_empty() && tag != "complete" { return .None }
+    let out = core.Json.object()
+    if !fill_into(v, CALL_TOOL, mut out) { return .None }
+    // A structured `null` is a value, not an absent member.
+    if v.get("structuredContent") is .Some(.Null) { out.set("structuredContent", .Null) }
+    if out.get("content") is .None && out.get("structuredContent") is .None && out.get("isError") is .None { return .None }
+    .Some(move out)
+}
+
+/// The text of a call's result that `rmcp` accepts although it holds no known member.
+priv fn is_contentless(c: Classified) -> bool {
+    match c.kind {
+        .Empty | .TaskAck => true
+        .Custom => c.value.count() == 1 && c.value.get("_meta") is .Some(.Object(_))
+        _ => false
+    }
+}
