@@ -3,12 +3,13 @@
 namespace interactive
 
 /// What background tasks need: everything that the UI task needs, and the session's own services.
-pub bundle Work = { parts.Io, mcp.Io, coding.Provider, coding.Frontend, agent.Tools, std.sys.Stdio }
+pub bundle Work = { parts.Io, parts.Pasteboard, mcp.Io, coding.Provider, coding.Frontend, agent.Tools, std.sys.Stdio }
 
 /// Work that takes time. The values are copies, so nothing is shared with the UI task.
 pub enum Task {
     StatusLine { run: u64, command: str, payload: str, cwd: str, timeout_ms: u64 }
-    Notify(parts.NoticeCommand)
+    /// Sends a desktop notification with a program.
+    Notify(std.sys.Command)
     ReadClipboard
     /// Asks the providers of `signed_in` for their models.
     ReadCatalog { signed_in: Vec<str>, pattern: Option<str>, purpose: ModelPurpose }
@@ -36,6 +37,9 @@ pub enum Task {
     Share { id: str, jsonl: str, page: str, destination: coding.SessionShareDestination }
     Update(str)
     Voice { capture: u64, backend: parts.VoiceBackend, language: str }
+    /// Connects to a provider before the first prompt goes out.
+    OpenConnection(str)
+    /// Asks for the newest release, for the next start.
     RefreshVersion
 }
 
@@ -197,8 +201,8 @@ priv fn run_task(d: Desk, s: coding.AgentSession, e: coding.Engine, id: u64, mov
     let c: view ai.Client = e.client
     match move task {
         .StatusLine { run, command, payload, cwd, timeout_ms } => d.post(.StatusLine { run, lines: status_line_output(command, payload, cwd, timeout_ms) })
-        .Notify(command) => d.post(.NotificationSent(parts.send_notice(command)))
-        .ReadClipboard => d.post(.Clipboard(parts.read_clipboard(c.env)))
+        .Notify(command) => d.post(.NotificationSent(failure_of(try parts.send_notification(command))))
+        .ReadClipboard => d.post(.Clipboard(text_of_error(try parts.read_clipboard(c.env))))
         .ReadCatalog { signed_in, pattern, purpose } => read_catalog(d, e, id, signed_in, move pattern, purpose, cancel)
         .BrowserLogin(provider) => {
             let error: Option<str> = .None
@@ -241,6 +245,7 @@ priv fn run_task(d: Desk, s: coding.AgentSession, e: coding.Engine, id: u64, mov
             d.report(id, .CommandDone(move result))
         }
         .Voice { capture, backend, language } => record_voice(d, c, capture, backend, language, cancel, finish)
+        .OpenConnection(url) => c.pool.warm(url)
         .RefreshVersion => { let _ = try parts.refresh_version_cache(c) }
     }
 }

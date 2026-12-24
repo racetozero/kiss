@@ -1,0 +1,205 @@
+/// The first state of a session, and the loop that draws and listens.
+namespace interactive
+
+/// The rows above the conversation: the version, the keys, and what the session read.
+pub fn startup_rows(app: App, env: ai.Environment, keys_warning: Option<str>, update_notice: Option<str>) -> Vec<str> {
+    let t: view tui.Theme = app.theme
+    let rows: Vec<str> = []
+    if keys_warning is .Some(text) { rows.push(t.fg("warning", text)) }
+    if app.settings.quiet_startup { return rows }
+    rows.push(t.fg("accent", t.bold("kiss v${cmdline.VERSION}")))
+    let k: view tui.Keybindings = app.keys
+    rows.push(t.fg("dim", "${key_label(k, .Submit)} send · ${key_label(k, .CycleThinking)} effort · ${key_label(k, .Abort)} cancel · ${key_label(k, .Quit)} exit · / commands"))
+    if update_notice is .Some(text) { rows.push(t.fg("warning", text)) }
+    if !app.context_files.is_empty() { rows.push(t.fg("muted", "context: ${std.text.join([env.abbreviate_home(p) for p in app.context_files], ", ")}")) }
+    if !app.skills.is_empty() { rows.push(t.fg("muted", "skills: ${std.text.join([s.name.clone() for s in app.skills], ", ")}")) }
+    if !app.templates.is_empty() { rows.push(t.fg("muted", "templates: ${std.text.join(["/${p.name}" for p in app.templates], " ")}")) }
+    rows
+}
+
+/// The state for a session that was made. The draft of the user stays in the editor.
+priv fn first_app(x: Ctx, first: FirstState, move editor: tui.Editor, move notifications: parts.Notifications) -> App needs { RunIo, coding.Frontend } {
+    let env: view ai.Environment = x.engine.client.env
+    let theme = tui.Theme.named(first.settings.theme)
+    let (keys, keys_warning) = load_keys(env)
+    editor.set_theme(theme.clone())
+    editor.placeholder = "Ask anything. / commands, $$ skills, @ files, ! shell."
+    let app = App {
+        md: tui.MarkdownRenderer.new(theme), theme, cells: Transcript.new([], []), editor, keys, notifications
+        look: Look { hide_thinking: first.settings.hide_thinking_block, mermaid: mermaid_mode(first.settings.markdown.mermaid) }
+        settings: first.settings.clone(), skills: first.skills.clone(), templates: first.templates.clone(), context_files: first.context_files.clone(), models: first.models.clone()
+        workflows: saved_workflows(x), status_line: StatusLine.of(first.settings), last_activity: std.sync.wait_clock_ns()
+        title: x.session.manager.with { mut m => m.session_name() }
+    }
+    if first.settings.markdown.code_block_indent is .Some(indent) { app.md.code_indent = indent.clone() }
+    // A Gantt chart without a start begins today.
+    let today = std.time.local(std.time.Timestamp { ns: std.time.wall_ns() }) ?? std.time.DateTime.epoch()
+    app.md.today = .Some(today.date.to_days())
+
+    let update = parts.check_on_launch(env, x.cwd.to_owned())
+    if update.is_stale { let _ = x.desk.start(.RefreshVersion) }
+    // A session that was opened shows its messages, as after /resume.
+    app.cells = Transcript.new(startup_rows(app, env, keys_warning, update.notice), session_cells(x.session))
+    for text in first.warnings { app.notice("warning: $text") }
+    if first.needs_login { app.notice("No credentials yet. Type /login to sign in.") }
+    app
+}
+
+/// Starts what the command line or an early Enter asked for. When the folder of the session is gone,
+/// the user decides first, and the message waits in the editor.
+priv fn App.begin_session(mut app: App, x: Ctx, first: FirstState) needs { Ui } {
+    let message = first.message.clone()
+    if first.submits {
+        let draft = app.editor.take()
+        if !ai.trim(draft).is_empty() { message = .Some(if message is .Some(m) { "$m\n\n$draft" } else { draft }) }
+    }
+    let gone: Option<(str, str)> = x.session.manager.with { mut m =>
+        if m.missing_cwd() is .Some(stored) && m.session_file() is .Some(path) { return .Some((stored.to_owned(), path.to_owned())) }
+        .None
+    }
+    if gone is .Some(pair) {
+        app.ask_missing_cwd(x, pair.1, pair.0, true)
+        if message is .Some(text) { app.editor.set_text(text) }
+        message = .None
+    }
+    app.update_border(x.session)
+    app.refresh_branch(x.session)
+    if message is .Some(text) { app.deliver(x, text, text, [], x.session.prompt_mode_for(text), .Steering) }
+}
+
+/// The moments that the loop keeps in mind.
+priv struct Pace {
+    /// The frame does not show the state any more.
+    dirty: bool = true
+    render_at: u64 = 0
+    /// When the spinner turns next.
+    spin_at: u64 = 0
+    /// The first connection to the provider was opened, because the user began to write a prompt.
+    warmed: bool = false
+}
+
+/// Draws and listens until the user leaves. Fails when the terminal does not take a frame.
+priv fn drive(mut c: Console, x: Ctx, first: FirstState, move editor: tui.Editor, move notifications: parts.Notifications, hosts: parts.TerminalHosts) -> Result<(), ai.Error> needs { RunIo, coding.Frontend } {
+    let app = first_app(x, first, move editor, move notifications)
+    app.begin_session(x, first)
+    x.files.warm(session_cwd(x.session))
+    let inbox = x.desk.inbox.with_receiver { rx => c.slot.chan(rx) }
+    let found = x.files.results.with_receiver { rx => c.slot.chan(rx) }
+    let pace = Pace {}
+    let result: Result<(), ai.Error> = .Ok(())
+    loop {
+        let next = c.show(mut app, mut pace, x, hosts) catch { e => {
+            result = .Err(terminal_error(e))
+            break
+        } }
+        let sources = [inbox.source(), found.source(), c.window, c.keys]
+        let woken = std.sync.wait_any(mut c.slot, sources.view_of()[..if c.keys_ended { 3u64 } else { 4 }], next) ?? break
+        let now = std.sync.wait_clock_ns()
+        if c.check_window(woken == .Some(2), now) {
+            pace.dirty = true
+            pace.render_at = now
+        }
+        // Everything that is ready changes the state before the next frame.
+        for _ in 0..MESSAGES_PER_TURN {
+            let .Ok(msg) = c.slot.chan_recv(inbox) else { break }
+            app.receive(x, move msg)
+            pace.dirty = true
+        }
+        while c.slot.chan_recv(found) is .Ok(files) {
+            app.take_files(move files)
+            pace.dirty = true
+        }
+        let events = if woken == .Some(3) { c.read_events() } else { c.late_escape(now) }
+        let quits = false
+        for event in events {
+            if app.input(x, event) is .Quit {
+                quits = true
+                break
+            }
+            app.update_border(x.session)
+            pace.dirty = true
+            pace.render_at = now
+        }
+        if quits { break }
+        if !pace.warmed && is_prompt_draft(app.editor) {
+            pace.warmed = true
+            let _ = x.desk.start(.OpenConnection(x.session.model().base_url))
+        }
+        app.keep_time(x, mut pace, now)
+    }
+    let _ = c.slot.remove_chan(move inbox)
+    let _ = c.slot.remove_chan(move found)
+    result
+}
+
+/// What the clock alone does: the spinner, and an automatic recap.
+priv fn App.keep_time(mut app: App, x: Ctx, mut pace: Pace, now: u64) needs { std.sys.Clock } {
+    if app.is_busy(x.session) && now >= pace.spin_at {
+        app.spinner += 1
+        pace.spin_at = now + SPINNER_NS
+        pace.dirty = true
+    }
+    if app.recap_deadline(x.session) is .Some(at) && now >= at {
+        app.recap_armed = false
+        if has_conversation(x.session) {
+            app.start_recap(x, true)
+            pace.dirty = true
+        }
+    }
+}
+
+/// Tells the terminal and its host how things stand, and draws when it is time. Answers when the
+/// loop has to look again although nothing happened.
+priv fn Console.show(mut c: Console, mut app: App, mut pace: Pace, x: Ctx, hosts: parts.TerminalHosts) -> Option<u64> needs { RunIo } fails { tui.TerminalError } {
+    let now = std.sync.wait_clock_ns()
+    let status = app.status(x.session)
+    if x.session.is_running() { app.notifications.started() }
+    app.notifications.status(status, app.settings.desktop_notifications, now)
+    // What the user typed already counts before he is taken to be away.
+    let has_input = c.has_input()
+    let is_away = !has_input && c.decoder.escape_deadline() is .None
+    if is_away { app.send_notice(x, now)? }
+    let status_line_at = app.refresh_status_line(x, now)
+    if hosts.enabled() { hosts.update(status, session_facts(x.session), x.args) }
+
+    let is_busy = app.is_busy(x.session)
+    let out = std.bytes.Bytes.new()
+    c.terminal.push_program_status(mut out, status)
+    if app.title_dirty {
+        c.terminal.set_session_title(app.title)
+        app.title_dirty = false
+    }
+    c.terminal.push_activity(mut out, is_busy, app.spinner)
+    if pace.dirty && !c.resize.is_pending() && (now >= pace.render_at || !is_busy && !has_input) {
+        out.push_bytes(app.paint(mut c.renderer, x, c.resize.accepted.width, c.resize.accepted.height))
+        // The history has shown now, so what the context does not need can leave memory.
+        x.session.manager.with { mut m => m.release_history() }
+        pace.dirty = false
+        pace.render_at = std.sync.wait_clock_ns() + if is_busy { ACTIVE_FRAME_NS } else { FRAME_NS }
+    }
+    if !out.is_empty() { tui.write_terminal(out)? }
+
+    let next = earlier(c.resize.deadline(), c.decoder.escape_deadline())
+    if pace.dirty && !c.resize.is_pending() { next = earlier(next, .Some(pace.render_at)) }
+    if is_busy { next = earlier(next, .Some(pace.spin_at)) }
+    if is_away { next = earlier(next, app.notifications.deadline()) }
+    earlier(earlier(next, status_line_at), app.recap_deadline(x.session))
+}
+
+/// Sends a desktop notification that is due, by an escape sequence or with a program.
+priv fn App.send_notice(mut app: App, x: Ctx, now: u64) needs { tui.TerminalIo } fails { tui.TerminalError } {
+    let out = std.bytes.Bytes.new()
+    let command = app.notifications.poll(now, mut out)
+    if !out.is_empty() { tui.write_terminal(out)? }
+    if move command is .Some(program) { let _ = x.desk.start(.Notify(program)) }
+}
+
+priv fn session_facts(s: coding.AgentSession) -> parts.SessionFacts {
+    let model = s.model()
+    s.manager.with { mut m =>
+        parts.SessionFacts {
+            file: if m.session_file() is .Some(path) { .Some(path.to_owned()) } else { .None }
+            entry_count: m.entry_count(), id: m.session_id().to_owned(), cwd: m.cwd().to_owned(), model: "${model.provider}/${model.id}", thinking: s.thinking_level().as_str()
+        }
+    }
+}

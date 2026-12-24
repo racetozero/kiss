@@ -1,25 +1,6 @@
-/// Stand-ins for what the package `parts` does not have yet. Delete this file when it has them.
+/// Stand-ins for the voice input, which the package `parts` does not have yet. Delete this file when
+/// it has it.
 namespace parts
-
-pub struct NoticeCommand {}
-
-pub struct Notifications {}
-pub fn Notifications.of(_env: ai.Environment) -> Notifications { Notifications {} }
-pub fn Notifications.input(mut _n: Notifications, _event: tui.InputEvent) {}
-pub fn Notifications.prompt_finished(mut _n: Notifications, _cancelled: bool, _enabled: bool, _now: u64) {}
-pub fn Notifications.status(mut _n: Notifications, _status: tui.ProgramStatus, _enabled: bool, _now: u64) {}
-pub fn Notifications.started(mut _n: Notifications) {}
-pub fn Notifications.description(_n: Notifications) -> str { "terminal · when away" }
-pub fn Notifications.deadline(_n: Notifications) -> Option<u64> { .None }
-pub fn Notifications.poll(mut _n: Notifications, _now: u64, mut _out: std.bytes.Bytes) -> Option<NoticeCommand> { .None }
-pub fn Notifications.delivery_finished(mut _n: Notifications, _ok: bool) {}
-pub fn send_notice(_c: NoticeCommand) -> Option<str> { .None }
-
-pub enum ClipboardContent { Files(Vec<str>), Image(tui.EditorImage), Nothing }
-pub fn read_clipboard(_env: ai.Environment) -> Result<ClipboardContent, str> { .Ok(.Nothing) }
-pub fn dropped_paths(_text: str, _home: Option<str>) -> Option<Vec<str>> { .None }
-pub fn read_image_file(_path: str) -> Option<tui.EditorImage> fails { ai.Error } { .None }
-pub fn file_mention(_cwd: str, path: str) -> str { "@$path" }
 
 @derive(Copy, Eq)
 pub enum VoiceBackend { Local, Deepgram, Elevenlabs }
@@ -41,5 +22,3 @@ pub fn VoiceBackend.name(b: VoiceBackend) -> str {
 }
 pub fn voice_language(s: coding.Settings) -> str { s.voice_language.clone() ?? "en" }
 pub fn check_voice(_env: ai.Environment, _b: VoiceBackend) fails { ai.Error } { fail ai.Error.new("ffmpeg not found in PATH; install ffmpeg for microphone capture") }
-
-pub struct TerminalHosts {}
