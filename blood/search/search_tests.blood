@@ -13,7 +13,8 @@ priv fn run(files: Vec<(str, str)>, tool: str, args_text: str) -> str
         for f in files {
             let path = join_path(cwd, f.0)
             std.sys.Fs.make_dir_all(std.path.parent(path)?)?
-            std.sys.write_text(path, f.1)?
+            // `write_text` would wait for the disk after each file.
+            std.sys.Fs.write_atomic(path, f.1)?
         }
         let args = core.parse_json(args_text)?
         let global = GlobalRules.none()
