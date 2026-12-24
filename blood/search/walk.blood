@@ -62,8 +62,9 @@ pub struct Tree {
     priv dirs: Vec<Listing>
 }
 
-/// How many directories one worker takes at a time.
-priv const DIRS_PER_STEP: u64 = 4
+/// How many threads open files at the same time, as in the Rust tool. On macOS more of them wait for
+/// each other in the kernel: ten need twice the time and four times the processor of four.
+priv const WORKERS: u64 = 4
 priv const DENTS: u64 = 32_768
 
 /// What every directory of one level needs.
@@ -93,11 +94,7 @@ pub fn walk(root: str, move filter: Option<FileFilter>, global: GlobalRules, can
 
     let level: Vec<Pending> = [Pending { path: tree.root.clone(), scope: outer }]
     while !level.is_empty() && !cancel.is_cancelled() {
-        let read: Vec<Listing> = if level.len() == 1 {
-            [read_dir(level[0], plan, scopes, global)]
-        } else {
-            std.tasks.par_map_dynamic(level, DIRS_PER_STEP) { p => read_dir(p, plan, scopes, global) }
-        }
+        let read = std.tasks.for_n_bounded(level.len(), WORKERS) { i => read_dir(level[i], plan, scopes, global) }
         let next: Vec<Pending> = []
         let first = tree.dirs.len() + read.len()
         for i in 0..read.len() {

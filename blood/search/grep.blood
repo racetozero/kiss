@@ -112,17 +112,11 @@ pub fn grep(request: GrepRequest, global: GlobalRules, cancel: core.Cancel) -> A
     let group = FIRST_GROUP
     while from < count && !report.is_full && wanted > 0 && !cancel.is_cancelled() {
         let end = std.num.min(from + group, count)
-        let steps: Vec<Span> = []
-        while from < end {
-            let to = std.num.min(from + FILES_PER_STEP, end)
-            steps.push(Span { from, to })
-            from = to
+        let found = std.tasks.for_n_bounded((end - from + FILES_PER_STEP - 1) / FILES_PER_STEP, WORKERS) { step =>
+            let first = from + step * FILES_PER_STEP
+            search_files(names, Span { from: first, to: std.num.min(first + FILES_PER_STEP, end) }, re, wanted)
         }
-        let found: Vec<Vec<Record>> = if steps.len() == 1 {
-            [search_files(names, steps[0], re, wanted)]
-        } else {
-            std.tasks.par_map_dynamic(steps, 1) { s => search_files(names, s, re, wanted) }
-        }
+        from = end
         for records in found { report.add(names, records) }
         group = std.num.min(group * 4, LAST_GROUP)
     }
