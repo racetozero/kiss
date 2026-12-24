@@ -1,0 +1,49 @@
+namespace sdk
+
+/// The settings without any file.
+priv fn plain_settings() -> coding.Settings { coding.Settings.from_layers(core.Json.object(), .None, "") }
+
+/// Runs `command` in `cwd` with `temp` as the directory for temporary files.
+priv fn shell_in(command: str, cwd: str, temp: str) -> BashResult needs { coding.Io } fails { ai.Error } {
+    let env = ai.Environment.empty("/nonexistent/kiss-tests")
+    env.vars.insert("TMPDIR", temp.clone())
+    let cancel = core.Cancel.new()
+    defer core.Cancel.release(move cancel)
+    let settings = plain_settings()
+    settings.shell_path = .Some("bash")
+    run_user_shell(env, settings, command, cwd, cancel, { _ => })?
+}
+
+test "large shell output keeps a tail and saves all bytes" {
+    provide { coding.Io, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("kiss-sdk")?
+        defer std.r#test.TempDir.close(move dir)?
+        let bytes = std.bytes.Bytes.with_capacity(32_768 * 9)
+        for _ in 0..32_768 { bytes.push_str("é日🙂") }
+        let text = bytes.into_str()?
+        std.sys.write_text("${dir.path()}/output.txt", text)?
+        let r = shell_in("cat output.txt", dir.path(), dir.path())?
+        let path = r.full_output_path ?? ""
+        let from = text.len() - MAX_INLINE_BYTES
+        while !text.is_char_boundary(from) { from += 1 }
+        assert r.exit_code == .Some(0)
+        assert r.truncated
+        assert path.starts_with("${dir.path()}/kiss-sdk-bash/")
+        assert std.sys.Fs.read_text(path)? == text
+        assert r.output == "${text[from..]}\n\n[output truncated. Full output: $path]"
+    }
+}
+
+test "unsaved full output keeps the tail" {
+    provide { coding.Io, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("kiss-sdk")?
+        defer std.r#test.TempDir.close(move dir)?
+        let file = "${dir.path()}/not-a-directory"
+        std.sys.write_text(file, "")?
+        let r = shell_in("printf '%070000d' 0", "/", file)?
+        assert r.truncated
+        assert r.full_output_path == .None
+        assert r.output.starts_with("0000")
+        assert r.output.ends_with("0\n\n[output truncated. Could not save the full output: Not a directory (os error 20). Free disk space or make the temporary directory $file writable.]")
+    }
+}

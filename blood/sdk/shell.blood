@@ -1,0 +1,115 @@
+/// Shell commands that the user asked for. The tool `bash` of the model reports a failed command as
+/// an error, so that the model reacts to it. A user wants the exit code as data.
+namespace sdk
+
+/// How much output a result holds. All of a longer output goes into a file.
+pub const MAX_INLINE_BYTES: u64 = 65_536
+
+/// What a shell command of the user gave.
+@derive(Eq)
+pub struct BashResult {
+    pub output: str
+    /// `.None` when a signal ended the command.
+    pub exit_code: Option<u8>
+    pub cancelled: bool
+    pub truncated: bool
+    pub full_output_path: Option<str>
+}
+
+/// The JSON object of the result.
+pub fn BashResult.dump(r: BashResult) -> str {
+    let out = std.bytes.Bytes.new()
+    ai.push_text(mut out, "{", "output", r.output)
+    if r.exit_code is .Some(code) { out.push_str(",\"exitCode\":$code") } else { out.push_str(",\"exitCode\":null") }
+    out.push_str(",\"cancelled\":${r.cancelled},\"truncated\":${r.truncated}")
+    if r.full_output_path is .Some(path) { ai.push_text(mut out, ",", "fullOutputPath", path) } else { out.push_str(",\"fullOutputPath\":null") }
+    out.push_byte('}')
+    out.into_str() ?? ""
+}
+
+/// The file with the whole output, or why there is none.
+priv struct Spill {
+    dir: str
+    path: str = ""
+    file: Option<std.os.Fd> = .None
+    error: Option<str> = .None
+}
+
+/// Runs `command` in `cwd` and hands over each piece of its output and errors. The shell and the
+/// prefix come from the settings.
+pub fn run_user_shell(env: ai.Environment, settings: coding.Settings, command: str, cwd: str, cancel: core.Cancel, on_update: str -> ()) -> BashResult needs { coding.Io } fails { ai.Error } {
+    // A blank setting is no setting.
+    let prefix: Option<str> = if settings.shell_command_prefix is .Some(p) && !ai.trim(p).is_empty() { .Some(p.clone()) } else { .None }
+    let shell = agent.Shell.new(env, settings.shell_path.clone(), prefix)
+    let temp = agent.Place.new(env, cwd).temp
+    let spill = Spill { dir: coding.join(temp, "kiss-sdk-bash") }
+    let tail = std.bytes.Bytes.new()
+    let done = try agent.run_shell(shell.command(command), cwd, cancel, .None) { piece =>
+        if piece.is_empty() { return }
+        if spill.path.is_empty() && spill.error is .None && tail.len() + piece.len() > MAX_INLINE_BYTES { open_spill(mut spill, tail) }
+        write_spill(mut spill, piece)
+        tail.push_bytes(piece)
+        // The file has the rest already. Moving the tail seldom keeps this cheap.
+        if tail.len() > 4 * MAX_INLINE_BYTES { tail.consume(tail.len() - MAX_INLINE_BYTES - 3) }
+        on_update(std.text.from_utf8_lossy(piece))
+    }
+    let Spill { path, file, error: save_error, .. } = move spill
+    if move file is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    let end = match done {
+        .Ok(end) => end
+        .Err(error) => {
+            if !path.is_empty() { std.sys.Fs.remove(path) ?? () }
+            fail error.clone()
+        }
+    }
+    let result = BashResult { output: "", exit_code: end.exit_code, cancelled: end.end is .Cancelled, truncated: false, full_output_path: .None }
+    if path.is_empty() && save_error is .None {
+        result.output = tail.into_str_lossy()
+        return result
+    }
+    // Three bytes more than fit, so that a character on the border decodes whole.
+    if tail.len() > MAX_INLINE_BYTES + 3 { tail.consume(tail.len() - MAX_INLINE_BYTES - 3) }
+    let text = tail.into_str_lossy()
+    let from = text.len().saturating_sub(MAX_INLINE_BYTES)
+    while !text.is_char_boundary(from) { from += 1 }
+    result.truncated = true
+    if save_error is .Some(why) {
+        result.output = "${text[from..]}\n\n[output truncated. Could not save the full output: $why. Free disk space or make the temporary directory $temp writable.]"
+    } else {
+        result.output = "${text[from..]}\n\n[output truncated. Full output: ${path}]"
+        result.full_output_path = .Some(path.clone())
+    }
+    result
+}
+
+/// Closes the file and puts `next` in its place.
+priv fn set_file(mut s: Spill, move next: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move std.mem.replace(mut s.file, move next) is .Some(old) { std.sys.Fs.close_quiet(move old) }
+}
+
+priv fn open_spill(mut s: Spill, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } {
+    let path = coding.join(s.dir, "${coding.new_uuid()}.log")
+    let opened = try {
+        coding.create_dir_all(s.dir)?
+        std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNew, 0o666)?
+    }
+    match move opened {
+        .Ok(fd) => {
+            set_file(mut s, .Some(move fd))
+            s.path = move path
+            write_spill(mut s, bytes)
+        }
+        .Err(e) => { s.error = .Some(ai.io_text(e)) }
+    }
+}
+
+/// A file that cannot take all of the output goes away.
+priv fn write_spill(mut s: Spill, bytes: [u8]) needs { std.sys.Fs } {
+    let .Some(fd) = s.file else { return }
+    let failed = (try std.sys.Fs.write_all(fd, bytes)).err()
+    let .Some(e) = failed else { return }
+    set_file(mut s, .None)
+    std.sys.Fs.remove(s.path) ?? ()
+    s.path = ""
+    s.error = .Some(ai.io_text(e))
+}

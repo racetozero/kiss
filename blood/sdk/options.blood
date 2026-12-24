@@ -1,0 +1,202 @@
+/// How a caller describes the session that it wants, and the start of that session: settings, the
+/// catalog of models, the choice of the model, project files, tools and the session file. It is the
+/// same start as the one of the command line, without its flags.
+namespace sdk
+
+/// What the package needs from the program root.
+pub bundle Io = { coding.Io, std.sys.SystemStdio, std.sys.Net.Live }
+
+/// Where the history comes from, and whether it is saved.
+@derive(Eq)
+pub enum SessionSource {
+    /// Nothing is saved. This is the default, because a library must not make files in the home
+    /// directory by itself.
+    InMemory
+    /// Entries that the caller keeps. Nothing is saved.
+    InMemoryEntries(Vec<coding.SessionEntry>)
+    /// A new session file.
+    Create
+    /// The most recent session of the working directory.
+    ContinueRecent
+    Open(str)
+    /// A copy of a session file.
+    Fork(str)
+}
+
+/// Reads the session option of the bindings: `in-memory` (also when absent), `create`, `continue`,
+/// `open:<path>` or `fork:<path>`.
+pub fn SessionSource.parse(spec: Option<str>) -> SessionSource fails { ai.Error } {
+    let .Some(text) = spec else { return .InMemory }
+    match text {
+        "in-memory" => .InMemory
+        "create" => .Create
+        "continue" => .ContinueRecent
+        _ => {
+            if text.starts_with("open:") { return .Open(text[5..].clone()) }
+            if text.starts_with("fork:") { return .Fork(text[5..].clone()) }
+            fail ai.Error.new("session must be 'in-memory', 'create', 'continue', 'open:<path>', or 'fork:<path>', got ${std.text.fmt_quoted(text)}")
+        }
+    }
+}
+
+/// Everything that makes a session. Only `cwd` has no default.
+pub struct SessionOptions {
+    /// The directory for tools, project settings and project files. It is made when it is missing.
+    pub cwd: str
+    /// The directory of the process, when it is another one.
+    pub process_dir: Option<str> = .None
+    /// A pattern such as `anthropic/claude-opus-5-5` or `gpt-5`.
+    pub model: Option<str> = .None
+    /// Looks for the model with this provider only.
+    pub provider: Option<str> = .None
+    /// The setting decides when it is absent, and then `off`.
+    pub thinking_level: Option<ai.ThinkingLevel> = .None
+    /// The key for the provider of the model. Saved credentials do not count then.
+    pub api_key: Option<str> = .None
+    /// Another `models.json` than the one of the user.
+    pub models_file: Option<str> = .None
+    /// The names of the built-in tools. Without a list they are the four defaults.
+    pub tools: Option<Vec<str>> = .None
+    /// Names that go away after that.
+    pub exclude_tools: Vec<str> = []
+    pub no_tools: bool = false
+    /// Tools that a layer of `agent.Tools` of the caller runs.
+    pub custom_tools: Vec<agent.ToolSpec> = []
+    /// MCP servers for this session only.
+    pub mcp_servers: Vec<McpServer> = []
+    /// Replaces the system prompt.
+    pub system_prompt: Option<str> = .None
+    pub append_system_prompt: Option<str> = .None
+    pub session: SessionSource = .InMemory
+    /// The folder with the session files.
+    pub session_dir: Option<str> = .None
+    pub session_name: Option<str> = .None
+    /// Replaces the settings of the files.
+    pub settings: Option<coding.Settings> = .None
+    /// Loads skills, prompts and MCP servers of the project, which can run its code. Without this
+    /// and without `ignore_project_files` the saved decision of the user counts.
+    pub trust_project_files: bool = false
+    /// Never loads the files of the project. `trust_project_files` wins over it.
+    pub ignore_project_files: bool = false
+    /// Does not look for `AGENTS.md` and the like.
+    pub no_context_files: bool = false
+    /// How many events wait for each subscriber.
+    pub event_capacity: u64 = 1024
+}
+
+/// What [[SessionOptions.build]] made. It goes back with [[BuiltSession.release]].
+pub struct BuiltSession {
+    pub engine: coding.Engine
+    pub agent: coding.AgentSession
+    pub mcp: Option<McpHost>
+}
+
+pub fn BuiltSession.release(move b: BuiltSession) needs { coding.Io } {
+    let BuiltSession { engine, agent: session, mcp } = move b
+    session.release()
+    if move mcp is .Some(host) { host.release() }
+    engine.release()
+}
+
+/// Makes the session. It does not run anything yet.
+pub fn SessionOptions.build(o: SessionOptions, env: ai.Environment) -> BuiltSession needs { coding.Io, std.sys.Stdio } fails { ai.Error } {
+    coding.create_dir_all(o.cwd) catch { e => fail coding.io_error(e).context("create working directory ${o.cwd}") }
+    let (trusted, settings) = trust_and_settings(o, env)
+    let client = ai.Client.new(env.clone())
+    let registry = ai.Registry.load(client, o.models_file)
+    let engine = coding.Engine.new(move client, move registry)
+    let prepared = try prepare(o, env, engine, trusted, settings)
+    match move prepared {
+        .Err(error) => {
+            engine.release()
+            fail error
+        }
+        .Ok(p) => {
+            let Prepared { setup, mcp } = move p
+            let session = coding.AgentSession.new(engine, move setup)
+            BuiltSession { engine, agent: session, mcp }
+        }
+    }
+}
+
+priv struct Prepared { setup: coding.SessionSetup, mcp: Option<McpHost> }
+
+priv fn prepare(o: SessionOptions, env: ai.Environment, e: coding.Engine, trusted: bool, settings: coding.Settings) -> Prepared needs { coding.Io, std.sys.Stdio } fails { ai.Error } {
+    if !e.registry.problems.is_empty() {
+        // A file that the caller named must be valid. A fault in the user's own is only reported.
+        if o.models_file is .Some(_) { fail ai.Error.new(std.text.join(e.registry.problems, "\n")) }
+        for problem in e.registry.problems { std.sys.Stdio.eprintln("warning: $problem") }
+    }
+    let request = coding.ModelRequest { pattern: o.model.clone(), provider: o.provider.clone(), api_key_given: o.api_key is .Some(_) }
+    let found = coding.choose_model(e.client, request, settings, e.registry)?
+    let .Some(chosen) = move found else { fail ai.Error.new("no model available: pass `model`, or configure a credential such as ANTHROPIC_API_KEY") }
+
+    let context: Vec<coding.ContextFile> = if o.no_context_files { [] } else { coding.discover_context_files(env, o.cwd) }
+    let skills = coding.discover_skills(env, o.cwd, trusted, [])
+    let names = select_tool_names(o.tools, o.exclude_tools, o.no_tools, settings.default_tools)
+    let mcp = connect_mcp(o, env, trusted, mut names, settings.default_tools)?
+    let kit = coding.Toolkit.new(env, o.cwd, o.process_dir ?? o.cwd, settings)
+    let tools = build_tools(names, kit, mcp)
+    for spec in o.custom_tools { tools.push(coding.SessionTool.host(spec.clone())) }
+    let files = coding.system_prompt_files(env, o.cwd, trusted)
+    let system_prompt = coding.build_system_prompt(coding.SystemPromptOptions {
+        custom_prompt: if o.system_prompt is .Some(_) { o.system_prompt.clone() } else { files.replace.clone() }
+        append: files.append_after(o.append_system_prompt)
+        selected_tools: move names
+        cwd: o.cwd.clone()
+        context_files: move context
+        skills: move skills
+    })
+    let opened = try open_manager(o, env, settings)
+    let manager = match move opened {
+        .Ok(m) => move m
+        .Err(error) => {
+            if move mcp is .Some(host) { host.release() }
+            fail error
+        }
+    }
+    if o.session_name is .Some(name) { let _ = manager.append_session_info(name) }
+    let (model, thinking) = coding.model_for_session(e.client, request, o.thinking_level, move chosen, manager, settings, e.registry)
+    let api_key: Option<(str, str)> = if o.api_key is .Some(key) { .Some((model.provider.clone(), key.clone())) } else { .None }
+    Prepared { setup: coding.SessionSetup { manager, settings: settings.clone(), system_prompt, model, thinking, tools, kit, api_key, can_delegate: !o.no_tools }, mcp }
+}
+
+/// The connections to the MCP servers of the configuration and of the caller, when the tool `mcp`
+/// is among `names`. It also adds the name when nothing speaks against it.
+priv fn connect_mcp(o: SessionOptions, env: ai.Environment, trusted: bool, mut names: Vec<str>, defaults: Option<Vec<str>>) -> Option<McpHost> needs { coding.Io } fails { ai.Error } {
+    if o.no_tools { return .None }
+    let loaded = load_mcp(env, o.cwd, trusted, o.mcp_servers)?
+    if loaded.enabled_count() == 0 {
+        names.retain { name => name != "mcp" }
+        return .None
+    }
+    // A list of tools is exact here. Only the command line keeps MCP beside `--tools`.
+    if o.tools is .None && defaults is .None && !matches_any(o.exclude_tools, "mcp") && !names.contains("mcp") { names.push("mcp") }
+    if !names.contains("mcp") { return .None }
+    .Some(McpHost.new(env, move loaded)?)
+}
+
+/// The folder in which sessions with these options are saved.
+pub fn SessionOptions.sessions_directory(o: SessionOptions, env: ai.Environment) -> str needs { std.sys.Fs } { coding.session_dir(env, o.session_dir, trust_and_settings(o, env).1.session_dir) }
+
+priv fn trust_and_settings(o: SessionOptions, env: ai.Environment) -> (bool, coding.Settings) needs { std.sys.Fs } {
+    let choice: Option<bool> = if o.trust_project_files { .Some(true) } else if o.ignore_project_files { .Some(false) } else { .None }
+    let trusted = coding.is_trusted(env, o.cwd, choice)
+    let settings = if o.settings is .Some(given) { given.clone() } else { coding.Settings.load(env, o.cwd, trusted) }
+    (trusted, settings)
+}
+
+priv fn open_manager(o: SessionOptions, env: ai.Environment, settings: coding.Settings) -> coding.SessionManager needs { coding.Io } fails { ai.Error } {
+    let dir = coding.session_dir(env, o.session_dir, settings.session_dir)
+    match o.session {
+        .InMemory => coding.SessionManager.in_memory(o.cwd, dir)
+        .InMemoryEntries(entries) => coding.SessionManager.in_memory_with_entries(o.cwd, dir, entries.clone())
+        .Create => coding.SessionManager.create(o.cwd, dir)
+        .ContinueRecent => {
+            let list = coding.SessionList.new()
+            coding.SessionManager.continue_recent(mut list, o.cwd, dir, .Page)?
+        }
+        .Open(path) => coding.SessionManager.open_in(path, dir, .Page)?
+        .Fork(path) => coding.SessionManager.fork_from(path, o.cwd, dir)?
+    }
+}
