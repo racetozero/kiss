@@ -264,7 +264,9 @@ class Session:
     def key(self, *names: str) -> None:
         for name in names:
             self.write(key_bytes(name))
-            self.settle()
+            # An Escape that the program reads together with the next key means Alt and that key. On a
+            # machine that stalls, a short silence does not show that it was read.
+            self.settle(0.8 if name == "escape" else 0.15)
 
     def paste(self, text: str) -> None:
         self.write(b"\x1b[200~" + text.encode() + b"\x1b[201~")
