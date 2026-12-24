@@ -1,0 +1,618 @@
+namespace coding
+
+/// How many entries are in memory. The rest is read from the file.
+priv fn resident_entries(m: SessionManager) -> u64 {
+    let n: u64 = 0
+    for slot in m.slots { n += slot.entry.len() }
+    n
+}
+
+/// Everything that a caller can see, so that a paged session can be compared with a resident one.
+priv fn observable(mut m: SessionManager) -> str needs { Io } fails { ai.Error } {
+    let out = std.bytes.Bytes.new()
+    write_messages(m.context_messages(), mut out)
+    out.push_str("\ncount ${m.context_message_count()}\n")
+    let (model, thinking) = m.session_settings()
+    out.push_str(if model is .Some(pair) { "${pair.0}/${pair.1}" } else { "no model" })
+    out.push_str(if thinking is .Some(l) { l.as_str() } else { "no level" })
+    out.push_str("\nname ${m.session_name() ?? "none"}\nusage ")
+    m.usage_totals().write_json(mut out)
+    for i in m.branch_positions(.None) {
+        out.push_byte('\n')
+        m.with_entry(i) { e => e.write_json(mut out) }?
+    }
+    out.push_str("\nentries")
+    for i in 0..m.entry_count() {
+        out.push_byte('\n')
+        m.with_entry(i) { e => e.write_json(mut out) }?
+        if m.label_of(m.info(i).id) is .Some(l) { out.push_str(" label $l") }
+    }
+    out.push_str("\nleaf ${m.leaf ?? "none"} ${m.latest_compaction_ms() ?? 0}")
+    out.into_str() ?? ""
+}
+
+priv struct Dice { seed: u64 }
+
+@overflow(wrap)
+priv fn roll(mut d: Dice, bound: u64) -> u64 {
+    d.seed ^= d.seed << 13
+    d.seed ^= d.seed >> 7
+    d.seed ^= d.seed << 17
+    d.seed % bound
+}
+
+/// Runs 120 random operations on a saved session. After each one, a session in memory with the same
+/// entries must show the same, and the file must hold exactly the session.
+priv fn random_session(seed: u64, dir: str) -> bool needs { Io } fails { ai.Error } {
+    let paged_somewhere = false
+    let paged = SessionManager.create("/work", dir)
+    let dice = Dice { seed: std.u64.wrapping_mul(seed, 0x9e37_79b9_7f4a_7c15) | 1 }
+    for step in 0u64..120 {
+        let ids = [slot.id.clone() for slot in paged.slots]
+        let n = ids.len()
+        match roll(mut dice, 12) {
+            0 | 1 | 2 | 3 => { let _ = paged.append_message(user("question $step")) }
+            4 | 5 => {
+                let a = reply("anthropic", "m", "answer $step")
+                a.content = [.Thinking(ai.ThinkingContent { thinking: "plan $step" }), ai.ContentBlock.text("answer $step")]
+                a.usage.input = step
+                a.usage.cost.total = step.to_f64() / 7.0
+                let _ = paged.append_message(.Assistant(move a))
+            }
+            6 => {
+                let tail = paged.context_messages()
+                if tail.len() > 2 { tail.drop_front(tail.len() - 2) }
+                let _ = paged.append_compaction("summary $step", 10, move tail, .None, .None)
+            }
+            7 if n > 0 => paged.branch(ids[roll(mut dice, n)])?
+            8 if n > 0 => {
+                let from = paged.leaf.clone() ?? ids[0].clone()
+                let target: Option<str> = if roll(mut dice, 3) > 0 { .Some(ids[roll(mut dice, n)].clone()) } else { .None }
+                let _ = paged.branch_with_summary(target, from, "left", .None, .None)?
+            }
+            9 if n > 0 => {
+                let _ = paged.append_label(ids[roll(mut dice, n)], .Some("label $step"))
+                let _ = paged.append_session_info("name $step")
+            }
+            10 if n > 0 => {
+                let leaf = paged.leaf.clone()
+                let path = paged.file ?? ""
+                paged = SessionManager.open_in(path, dir, if roll(mut dice, 2) == 0 { .Page } else { .Hold })?
+                if roll(mut dice, 2) == 0 { paged.release_history() }
+                // A reopened session continues from its last entry.
+                if leaf is .Some(id) { paged.branch(id)? }
+            }
+            11 => {
+                if roll(mut dice, 4) == 0 {
+                    paged = paged.fork_active_branch(.None, true)?
+                } else {
+                    // A failed write makes the next append write the whole file.
+                    paged.save_error = .Some("injected")
+                    let _ = paged.append_message(user("after failure $step"))
+                    if paged.save_error is .Some(why) { fail ai.Error.new("step $step: $why") }
+                }
+            }
+            _ => {}
+        }
+        if resident_entries(paged) < paged.entry_count() { paged_somewhere = true }
+        let entries: Vec<SessionEntry> = []
+        for i in 0..paged.entry_count() { entries.push(paged.with_entry(i) { e => e.clone() }?) }
+        let resident = SessionManager.in_memory_with_entries("/work", dir, move entries)
+        if paged.leaf is .Some(leaf) { resident.branch(leaf)? } else { resident.reset_leaf() }
+        if observable(mut paged)? != observable(mut resident)? { fail ai.Error.new("seed $seed step $step differs") }
+        if paged.entry_count() > 0 && paged.to_jsonl()? != read_back(paged.file ?? "") { fail ai.Error.new("seed $seed step $step: the file differs") }
+    }
+    paged_somewhere
+}
+
+test "paged sessions match resident sessions" (seed: u64) {
+    provide { Io, std.sys.SystemEnv, NoSync } {
+        let paged_somewhere = false
+        // The cases 0 to 7 cover the twelve seeds of the Rust test.
+        for own in [seed + 1, seed + 9] {
+            if own <= 12 { in_dir({ dir => if random_session(own, dir)? { paged_somewhere = true } })? }
+        }
+        assert paged_somewhere
+    }
+}
+
+test "compacted history leaves memory and reads back" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let m = SessionManager.create("/work", dir)
+            let first = m.append_message(user("old work 0"))
+            for i in 1u64..100 { let _ = m.append_message(user("old work $i")) }
+            let _ = m.append_compaction("done", 1, [], .None, .None)
+            let _ = m.append_message(user("new"))
+            assert m.entry_count() == 102
+            // Only the context stays.
+            assert resident_entries(m) == 2
+            let reopened = SessionManager.open_in(m.file ?? "", dir, .Hold)?
+            // A session opened for showing holds its history.
+            assert resident_entries(reopened) == 102
+            reopened.release_history()
+            assert resident_entries(reopened) == 2
+            assert reopened.with_message(first) { x => text_of(x) }? == .Some("old work 0")
+            assert reopened.context_message_count() == 2
+            assert resident_entries(SessionManager.open_in(m.file ?? "", dir, .Page)?) == 2
+        })?
+    }
+}
+
+priv fn message_line(id: str, above: str, text: str) -> str {
+    "{\"type\":\"message\",\"id\":\"$id\",\"parentId\":$above,\"timestamp\":\"2026-01-01T00:00:00Z\",\"message\":{\"role\":\"user\",\"content\":\"$text\",\"timestamp\":0}}\n"
+}
+
+test "a legacy compaction keeps its kept entries in memory" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let path = "$dir/legacy.jsonl"
+            put(path, std.text.join([
+                "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"cwd\":\"/work\"}\n"
+                message_line("a", "null", "dropped")
+                message_line("b", "\"a\"", "kept")
+                "{\"type\":\"compaction\",\"id\":\"c\",\"parentId\":\"b\",\"timestamp\":\"2026-01-01T00:00:00Z\",\"summary\":\"earlier\",\"tokensBefore\":1,\"firstKeptEntryId\":\"b\"}\n"
+                message_line("d", "\"c\"", "after")
+            ], ""))?
+            for history in [History.Hold, History.Page] {
+                let m = SessionManager.open_in(path, dir, history)?
+                m.release_history()
+                // The entries b, c and d stay in memory.
+                assert resident_entries(m) == 3
+                assert [text_of(x) for x in m.context_messages()] == ["summary:earlier", "kept", "after"]
+                assert m.with_message("a") { x => text_of(x) }? == .Some("dropped")
+            }
+        })?
+    }
+}
+
+/// Two processes can append to one session file, for example two terminals that continue it. Each
+/// must find its own lines.
+test "appends from another process do not move saved lines" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let first = SessionManager.create("/work", dir)
+            let _ = first.append_message(user("start"))
+            let path = first.file ?? ""
+            let second = SessionManager.open_in(path, dir, .Page)?
+            let mine: Vec<str> = []
+            for i in 0u64..20 {
+                mine.push(first.append_message(user("first $i")))
+                let _ = second.append_message(user("second $i ${"x".repeat(i)}"))
+            }
+            let _ = first.append_compaction("done", 1, [], .None, .None)
+            assert resident_entries(first) < first.entry_count()
+            for i in 0..mine.len() { assert first.with_message(mine[i]) { x => text_of(x) }? == .Some("first $i") }
+            // Writing the whole file after a failed write copies the right lines.
+            assert first.relocation is .Some(_)
+            first.save_error = .Some("injected")
+            let _ = first.append_message(user("after"))
+            assert first.save_error is .None
+            let reopened = SessionManager.open_in(path, dir, .Hold)?
+            assert reopened.to_jsonl()? == first.to_jsonl()?
+        })?
+    }
+}
+
+/// Another program can rewrite the session file, for example with another format or more lines.
+test "a rewritten session file is read again" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let m = SessionManager.create("/work", dir)
+            let ids: Vec<str> = []
+            for i in 0u64..30 { ids.push(m.append_message(user("old $i"))) }
+            let _ = m.append_compaction("done", 1, [], .None, .None)
+            assert resident_entries(m) < m.entry_count()
+            let path = m.file ?? ""
+            // Every offset moves: an unknown record first, and an empty line after each line.
+            let rewritten = "{\"type\":\"note\",\"text\":\"added by an editor\"}\n\n"
+            for line in read_back(path).lines() { rewritten.push("${line.replace("old 7", "old 7 (edited)")}\n\n") }
+            put("$dir/rewrite.tmp", rewritten)?
+            std.sys.Fs.rename("$dir/rewrite.tmp", path) catch { e => fail io_error(e) }
+            for i in 0..ids.len() {
+                assert m.with_message(ids[i]) { x => text_of(x) }? == .Some(if i == 7 { "old 7 (edited)" } else { "old $i" })
+            }
+            // Appends after the change are found too, and the file stays whole.
+            let new = m.append_message(user("new"))
+            let _ = m.append_compaction("again", 1, [], .None, .None)
+            assert m.get_entry(new)? is .Some(_) && m.get_entry(ids[0])? is .Some(_)
+            m.save_error = .Some("injected")
+            let _ = m.append_message(user("after"))
+            assert m.save_error is .None
+            assert SessionManager.open_in(path, dir, .Hold)?.entry_count() == m.entry_count()
+        })?
+    }
+}
+
+test "a changed session file is reported not misread" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let m = SessionManager.create("/work", dir)
+            let old = m.append_message(user("old"))
+            let leaf = m.append_compaction("done", 1, [], .None, .None)
+            // Another program cuts the file.
+            put(m.file ?? "", read_back(m.file ?? "")[..10])?
+            let why = (try m.get_entry(old)).err()
+            assert if why is .Some(e) { e.full().contains("no longer in") } else { false }
+            // A move into history that cannot be read keeps the leaf.
+            assert (try m.branch(old)).is_err()
+            assert m.leaf == .Some(leaf)
+            assert m.context_message_count() == 1
+        })?
+    }
+}
+
+test "linear appends build context" {
+    provide { Io } {
+        let m = memory_session()
+        let _ = m.append_message(user("one"))
+        let _ = m.append_message(user("two"))
+        assert m.build_session_context().messages.len() == 2
+    }
+}
+
+test "usage totals include saved provider operations" {
+    provide { Io } {
+        let m = memory_session()
+        let answer = reply("openai", "gpt-test", "")
+        answer.usage = ai.Usage { input: 20, cache_read: 80, cache_read_available: true }
+        let _ = m.append_message(.Assistant(move answer))
+        let _ = m.append_compaction("summary", 100, [], .Some(ai.Usage { input: 10 }), .None)
+        let totals = m.usage_totals()
+        assert totals.input == 30 && totals.cache_read == 80 && totals.cache_read_available
+    }
+}
+
+/// The missing directory of the session at `path`.
+priv fn missing_in(path: str, dir: str) -> str needs { Io } fails { ai.Error } {
+    let m = SessionManager.open_in(path, dir, .Page)?
+    if m.missing_cwd() is .Some(gone) { gone.to_owned() } else { "none" }
+}
+
+test "a session whose folder is gone can continue or fork elsewhere" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let old = "$dir/renamed-away"
+            let here = "$dir/here"
+            let sessions = "$dir/sessions"
+            put("$old/x", "")?
+            put("$here/x", "")?
+            let original = SessionManager.create(old, sessions)
+            let _ = original.append_message(user("one"))
+            let path = original.file ?? ""
+            assert missing_in(path, sessions)? == "none"
+            std.sys.Fs.remove_tree(old) catch { e => fail io_error(e) }
+
+            let reopened = SessionManager.open_in(path, sessions, .Hold)?
+            assert reopened.missing_cwd() == .Some(old)
+            reopened.continue_in(here)
+            assert reopened.cwd() == here
+            let _ = reopened.append_message(user("two"))
+            // To continue does not save the choice.
+            assert missing_in(path, sessions)? == old
+
+            let fork = SessionManager.fork_from(path, here, sessions)?
+            assert fork.session_id() != reopened.session_id()
+            assert fork.cwd() == here
+            assert fork.context_messages().len() == 2
+            assert fork.missing_cwd() is .None
+        })?
+    }
+}
+
+test "batched messages with info persist as one branch" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let m = SessionManager.create("$dir/project", "$dir/sessions")
+            m.append_messages_with_session_info([user("one"), assistant("test", "test", "two")], "imported")
+            let reopened = SessionManager.open_in(m.file ?? "", "$dir/sessions", .Hold)?
+            assert reopened.entry_count() == 3
+            assert reopened.branch_positions(.None).len() == 3
+            assert reopened.session_name() == .Some("imported")
+        })?
+    }
+}
+
+test "branching moves leaf" {
+    provide { Io } {
+        let m = memory_session()
+        let a = m.append_message(user("a"))
+        let _ = m.append_message(user("b"))
+        m.branch(a)?
+        let c = m.append_message(user("c"))
+        assert m.branch_ids(.None) == [a.clone(), c]
+        assert m.children(.Some(a)).len() == 2
+        assert m.context_message_count() == 2
+    }
+}
+
+test "a session opened from another folder saves new sessions in the session dir" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let source = SessionManager.create("$dir/project", "$dir/elsewhere")
+            let _ = source.append_message(user("hello"))
+            let opened = SessionManager.open_in(source.file ?? "", "$dir/sessions", .Hold)?
+            let sibling = opened.create_sibling()
+            let _ = sibling.append_message(user("next"))
+            assert (sibling.file ?? "").starts_with("$dir/sessions/")
+        })?
+    }
+}
+
+test "branch summary can move to root" {
+    provide { Io } {
+        let m = memory_session()
+        let first = m.append_message(user("first"))
+        let second = m.append_message(user("second"))
+        assert [text_of(x) for x in m.branch_messages_after(second, .Some(first))?] == ["second"]
+        let summary = m.branch_with_summary(.None, second, "old work", .None, .None)?
+        assert m.leaf == .Some(summary.clone())
+        let .Some(e) = m.get_entry(summary)? else { return }
+        assert e.parent_id is .None
+        assert m.context_message_count() == 1
+    }
+}
+
+test "compaction with retained tail replaces history" {
+    provide { Io } {
+        let m = memory_session()
+        let _ = m.append_message(user("old1"))
+        let _ = m.append_message(user("old2"))
+        let _ = m.append_compaction("summary of old", 5000, [user("kept")], .None, .None)
+        let _ = m.append_message(user("new"))
+        assert [text_of(x) for x in m.context_messages()] == ["summary:summary of old", "kept", "new"]
+        assert m.context_message_count() == 3
+    }
+}
+
+test "empty summary checkpoint replays only verbatim history" {
+    provide { Io } {
+        let m = memory_session()
+        let _ = m.append_message(user("discarded"))
+        let _ = m.append_compaction("", 100, [user("verbatim")], .None, .None)
+        assert m.context_messages() == [user("verbatim")]
+        assert m.context_message_count() == 1
+    }
+}
+
+priv fn remote_details() -> core.Json {
+    json(r#"{"remoteCompaction":{"version":2,"provider":"openai-responses-compaction","implementation":"responses_compaction_v2","modelKey":"openai:openai-responses:gpt-test","replacementHistory":[{"type":"message","role":"user","content":[{"type":"input_text","text":"old request"}]},{"type":"compaction","encrypted_content":"opaque"}]}}"#)
+}
+
+test "matching openai model restores remote history and trailing turns" {
+    provide { Io } {
+        let m = memory_session()
+        let _ = m.append_message(user("old"))
+        let _ = m.append_compaction("portable summary", 2000, [user("local tail")], .None, .Some(remote_details()))
+        let _ = m.append_message(user("after compaction"))
+        let _ = m.append_message(assistant("openai", "gpt-test", "continued"))
+        let .Some(restored) = m.build_openai_compaction_context(openai_model()) else { return }
+        assert restored.replacement_history.len() == 2
+        assert restored.replacement_history[1].get_str("type") == .Some("compaction")
+        assert [text_of(x) for x in restored.messages] == ["after compaction", "continued"]
+    }
+}
+
+test "remote history drops other model turns but keeps current prompt" {
+    provide { Io } {
+        let m = memory_session()
+        let _ = m.append_compaction("portable summary", 2000, [], .None, .Some(remote_details()))
+        let _ = m.append_message(user("question for Claude"))
+        let _ = m.append_message(assistant("anthropic", "claude-test", "Claude answer"))
+        let _ = m.append_message(user("back to OpenAI"))
+        let .Some(restored) = m.build_openai_compaction_context(openai_model()) else { return }
+        assert [text_of(x) for x in restored.messages] == ["back to OpenAI"]
+        let other = openai_model()
+        other.id = "gpt-other"
+        assert m.build_openai_compaction_context(other) is .None
+    }
+}
+
+test "a failed write keeps the entry and the next write saves it" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let sessions = "$dir/sessions"
+            let m = SessionManager.create("$dir/proj", sessions)
+            // A file where the session directory should be makes the write fail.
+            put(sessions, "")?
+            let _ = m.append_message(user("first"))
+            assert m.entry_count() == 1
+            assert m.take_save_error() == .Some("Not a directory (os error 20)")
+            // A failure is reported once.
+            assert m.take_save_error() is .None
+            std.sys.Fs.remove(sessions) catch { e => fail io_error(e) }
+            let _ = m.append_message(user("second"))
+            assert SessionManager.open_in(m.file ?? "", sessions, .Hold)?.entry_count() == 2
+        })?
+    }
+}
+
+test "persist and reopen roundtrip" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let m = SessionManager.create("$dir/proj", "$dir/sessions")
+            let _ = m.append_message(user("persisted"))
+            let _ = m.append_session_info("my task")
+            let reopened = SessionManager.open_in(m.file ?? "", "$dir/sessions", .Hold)?
+            assert reopened.entry_count() == 2
+            assert reopened.session_name() == .Some("my task")
+            let list = SessionList.new()
+            let rows = list.list("$dir/proj", "$dir/sessions")
+            assert rows.len() == 1 && rows[0].name == .Some("my task")
+        })?
+    }
+}
+
+test "empty session is lazy and header only files are hidden" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let m = SessionManager.create("$dir/project", "$dir/sessions")
+            let path = m.file ?? ""
+            assert !exists(path)
+            let out = std.bytes.Bytes.new()
+            m.header.write_json(mut out)
+            out.push_byte('\n')
+            put("${parent(path) ?? ""}/legacy.jsonl", out.into_str() ?? "")?
+            let rows = SessionList.new()
+            assert rows.list("$dir/project", "$dir/sessions").len() == 0
+            let _ = m.append_message(user("first message"))
+            assert exists(path)
+            assert rows.list("$dir/project", "$dir/sessions").len() == 1
+        })?
+    }
+}
+
+test "child session records its parent" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let above = memory_session()
+            assert above.create_child().header.parent_session == .Some("session:${above.session_id()}")
+            let saved = SessionManager.create("$dir/project", "$dir/sessions")
+            let child = saved.create_child()
+            assert !exists(child.file ?? "")
+            let _ = child.append_message(user("child work"))
+            let reopened = SessionManager.open_in(child.file ?? "", "$dir/sessions", .Hold)?
+            assert reopened.header.parent_session == saved.file
+        })?
+    }
+}
+
+test "scalar count preserves legacy tail and hidden custom messages" {
+    provide { Io } {
+        let m = memory_session()
+        let _ = m.append_message(user("discarded"))
+        let kept = m.append_message(user("kept"))
+        let _ = m.append(.Compaction(Compaction { summary: "legacy summary", tokens_before: 100, first_kept_entry_id: .Some(kept) }))
+        let _ = m.append_custom("extension-state", .None)
+        let _ = m.append(.CustomMessage(CustomMessage { custom_type: "hidden", content: .Text(""), display: false }))
+        assert m.context_message_count() == 3
+        let messages = m.context_messages()
+        assert [text_of(x) for x in messages] == ["summary:legacy summary", "kept", "custom"]
+        assert messages[2] is .Custom(c) && !c.display
+    }
+}
+
+test "model and thinking tracked" {
+    provide { Io } {
+        let m = memory_session()
+        let _ = m.append_model_change("anthropic", "claude-sonnet-4-5")
+        let _ = m.append(.ThinkingLevelChange(.High))
+        let context = m.build_session_context()
+        assert context.model == .Some(("anthropic", "claude-sonnet-4-5"))
+        assert context.thinking_level == .Some(.High)
+        assert context.messages.len() == 0
+        let _ = m.append_compaction("", 0, [], .None, .None)
+        let (model, thinking) = m.session_settings()
+        assert model == .Some(("anthropic", "claude-sonnet-4-5")) && thinking == .Some(.High)
+        assert m.context_message_count() == 0
+    }
+}
+
+test "active branch fork excludes selected user message for editing" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let source = SessionManager.create("$dir/project", "$dir/sessions")
+            let first = source.append_message(user("first"))
+            let selected = source.append_message(user("selected"))
+            let _ = source.append_message(user("abandoned"))
+            let fork = source.fork_active_branch(.Some(selected), false)?
+            assert fork.leaf == .Some(first)
+            assert fork.entry_count() == 1
+            assert fork.session_id() != source.session_id()
+            assert fork.header.parent_session == source.file
+        })?
+    }
+}
+
+test "jsonl serialization reopens" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let source = memory_session()
+            let _ = source.append_message(user("portable"))
+            put("$dir/session.jsonl", source.to_jsonl()?)?
+            assert SessionManager.open_in("$dir/session.jsonl", dir, .Hold)?.entry_count() == 1
+        })?
+    }
+}
+
+test "in memory session restores external entries" {
+    provide { Io } {
+        let original = memory_session()
+        let id = original.append_message(user("restored"))
+        let .Some(e) = original.get_entry(id)? else { return }
+        let restored = SessionManager.in_memory_with_entries("/work", "/tmp", [move e])
+        assert restored.context_messages() == original.context_messages()
+        assert restored.leaf == original.leaf
+        assert !restored.is_persisted()
+    }
+}
+
+test "listing cache tracks append replacement and deletion" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let (cwd, sessions) = ("$dir/project", "$dir/sessions")
+            let list = SessionList.new()
+            let m = SessionManager.create(cwd, sessions)
+            let _ = m.append_message(user("first"))
+            let path = m.file ?? ""
+            for _ in 0u64..2 {
+                let rows = list.list(cwd, sessions)
+                assert rows[0].first_message == .Some("first") && rows[0].entry_count == 1
+            }
+            let _ = m.append_session_info("new name")
+            let rows = list.list(cwd, sessions)
+            assert rows[0].name == .Some("new name") && rows[0].entry_count == 2
+            let replacement = SessionManager.in_memory(cwd, sessions)
+            let _ = replacement.append_message(user("replacement"))
+            put("$dir/new", replacement.to_jsonl()?)?
+            std.sys.Fs.rename("$dir/new", path) catch { e => fail io_error(e) }
+            let after = list.list(cwd, sessions)
+            assert after[0].first_message == .Some("replacement") && after[0].name is .None && after[0].entry_count == 1
+            std.sys.Fs.remove(path) catch { e => fail io_error(e) }
+            assert list.list(cwd, sessions).len() == 0
+        })?
+    }
+}
+
+test "open repairs missing final newline before append" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let source = SessionManager.create("$dir/project", "$dir/sessions")
+            let _ = source.append_message(user("before repair"))
+            let path = source.file ?? ""
+            let text = read_back(path)
+            assert text.ends_with("\n")
+            put(path, text[..text.len() - 1])?
+            let reopened = SessionManager.open_in(path, "$dir/sessions", .Hold)?
+            let _ = reopened.append_message(user("after repair"))
+            let after = read_back(path)
+            assert after.ends_with("\n") && after.lines().len() == 3
+            for line in after.lines() { assert json(line).is_object() }
+            assert SessionManager.open_in(path, "$dir/sessions", .Hold)?.entry_count() == 2
+        })?
+    }
+}
+
+/// A process can stop in the middle of a line. The next append must not continue that line, or the
+/// new entry is lost with it.
+test "an append after a half written line starts its own line" {
+    provide { Io, std.sys.SystemEnv } {
+        in_dir({ dir =>
+            let source = SessionManager.create("$dir/project", "$dir/sessions")
+            let _ = source.append_message(user("saved"))
+            let path = source.file ?? ""
+            put(path, "${read_back(path)}{\"type\":\"mess")?
+            let reopened = SessionManager.open_in(path, "$dir/sessions", .Hold)?
+            assert reopened.entry_count() == 1 && reopened.warnings.len() == 1
+            assert reopened.warnings[0] == "skipping malformed session line: EOF while parsing a string at line 1 column 13"
+            let _ = reopened.append_message(user("next"))
+            let again = SessionManager.open_in(path, "$dir/sessions", .Hold)?
+            assert [text_of(x) for x in again.context_messages()] == ["saved", "next"]
+            assert again.to_jsonl()? == reopened.to_jsonl()?
+        })?
+    }
+}
+
+test "sibling of in memory session stays in memory" {
+    provide { Io } { assert !memory_session().create_sibling().is_persisted() }
+}

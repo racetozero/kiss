@@ -1,0 +1,14 @@
+namespace coding
+
+priv fn above(path: str) -> str { if parent(path) is .Some(p) { p.to_owned() } else { "none" } }
+priv fn name_of(path: str) -> str { if file_name(path) is .Some(n) { n.to_owned() } else { "none" } }
+
+test "paths split as in rust" {
+    assert above("/a/b") == "/a" && above("/a/b/") == "/a" && above("/a/./b/.") == "/a"
+    assert above("/a") == "/" && above("/") == "none" && above("") == "none" && above("a") == ""
+    assert name_of("/a/b.md/") == "b.md" && name_of("/a/..") == "none" && name_of("/") == "none"
+    assert ancestors("/a//b/c") == ["/a//b/c", "/a//b", "/a", "/"]
+    assert ancestors("a/b") == ["a/b", "a", ""]
+    assert has_extension("/x/a.tar.gz", "gz") && !has_extension("/x/.md", "md") && has_extension("a.md/", "md")
+    assert join("/a", "b/c") == "/a/b/c" && join("/a/", "b") == "/a/b" && join("/a", "/b") == "/b" && join("", "b") == "b"
+}
