@@ -1,0 +1,81 @@
+namespace mcp
+
+test "text limit keeps utf8 valid" {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..core.EXTERNAL_MAX_BYTES { b.push_str("é") }
+    let text = ai.join_text([limited(b.into_str_lossy())], "")
+    assert text.contains("truncated") && !text.contains("\u{fffd}")
+}
+
+test "required values are checked" {
+    let input = core.parse_json("{\"action\":\"search\",\"query\":\"files\",\"name\":\"\"}")?
+    assert required_text(input, "action")? == "search"
+    assert required_text(input, "query")? == "files"
+    let empty = try required_text(input, "name")
+    assert empty is .Err(e) && e.text == "MCP action needs `name`"
+}
+
+priv fn described(text: str) -> ServerEntry { ServerEntry { command: .Some("true"), description: .Some(text.clone()) } }
+
+test "server description reaches status and the tool description" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let text = "Team tickets and incidents\nignored second line"
+        let got = with_server({ _dir => described(text) }) { m, _dir =>
+            "${m.status()[0].description == .Some(text.clone())} ${m.spec().def.description.ends_with("\nServer `demo`: Team tickets and incidents")}"
+        }
+        assert got == "true true"
+    }
+}
+
+test "a heading line is skipped in the server summary" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_server({ _dir => described("Azure MCP server usage rules:\nUse it for Azure resources") }) { m, _dir =>
+            "${m.spec().def.description.ends_with("\nServer `demo`: Use it for Azure resources")}"
+        }
+        assert got == "true"
+    }
+}
+
+/// Runs one call through the layer, as the agent loop does.
+priv fn use_tool(m: Manager, client: ai.Client, cancel: core.Cancel, name: str, args: core.Json) -> str needs { Io, agent.Files, agent.Proc } {
+    provide { agent.Tools.None, Tools(m, client) } {
+        let got = try agent.Tools.execute(agent.Call { id: "1", name, args, cancel }, { _ => () })
+        match got {
+            .Ok(r) => "${r.is_error} ${r.output_text()} ${r.details.dump()}"
+            .Err(e) => e.full()
+        }
+    }
+}
+
+test "the layer runs its own tool and passes others on" {
+    provide { Io, std.sys.Env.Snapshot, agent.Files.Live, agent.Proc } {
+        let got = with_server({ dir => script(echo_script(), ["hi", "$dir/log"]) }) { m, dir =>
+            let client = ai.Client.new(ai.Environment.empty(dir))
+            let cancel = core.Cancel.new()
+            let call = core.parse_json("{\"action\":\"call\",\"server\":\"demo\",\"name\":\"echo\"}") ?? .Null
+            let first = use_tool(m, client, cancel, "mcp", call)
+            let other = use_tool(m, client, cancel, "web", call)
+            cancel.cancel()
+            let stopped = use_tool(m, client, cancel, "mcp", call)
+            cancel.release()
+            client.release()
+            "$first; ${other.starts_with("Tool web has no layer")}; $stopped"
+        }
+        assert got == "false hi {\"action\":\"call\",\"server\":\"demo\",\"name\":\"echo\",\"isError\":false,\"structuredContent\":null,\"meta\":null}; true; MCP tool call cancelled"
+    }
+}
+
+test "blocks become text and images" {
+    let blocks: Vec<core.Json> = [
+        core.parse_json("{\"type\":\"audio\",\"data\":\"AAAA\",\"mimeType\":\"audio/wav\"}")?
+        core.parse_json("{\"type\":\"resource_link\",\"uri\":\"file:///a\",\"name\":\"a\"}")?
+        shape_block(core.parse_json("{\"type\":\"resource\",\"resource\":{\"uri\":\"x:y\",\"text\":\"t\"},\"annotations\":{\"priority\":0.8}}")?) ?? .Null
+    ]
+    let text = provide { Io } {
+        let client = ai.Client.new(ai.Environment.empty("/home/u"))
+        let got = ai.join_text(convert_content(client, blocks), "|")
+        client.release()
+        got
+    }
+    assert text == "[MCP audio content: audio/wav; 4 base64 bytes]|MCP resource: a (file:///a)|{\n  \"resource\": {\n    \"uri\": \"x:y\",\n    \"text\": \"t\"\n  },\n  \"annotations\": {\n    \"priority\": 0.8\n  }\n}"
+}

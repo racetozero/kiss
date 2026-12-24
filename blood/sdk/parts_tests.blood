@@ -1,0 +1,103 @@
+/// The options, the events and the scripted provider on their own.
+namespace sdk
+
+test "the default session writes nothing to disk" { assert SessionOptions { cwd: "/work" }.session == SessionSource.InMemory }
+
+test "externally managed entries restore in memory" {
+    provide { coding.Io } {
+        let original = coding.SessionManager.in_memory("/work", "/nonexistent")
+        let _ = original.append_message(agent.AgentMessage.user("restored"))
+        let entries: Vec<coding.SessionEntry> = []
+        for i in 0..original.entry_count() { entries.push(original.with_entry(i) { e => e.clone() }?) }
+        let options = SessionOptions { cwd: "/work", session: .InMemoryEntries(entries) }
+        let restored = open_manager(options, ai.Environment.empty("/nonexistent"), plain_settings())?
+        assert restored.context_messages().len() == 1
+        assert !restored.is_persisted()
+    }
+}
+
+/// Why a session with these options does not start.
+priv fn build_error(options: SessionOptions, home: str) -> str needs { coding.Io, std.sys.Stdio } {
+    let built = options.build(ai.Environment.empty(home)) catch { error => return error.full() }
+    built.release()
+    ""
+}
+
+test "a missing model pattern is an error naming the pattern" {
+    provide { Io, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("kiss-sdk")?
+        defer std.r#test.TempDir.close(move temp)?
+        let dir = temp.path().clone()
+        assert build_error(SessionOptions { cwd: dir.clone(), model: .Some("definitely/not-a-model") }, dir).contains("definitely/not-a-model")
+    }
+}
+
+/// `SERVERS NAMES` for the tools of a session with one declared MCP server.
+priv fn mcp_with(options: SessionOptions, defaults: Option<Vec<str>>) -> str needs { coding.Io } fails { ai.Error } {
+    let names = select_tool_names(.None, [], false, defaults)
+    let servers = connect_mcp(options, ai.Environment.empty("${options.cwd}/home"), false, mut names, defaults)?
+    let count = servers.config.enabled_server_count()
+    servers.release()
+    let is_named: u64 = 0
+    for name in names { if name == "mcp" { is_named += 1 } }
+    "$count ${is_named}"
+}
+
+test "session mcp servers enable the mcp tool without writing configuration" {
+    provide { coding.Io, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("kiss-sdk")?
+        defer std.r#test.TempDir.close(move temp)?
+        let options = SessionOptions { cwd: temp.path().clone() }
+        options.mcp_servers.set("editor", mcp.ServerEntry { command: .Some("test-mcp") })
+        assert mcp_with(options, .None)? == "1 1"
+        assert !coding.exists("${options.cwd}/.mcp.json")
+        assert mcp_with(options, .Some([]))? == "0 0"
+        assert mcp_with(options, .Some(["read"]))? == "0 0"
+        assert mcp_with(options, .Some(["-mcp"]))? == "0 0"
+        assert mcp_with(options, .Some(["+mcp"]))? == "1 1"
+    }
+}
+
+test "the session option of the bindings names its source" {
+    assert SessionSource.parse(.None)? == SessionSource.InMemory
+    assert SessionSource.parse(.Some("continue"))? == SessionSource.ContinueRecent
+    assert SessionSource.parse(.Some("open:/a b"))? == SessionSource.Open("/a b")
+    assert (try SessionSource.parse(.Some("x\"y"))).err() == .Some(ai.Error.new("session must be 'in-memory', 'create', 'continue', 'open:<path>', or 'fork:<path>', got \"x\\\"y\""))
+}
+
+priv fn event_json(e: coding.SessionEvent) -> str {
+    let out = std.bytes.Bytes.new()
+    if e.write_json(mut out) { out.into_str() ?? "" } else { "" }
+}
+
+test "workflow outcomes have a controller owned json event" {
+    assert event_json(.WorkflowOutcome { run: .None, name: "audit", status: .Cancelled }) == "{\"type\":\"workflow_outcome\",\"run\":null,\"name\":\"audit\",\"status\":\"cancelled\"}"
+}
+
+test "reasoning effort changes have a public json event" {
+    assert event_json(.ReasoningEffortChanged { decision_model: "d1-ultra · Liquid", level: .Xhigh, generations: 2 }) == "{\"type\":\"reasoning_effort_changed\",\"decisionModel\":\"d1-ultra · Liquid\",\"level\":\"xhigh\",\"generations\":2}"
+}
+
+test "reasoning fallback reports the saved effort and cause" {
+    assert event_json(.ReasoningEffortFallback { level: .Medium, reason: "request timed out" }) == "{\"type\":\"reasoning_effort_fallback\",\"level\":\"medium\",\"reason\":\"request timed out\"}"
+}
+
+test "a tool call start names the tool so clients can show it immediately" {
+    let out = std.bytes.Bytes.new()
+    let call = ai.ToolCall { id: "call_1", name: "write", arguments: core.Json.object() }
+    agent.write_stream_event(.ToolCallStart { index: 1, call }, mut out)
+    assert out.to_str()? == "{\"type\":\"toolcall_start\",\"contentIndex\":1,\"id\":\"call_1\",\"toolName\":\"write\"}"
+}
+
+test "bash updates carry their request id" {
+    let out = std.bytes.Bytes.new()
+    shell_update(.Some("req-1"), "hello", mut out)
+    assert out.to_str()? == "{\"type\":\"bash_execution_update\",\"id\":\"req-1\",\"delta\":\"hello\"}"
+}
+
+test "text is split into several deltas" { assert split_text("abcdefgh", 4) == ["ab", "cd", "ef", "gh"] }
+
+test "short text still produces one chunk" {
+    assert split_text("a", 4) == ["a"]
+    assert split_text("", 4) == [""]
+}

@@ -1,0 +1,128 @@
+/// Saved sign-ins (`~/.kiss/agent/mcp-oauth.json`). An entry belongs to the URL that it was made for:
+/// credentials saved for another URL are removed, and never sent.
+namespace mcp
+
+/// What a server's authorization server gave us. `token` is its answer as it was, or `null`.
+priv struct Saved {
+    client_id: str
+    token: core.Json = .Null
+    granted_scopes: Vec<str> = []
+    /// Unix seconds.
+    received_at: Option<u64> = .None
+    issuer: Option<str> = .None
+}
+
+priv struct Store {
+    path: str
+    server: str
+    url: str
+}
+
+priv fn saved_to_json(s: Saved) -> core.Json {
+    let v = core.Json.object()
+    v.set_str("client_id", s.client_id)
+    v.set("token_response", s.token.clone())
+    v.set("granted_scopes", text_list(s.granted_scopes))
+    v.set("token_received_at", if s.received_at is .Some(n) { core.Json.from_u64(n) } else { .Null })
+    v.set("issuer", text_or_null(s.issuer))
+    v
+}
+
+priv fn saved_from_json(v: core.Json) -> Saved fails { ai.Error } {
+    if !v.is_object() { fail ai.wrong_type(v, "struct StoredCredentials") }
+    let s = Saved { client_id: ai.need_text(v, "client_id")? }
+    if ai.given(v, "token_response") is .Some(t) { s.token = read_token(t)? }
+    if v.get("granted_scopes") is .Some(x) { s.granted_scopes = as_text_list(x)? }
+    if ai.given(v, "token_received_at") is .Some(x) { s.received_at = .Some(ai.as_count(x)?) }
+    s.issuer = ai.opt_text(v, "issuer")?
+    s
+}
+
+/// The answer of a token endpoint, with its known members first and the type in lower case.
+priv fn read_token(v: core.Json) -> core.Json fails { ai.Error } {
+    let .Object(members) = v else { fail ai.wrong_type(v, "struct StandardTokenResponse") }
+    let out = core.Json.object()
+    out.set_str("access_token", ai.need_text(v, "access_token")?)
+    out.set_str("token_type", ai.need_text(v, "token_type")?.lower())
+    if ai.given(v, "expires_in") is .Some(x) { out.set("expires_in", core.Json.from_u64(ai.as_count(x)?)) }
+    if ai.given(v, "refresh_token") is .Some(x) { out.set_str("refresh_token", ai.as_text(x)?) }
+    if ai.given(v, "scope") is .Some(x) { out.set_str("scope", ai.as_text(x)?) }
+    for i in 0..members.len() {
+        if !(members.key_at(i) is "access_token" | "token_type" | "expires_in" | "refresh_token" | "scope") { out.set(members.key_at(i), members.value_at(i).to_owned()) }
+    }
+    out
+}
+
+/// Reads, changes and writes the file under its lock, so a save for one server cannot drop what
+/// another saved meanwhile. `change` gets the servers of the file and answers whether it changed
+/// them.
+priv fn update_store(s: Store, change: (mut core.Json) -> bool) needs { std.sys.Fs } fails { ai.Error } {
+    let path = s.path.clone()
+    ai.with_lock(path) {
+        let file = ai.read_json(path)? ?? core.Json.object()
+        let servers = if file.get("servers") is .Some(x) { x.to_owned() } else { core.Json.object() }
+        if change(mut servers) {
+            let out = core.Json.object()
+            out.set("servers", sorted_members(servers))
+            ai.write_private_json(path, out)?
+        }
+    }?
+}
+
+priv fn sorted_members(v: core.Json) -> core.Json {
+    let d: ai.Dict<core.Json> = ai.Dict { entries: [] }
+    if v is .Object(o) { for i in 0..o.len() { d.set(o.key_at(i), o.value_at(i).to_owned()) } }
+    let out = core.Json.object()
+    for pair in d.entries { out.set(pair.0, pair.1.clone()) }
+    out
+}
+
+priv fn load_saved(s: Store) -> Option<Saved> needs { std.sys.Fs } fails { ai.Error } {
+    let entry: core.Json = .Null
+    update_store(s) { mut servers =>
+        if servers.get(s.server) is .Some(x) { entry = x.to_owned() }
+        let is_foreign = !entry.is_null() && entry.get_str("serverUrl") != .Some(s.url)
+        if is_foreign {
+            let _ = servers.remove(s.server)
+            entry = .Null
+        }
+        is_foreign
+    }?
+    if entry.is_null() { return .None }
+    .Some(saved_from_json(ai.need(entry, "credentials")?)?)
+}
+
+priv fn save_login(s: Store, login: Saved) needs { std.sys.Fs } fails { ai.Error } {
+    update_store(s) { mut servers =>
+        let e = core.Json.object()
+        e.set_str("serverUrl", s.url)
+        e.set("credentials", saved_to_json(login))
+        servers.set(s.server, move e)
+        true
+    }?
+}
+
+priv fn clear_saved(s: Store) needs { std.sys.Fs } fails { ai.Error } {
+    update_store(s) { mut servers => servers.remove(s.server) is .Some(_) }?
+}
+
+priv fn store_of(client: ai.Client, server: str, url: str) -> Store fails { ai.Error } {
+    let .Some(dir) = client.env.agent_dir() else { fail ai.Error { text: "no home directory" } }
+    Store { path: std.path.join(dir, "mcp-oauth.json"), server: server.clone(), url: url.clone() }
+}
+
+/// Whether a sign-in is saved for the server at this URL.
+pub fn has_credentials(client: ai.Client, server: str, url: str) -> bool needs { std.sys.Fs } fails { ai.Error } {
+    let found = load_saved(store_of(client, server, url)?) catch { e => fail store_fault(e) }
+    found is .Some(_)
+}
+
+/// Removes the sign-in of a server, and answers whether there was one.
+pub fn logout(client: ai.Client, server: str, url: str) -> bool needs { std.sys.Fs } fails { ai.Error } {
+    let store = store_of(client, server, url)?
+    let found = load_saved(store) catch { e => fail store_fault(e) }
+    clear_saved(store) catch { e => fail store_fault(e) }
+    found is .Some(_)
+}
+
+priv fn store_fault(e: ai.Error) -> ai.Error { ai.Error { text: "Internal error: ${e.full()}" } }

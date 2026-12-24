@@ -4,7 +4,7 @@
 namespace sdk
 
 /// What the package needs from the program root.
-pub bundle Io = { coding.Io, std.sys.SystemStdio, std.sys.Net.Live }
+pub bundle Io = { coding.Io, mcp.Io, std.sys.SystemStdio, std.sys.Net.Live }
 
 /// Where the history comes from, and whether it is saved.
 @derive(Eq)
@@ -63,7 +63,7 @@ pub struct SessionOptions {
     /// Tools that a layer of `agent.Tools` of the caller runs.
     pub custom_tools: Vec<agent.ToolSpec> = []
     /// MCP servers for this session only.
-    pub mcp_servers: Vec<McpServer> = []
+    pub mcp_servers: ai.Dict<mcp.ServerEntry> = ai.Dict { entries: [] }
     /// Replaces the system prompt.
     pub system_prompt: Option<str> = .None
     pub append_system_prompt: Option<str> = .None
@@ -88,13 +88,13 @@ pub struct SessionOptions {
 pub struct BuiltSession {
     pub engine: coding.Engine
     pub agent: coding.AgentSession
-    pub mcp: Option<McpHost>
+    pub servers: mcp.Manager
 }
 
 pub fn BuiltSession.release(move b: BuiltSession) needs { coding.Io } {
-    let BuiltSession { engine, agent: session, mcp } = move b
+    let BuiltSession { engine, agent: session, servers } = move b
     session.release()
-    if move mcp is .Some(host) { host.release() }
+    servers.release()
     engine.release()
 }
 
@@ -112,14 +112,14 @@ pub fn SessionOptions.build(o: SessionOptions, env: ai.Environment) -> BuiltSess
             fail error
         }
         .Ok(p) => {
-            let Prepared { setup, mcp } = move p
+            let Prepared { setup, servers } = move p
             let session = coding.AgentSession.new(engine, move setup)
-            BuiltSession { engine, agent: session, mcp }
+            BuiltSession { engine, agent: session, servers }
         }
     }
 }
 
-priv struct Prepared { setup: coding.SessionSetup, mcp: Option<McpHost> }
+priv struct Prepared { setup: coding.SessionSetup, servers: mcp.Manager }
 
 priv fn prepare(o: SessionOptions, env: ai.Environment, e: coding.Engine, trusted: bool, settings: coding.Settings) -> Prepared needs { coding.Io, std.sys.Stdio } fails { ai.Error } {
     if !e.registry.problems.is_empty() {
@@ -134,9 +134,9 @@ priv fn prepare(o: SessionOptions, env: ai.Environment, e: coding.Engine, truste
     let context: Vec<coding.ContextFile> = if o.no_context_files { [] } else { coding.discover_context_files(env, o.cwd) }
     let skills = coding.discover_skills(env, o.cwd, trusted, [])
     let names = select_tool_names(o.tools, o.exclude_tools, o.no_tools, settings.default_tools)
-    let mcp = connect_mcp(o, env, trusted, mut names, settings.default_tools)?
+    let servers = connect_mcp(o, env, trusted, mut names, settings.default_tools)?
     let kit = coding.Toolkit.new(env, o.cwd, o.process_dir ?? o.cwd, settings)
-    let tools = build_tools(names, kit, mcp)
+    let tools = build_tools(names, kit, servers)
     for spec in o.custom_tools { tools.push(coding.SessionTool.host(spec.clone())) }
     let files = coding.system_prompt_files(env, o.cwd, trusted)
     let system_prompt = coding.build_system_prompt(coding.SystemPromptOptions {
@@ -151,29 +151,33 @@ priv fn prepare(o: SessionOptions, env: ai.Environment, e: coding.Engine, truste
     let manager = match move opened {
         .Ok(m) => move m
         .Err(error) => {
-            if move mcp is .Some(host) { host.release() }
+            servers.release()
             fail error
         }
     }
     if o.session_name is .Some(name) { let _ = manager.append_session_info(name) }
     let (model, thinking) = coding.model_for_session(e.client, request, o.thinking_level, move chosen, manager, settings, e.registry)
     let api_key: Option<(str, str)> = if o.api_key is .Some(key) { .Some((model.provider.clone(), key.clone())) } else { .None }
-    Prepared { setup: coding.SessionSetup { manager, settings: settings.clone(), system_prompt, model, thinking, tools, kit, api_key, can_delegate: !o.no_tools }, mcp }
+    Prepared { setup: coding.SessionSetup { manager, settings: settings.clone(), system_prompt, model, thinking, tools, kit, api_key, can_delegate: !o.no_tools }, servers }
 }
 
 /// The connections to the MCP servers of the configuration and of the caller, when the tool `mcp`
 /// is among `names`. It also adds the name when nothing speaks against it.
-priv fn connect_mcp(o: SessionOptions, env: ai.Environment, trusted: bool, mut names: Vec<str>, defaults: Option<Vec<str>>) -> Option<McpHost> needs { coding.Io } fails { ai.Error } {
-    if o.no_tools { return .None }
-    let loaded = load_mcp(env, o.cwd, trusted, o.mcp_servers)?
-    if loaded.enabled_count() == 0 {
+priv fn connect_mcp(o: SessionOptions, env: ai.Environment, trusted: bool, mut names: Vec<str>, defaults: Option<Vec<str>>) -> mcp.Manager needs { coding.Io } fails { ai.Error } {
+    if o.no_tools { return no_servers(env, o.cwd) }
+    let loaded = mcp.load_config(env, o.cwd, trusted)?
+    for pair in o.mcp_servers.entries {
+        pair.1.validate(pair.0)?
+        loaded.config.servers.set(pair.0, pair.1.clone())
+    }
+    if loaded.enabled_server_count() == 0 {
         names.retain { name => name != "mcp" }
-        return .None
+        return no_servers(env, o.cwd)
     }
     // A list of tools is exact here. Only the command line keeps MCP beside `--tools`.
     if o.tools is .None && defaults is .None && !matches_any(o.exclude_tools, "mcp") && !names.contains("mcp") { names.push("mcp") }
-    if !names.contains("mcp") { return .None }
-    .Some(McpHost.new(env, move loaded)?)
+    if !names.contains("mcp") { return no_servers(env, o.cwd) }
+    mcp.Manager.new(env, move loaded)?
 }
 
 /// The folder in which sessions with these options are saved.

@@ -19,7 +19,8 @@ struct bytes { char *data; size_t len, cap, from; };
 struct kc {
   CURLM *multi;
   CURL *easy;
-  struct curl_slist *headers;
+  struct curl_slist *headers, *pins;
+  char *pin; /* for the next request: HOST:PORT:ADDRESS[,ADDRESS] */
   struct bytes head, body, up;
   int32_t up_open, up_paused;
   int32_t fds[KC_SOCKS], masks[KC_SOCKS]; /* a mask carries its row's birth number above bit 1 */
@@ -151,7 +152,8 @@ void kc_end(struct kc *k) {
     k->easy = NULL;
   }
   curl_slist_free_all(k->headers);
-  k->headers = NULL;
+  curl_slist_free_all(k->pins);
+  k->headers = k->pins = NULL;
   k->head.len = k->head.from = k->body.len = k->body.from = k->up.len = k->up.from = 0;
   k->up_open = k->up_paused = 0;
   /* One large reply must not stay allocated for the life of the connection. */
@@ -167,7 +169,14 @@ void kc_free(struct kc *k) {
   free(k->head.data);
   free(k->body.data);
   free(k->up.data);
+  free(k->pin);
   free(k);
+}
+
+/* The next request uses these addresses for this host and asks no name server. */
+void kc_pin(struct kc *k, const char *entry) {
+  free(k->pin);
+  k->pin = strdup(entry);
 }
 
 /* `headers` holds one header per line. `body` must stay in place until `kc_end`. An empty `proxy`
@@ -193,6 +202,12 @@ int32_t kc_begin(struct kc *k, const char *url, const char *method, const char *
   int typed = 0;
   for (struct curl_slist *h = k->headers; h; h = h->next) typed |= !strncasecmp(h->data, "content-type:", 13);
   if (!typed) k->headers = curl_slist_append(k->headers, "Content-Type:");
+  if (k->pin) {
+    k->pins = curl_slist_append(NULL, k->pin);
+    free(k->pin);
+    k->pin = NULL;
+    curl_easy_setopt(e, CURLOPT_RESOLVE, k->pins);
+  }
   curl_easy_setopt(e, CURLOPT_URL, url);
   curl_easy_setopt(e, CURLOPT_NOSIGNAL, 1L);
   curl_easy_setopt(e, CURLOPT_NOPROGRESS, 1L);

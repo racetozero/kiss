@@ -45,6 +45,7 @@ priv fn unexpected(v: core.Json) -> str {
     }
 }
 
+/// The error of serde for a value of the wrong type.
 pub fn wrong_type(v: core.Json, expected: str) -> Error {
     Error { text: "invalid type: ${unexpected(v)}, expected $expected" }
 }
@@ -87,11 +88,13 @@ priv fn check_struct(v: core.Json, owner: str) fails { Error } {
     if !v.is_object() { fail wrong_type(v, "struct ${owner.split(" ")[0]}") }
 }
 
-priv fn as_text(x: core.Json) -> str from {} fails { Error } {
+/// The text of a string value, or the error of serde.
+pub fn as_text(x: core.Json) -> str from {} fails { Error } {
     if x is .Str(s) { s.clone() } else { fail wrong_type(x, "a string") }
 }
 
-priv fn as_count(x: core.Json) -> u64 fails { Error } {
+/// The value of an unsigned number, or the error of serde.
+pub fn as_count(x: core.Json) -> u64 fails { Error } {
     if x is .Int(n) && n < 0 { fail Error { text: "invalid value: integer `$n`, expected u64" } }
     let .Some(n) = x.as_u64() else { fail wrong_type(x, "u64") }
     n
@@ -102,6 +105,7 @@ priv fn as_number(x: core.Json) -> f64 fails { Error } {
     n
 }
 
+/// The value of a boolean, or the error of serde.
 pub fn as_flag(x: core.Json) -> bool fails { Error } {
     let .Some(b) = x.as_bool() else { fail wrong_type(x, "a boolean") }
     b

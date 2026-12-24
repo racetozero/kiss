@@ -8,7 +8,7 @@ pub struct Startup {
     /// The client and the catalog. The mode forks `engine.client.upkeep()` once.
     pub engine: coding.Engine
     pub session: coding.AgentSession
-    pub mcp: Option<sdk.McpHost>
+    pub servers: mcp.Manager
     pub settings: coding.Settings
     pub skills: Vec<coding.Skill>
     pub prompt_templates: Vec<coding.PromptTemplate>
@@ -23,9 +23,9 @@ pub struct Startup {
 }
 
 pub fn Startup.release(move u: Startup) needs { coding.Io } {
-    let Startup { engine, session, mcp, .. } = move u
+    let Startup { engine, session, servers, .. } = move u
     session.release()
-    if move mcp is .Some(host) { host.release() }
+    servers.release()
     engine.release()
 }
 
@@ -37,7 +37,7 @@ pub struct ReloadedRuntime {
     pub context_file_paths: Vec<str>
     pub tools: Vec<coding.SessionTool>
     pub kit: coding.Toolkit
-    pub mcp: Option<sdk.McpHost>
+    pub servers: mcp.Manager
     pub system_prompt: str
     /// Files that could not be read and were skipped.
     pub problems: Vec<str>
@@ -50,19 +50,24 @@ pub fn project_trusted(args: cmdline.Args, env: ai.Environment, cwd: str) -> boo
 pub fn session_dir(args: cmdline.Args, env: ai.Environment, settings: coding.Settings) -> str { coding.session_dir(env, args.session_dir, settings.session_dir) }
 
 /// The names of the tools for this run, and the MCP servers when the tool `mcp` is among them.
-priv fn configured_tools(args: cmdline.Args, env: ai.Environment, cwd: str, trusted: bool, settings: coding.Settings) -> (Vec<str>, Option<sdk.McpHost>) needs { coding.Io } fails { ai.Error } {
+priv fn configured_tools(args: cmdline.Args, env: ai.Environment, cwd: str, trusted: bool, settings: coding.Settings) -> (Vec<str>, mcp.Manager) needs { coding.Io } fails { ai.Error } {
     let allow: Option<Vec<str>> = if args.tools is .Some(_) { .Some(cmdline.split_csv(args.tools)) } else { .None }
     let exclude = cmdline.split_csv(args.exclude_tools)
     let names = sdk.select_tool_names(allow, exclude, args.no_tools, settings.default_tools)
-    if args.no_tools { return (move names, .None) }
-    let loaded = if args.no_mcp { sdk.LoadedMcp { servers: [] } } else { sdk.load_mcp(env, cwd, trusted, [])? }
-    if loaded.enabled_count() == 0 {
+    if args.no_tools { return (move names, sdk.no_servers(env, cwd)) }
+    if args.no_mcp {
         names.retain { name => name != "mcp" }
-        return (move names, .None)
+        return (move names, sdk.no_servers(env, cwd))
+    }
+    let loaded = mcp.load_config(env, cwd, trusted)?
+    if loaded.enabled_server_count() == 0 {
+        names.retain { name => name != "mcp" }
+        return (move names, sdk.no_servers(env, cwd))
     }
     if sdk.includes_mcp_by_default(allow, exclude, settings.default_tools) && !names.contains("mcp") { names.push("mcp") }
-    let host: Option<sdk.McpHost> = if names.contains("mcp") { .Some(sdk.McpHost.new(env, move loaded)?) } else { .None }
-    (move names, move host)
+    if !names.contains("mcp") { return (move names, sdk.no_servers(env, cwd)) }
+    let manager = mcp.Manager.new(env, move loaded)?
+    (move names, move manager)
 }
 
 pub fn reload_runtime(args: cmdline.Args, env: ai.Environment, cwd: str) -> ReloadedRuntime needs { coding.Io } fails { ai.Error } {
@@ -77,9 +82,9 @@ pub fn reload_runtime(args: cmdline.Args, env: ai.Environment, cwd: str) -> Relo
     let (templates, problems): (Vec<coding.PromptTemplate>, Vec<str>) = if args.no_prompt_templates { ([], []) } else { coding.discover_prompts(env, cwd, trusted, args.prompt_templates) }
 
     let files = coding.system_prompt_files(env, cwd, trusted)
-    let (tool_names, mcp) = configured_tools(args, env, cwd, trusted, settings)?
+    let (tool_names, servers) = configured_tools(args, env, cwd, trusted, settings)?
     let kit = coding.Toolkit.new(env, cwd, cwd, settings)
-    let tools = sdk.build_tools(tool_names, kit, mcp)
+    let tools = sdk.build_tools(tool_names, kit, servers)
     let context_file_paths: Vec<str> = [file.path.clone() for file in context]
     let system_prompt = coding.build_system_prompt(coding.SystemPromptOptions {
         custom_prompt: if args.system_prompt is .Some(_) { args.system_prompt.clone() } else { files.replace.clone() }
@@ -89,7 +94,7 @@ pub fn reload_runtime(args: cmdline.Args, env: ai.Environment, cwd: str) -> Relo
         context_files: move context
         skills: skills.clone()
     })
-    ReloadedRuntime { settings, skills, prompt_templates: move templates, context_file_paths, tools, kit, mcp, system_prompt, problems }
+    ReloadedRuntime { settings, skills, prompt_templates: move templates, context_file_paths, tools, kit, servers, system_prompt, problems }
 }
 
 /// Whether `path` is one of `roots` or in one of them.
@@ -160,7 +165,7 @@ priv fn names_provider(pattern: Option<str>, provider: str) -> bool {
 
 /// Starts a run. `cwd` is the working directory of the process.
 pub fn build_startup(args: cmdline.Args, env: ai.Environment, cwd: str, interactive: bool) -> Startup needs { coding.Io, std.sys.Stdio } fails { ai.Error } {
-    let ReloadedRuntime { settings, skills, prompt_templates, context_file_paths, tools, kit, mcp, system_prompt, problems } = reload_runtime(args, env, cwd)?
+    let ReloadedRuntime { settings, skills, prompt_templates, context_file_paths, tools, kit, servers, system_prompt, problems } = reload_runtime(args, env, cwd)?
     let client = ai.Client.new(env.clone())
     let registry = ai.Registry.load(client, .None)
     // Only the lists of models that this run can use are fetched.
@@ -172,7 +177,7 @@ pub fn build_startup(args: cmdline.Args, env: ai.Environment, cwd: str, interact
     let prepared = try { prepare(args, env, cwd, interactive, engine, mut settings, mut warnings, problems)? }
     match move prepared {
         .Err(error) => {
-            if move mcp is .Some(host) { host.release() }
+            servers.release()
             engine.release()
             fail error
         }
@@ -183,7 +188,7 @@ pub fn build_startup(args: cmdline.Args, env: ai.Environment, cwd: str, interact
                 manager, settings: settings.clone(), system_prompt, model, thinking, tools, kit, api_key, can_delegate: !args.no_tools
             })
             let models = enabled_models(args, settings, engine.registry)
-            Startup { engine, session, mcp, settings, skills, prompt_templates, context_file_paths, enabled_models: models, initial_message, needs_login, warnings }
+            Startup { engine, session, servers, settings, skills, prompt_templates, context_file_paths, enabled_models: models, initial_message, needs_login, warnings }
         }
     }
 }

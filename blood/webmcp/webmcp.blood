@@ -1,0 +1,4 @@
+namespace webmcp
+
+/// The name of the tool that offers page tools to the model.
+pub const TOOL_NAME: str = "webmcp"

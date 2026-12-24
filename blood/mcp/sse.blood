@@ -1,0 +1,116 @@
+/// An event stream with ids and retry times, read as strictly as the `sse-stream` crate reads it: a
+/// line without a colon or with an unknown field breaks the stream. `ai.SseParser` accepts more and
+/// knows no ids, so it does not serve here.
+namespace mcp
+
+/// The most bytes of one event.
+priv const MAX_EVENT: u64 = 16 << 20
+
+priv struct SseEvent {
+    event: Option<str> = .None
+    data: Option<str> = .None
+    id: Option<str> = .None
+    /// Milliseconds.
+    retry: Option<u64> = .None
+}
+
+priv struct SseReader {
+    /// The bytes that arrived. The reader takes whole lines from the front.
+    rx: std.bytes.Bytes
+    /// The start of the first line that was not read.
+    at: u64
+    /// How far the end of that line was searched.
+    scanned: u64
+    /// The last line ended with `\r`, so a line feed that comes next ends no other line.
+    skips_feed: bool
+    open: SseEvent
+    has_open: bool
+    is_first: bool
+    /// The size of the open event so far.
+    size: u64
+}
+
+priv enum SseStep {
+    Event(SseEvent)
+    /// The next event needs more bytes.
+    More
+    Broken
+    TooLarge
+}
+
+priv fn sse_reader() -> SseReader {
+    SseReader { rx: std.bytes.Bytes.new(), at: 0, scanned: 0, skips_feed: false, open: SseEvent {}, has_open: false, is_first: true, size: 0 }
+}
+
+priv fn sse_next(mut r: SseReader) -> SseStep {
+    loop {
+        let len = r.rx.len()
+        if r.skips_feed && r.at < len {
+            r.skips_feed = false
+            if r.rx.byte(r.at) == '\n' { r.at += 1 }
+            r.scanned = std.num.max(r.scanned, r.at)
+        }
+        let end = r.scanned
+        while end < len && r.rx.byte(end) != '\n' && r.rx.byte(end) != '\r' { end += 1 }
+        r.scanned = end
+        let is_whole = end < len
+        if r.size + (end - r.at) > MAX_EVENT { return .TooLarge }
+        if !is_whole {
+            r.rx.consume(r.at)
+            r.scanned -= r.at
+            r.at = 0
+            return .More
+        }
+        let from = r.at
+        r.skips_feed = r.rx.byte(end) == '\r'
+        r.at = end + 1
+        r.scanned = r.at
+        if r.is_first {
+            r.is_first = false
+            if end - from >= 3 && r.rx.view_range(from, from + 3) == b"\xEF\xBB\xBF" { from += 3 }
+        }
+        if end == from {
+            r.size = 0
+            if r.has_open {
+                r.has_open = false
+                return .Event(std.mem.replace(mut r.open, SseEvent {}))
+            }
+            continue
+        }
+        if !sse_line(mut r, from, end) { return .Broken }
+    }
+}
+
+/// Adds one line to the open event. Answers `false` for a line that breaks the stream.
+priv fn sse_line(mut r: SseReader, from: u64, end: u64) -> bool {
+    let colon = from
+    while colon < end && r.rx.byte(colon) != ':' { colon += 1 }
+    if colon == end { return false }
+    let start = if colon + 1 < end && r.rx.byte(colon + 1) == ' ' { colon + 2 } else { colon + 1 }
+    let field = std.text.from_utf8_lossy(r.rx.view_range(from, colon))
+    if field.is_empty() { return true }
+    r.size += end - from + 1
+    let value = std.text.from_utf8_slice(r.rx.view_range(start, end)) ?? { return false }
+    match field {
+        "data" => {
+            r.open.data = .Some(if r.open.data is .Some(before) { "$before\n$value" } else { value })
+        }
+        "event" => {
+            if r.open.event is .Some(_) { return false }
+            r.open.event = .Some(value)
+        }
+        "id" => {
+            if value.contains("\0") { return true }
+            if r.open.id is .Some(_) { return false }
+            r.open.id = .Some(value)
+        }
+        "retry" => {
+            let ms = std.num.parse_u64(value.trim()) ?? { return false }
+            if r.open.retry is .Some(_) { return false }
+            r.open.retry = .Some(ms)
+        }
+        _ => return false
+    }
+    r.has_open = true
+    true
+}
