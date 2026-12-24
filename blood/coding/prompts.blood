@@ -1,0 +1,167 @@
+/// Prompt templates: Markdown files whose names become commands, with arguments.
+namespace coding
+
+@derive(Eq)
+pub struct PromptTemplate {
+    pub name: str
+    pub description: str
+    pub argument_hint: Option<str>
+    pub body: str
+    pub path: str
+}
+
+priv fn parse_template(path: str, mut problems: Vec<str>) -> Option<PromptTemplate> needs { std.sys.Fs } {
+    let text = read_text(path)?
+    let (header, body) = split_front_matter(text)
+    let name = split_name(file_name(path)?).0.to_owned()
+    if text.starts_with("---") && header is .None {
+        problems.push("kiss ignores the prompt template $path because its frontmatter has no closing ---. Add the closing --- line.")
+        return .None
+    }
+    let keys = FrontMatter {}
+    if header is .Some(yaml) {
+        keys = parse_front_matter(yaml) catch {
+            e => {
+                problems.push("kiss ignores the prompt template $path because its frontmatter is not valid YAML (${e.text}). Correct the frontmatter.")
+                return .None
+            }
+        }
+    }
+    .Some(PromptTemplate {
+        name: move name, description: keys.description.clone() ?? first_line(body), argument_hint: keys.argument_hint.clone()
+        body: body.to_owned(), path: path.clone()
+    })
+}
+
+/// The first line of `body` that is not blank.
+priv fn first_line(body: view str) -> str {
+    let from: u64 = 0
+    while from < body.len() {
+        let end = body.find_from("\n", from) ?? body.len()
+        let line = ai.trim(body[from..end])
+        if !line.is_empty() { return line.to_owned() }
+        from = end + 1
+    }
+    ""
+}
+
+/// The templates of the user, of a trusted project and of `extra_paths`, and a text for every file
+/// that could not be read. Of two templates with one name the first one counts.
+pub fn discover_prompts(env: ai.Environment, cwd: str, project_trusted: bool, extra_paths: Vec<str>) -> (Vec<PromptTemplate>, Vec<str>) needs { std.sys.Fs, std.os.Libc } {
+    let found: Vec<PromptTemplate> = []
+    let problems: Vec<str> = []
+    if env.agent_dir() is .Some(dir) { scan_prompts(join(dir, "prompts"), mut found, mut problems) }
+    if project_trusted { scan_prompts(join(cwd, ".kiss/prompts"), mut found, mut problems) }
+    for path in extra_paths {
+        if is_dir(path) {
+            scan_prompts(path, mut found, mut problems)
+        } else if parse_template(path, mut problems) is .Some(t) {
+            found.push(t.clone())
+        }
+    }
+    let seen = Set.new<str>()
+    found.retain { t => seen.insert(t.name.clone()) }
+    (found, problems)
+}
+
+priv fn scan_prompts(dir: str, mut out: Vec<PromptTemplate>, mut problems: Vec<str>) needs { std.sys.Fs, std.os.Libc } {
+    let .Some(entries) = read_dir(dir) else { return }
+    for e in entries {
+        if has_extension(e.name, "md") && parse_template(join(dir, e.name), mut problems) is .Some(t) { out.push(t.clone()) }
+    }
+}
+
+/// Splits the arguments of a command at white space, as Pi does.
+///
+/// Quotes group words, and `""` is an empty argument. A quote opens only at the start of an
+/// argument, so the apostrophe of `doesn't` is text, and so is a quote that nothing closes. Inside
+/// quotes a backslash before the same quote gives the quote.
+pub fn parse_args(input: str) -> Vec<str> {
+    let args: Vec<str> = []
+    let at = word_start(input, 0)
+    while at < input.len() {
+        let quote = input.byte(at)
+        let word = ""
+        let from = at
+        if quote == '"' || quote == '\'' {
+            let closed = false
+            at += 1
+            while at < input.len() {
+                if input.byte(at) == '\\' && at + 1 < input.len() && input.byte(at + 1) == quote {
+                    word.push_byte(quote)
+                    at += 2
+                } else if input.byte(at) == quote {
+                    at += 1
+                    closed = true
+                    break
+                } else {
+                    let next = at + std.text.scalar_len(input.byte(at))
+                    word.push(input[at..next])
+                    at = next
+                }
+            }
+            if !closed {
+                word = input[from..from + 1].clone()
+                at = from + 1
+            }
+        }
+        // What follows a closed quote without a space belongs to the same argument.
+        let end = word_end(input, at)
+        word.push(input[at..end])
+        args.push(move word)
+        at = word_start(input, end)
+    }
+    args
+}
+
+/// Puts the arguments in the place of `$1`, `$@`, `$ARGUMENTS` and `${1:-default}`.
+pub fn expand_prompt(body: str, args: Vec<str>) -> str {
+    let joined = std.text.join(args, " ")
+    let out = std.bytes.Bytes.with_capacity(body.len())
+    let at: u64 = 0
+    while at < body.len() {
+        let dollar = std.bytes.find_byte(body, at, body.len(), '$')
+        out.push_str(body[at..dollar])
+        at = dollar + 1
+        if dollar == body.len() { break }
+        let rest: view str = body[at..]
+        if rest.starts_with("@") {
+            out.push_str(joined)
+            at += 1
+        } else if rest.starts_with("ARGUMENTS") {
+            out.push_str(joined)
+            at += 9
+        } else if rest.starts_with("{") {
+            // Without a closing brace, everything to the end is inside.
+            let end = rest.find("}") ?? rest.len()
+            let inner: view str = rest[1..end]
+            let split = inner.find(":-") ?? inner.len()
+            if parse_index(inner[..split]) is .Some(i) {
+                let value = argument(args, i)
+                if value.is_empty() && split < inner.len() { out.push_str(inner[split + 2..]) } else { out.push_str(value) }
+            } else {
+                out.push_str("$${${inner}}")
+            }
+            at += if end < rest.len() { end + 1 } else { end }
+        } else {
+            let end: u64 = 0
+            while end < rest.len() && std.text.is_ascii_digit(rest.byte(end)) { end += 1 }
+            if end == 0 { out.push_byte('$') } else { out.push_str(argument(args, parse_index(rest[..end]) ?? 0)) }
+            at += end
+        }
+    }
+    out.into_str() ?? ""
+}
+
+/// A number as Rust's `usize::from_str` reads it, which takes a plus sign.
+priv fn parse_index(text: view str) -> Option<u64> {
+    let digits: view str = if text.starts_with("+") { text[1..] } else { text }
+    if digits.is_empty() { return .None }
+    for i in 0..digits.len() {
+        if !std.text.is_ascii_digit(digits.byte(i)) { return .None }
+    }
+    .Some(std.num.parse_u64(digits) ?? return .None)
+}
+
+/// Argument number `i`, counted from one, or an empty text.
+priv fn argument(args: Vec<str>, i: u64) -> view str { if i > 0 && i <= args.len() { args[i - 1] } else { "" } }

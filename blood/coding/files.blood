@@ -1,0 +1,124 @@
+/// Paths and directories as Rust's `std::path` and `std::fs` treat them. The order of a directory
+/// listing and the text of a joined path both show in prompts, so they follow Rust exactly.
+namespace coding
+
+/// What the functions of this package need from the program root.
+pub bundle Io = { agent.Io, std.os.Libc, Seek }
+
+pub shareable extern service Seek {
+    priv fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek"
+}
+
+/// `Path::join`: an absolute `name` replaces the directory.
+pub fn join(dir: str, name: str) -> str {
+    if name.starts_with("/") || dir.is_empty() { return name.clone() }
+    if dir.ends_with("/") { "$dir$name" } else { "$dir/$name" }
+}
+
+/// Where the first `from` bytes of `path` end without trailing separators and `.` components.
+priv fn path_end(path: str, from: u64) -> u64 {
+    let end = from
+    while end > 1 {
+        if path.byte(end - 1) == '/' {
+            end -= 1
+        } else if path.byte(end - 1) == '.' && path.byte(end - 2) == '/' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    end
+}
+
+/// Where the last component starts and ends.
+priv fn last_part(path: str) -> (u64, u64) {
+    let end = path_end(path, path.len())
+    let at = end
+    while at > 0 && path.byte(at - 1) != '/' { at -= 1 }
+    (at, end)
+}
+
+/// `Path::parent`, or `.None` for the root and for an empty path.
+pub fn parent(path: str) -> Option<view str> {
+    let (at, end) = last_part(path)
+    if at == end { return .None }
+    .Some(path[..path_end(path, at)])
+}
+
+/// `Path::file_name`.
+pub fn file_name(path: str) -> Option<view str> {
+    let (at, end) = last_part(path)
+    let name: view str = path[at..end]
+    if name.is_empty() || name == ".." || name == "." { .None } else { .Some(name) }
+}
+
+/// `path` and every directory above it, the nearest first, as `Path::ancestors` gives them.
+pub fn ancestors(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = path.clone()
+    while true {
+        let above: Option<str> = if parent(at) is .Some(p) { .Some(p.to_owned()) } else { .None }
+        out.push(move at)
+        if move above is .Some(p) { at = move p } else { break }
+    }
+    out
+}
+
+/// Whether two paths have the same components.
+priv fn same_path(a: str, b: str) -> bool { a[..path_end(a, a.len())] == b[..path_end(b, b.len())] }
+
+/// The file name without its extension, and the extension without its dot.
+pub fn split_name(name: view str) -> (view str, view str) {
+    let at = name.rfind(".") ?? 0
+    if at == 0 { (name, name[name.len()..]) } else { (name[..at], name[at + 1..]) }
+}
+
+/// Whether the extension of `path` is `wanted`, which has no dot.
+pub fn has_extension(path: str, wanted: str) -> bool {
+    let .Some(name) = file_name(path) else { return false }
+    split_name(name).1 == wanted
+}
+
+/// The kind of what `path` leads to through links.
+priv fn kind_of(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return .None
+    .Some(st.kind)
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(.File) }
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(.Dir) }
+
+/// Whether `path` leads to anything. A broken link does not.
+pub fn exists(path: str) -> bool needs { std.sys.Fs } { kind_of(path) is .Some(_) }
+
+/// The entries of a directory in the order of the file system, as `read_dir` gives them.
+pub fn read_dir(path: str) -> Option<Vec<std.sys.DirEntry>> needs { std.os.Libc } {
+    .Some(std.os.list_dir(path) ?? return .None)
+}
+
+/// The text of a file, or `.None` when it cannot be read or is not UTF-8.
+pub fn read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    .Some(std.sys.Fs.read_text(path) ?? return .None)
+}
+
+/// `std::fs::create_dir_all`, whose error names what is in the way.
+pub fn create_dir_all(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() { return }
+    let first = (try std.sys.Fs.create_dir(path)).err()
+    let .Some(e) = first else { return }
+    if is_dir(path) { return }
+    let .Some(above) = parent(path) else { fail e }
+    if !(e.kind is .NotFound) { fail e }
+    create_dir_all(above)?
+    let second = (try std.sys.Fs.create_dir(path)).err()
+    if second is .Some(again) && !is_dir(path) { fail again.clone() }
+}
+
+/// `std::fs::write`: replaces the content, or creates the file with the default permissions.
+pub fn write_file(path: str, content: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, content)?
+}
+
+pub fn io_error(e: std.sys.IoError) -> ai.Error { ai.Error { text: ai.io_text(e) } }

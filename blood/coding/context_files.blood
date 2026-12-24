@@ -1,0 +1,67 @@
+/// The instructions of a project: `AGENTS.md` or `CLAUDE.md` in the agent directory, and in the
+/// working directory and every directory above it. `AGENTS.override.md` comes before both.
+namespace coding
+
+pub struct ContextFile {
+    pub path: str
+    pub content: str
+}
+
+priv fn pick_context_file(dir: str) -> Option<str> needs { std.sys.Fs } {
+    for name in ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"] {
+        let path = join(dir, name)
+        if is_file(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// The files in the order of the system prompt: the global one, and then from the root of the file
+/// system to `cwd`, so that the nearest one has the last word.
+pub fn discover_context_files(env: ai.Environment, cwd: str) -> Vec<ContextFile> needs { std.sys.Fs } {
+    let paths: Vec<str> = []
+    if env.agent_dir() is .Some(dir) && is_file(join(dir, "AGENTS.md")) { paths.push(join(dir, "AGENTS.md")) }
+    let above = ancestors(cwd)
+    above.reverse()
+    for dir in above {
+        if pick_context_file(dir) is .Some(path) { paths.push(path.clone()) }
+    }
+    // A linked AGENTS.md, such as one in a worktree inside its repository, can name a file that a
+    // directory above has already given.
+    let seen = Set.new<str>()
+    let out: Vec<ContextFile> = []
+    for path in paths {
+        if !seen.insert(std.sys.Fs.resolve(path) ?? path.clone()) { continue }
+        if read_text(path) is .Some(content) { out.push(ContextFile { path: path.clone(), content: content.clone() }) }
+    }
+    out
+}
+
+/// Texts that replace the system prompt or follow it.
+pub struct SystemPromptFiles {
+    pub replace: Option<str>
+    pub append: Option<str>
+}
+
+/// The text after the system prompt: `extra`, which a flag or an option gives, and then
+/// `APPEND_SYSTEM.md`.
+pub fn SystemPromptFiles.append_after(f: SystemPromptFiles, extra: Option<str>) -> Option<str> {
+    if extra is .Some(first) && f.append is .Some(second) { return .Some("$first\n\n$second") }
+    if extra is .Some(_) { extra.clone() } else { f.append.clone() }
+}
+
+/// `SYSTEM.md` and `APPEND_SYSTEM.md` from `.kiss` of a trusted project, or else from the agent
+/// directory.
+pub fn system_prompt_files(env: ai.Environment, cwd: str, project_trusted: bool) -> SystemPromptFiles needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    if project_trusted { dirs.push(join(cwd, ".kiss")) }
+    if env.agent_dir() is .Some(dir) { dirs.push(dir.clone()) }
+    SystemPromptFiles { replace: first_file(dirs, "SYSTEM.md"), append: first_file(dirs, "APPEND_SYSTEM.md") }
+}
+
+priv fn first_file(dirs: Vec<str>, name: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in dirs {
+        let text = read_text(join(dir, name))
+        if text is .Some(_) { return text }
+    }
+    .None
+}

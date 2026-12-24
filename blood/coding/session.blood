@@ -1,0 +1,658 @@
+/// A session: an append-only tree of entries in a file or in memory, with a leaf that the next entry
+/// attaches to.
+///
+/// A saved session keeps in memory only what the model's context and the scans over the whole
+/// session need. The rest is in the file, and `at` and `len` of its slot find it there. Most of a
+/// long session that was compacted is such history.
+namespace coding
+
+/// What an opened session does with the history that the context does not use.
+@derive(Eq, Copy)
+pub enum History {
+    /// Keep it until [[SessionManager.release_history]], for a caller that shows it first.
+    Hold
+    /// Drop it while the file is read, so that a long session never fills memory.
+    Page
+}
+
+pub struct SessionManager {
+    priv header: SessionHeader
+    priv slots: Vec<Slot> = []
+    priv index: IdIndex = IdIndex {}
+    /// The usage of every request that the session records.
+    priv usage: ai.Usage = ai.Usage {}
+    /// `.None` for a session in memory.
+    priv file: Option<str> = .None
+    /// Whether this session has already written or read its file.
+    priv started: bool = false
+    /// The length of the file as this session wrote or read it.
+    priv file_end: u64 = 0
+    /// The file as this session last wrote or read it. Another version on the disk means that
+    /// another program changed it.
+    priv revision: Option<FileVersion> = .None
+    /// The last block that was read from the file, and its offset. A transcript reads history in
+    /// the order of the file, so one read serves many entries.
+    priv block: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv block_at: u64 = 0
+    /// Where the lines are after another program changed the file.
+    priv relocation: Option<Relocation> = .None
+    /// The file ends in the middle of a line, which the next append must not continue.
+    priv is_cut: bool = false
+    priv history_held: bool = false
+    priv leaf: Option<str> = .None
+    priv context_revision: u64 = 0
+    /// Why the last write failed, while the file is behind this session. The next append writes the
+    /// whole file to catch up.
+    priv save_error: Option<str> = .None
+    priv save_error_reported: bool = false
+    priv dir: str
+    priv work_dir: str
+    /// The lines that [[SessionManager.open]] skipped, for the caller to print.
+    pub warnings: Vec<str> = []
+}
+
+/// One entry as far as the session knows it without reading it.
+priv struct Slot {
+    id: str
+    parent: Option<str>
+    kind: EntryKind
+    role: Option<MessageRole>
+    has_thinking: bool
+    /// The offset and the length of the line in the file. The length is 0 while the file does not
+    /// have the entry.
+    at: u64 = 0
+    len: u32 = 0
+    /// The entry, or nothing when only the file has it. A view of the item of an `Option<Box>`
+    /// could not leave the function that opens it.
+    entry: Vec<SessionEntry> = []
+}
+
+/// The role of a message entry, known without reading it.
+@derive(Eq, Copy)
+pub enum MessageRole { User, Assistant, ToolResult, BashExecution, Custom, BranchSummary, CompactionSummary }
+
+/// What is known about an entry without reading it.
+@derive(Copy)
+pub struct EntryInfo {
+    pub id: view str
+    pub kind: EntryKind
+    /// The role of a message entry.
+    pub role: Option<MessageRole>
+    /// Whether an assistant message has thinking text.
+    pub has_thinking: bool
+}
+
+/// What the next request starts from.
+pub struct SessionContext {
+    pub messages: Vec<agent.AgentMessage>
+    /// The provider and the model.
+    pub model: Option<(str, str)>
+    pub thinking_level: Option<ai.ThinkingLevel>
+}
+
+/// The slot of each id: a hash table of slot numbers, so no id is stored twice.
+priv struct IdIndex { cells: Vec<u32> = [] }
+
+priv fn index_find(index: IdIndex, slots: Vec<Slot>, id: str) -> Option<u64> {
+    if index.cells.len() == 0 { return .None }
+    let mask = index.cells.len() - 1
+    loop (at: u64 = id.hash() & mask) {
+        let cell = index.cells[at]
+        if cell == 0 { break .None }
+        let i = cell.to_u64() - 1
+        if slots[i].id == id { break .Some(i) }
+        continue((at + 1) & mask)
+    }
+}
+
+/// Adds the last slot. An id that is there twice then leads to the later entry.
+priv fn index_add_last(mut index: IdIndex, slots: Vec<Slot>) {
+    let from = slots.len() - 1
+    if slots.len() * 2 > index.cells.len() {
+        let size: u64 = 64
+        while size < slots.len() * 4 { size *= 2 }
+        index.cells = [0u32 for _ in 0..size]
+        from = 0
+    }
+    let mask = index.cells.len() - 1
+    for i in from..slots.len() {
+        let at = slots[i].id.hash() & mask
+        while index.cells[at] != 0 && slots[index.cells[at].to_u64() - 1].id != slots[i].id { at = (at + 1) & mask }
+        index.cells[at] = i.to_u32() + 1
+    }
+}
+
+priv fn role_of(m: agent.AgentMessage) -> MessageRole {
+    match m {
+        .User(_) => .User
+        .Assistant(_) => .Assistant
+        .ToolResult(_) => .ToolResult
+        .BashExecution(_) => .BashExecution
+        .Custom(_) => .Custom
+        .BranchSummary(_) => .BranchSummary
+        .CompactionSummary(_) => .CompactionSummary
+    }
+}
+
+priv fn has_thinking(m: agent.AgentMessage) -> bool {
+    let .Assistant(a) = m else { return false }
+    for b in a.content {
+        if b is .Thinking(t) && !t.thinking.is_empty() { return true }
+    }
+    false
+}
+
+priv fn add_usage(mut totals: ai.Usage, body: EntryBody) {
+    match body {
+        .Message(.Assistant(a)) => totals.add(a.usage)
+        .Usage(u) => totals.add(u.usage)
+        .Compaction(c) => if c.usage is .Some(u) { totals.add(u) }
+        .BranchSummary(b) => if b.usage is .Some(u) { totals.add(u) }
+        _ => {}
+    }
+}
+
+/// Small entries that a scan over the whole session reads.
+priv fn stays_in_memory(k: EntryKind) -> bool { k is .ModelChange | .ThinkingLevelChange | .Label | .SessionInfo }
+
+/// `/a/b` becomes `--a-b--`, as in Pi.
+pub fn cwd_slug(cwd: str) -> str { "-${cwd.replace("/", "-").replace("\\", "-").replace(":", "-")}-" }
+
+/// Where sessions are saved: `explicit` (a command-line flag or an SDK option), or else
+/// `KISS_SESSION_DIR`, the setting `sessionDir`, or the folder under the agent directory.
+pub fn session_dir(env: ai.Environment, explicit: Option<str>, setting: Option<str>) -> str {
+    let chosen: Option<str> = if explicit is .Some(_) { explicit.clone() } else if env.vars.get_view("KISS_SESSION_DIR") is .Some(v) { .Some(v.to_owned()) } else { setting.clone() }
+    if chosen is .Some(path) && !ai.trim(path).is_empty() { return env.expand_home(path) }
+    default_session_dir(env)
+}
+
+pub fn default_session_dir(env: ai.Environment) -> str { join(env.agent_dir() ?? ".kiss/agent", "sessions") }
+
+/// A new session for `cwd`. Its file in `dir` starts to exist with the first entry.
+pub fn SessionManager.create(cwd: str, dir: str) -> SessionManager needs { Io } {
+    let m = SessionManager.in_memory(cwd, dir)
+    m.file = .Some(join(join(dir, cwd_slug(cwd)), "${file_stamp()}_${m.header.id}.jsonl"))
+    m
+}
+
+/// A session that has no file. The sessions made from it have none either.
+pub fn SessionManager.in_memory(cwd: str, dir: str) -> SessionManager needs { Io } {
+    SessionManager { header: SessionHeader { id: new_uuid(), timestamp: iso_now(), cwd: cwd.clone() }, dir: dir.clone(), work_dir: cwd.clone() }
+}
+
+/// A session in memory from entries that the caller has.
+pub fn SessionManager.in_memory_with_entries(cwd: str, dir: str, move entries: Vec<SessionEntry>) -> SessionManager needs { Io } {
+    let m = SessionManager.in_memory(cwd, dir)
+    for e in move entries { session_insert(mut m, move e) }
+    if m.slots.len() > 0 { m.leaf = .Some(m.slots[m.slots.len() - 1].id.clone()) }
+    m
+}
+
+/// A new, empty session for `cwd` that is stored like this one: in the same folder when this one is
+/// saved, and in memory when it is not.
+pub fn SessionManager.create_sibling_in(m: SessionManager, cwd: str) -> SessionManager needs { Io } {
+    if m.is_persisted() { SessionManager.create(cwd, m.dir) } else { SessionManager.in_memory(cwd, m.dir) }
+}
+
+pub fn SessionManager.create_sibling(m: SessionManager) -> SessionManager needs { Io } { m.create_sibling_in(m.work_dir) }
+
+/// A sibling whose header names this session as its parent.
+pub fn SessionManager.create_child(m: SessionManager) -> SessionManager needs { Io } {
+    let child = m.create_sibling()
+    child.header.parent_session = .Some(if m.file is .Some(path) { path.clone() } else { "session:${m.header.id}" })
+    child
+}
+
+priv fn session_push(mut m: SessionManager, move e: SessionEntry, at: u64, len: u64) {
+    add_usage(mut m.usage, e.body)
+    let slot = Slot { id: e.id.clone(), parent: e.parent_id.clone(), kind: e.body.kind(), role: .None, has_thinking: false }
+    if e.body is .Message(message) {
+        slot.role = .Some(role_of(message))
+        slot.has_thinking = has_thinking(message)
+    }
+    if len <= 0xFFFF_FFFF {
+        slot.at = at
+        slot.len = len.to_u32()
+    }
+    slot.entry = one(move e)
+    m.slots.push(move slot)
+    index_add_last(mut m.index, m.slots)
+}
+
+/// A list that has room for one entry only.
+priv fn one(move e: SessionEntry) -> Vec<SessionEntry> {
+    let out: Vec<SessionEntry> = Vec.with_capacity(1)
+    out.push(move e)
+    out
+}
+
+priv fn session_insert(mut m: SessionManager, move e: SessionEntry) {
+    session_push(mut m, move e, 0, 0)
+    m.context_revision += 1
+}
+
+// Appends.
+
+/// An id that no entry of this session or of `pending` has. Two entries with one id would make a
+/// parent ambiguous.
+priv fn SessionManager.unused_id(m: SessionManager, pending: Vec<SessionEntry>) -> str needs { Io } {
+    loop {
+        let id = random_id()
+        let taken = index_find(m.index, m.slots, id) is .Some(_)
+        for e in pending { taken = taken || e.id == id }
+        if !taken { return id }
+    }
+}
+
+/// Appends one entry after the leaf and returns its id.
+///
+/// The entry is part of the session also when the file cannot be written. The failure stays for
+/// [[SessionManager.take_save_error]], and the next append writes the whole file, so that a line
+/// that was only half written never stays in it.
+pub fn SessionManager.append(mut m: SessionManager, move body: EntryBody) -> str needs { Io } {
+    let id = m.unused_id([])
+    m.append_entries([SessionEntry { id: id.clone(), parent_id: m.leaf.clone(), timestamp: iso_now(), body: move body }])
+    id
+}
+
+pub fn SessionManager.append_message(mut m: SessionManager, move message: agent.AgentMessage) -> str needs { Io } { m.append(.Message(move message)) }
+
+/// Appends the messages as one branch, and the name of the session after them.
+pub fn SessionManager.append_messages_with_session_info(mut m: SessionManager, move messages: Vec<agent.AgentMessage>, name: str) needs { Io } {
+    let entries: Vec<SessionEntry> = Vec.with_capacity(messages.len() + 1)
+    let above = m.leaf.clone()
+    let bodies: Vec<EntryBody> = Vec.with_capacity(messages.len() + 1)
+    for message in move messages { bodies.push(.Message(move message)) }
+    bodies.push(.SessionInfo { name: .Some(name.clone()) })
+    for body in move bodies {
+        let id = m.unused_id(entries)
+        entries.push(SessionEntry { id: id.clone(), parent_id: std.mem.replace(mut above, .Some(id.clone())), timestamp: iso_now(), body: move body })
+    }
+    m.append_entries(move entries)
+}
+
+pub fn SessionManager.append_model_change(mut m: SessionManager, provider: str, model_id: str) -> str needs { Io } {
+    m.append(.ModelChange { provider: provider.clone(), model_id: model_id.clone() })
+}
+
+pub fn SessionManager.append_compaction(mut m: SessionManager, summary: str, tokens_before: u64, move retained_tail: Vec<agent.AgentMessage>, usage: Option<ai.Usage>, details: Option<core.Json>) -> str needs { Io } {
+    m.append(.Compaction(Compaction { summary: summary.clone(), tokens_before, retained_tail: .Some(move retained_tail), usage: usage.clone(), details: details.clone() }))
+}
+
+pub fn SessionManager.append_session_info(mut m: SessionManager, name: str) -> str needs { Io } { m.append(.SessionInfo { name: .Some(name.clone()) }) }
+
+pub fn SessionManager.append_label(mut m: SessionManager, target_id: str, label: Option<str>) -> str needs { Io } {
+    m.append(.Label { target_id: target_id.clone(), label: label.clone() })
+}
+
+pub fn SessionManager.append_custom(mut m: SessionManager, custom_type: str, data: Option<core.Json>) -> str needs { Io } {
+    m.append(.Custom { custom_type: custom_type.clone(), data: data.clone() })
+}
+
+priv fn SessionManager.append_entries(mut m: SessionManager, move entries: Vec<SessionEntry>) needs { Io } {
+    let lines = std.bytes.Bytes.new()
+    let ends: Vec<u64> = []
+    let compacted = false
+    for e in entries {
+        e.write_json(mut lines)
+        ends.push(lines.len())
+        lines.push_byte('\n')
+        if e.body is .Compaction(_) { compacted = true }
+    }
+    let first = m.slots.len()
+    for e in move entries {
+        // A usage entry does not move the leaf: a request that ends during a turn must not change
+        // the path of the conversation.
+        if !(e.body is .Usage(_)) { m.leaf = .Some(e.id.clone()) }
+        session_insert(mut m, move e)
+    }
+    let written: Result<Option<u64>, ai.Error> = if m.save_error is .Some(_) { try { session_rewrite(mut m)?; .None } } else { try { session_append(mut m, lines)? } }
+    match written {
+        .Ok(start) => {
+            if start is .Some(offset) {
+                let from: u64 = 0
+                for i in 0..ends.len() {
+                    let len = ends[i] - from
+                    if len <= 0xFFFF_FFFF {
+                        m.slots[first + i].at = offset + from
+                        m.slots[first + i].len = len.to_u32()
+                    }
+                    from = ends[i] + 1
+                }
+            }
+            m.save_error = .None
+            m.save_error_reported = false
+        }
+        .Err(e) => { m.save_error = .Some(e.full()) }
+    }
+    if compacted { session_settle(mut m) }
+}
+
+/// Why the file is behind this session, once for each failure. Later appends try again.
+pub fn SessionManager.take_save_error(mut m: SessionManager) -> Option<str> {
+    if m.save_error_reported { return .None }
+    m.save_error_reported = m.save_error is .Some(_)
+    m.save_error.clone()
+}
+
+// The tree.
+
+pub fn SessionManager.has_entry(m: SessionManager, id: str) -> bool { index_find(m.index, m.slots, id) is .Some(_) }
+pub fn SessionManager.entry_count(m: SessionManager) -> u64 { m.slots.len() }
+
+/// The position in file order of the entry `id`.
+pub fn SessionManager.position(m: SessionManager, id: str) -> Option<u64> { index_find(m.index, m.slots, id) }
+
+pub fn SessionManager.leaf_id(m: SessionManager) -> Option<view str> { if m.leaf is .Some(id) { .Some(id) } else { .None } }
+
+/// A number that changes with the context and the tree, for caches.
+pub fn SessionManager.context_revision(m: SessionManager) -> u64 { m.context_revision }
+
+/// What is known without reading it about the entry at position `i` in file order.
+pub fn SessionManager.info(m: SessionManager, i: u64) -> EntryInfo {
+    let slot = m.slots[i]
+    EntryInfo { id: slot.id, kind: slot.kind, role: slot.role, has_thinking: slot.has_thinking }
+}
+
+/// The positions of the entries on the path from `from`, or from the leaf, to the root, with the
+/// root first.
+pub fn SessionManager.branch_positions(m: SessionManager, from: Option<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at: Option<u64> = if from is .Some(id) { m.position(id) } else if m.leaf is .Some(id) { m.position(id) } else { .None }
+    while at is .Some(i) {
+        // Two entries with one id can make a circle in a file that another program wrote.
+        if out.len() == m.slots.len() { break }
+        out.push(i)
+        at = if m.slots[i].parent is .Some(above) { m.position(above) } else { .None }
+    }
+    out.reverse()
+    out
+}
+
+/// The ids on the path from `from`, or from the leaf, with the root first.
+pub fn SessionManager.branch_ids(m: SessionManager, from: Option<str>) -> Vec<str> { [m.slots[i].id.clone() for i in m.branch_positions(from)] }
+
+/// The positions of the entries whose parent is `parent_id`.
+pub fn SessionManager.children(m: SessionManager, parent_id: Option<str>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..m.slots.len() {
+        if m.slots[i].parent == parent_id { out.push(i) }
+    }
+    out
+}
+
+/// Moves the leaf to an earlier entry, where the next append starts another branch.
+pub fn SessionManager.branch(mut m: SessionManager, entry_id: str) needs { Io } fails { ai.Error } {
+    if !m.has_entry(entry_id) { fail ai.Error.new("unknown entry id $entry_id") }
+    let before = std.mem.replace(mut m.leaf, .Some(entry_id.clone()))
+    // The new context must be in memory before the move counts.
+    let why = (try session_load_context(mut m)).err()
+    if move why is .Some(e) {
+        m.leaf = move before
+        fail e
+    }
+    session_settle(mut m)
+    m.context_revision += 1
+}
+
+/// Moves the leaf to before the first entry.
+pub fn SessionManager.reset_leaf(mut m: SessionManager) needs { Io } {
+    m.leaf = .None
+    session_settle(mut m)
+    m.context_revision += 1
+}
+
+/// Moves the leaf to `entry_id`, or before the first entry, and records a summary of the path that
+/// the conversation left.
+pub fn SessionManager.branch_with_summary(mut m: SessionManager, entry_id: Option<str>, from_id: str, summary: str, usage: Option<ai.Usage>, details: Option<core.Json>) -> str needs { Io } fails { ai.Error } {
+    if entry_id is .Some(id) { m.branch(id)? } else { m.reset_leaf() }
+    m.append(.BranchSummary(BranchSummary { from_id: from_id.clone(), summary: summary.clone(), usage: usage.clone(), details: details.clone() }))
+}
+
+/// The entry at position `i`, which must be in memory: the entries of the context and the small
+/// kinds always are. An entry that is not there is a bug, and the call then traps.
+priv fn session_resident(m: SessionManager, i: u64) -> view SessionEntry {
+    m.slots[i].entry[0]
+}
+
+/// The last name of the session on the active path.
+pub fn SessionManager.session_name(m: SessionManager) -> Option<str> {
+    let path = m.branch_positions(.None)
+    path.reverse()
+    for i in path {
+        if m.slots[i].kind is .SessionInfo && session_resident(m, i).body is .SessionInfo { name: .Some(name) } { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// The label of an entry. Labels hold for the whole tree, and the last one wins.
+pub fn SessionManager.label_of(m: SessionManager, target: str) -> Option<str> {
+    let i = m.slots.len()
+    while i > 0 {
+        i -= 1
+        if m.slots[i].kind is .Label && session_resident(m, i).body is .Label { target_id, label } && target_id == target { return label.clone() }
+    }
+    .None
+}
+
+/// The model and the thinking level that the active path ends with.
+pub fn SessionManager.session_settings(m: SessionManager) -> (Option<(str, str)>, Option<ai.ThinkingLevel>) {
+    let model: Option<(str, str)> = .None
+    let thinking: Option<ai.ThinkingLevel> = .None
+    for i in m.branch_positions(.None) {
+        if !(m.slots[i].kind is .ModelChange | .ThinkingLevelChange) { continue }
+        match session_resident(m, i).body {
+            .ModelChange { provider, model_id } => { model = .Some((provider.clone(), model_id.clone())) }
+            .ThinkingLevelChange(level) => { thinking = .Some(level) }
+            _ => {}
+        }
+    }
+    (model, thinking)
+}
+
+/// When the last compaction on the active path ran. An answer from before it reports usage for the
+/// history that the compaction replaced.
+pub fn SessionManager.latest_compaction_ms(m: SessionManager) -> Option<i64> needs { std.sys.Clock } {
+    let path = m.branch_positions(.None)
+    path.reverse()
+    for i in path {
+        if m.slots[i].kind is .Compaction { return .Some(session_resident(m, i).time_ms()) }
+    }
+    .None
+}
+
+// The context.
+
+/// Where the last compaction is in `path`.
+priv fn SessionManager.last_compaction(m: SessionManager, path: Vec<u64>) -> Option<u64> {
+    let n = path.len()
+    while n > 0 {
+        n -= 1
+        if m.slots[path[n]].kind is .Compaction { return .Some(n) }
+    }
+    .None
+}
+
+/// The id of the first entry that a compaction of the older form kept.
+priv fn first_kept(c: Compaction) -> Option<str> { if c.retained_tail is .None { c.first_kept_entry_id.clone() } else { .None } }
+
+/// The part of `path` that the context uses: everything from the last compaction, which is at
+/// `position`, and before it what an older compaction kept from the entry `kept` on.
+priv fn SessionManager.context_part(m: SessionManager, path: Vec<u64>, position: u64, kept: Option<str>) -> Vec<u64> {
+    let out: Vec<u64> = [path[position]]
+    if kept is .Some(id) {
+        for at in 0..path.len() {
+            if m.slots[path[at]].id != id { continue }
+            for i in at..position { out.push(path[i]) }
+            break
+        }
+    }
+    for i in position + 1..path.len() { out.push(path[i]) }
+    out
+}
+
+/// The positions of the entries that the context uses, in its order.
+pub fn SessionManager.context_positions(m: SessionManager) -> Vec<u64> {
+    let path = m.branch_positions(.None)
+    let .Some(position) = m.last_compaction(path) else { return path }
+    let .Compaction(c) = session_resident(m, path[position]).body else { return path }
+    m.context_part(path, position, first_kept(c))
+}
+
+/// [[SessionManager.context_positions]] while the compaction itself may still be in the file.
+priv fn session_context_to_load(mut m: SessionManager) -> Vec<u64> needs { Io } fails { ai.Error } {
+    let path = m.branch_positions(.None)
+    let .Some(position) = m.last_compaction(path) else { return path }
+    let kept = m.with_entry(path[position]) { e => if e.body is .Compaction(c) { first_kept(c) } else { Option<str>.None } }?
+    m.context_part(path, position, kept)
+}
+
+/// How many messages the context has.
+pub fn SessionManager.context_message_count(m: SessionManager) -> u64 {
+    let count: u64 = 0
+    for i in m.context_positions() {
+        match session_resident(m, i).body {
+            .Message(_) | .BranchSummary(_) | .CustomMessage(_) => { count += 1 }
+            .Compaction(c) => {
+                if !c.summary.is_empty() { count += 1 }
+                if c.retained_tail is .Some(tail) { count += tail.len() }
+            }
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Calls `use_message` with every message of the context in its order, without a copy.
+pub fn SessionManager.each_context_message(m: SessionManager, use_message: agent.AgentMessage -> ()) needs { std.sys.Clock } {
+    for i in m.context_positions() {
+        let e = session_resident(m, i)
+        match e.body {
+            .Message(message) => use_message(message)
+            .Compaction(c) => {
+                if !c.summary.is_empty() {
+                    use_message(.CompactionSummary(agent.CompactionSummary { summary: c.summary.clone(), tokens_before: c.tokens_before, timestamp: e.time_ms() }))
+                }
+                if c.retained_tail is .Some(tail) {
+                    for message in tail { use_message(message) }
+                }
+            }
+            _ => if context_message(e) is .Some(message) { use_message(message) }
+        }
+    }
+}
+
+/// The message that a summary of a branch or an injected message gives to the context.
+priv fn context_message(e: SessionEntry) -> Option<agent.AgentMessage> needs { std.sys.Clock } {
+    match e.body {
+        .Message(message) => .Some(message.clone())
+        .BranchSummary(b) => .Some(.BranchSummary(agent.BranchSummary { summary: b.summary.clone(), from_id: b.from_id.clone(), timestamp: e.time_ms() }))
+        .CustomMessage(c) => .Some(.Custom(agent.CustomMessage {
+            custom_type: c.custom_type.clone(), content: c.content.clone(), display: c.display, details: c.details.clone(), timestamp: e.time_ms()
+        }))
+        _ => .None
+    }
+}
+
+/// The messages of the context.
+pub fn SessionManager.context_messages(m: SessionManager) -> Vec<agent.AgentMessage> needs { std.sys.Clock } {
+    let out: Vec<agent.AgentMessage> = []
+    m.each_context_message { message => out.push(message.clone()) }
+    out
+}
+
+/// The messages, the model and the thinking level for the next request.
+pub fn SessionManager.build_session_context(m: SessionManager) -> SessionContext needs { std.sys.Clock } {
+    let (model, thinking_level) = m.session_settings()
+    SessionContext { messages: m.context_messages(), model: move model, thinking_level }
+}
+
+/// The messages of the branch that ends at `from`, after the entry `ancestor` when it is on it.
+pub fn SessionManager.branch_messages_after(mut m: SessionManager, from: str, ancestor: Option<str>) -> Vec<agent.AgentMessage> needs { Io } fails { ai.Error } {
+    let path = m.branch_positions(.Some(from.clone()))
+    let start: u64 = 0
+    if ancestor is .Some(id) {
+        for n in 0..path.len() {
+            if m.slots[path[n]].id == id { start = n + 1 }
+        }
+    }
+    let out: Vec<agent.AgentMessage> = []
+    for n in start..path.len() {
+        let message: Option<agent.AgentMessage> = m.with_entry(path[n]) { e => match e.body {
+            .Compaction(c) => .Some(.CompactionSummary(agent.CompactionSummary { summary: c.summary.clone(), tokens_before: c.tokens_before, timestamp: e.time_ms() }))
+            _ => context_message(e)
+        } }?
+        if move message is .Some(found) { out.push(move found) }
+    }
+    out
+}
+
+/// What a request to OpenAI continues from after OpenAI itself compacted the conversation.
+@derive(Eq)
+pub struct OpenAiCompactionContext {
+    pub replacement_history: Vec<core.Json>
+    pub messages: Vec<agent.AgentMessage>
+}
+
+/// The native history of OpenAI from the last compaction on the active path. Finished turns with
+/// another model are left out.
+pub fn SessionManager.build_openai_compaction_context(m: SessionManager, model: ai.Model) -> Option<OpenAiCompactionContext> needs { std.sys.Clock } {
+    let path = m.context_positions()
+    let position = m.last_compaction(path)?
+    let .Compaction(c) = session_resident(m, path[position]).body else { return .None }
+    let .Some(details) = c.details else { return .None }
+    let remote = details.get("remoteCompaction")?
+    if remote.get_u64("version") != .Some(2) || remote.get_str("provider") != .Some("openai-responses-compaction") { return .None }
+    let key = "${model.provider}:${model.api}:${model.id}"
+    if remote.get_str("modelKey") != .Some(key) { return .None }
+    let items = remote.get("replacementHistory")?.as_array()?
+    let history: Vec<core.Json> = []
+    let has_compaction = false
+    for item in items {
+        let .Some(kind) = item.get_str("type") else { continue }
+        if kind == "compaction" { has_compaction = true }
+        history.push(item.clone())
+    }
+    if !has_compaction { return .None }
+
+    let messages: Vec<agent.AgentMessage> = []
+    // The turn that has no answer yet.
+    let pending: Vec<agent.AgentMessage> = []
+    for n in position + 1..path.len() {
+        let found = context_message(session_resident(m, path[n]))
+        let .Some(message) = move found else { continue }
+        if message is .Assistant(a) {
+            if a.provider == model.provider && a.model == model.id {
+                messages.append_move(std.mem.take(mut pending))
+                messages.push(move message)
+            } else {
+                pending.clear()
+            }
+        } else {
+            pending.push(move message)
+        }
+    }
+    messages.append_move(move pending)
+    .Some(OpenAiCompactionContext { replacement_history: move history, messages: move messages })
+}
+
+// What the session is.
+
+pub fn SessionManager.header(m: SessionManager) -> view SessionHeader { m.header }
+pub fn SessionManager.session_id(m: SessionManager) -> view str { m.header.id }
+pub fn SessionManager.session_file(m: SessionManager) -> Option<view str> { if m.file is .Some(path) { .Some(path) } else { .None } }
+pub fn SessionManager.cwd(m: SessionManager) -> view str { m.work_dir }
+pub fn SessionManager.session_dir(m: SessionManager) -> view str { m.dir }
+pub fn SessionManager.is_persisted(m: SessionManager) -> bool { m.file is .Some(_) }
+
+/// The usage of every request that the session records.
+pub fn SessionManager.usage_totals(m: SessionManager) -> ai.Usage { m.usage.clone() }
+
+/// The saved working directory, when it no longer exists, for example because the project moved.
+pub fn SessionManager.missing_cwd(m: SessionManager) -> Option<view str> needs { std.sys.Fs } {
+    if m.is_persisted() && !m.work_dir.is_empty() && !exists(m.work_dir) { .Some(m.work_dir) } else { .None }
+}
+
+/// Runs this session in `cwd` without saving that, so the next open asks again. A fork moves a
+/// session to another directory for good.
+pub fn SessionManager.continue_in(mut m: SessionManager, cwd: view str) { m.work_dir = cwd.to_owned() }

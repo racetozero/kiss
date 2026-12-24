@@ -16,7 +16,7 @@ priv fn truncate_err(body: str) -> str {
 }
 
 /// `429 Too Many Requests`, as reqwest prints a status.
-priv fn status_text(status: u16) -> str {
+pub fn status_text(status: u16) -> str {
     let reason = match status {
         400 => "Bad Request"
         401 => "Unauthorized"

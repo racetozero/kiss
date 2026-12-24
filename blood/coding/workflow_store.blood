@@ -1,0 +1,91 @@
+/// Saved workflows: script files whose names become commands. The user's folder always counts, and
+/// the one of a project only when the project is trusted.
+namespace coding
+
+@derive(Eq)
+pub struct SavedWorkflow {
+    pub name: str
+    pub description: str
+    pub path: str
+    /// It is in the project and not in the home directory of the user.
+    pub from_project: bool
+}
+
+/// What a script says about itself. The caller has the parser, so this package does not need it.
+pub struct WorkflowMeta {
+    pub name: str
+    pub description: str
+}
+
+@derive(Eq, Copy)
+pub enum SaveLocation {
+    /// `.kiss/workflows/` in the project, which everyone who clones it gets.
+    Project
+    /// `~/.kiss/agent/workflows/`, for every project of the user.
+    Personal
+}
+
+pub fn user_workflow_dir(env: ai.Environment) -> Option<str> { if env.agent_dir() is .Some(dir) { .Some(join(dir, "workflows")) } else { .None } }
+pub fn project_workflow_dir(cwd: str) -> str { join(cwd, ".kiss/workflows") }
+
+/// The folder as a user reads it.
+pub fn SaveLocation.display_dir(l: SaveLocation) -> str { if l is .Project { ".kiss/workflows/" } else { "~/.kiss/agent/workflows/" } }
+
+pub fn SaveLocation.directory(l: SaveLocation, env: ai.Environment, cwd: str) -> Option<str> {
+    if l is .Project { .Some(project_workflow_dir(cwd)) } else { user_workflow_dir(env) }
+}
+
+/// Every saved workflow, sorted by name. `read` gives the name and the description that a script
+/// has, or `.None` for one that does not parse: such a file is left out here, and the user sees its
+/// error when it runs. Of two workflows with one name the one of the project counts.
+pub fn discover_workflows(env: ai.Environment, cwd: str, project_trusted: bool, read: str -> Option<WorkflowMeta>) -> Vec<SavedWorkflow> needs { std.sys.Fs, std.os.Libc } {
+    let found: Vec<SavedWorkflow> = []
+    for from_project in [true, false] {
+        if from_project && !project_trusted { continue }
+        let dir = if from_project { project_workflow_dir(cwd) } else { user_workflow_dir(env) ?? continue }
+        let .Some(entries) = read_dir(dir) else { continue }
+        for e in entries {
+            if !has_extension(e.name, "js") { continue }
+            let path = join(dir, e.name)
+            let .Some(text) = read_text(path) else { continue }
+            if read(text) is .Some(meta) {
+                found.push(SavedWorkflow { name: meta.name.clone(), description: meta.description.clone(), path: move path, from_project })
+            }
+        }
+    }
+    found.sort_by { a, b => a.name.cmp(b.name) }
+    let seen = Set.new<str>()
+    found.retain { w => seen.insert(w.name.clone()) }
+    found
+}
+
+/// Writes a script and answers its path. It never writes through a symbolic link, because the file
+/// would then be in a place that the user did not choose.
+pub fn save_workflow(location: SaveLocation, env: ai.Environment, cwd: str, name: str, source: str, overwrite: bool) -> str needs { std.sys.Fs } fails { ai.Error } {
+    let trimmed = ai.trim(name)
+    let good = !trimmed.is_empty()
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        good = good && (std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == '-')
+    }
+    if !good { fail ai.Error.new("a workflow name uses lower-case letters, digits, and dashes, for example `audit-routes`") }
+    let .Some(dir) = location.directory(env, cwd) else { fail ai.Error.new("no home directory") }
+    // The folder of the user is often a link that a dotfiles tool made, so only the file itself is
+    // checked there.
+    if location is .Project {
+        refuse_symlink(parent(dir) ?? "")?
+        refuse_symlink(dir)?
+    }
+    create_dir_all(dir) catch { e => fail io_error(e) }
+    let path = join(dir, "$trimmed.js")
+    refuse_symlink(path)?
+    if exists(path) && !overwrite { fail ai.Error.new("$path already exists") }
+    ai.write_atomic(path, source)?
+    path
+}
+
+priv fn refuse_symlink(path: str) needs { std.sys.Fs } fails { ai.Error } {
+    if (try std.sys.Fs.lstat(path)).ok() is .Some(st) && st.kind is .Symlink {
+        fail ai.Error.new("$path is a symbolic link. Saving there would write outside the location you chose")
+    }
+}

@@ -1,0 +1,101 @@
+/// The YAML header of skills and prompt templates.
+///
+/// Rust kiss reads it with the crate serde-saphyr. A key whose value has another type than kiss
+/// reads counts as absent, and YAML that is not a mapping has no keys.
+namespace coding
+
+/// The keys that skills and prompt templates have.
+pub struct FrontMatter {
+    pub name: Option<str> = .None
+    pub description: Option<str> = .None
+    pub argument_hint: Option<str> = .None
+    pub disable_model_invocation: bool = false
+}
+
+/// Splits a Markdown document into its header and the rest.
+pub fn split_front_matter(text: view str) -> (Option<view str>, view str) {
+    if !text.starts_with("---") { return (.None, text) }
+    let rest: view str = text[3..]
+    if rest.starts_with("\n") { rest = rest[1..] } else if rest.starts_with("\r\n") { rest = rest[2..] }
+    // The order of these ends decides when a text has several.
+    for end in ["\n---\n", "\n---\r\n", "\r\n---\r\n", "\r\n---\n"] {
+        if (try rest.find(end)).ok() is .Some(at) { return (.Some(rest[..at]), rest[at + end.len()..]) }
+    }
+    for end in ["\n---", "\r\n---"] {
+        if rest.ends_with(end) { return (.Some(rest[..rest.len() - end.len()]), rest[rest.len()..]) }
+    }
+    (.None, text)
+}
+
+priv fn header_error(f: YamlFault) -> ai.Error { ai.Error.new("${f.why} at line ${f.at.line}, column ${f.at.col + 1}") }
+
+/// Reads the header `text`.
+pub fn parse_front_matter(text: view str) -> FrontMatter fails { ai.Error } {
+    let tree = YamlTree {}
+    let why = (try read_yaml(text, mut tree)).err()
+    if why is .Some(f) { fail header_error(tree.misfit ?? f) }
+    let out = FrontMatter {}
+    if tree.misfit is .Some(f) {
+        if tree.has_key_fault { fail header_error(f) }
+        return out
+    }
+    if tree.root is .Some(root) && tree.nodes[root.to_u64()].kind is .Mapping(items) {
+        // The members of a merge `<<` count where the header has no key of its own.
+        for merged in [true, false] {
+            for i in 0..items.len() / 2 {
+                let key = scalar_text(tree, items[i * 2])
+                if tree.nodes[items[i * 2].to_u64()].kind is .Scalar { kind, .. } && kind is .Merge {
+                    if merged { merge_keys(tree, items[i * 2 + 1], mut out) }
+                } else if !merged {
+                    set_key(tree, key, items[i * 2 + 1], mut out)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn scalar_text(tree: YamlTree, id: u32) -> view str {
+    match tree.nodes[id.to_u64()].kind {
+        .Scalar { text, .. } => text
+        _ => ""
+    }
+}
+
+/// Takes the keys of a mapping, or of a list of mappings, whose first one wins.
+priv fn merge_keys(tree: YamlTree, id: u32, mut out: FrontMatter) {
+    match tree.nodes[id.to_u64()].kind {
+        .Mapping(items) => {
+            for i in 0..items.len() / 2 { set_key(tree, scalar_text(tree, items[i * 2]), items[i * 2 + 1], mut out) }
+        }
+        .Sequence(list) => {
+            let i = list.len()
+            while i > 0 {
+                i -= 1
+                merge_keys(tree, list[i], mut out)
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Stores the value of a key that kiss knows. A value of another type makes the key absent.
+priv fn set_key(tree: YamlTree, key: view str, id: u32, mut out: FrontMatter) {
+    let text: Option<str> = .None
+    let is_true = false
+    if tree.nodes[id.to_u64()].kind is .Scalar { text: raw, kind } {
+        is_true = kind is .True
+        if kind is .Text | .Merge {
+            let end = raw.len()
+            while end > 0 && (raw.byte(end - 1) == '\n' || raw.byte(end - 1) == '\r') { end -= 1 }
+            text = .Some(raw[..end].clone())
+        }
+    }
+    match key {
+        "name" => { out.name = move text }
+        "description" => { out.description = move text }
+        "argument-hint" => { out.argument_hint = move text }
+        "disable-model-invocation" => { out.disable_model_invocation = is_true }
+        _ => {}
+    }
+}

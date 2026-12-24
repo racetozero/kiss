@@ -1,0 +1,307 @@
+/// Compaction: a summary takes the place of the older part of a conversation when the window of the
+/// model fills, and a recent part stays word for word.
+namespace coding
+
+/// How much of a tool result goes into a summary request.
+priv const TOOL_RESULT_CAP: u64 = 2000
+
+/// An image counts as this many characters.
+priv const IMAGE_CHARS: u64 = 1600
+
+/// About four characters for each token.
+pub fn estimate_tokens_text(text: str) -> u64 { (text.len() + 3) / 4 }
+
+priv fn block_chars(blocks: Vec<ai.ContentBlock>) -> u64 {
+    let n: u64 = 0
+    let arguments = std.bytes.Bytes.new()
+    for b in blocks {
+        n += match b {
+            .Text(t) => t.text.len()
+            .Thinking(t) => t.thinking.len()
+            .Image(_) => IMAGE_CHARS
+            .ToolCall(call) => {
+                arguments.clear()
+                call.arguments.dump_into(mut arguments)
+                arguments.len() + call.name.len()
+            }
+        }
+    }
+    n
+}
+
+/// The length of the texts with a line break between them.
+priv fn content_chars(c: ai.UserContent) -> u64 {
+    match c {
+        .Text(t) => t.len()
+        .Blocks(blocks) => {
+            let n: u64 = 0
+            let texts: u64 = 0
+            for b in blocks {
+                if b is .Text(t) {
+                    n += t.text.len()
+                    texts += 1
+                }
+            }
+            if texts > 1 { n + texts - 1 } else { n }
+        }
+    }
+}
+
+/// The estimated tokens of one message.
+pub fn estimate_message_tokens(m: agent.AgentMessage) -> u64 {
+    let chars = match m {
+        .User(u) => content_chars(u.content)
+        .Assistant(a) => block_chars(a.content)
+        .ToolResult(r) => {
+            let n: u64 = 0
+            for b in r.content { n += if b is .Text(t) { t.text.len() } else { IMAGE_CHARS } }
+            n
+        }
+        // The model never sees the output of a `!!` command.
+        .BashExecution(b) => if b.exclude_from_context { 0 } else { b.command.len() + b.output.len() }
+        .Custom(c) => content_chars(c.content)
+        .BranchSummary(b) => b.summary.len()
+        .CompactionSummary(c) => c.summary.len()
+    }
+    (chars + 3) / 4
+}
+
+/// The tokens that an answer measured for everything up to itself. `.None` when it failed, or when
+/// it is from before `compacted_at`: it then measured the history that the compaction replaced.
+priv fn measured_tokens(m: agent.AgentMessage, compacted_at: Option<i64>) -> Option<u64> {
+    let .Assistant(a) = m else { return .None }
+    if a.stop_reason is .Error | .Aborted { return .None }
+    if compacted_at is .Some(at) && a.timestamp <= at { return .None }
+    .Some(a.usage.input + a.usage.output + a.usage.cache_read + a.usage.cache_write)
+}
+
+/// The estimated size of a context: what the last answer that still describes it measured, and an
+/// estimate for every message after that.
+pub fn estimate_context_tokens(messages: [agent.AgentMessage]) -> u64 { estimate_since(messages, .None) }
+
+/// [[estimate_context_tokens]] after a compaction at `compacted_at`.
+pub fn estimate_since(messages: [agent.AgentMessage], compacted_at: Option<i64>) -> u64 {
+    let tokens: u64 = 0
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if measured_tokens(messages[i], compacted_at) is .Some(n) { return tokens + n }
+        tokens += estimate_message_tokens(messages[i])
+    }
+    tokens
+}
+
+/// The estimated tokens of the next request of a session. With the experimental context file the
+/// model may have changed its history, so nothing that was measured describes it any more, and every
+/// message is estimated.
+pub fn SessionManager.estimate_request_tokens(m: SessionManager, context_file: bool) -> u64 needs { std.sys.Clock } {
+    let compacted_at = m.latest_compaction_ms()
+    // The last measured answer, found first, so that nothing before it is estimated.
+    let last: u64 = 0
+    let tokens: u64 = 0
+    let n: u64 = 0
+    if !context_file {
+        m.each_context_message { message =>
+            n += 1
+            if measured_tokens(message, compacted_at) is .Some(measured) {
+                last = n
+                tokens = measured
+            }
+        }
+    }
+    n = 0
+    m.each_context_message { message =>
+        n += 1
+        if n > last { tokens += estimate_message_tokens(message) }
+    }
+    tokens
+}
+
+/// A conversation as labeled text for a summary request.
+pub fn serialize_conversation(messages: [ai.Message]) -> str { serialize_capped(messages, TOOL_RESULT_CAP) }
+
+/// [[serialize_conversation]] with each tool result cut to `cap` characters.
+pub fn serialize_capped(messages: [ai.Message], cap: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for m in messages {
+        match m {
+            .User(u) => {
+                out.push_str("[User]: ")
+                out.push_str(u.content.as_text())
+                out.push_byte('\n')
+            }
+            .Assistant(a) => {
+                // Thinking stays out: a replayed thought is often not in the live context, and with
+                // it the request can be larger than what it summarizes.
+                for b in a.content {
+                    if b is .Text(t) && !t.text.is_empty() {
+                        out.push_str("[Assistant]: ")
+                        out.push_str(t.text)
+                        out.push_byte('\n')
+                    }
+                }
+                let first = true
+                for b in a.content {
+                    let .ToolCall(call) = b else { continue }
+                    out.push_str(if first { "[Assistant tool calls]: " } else { "; " })
+                    first = false
+                    out.push_str(call.name)
+                    out.push_byte('(')
+                    if call.arguments is .Object(o) {
+                        for i in 0..o.len() {
+                            if i > 0 { out.push_str(", ") }
+                            out.push_str(o.key_at(i))
+                            out.push_byte('=')
+                            o.value_at(i).dump_into(mut out)
+                        }
+                    } else {
+                        call.arguments.dump_into(mut out)
+                    }
+                    out.push_byte(')')
+                }
+                if !first { out.push_byte('\n') }
+            }
+            .ToolResult(r) => {
+                let text = ai.join_text(r.content, "\n")
+                let kept = first_chars(text, cap)
+                out.push_str("[Tool result]: ")
+                out.push_str(kept)
+                if kept.len() < text.len() {
+                    out.push_str("\n[... ${text.char_count() - cap} characters truncated]")
+                }
+                out.push_byte('\n')
+            }
+        }
+    }
+    out.into_str() ?? ""
+}
+
+/// [[serialize_conversation]] for the messages of a session.
+pub fn serialize_agent_messages(messages: [agent.AgentMessage]) -> str { serialize_conversation(agent.convert_to_llm(messages)) }
+
+/// The files that the tool calls in `messages` read, and those that they changed, each sorted.
+pub fn extract_file_ops(messages: [agent.AgentMessage]) -> (Vec<str>, Vec<str>) {
+    let read: Vec<str> = []
+    let modified: Vec<str> = []
+    for m in messages {
+        let .Assistant(a) = m else { continue }
+        for b in a.content {
+            let .ToolCall(call) = b else { continue }
+            let .Some(path) = call.arguments.get_str("path") else { continue }
+            match call.name {
+                "read" => read.push(path.to_owned())
+                "edit" | "write" => modified.push(path.to_owned())
+                _ => {}
+            }
+        }
+    }
+    read.sort()
+    read.dedup()
+    modified.sort()
+    modified.dedup()
+    (read, modified)
+}
+
+/// The details of a compaction or a branch summary.
+pub fn file_ops_details(read: Vec<str>, modified: Vec<str>) -> core.Json {
+    let o = core.Json.object()
+    o.set("readFiles", texts_json(read))
+    o.set("modifiedFiles", texts_json(modified))
+    o
+}
+
+pub const SUMMARY_FORMAT: str = "## Goal\n[What the user is trying to accomplish]\n\n## Constraints & Preferences\n- [Requirements mentioned by user]\n\n## Progress\n### Done\n- [x] [Completed tasks]\n\n### In Progress\n- [ ] [Current work]\n\n### Blocked\n- [Issues, if any]\n\n## Key Decisions\n- **[Decision]**: [Rationale]\n\n## Next Steps\n1. [What should happen next]\n\n## Critical Context\n- [Data needed to continue]"
+
+/// Where a compaction cuts a conversation. `messages[..summarized]` go into the summary,
+/// `messages[summarized..cut]` are the start of a turn that is cut and get a summary of their own,
+/// and `messages[cut..]` stay word for word.
+@derive(Eq, Copy)
+pub struct CompactionPlan {
+    pub summarized: u64
+    pub cut: u64
+    pub is_split_turn: bool
+    pub tokens_before: u64
+}
+
+/// A cut never separates a tool result from its call.
+priv fn is_valid_cut(m: agent.AgentMessage) -> bool { !(m is .ToolResult(_) | .CompactionSummary(_)) }
+priv fn is_turn_start(m: agent.AgentMessage) -> bool { m is .User(_) | .Custom(_) | .BashExecution(_) }
+
+/// Goes back from the last message until the estimates reach `keep_recent_tokens`, and then moves
+/// to the start of a turn when that is possible.
+pub fn plan_compaction(messages: [agent.AgentMessage], keep_recent_tokens: u64) -> CompactionPlan {
+    let tokens_before = estimate_context_tokens(messages)
+    let budget: u64 = 0
+    let cut = messages.len()
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        budget += estimate_message_tokens(messages[i])
+        if budget > keep_recent_tokens { break }
+        if is_valid_cut(messages[i]) { cut = i }
+    }
+    if cut == messages.len() && cut > 0 {
+        // Even the last message is over the budget. It stays, with its call when it is a result.
+        cut -= 1
+        while cut > 0 && !is_valid_cut(messages[cut]) { cut -= 1 }
+    }
+    let start = cut
+    while start > 0 {
+        start -= 1
+        if !is_turn_start(messages[start]) { continue }
+        if is_turn_start(messages[cut]) { return CompactionPlan { summarized: cut, cut, is_split_turn: false, tokens_before } }
+        return CompactionPlan { summarized: start, cut, is_split_turn: true, tokens_before }
+    }
+    CompactionPlan { summarized: 0, cut, is_split_turn: cut > 0, tokens_before }
+}
+
+/// Whether the context leaves less than `reserve_tokens` of the window free.
+pub fn should_compact(context_tokens: u64, context_window: u64, reserve_tokens: u64) -> bool {
+    context_tokens > (if context_window > reserve_tokens { context_window - reserve_tokens } else { 0 })
+}
+
+pub struct SummaryOutcome {
+    pub summary: str
+    pub usage: ai.Usage
+}
+
+/// Why an answer cannot be a summary.
+priv fn summary_failure(m: ai.AssistantMessage) -> Option<str> {
+    if m.stop_reason is .Error { return .Some("summary generation failed: ${m.error_message ?? "unknown error"}") }
+    if m.stop_reason is .Length { return .Some("summary generation failed: response reached the token limit") }
+    if m.has_tool_calls() { return .Some("summary generation failed: response contained a tool call") }
+    .None
+}
+
+/// The request for a summary. With `continuation` the text is the start of a turn whose rest stays.
+pub fn summary_prompt(conversation: str, previous_summary: Option<str>, custom_instructions: Option<str>, continuation: bool) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Conversation\n")
+    out.push_str(conversation)
+    out.push_str("\n\n# Instructions\n")
+    out.push_str(if continuation {
+        "The conversation above is earlier context from an ongoing task. Later messages are retained separately. Create a concise checkpoint that can be placed before them so work can continue; do not infer or recreate later messages. Use exactly this structure:\n\n"
+    } else {
+        "Summarize the conversation so a coding agent can pick up where it left off. Use exactly this structure:\n\n"
+    })
+    out.push_str(SUMMARY_FORMAT)
+    out.push_str("\n\nAlso include, at the end, a <read-files> block listing files that were read and a <modified-files> block listing files that were changed, one path per line, when known.")
+    if previous_summary is .Some(text) {
+        out.push_str("\n\nA previous summary of earlier context exists. Fold it in:\n\n")
+        out.push_str(text)
+    }
+    if custom_instructions is .Some(text) {
+        out.push_str("\n\nAdditional focus requested by the user: ")
+        out.push_str(text)
+    }
+    out.into_str() ?? ""
+}
+
+/// Asks the model for a summary in one plain request without the session's cache.
+pub fn generate_summary(model: ai.Model, credential: Option<ai.Credential>, conversation: str, previous_summary: Option<str>, custom_instructions: Option<str>, continuation: bool) -> SummaryOutcome needs { Provider, std.sys.Clock } fails { ai.Error } {
+    let prompt = summary_prompt(conversation, previous_summary, custom_instructions, continuation)
+    let context = ai.Context { messages: [ai.Message.user(prompt, ai.now_ms())] }
+    let message = Provider.stream(model, context, ai.StreamOptions { credential: credential.clone() }, { _ => () })
+    if summary_failure(message) is .Some(why) { fail ai.Error.new(why) }
+    SummaryOutcome { summary: message.text(), usage: message.usage.clone() }
+}
