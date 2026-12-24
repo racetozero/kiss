@@ -20,7 +20,8 @@ def fails(status: int, message: str) -> Reply:
 
 
 READ = calls(("c1", "read", {"path": "note.txt"}))
-BASH = calls(("c1", "bash", {"command": "echo out; echo err >&2; exit 4"}))
+# The pause fixes the order of the two pipes, which Rust reads in a random order.
+BASH = calls(("c1", "bash", {"command": "echo out; sleep 0.1; echo err >&2; exit 4"}))
 TWO = calls(("c1", "write", {"path": "a/b.txt", "content": "one\ntwo\n"}), ("c2", "ls", {}))
 EDIT = calls(("c3", "edit", {"path": "note.txt", "edits": [{"oldText": "alpha", "newText": "omega"}]}))
 MCP_SERVER = r'''

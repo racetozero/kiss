@@ -1,0 +1,81 @@
+namespace oracle.fuzz
+
+/// The documents of a corpus file, which a NUL byte separates.
+fn documents(folder: str, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read("$folder/$name") ?? []
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < b.len() {
+        let to = std.bytes.find_byte(b, from, b.len(), 0)
+        if to > from { out.push(std.text.from_utf8_lossy(b[from..to])) }
+        from = to + 1
+    }
+    if out.is_empty() { out.push("a") }
+    out
+}
+
+/// Takes a result that a case does not look at: only a trap counts.
+fn tried<T, E>(r: Result<T, E>) {}
+
+/// `fuzz GROUP CORPUS WORK SEED FROM COUNT`: runs the cases FROM to FROM + COUNT - 1 of a group and
+/// prints the number of each to standard error before it starts.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Net } {
+    let args = std.os.args()
+    if args.len() != 6 {
+        std.sys.Stdio.eprintln("usage: fuzz GROUP CORPUS WORK SEED FROM COUNT. `fuzz.py` starts this program.")
+        return 2
+    }
+    let (group, folder, work) = (args[0].clone(), args[1].clone(), args[2].clone())
+    let (seed, from, count) = (std.num.parse_u64(args[3]) ?? 0, std.num.parse_u64(args[4]) ?? 0, std.num.parse_u64(args[5]) ?? 0)
+    provide { coding.Io } {
+        let dir = std.sys.Fs.resolve(work) ?? work.clone()
+        std.sys.Fs.make_dir_all("$dir/.kiss/agent") ?? ()
+        std.sys.Fs.make_dir_all("$dir/tree/sub") ?? ()
+        let env = ai.Environment.empty(dir)
+        let desk = Desk {
+            client: ai.Client.new(env.clone()), dir: dir.clone(), search: search.GlobalRules.load(search.GitEnv { cwd: dir.clone() }), cancel: core.Cancel.new()
+        }
+        let status = run(group, folder, desk, seed, from, count)
+        let Desk { client, cancel, .. } = move desk
+        cancel.release()
+        client.release()
+        status
+    }
+}
+
+fn run(group: str, folder: str, desk: Desk, seed: u64, from: u64, count: u64) -> u8 needs { coding.Io, std.sys.Stdio, std.sys.Net } {
+    let corpus = documents(folder, "$group.txt")
+    let shots = if group == "image" || group == "tool" { pictures() } else { [] }
+    let (kit_dir, long) = ("${desk.dir}/tree", "line of a long file\n".repeat(4000))
+    for file in [("a.txt", "one\ntwo\nthree\n"), ("long.txt", long), ("sub/c.txt", "a\u{0}b"), (".gitignore", "sub\n")] { let _ = put(kit_dir, file.0, file.1) }
+    if shots.len() > 0 { std.sys.Fs.write("$kit_dir/shot.png", shots[0].clone()) ?? () }
+    let kit = coding.Toolkit.new(desk.client.env, kit_dir, kit_dir, coding.Settings.from_layers(core.Json.object(), .None, "s"))
+    for i in from..from + count {
+        std.sys.Stdio.eprintln("$i")
+        let d = dice_for(seed, i)
+        match group {
+            "markdown" => markdown_case(mut d, corpus)
+            "diagram" => diagram_case(mut d, corpus)
+            "latex" => latex_case(mut d)
+            "code" => code_case(mut d, corpus)
+            "width" => width_case(mut d)
+            "terminal" => terminal_case(mut d)
+            "command-line" => command_line_case(mut d)
+            "typed" => typed_case(mut d, corpus)
+            "pattern" => pattern_case(mut d)
+            "edit" => edit_case(mut d, corpus)
+            "script" => script_case(mut d, corpus)
+            "image" => image_case(mut d, shots)
+            "record" => record_case(mut d, desk)
+            "session" => session_case(mut d, desk, corpus)
+            "project" => project_case(mut d, desk)
+            "stream" => stream_case(mut d, desk, corpus)
+            "tool" => tool_case(mut d, desk, kit)
+            _ => {
+                std.sys.Stdio.eprintln("unknown group $group")
+                return 2
+            }
+        }
+    }
+    0
+}

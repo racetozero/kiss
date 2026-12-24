@@ -3,7 +3,7 @@
 The program never reaches anything of the user: its home, its working directory and its temporary
 files are in a new directory, the provider is a scripted server on the loopback interface, and a
 sandbox refuses every other network address, the pasteboard, the keychain tool, `osascript` and
-`open`.
+`open`. Linux has no such sandbox, so there the driver runs only in a container.
 """
 
 from __future__ import annotations
@@ -171,13 +171,17 @@ class Session:
             "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "en_US.UTF-8", "SHELL": "/bin/sh", **case.env,
         }
         args = [arg.replace("$ROOT", str(root)) for arg in case.args]
-        profile = SANDBOX.replace("HOME", str(Path.home()))
+        command = [str(program), *args]
+        if sys.platform == "darwin":
+            command = ["/usr/bin/sandbox-exec", "-p", SANDBOX.replace("HOME", str(Path.home())), *command]
+        elif not Path("/.dockerenv").exists():
+            raise SystemExit("this system has no sandbox-exec. Run the oracle in a Docker container without a network")
         self.pid, self.master = pty.fork()
         if self.pid == 0:
             try:
                 fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", case.size[1], case.size[0], 0, 0))
                 os.chdir(root / "work")
-                os.execve("/usr/bin/sandbox-exec", ["sandbox-exec", "-p", profile, str(program), *args], env)
+                os.execve(command[0], command, env)
             finally:
                 os._exit(127)
         self.resize(*case.size)

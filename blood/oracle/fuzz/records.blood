@@ -1,0 +1,206 @@
+/// Everything that reads JSON: messages, models, settings, protocol lines, schemas and files.
+namespace oracle.fuzz
+
+/// Whole, valid records. The first word tells who reads them.
+const RECORDS: [str; 34] = [
+    r#"message {"role":"user","content":[{"type":"text","text":"hi"},{"type":"image","data":"aGk=","mimeType":"image/png"}],"timestamp":1700000000000}"#
+    r#"message {"role":"assistant","content":[{"type":"text","text":"a","textSignature":"s"},{"type":"thinking","thinking":"t","thinkingSignature":"s","redacted":true},{"type":"toolCall","id":"c","name":"bash","arguments":{"command":"ls","timeout":5},"thoughtSignature":"x"}],"api":"openai-responses","provider":"openai","model":"m","responseId":"r","usage":{"input":10,"output":5,"cacheRead":4,"cacheWrite":3,"cacheWrite1h":2,"cacheReadAvailable":true,"reasoning":1,"totalTokens":22,"cost":{"input":0.1,"output":0.2,"cacheRead":0.3,"cacheWrite":0.4,"total":1,"totalFromProvider":true}},"stopReason":"toolUse","errorMessage":"e","timestamp":1700000000000}"#
+    r#"message {"role":"toolResult","toolCallId":"c","toolName":"bash","content":[{"type":"text","text":"out"}],"details":{"diff":"x","truncation":{"totalLines":5}},"isError":false,"usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"timestamp":1}"#
+    r#"message {"role":"bashExecution","command":"ls","output":"x","exitCode":0,"cancelled":false,"truncated":true,"fullOutputPath":"/x","excludeFromContext":true,"timestamp":1}"#
+    r#"message {"role":"custom","customType":"t","content":[{"type":"text","text":"x"}],"display":true,"details":{"a":1},"timestamp":1}"#
+    r#"message {"role":"branchSummary","summary":"s","fromId":"f","timestamp":1}"#
+    r#"message {"role":"compactionSummary","summary":"s","tokensBefore":123,"timestamp":1}"#
+    r#"entry {"type":"message","id":"0000000a","parentId":"00000009","timestamp":"2026-01-02T03:04:05.678Z","message":{"role":"user","content":"x","timestamp":1}}"#
+    r#"entry {"type":"compaction","id":"0000000a","parentId":null,"timestamp":"2026-01-02T03:04:05.678Z","summary":"s","tokensBefore":5,"firstKeptEntryId":"x","retainedTail":[{"role":"user","content":"x","timestamp":1}],"usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"details":{"readFiles":["a"],"modifiedFiles":["b"]}}"#
+    r#"entry {"type":"usage","id":"0000000a","parentId":null,"timestamp":"2026-01-02T03:04:05.678Z","kind":"recap","provider":"p","model":"m","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"note":"n"}"#
+    r#"header {"type":"session","version":3,"id":"01234567-89ab-7def-8123-456789abcdef","timestamp":"2026-01-02T03:04:05.000Z","cwd":"/w","parentSession":"/p"}"#
+    r#"model {"id":"gpt-x","name":"M","api":"openai-completions","provider":"p","baseUrl":"https://a/v1","reasoning":true,"input":["text","image"],"contextWindow":1000000,"maxTokens":1500,"cost":{"input":3,"output":15.5,"cacheRead":0.3,"cacheWrite":3.75,"tiers":[{"inputTokensAbove":1000,"input":6,"output":22.5}]},"compat":{"supportsUsageInStreaming":true,"thinkingFormat":"qwen","maxTokensField":"max_tokens","vllmPriority":3},"thinkingLevelMap":{"medium":null,"low":"high"},"headers":{"a":"b"},"promptCache":{"ttlSeconds":300,"minTokens":1024}}"#
+    r#"auth {"type":"oauth","access":"a","refresh":"r","expires":1700000000000,"accountId":"x","availableModelIds":["m"],"projectId":"p"}"#
+    r#"auth {"type":"api_key","key":"k","env":{"A":"b"}}"#
+    r#"servers {"mcpServers":{"a":{"command":"x","args":["y"],"env":{"A":"b"},"cwd":"/","disabled":false,"timeoutMs":1000,"startupTimeoutMs":1000,"idleTimeoutMs":5000,"tools":["*"]},"b":{"type":"http","url":"https://a/mcp?x=1","headers":{"a":"b"},"bearerTokenEnv":"T","oauth":{"clientId":"c","clientSecret":"s","scopes":["a"],"callbackPort":8080}}},"settings":{"x":1}}"#
+    r#"settings {"defaultProvider":"p","defaultModel":"m","defaultThinkingLevel":"high","transport":"sse","hideThinkingBlock":true,"theme":"dark","compaction":{"enabled":true,"mode":"off","reserveTokens":16384,"keepRecentTokens":20000,"modelOverrides":{"p/m":{"reserveTokens":5,"keepRecentTokens":6}}},"retry":{"enabled":true,"maxRetries":3,"baseDelayMs":2000,"provider":{"timeoutMs":5,"maxRetries":2,"maxRetryDelayMs":60000}},"cacheWarming":"idle","advisorMaxUses":3,"advisorModel":"p/m","subagents":{"enabled":true},"workflows":{"enabled":true,"size":"small","warnOverAgents":10},"steeringMode":"all","followUpMode":"one-at-a-time","statusLine":{"type":"command","command":"x","padding":2,"debounceMs":300,"timeoutMs":5000},"enabledModels":["*"],"defaultTools":["+grep"],"markdown":{"codeBlockIndent":"  ","mermaid":"final"},"webmcp":{"allowedOrigins":["https://a"],"cdp":9222},"selfUpdateCommand":["a","b"],"voiceLanguage":"de"}"#
+    r#"catalog {"providers":{"local":{"name":"L","baseUrl":"http://127.0.0.1:1/v1","api":"openai-completions","apiKey":"$K","headers":{"a":"b"},"compat":{"supportsStore":false},"models":[{"id":"small","name":"S","contextWindow":32000,"maxTokens":100,"reasoning":true,"input":["text"],"cost":{"input":1,"output":2,"cacheRead":0,"cacheWrite":0}}],"modelOverrides":{"small":{"contextWindow":5}}}}}"#
+    r#"request {"id":"1","type":"prompt","message":"hi","images":[{"type":"image","data":"aGk=","mimeType":"image/png"}],"streamingBehavior":"steer"}"#
+    r#"request {"id":"1","type":"set_model","provider":"p","modelId":"m"}"#
+    r#"request {"id":"1","type":"bash","command":"ls","excludeFromContext":true}"#
+    r#"request {"id":"1","type":"response","command":"prompt","success":true,"data":{"a":[1]},"error":"x"}"#
+    r#"script {"responses":[{"text":"hi","delayMs":5,"usage":{"input":1}},{"toolCalls":[{"name":"read","arguments":{"path":"x"}}]},{"error":"x","status":500}]}"#
+    r#"decision {"answers":{"effort":{"choice":"high","probabilities":{"high":0.9,"low":0.1}},"generations":{"choice":"5","probabilities":{"5":1.0}},"call_0":{"probability":0.9},"result_0":{"probability":0.1},"call_1":{"yes":0.5}},"usage":{"input_tokens":100,"output_tokens":5}}"#
+    r##"schema [{"type":"object","properties":{"a":{"type":"integer","minimum":0,"maximum":10,"multipleOf":2},"b":{"type":"string","pattern":"^a+$","minLength":1,"maxLength":5,"format":"date-time"},"c":{"type":"array","items":{"$ref":"#/$defs/x"},"minItems":1,"uniqueItems":true,"contains":{"const":1},"maxContains":3}},"required":["a"],"additionalProperties":false,"$defs":{"x":{"anyOf":[{"type":"null"},{"type":"number","exclusiveMinimum":-5}]}}},{"a":4,"b":"aa","c":[1,null]}]"##
+    r##"schema [{"$id":"https://a/b","allOf":[{"$ref":"#"}],"oneOf":[{"type":["string","null"]},{"enum":[1,2,{"x":1}]}],"not":{"const":5},"if":{"type":"number"},"then":{"minimum":3},"else":true,"dependentRequired":{"a":["b"]},"patternProperties":{"^x":{"type":"boolean"}},"propertyNames":{"maxLength":3},"unevaluatedProperties":false,"prefixItems":[{"type":"integer"}],"unevaluatedItems":false,"$dynamicRef":"#m","$dynamicAnchor":"m"},{"xa":true,"b":1.5}]"##
+    r#"experiments {"type":"config","name":"n","metric_name":"ms","metric_unit":"ms","direction":"lower"}"#
+    r#"experiments {"run":1,"commit":"abc","metric":12.5,"metrics":{"a":1},"status":"keep","description":"d","timestamp":1700000000000,"confidence":2.5}"#
+    r#"values {"a":[1,2.5,-3,"x",null,true,{"b":[]}],"c":{"d":{"e":18446744073709551615}}}"#
+    r#"arguments {"path":"a/b.txt","edits":[{"oldText":"x","newText":"y"}],"limit":5,"offset":"7"}"#
+    r#"search {"pattern":"a.*b","path":".","glob":"**/*.rs","ignoreCase":true,"literal":false,"context":2,"limit":100}"#
+    r#"search {"pattern":"*.txt","path":"sub","limit":1}"#
+    r#"search {"path":"..","limit":500}"#
+    r#"trust {"/a/b":true,"/a":false}"#
+    r#"keys {"app.tools.expand":"ctrl+y","app.clear":["ctrl+c","alt+x"],"nonsense":"ctrl+k"}"#
+]
+
+/// What the readers need besides the text.
+priv struct Desk { client: ai.Client, dir: str, search: search.GlobalRules, cancel: core.Cancel }
+
+/// Writes `text` where a reader looks for it, and answers the path.
+fn put(dir: str, name: str, text: str) -> str needs { std.sys.Fs } {
+    let path = "$dir/$name"
+    std.sys.Fs.write(path, std.bytes.of_str(text)) ?? ()
+    path
+}
+
+fn use_messages(messages: Vec<agent.AgentMessage>, mut d: Dice) {
+    let out = std.bytes.Bytes.new()
+    coding.write_messages(messages, mut out)
+    for m in messages { let _ = coding.estimate_message_tokens(m) }
+    let _ = coding.estimate_context_tokens(messages)
+    let _ = coding.estimate_since(messages, d.number().as_i64())
+    let _ = agent.convert_to_llm(messages)
+    let _ = coding.serialize_agent_messages(messages)
+    let _ = coding.extract_file_ops(messages)
+    let _ = coding.plan_compaction(messages, d.count())
+    let _ = coding.should_compact(coding.estimate_context_tokens(messages), d.count(), d.count())
+    let _ = coding.collect_interactions(messages, d.count())
+    let _ = coding.advisor_prompt("p", messages, d.count())
+}
+
+fn message_group(v: core.Json, mut d: Dice) {
+    let messages: Vec<agent.AgentMessage> = []
+    if move (try agent.AgentMessage.from_json(v)) is .Ok(m) { messages.push(m) }
+    let again = v.clone()
+    d.change(mut again)
+    if move (try agent.AgentMessage.from_json(again)) is .Ok(m) { messages.push(m) }
+    if move (try ai.Message.from_json(v)) is .Ok(m) { let _ = m.dump() }
+    use_messages(messages, mut d)
+}
+
+fn model_group(v: core.Json, mut d: Dice, desk: Desk) needs { ai.Io } {
+    if move (try ai.Model.from_json(v)) is .Ok(m) {
+        let out = std.bytes.Bytes.new()
+        m.write_json(mut out)
+        let settings = coding.Settings.from_layers(core.Json.object(), .None, "s")
+        settings.compaction.reserve_tokens = d.count()
+        settings.compaction.keep_recent_tokens = d.count()
+        let _ = settings.compaction.reserve_tokens_for(m)
+        let _ = settings.compaction.keep_recent_tokens_for(m)
+        let r = ai.Registry.from_builtin(desk.client)
+        r.upsert(m.clone())
+        let _ = r.resolve(desk.client, "${m.provider}/${m.id}:high", .None)
+        let _ = r.match_patterns(["*${m.id}*"])
+    }
+}
+
+fn settings_group(v: core.Json, mut d: Dice) {
+    let project = v.clone()
+    d.change(mut project)
+    let s = coding.Settings.from_layers(v.clone(), if d.one_in(2) { .Some(move project) } else { .None }, "s")
+    let _ = s.to_json().dump()
+    if s.status_line is .Some(line) {
+        let _ = line.command()
+        let _ = line.debounce()
+        let _ = line.timeout()
+    }
+}
+
+fn catalog_group(text: str, mut d: Dice, desk: Desk) needs { ai.Io } {
+    let path = put(desk.dir, "models.json", text)
+    let r = ai.Registry.load(desk.client, .Some(path))
+    let _ = r.available_models(desk.client)
+    if r.resolve(desk.client, "local/small", .None) is .Some(found) { let _ = found.model.display_name() }
+    let _ = r.resolve(desk.client, d.word(), .Some("local"))
+}
+
+fn schema_group(v: core.Json) {
+    let .Some(rules) = v.at(0) else { return }
+    let nothing: core.Json = .Null
+    let value = v.at(1) ?? nothing
+    let _ = schema.coerce_arguments(rules, value.to_owned())
+    tried(try schema.validate_arguments(rules, value))
+    if move (try schema.Validator.compile(rules)) is .Ok(checker) { let _ = checker.failures(value, 50) }
+}
+
+fn search_group(v: core.Json, desk: Desk) needs { coding.Io } {
+    let home: Option<str> = .Some(desk.dir.clone())
+    tried(try search.grep(search.GrepRequest.from_args(v, desk.dir, home), desk.search, desk.cancel))
+    tried(try search.find(search.FindRequest.from_args(v, desk.dir, home), desk.search, desk.cancel))
+    tried(try search.ls(search.LsRequest.from_args(v, desk.dir, home)))
+}
+
+/// One record with damage in its tree, and at times in its text as well.
+fn record_case(mut d: Dice, desk: Desk) needs { coding.Io } {
+    let row = RECORDS[d.below(RECORDS.len())]
+    let space = (try row.find(" ")).ok() ?? 0
+    let kind = row[..space].clone()
+    let v = d.json_near(row[space + 1..])
+    if kind == "schema" && d.one_in(3) {
+        // The rules in the place of the value, and the other way round.
+        let both = core.Json.array()
+        both.push(d.json_near(row[space + 1..]))
+        both.push(move v)
+        v = move both
+    }
+    let text = if d.one_in(2) { v.dump() } else { v.dump_pretty() }
+    if d.one_in(4) {
+        let raw = d.bytes_near(std.bytes.of_str(text))
+        tried(try core.parse_json_bytes(raw))
+        text = std.text.from_utf8_lossy(raw)
+        v = core.parse_json(text) ?? .Null
+    }
+    let _ = ai.parse_salvage(text)
+    tried(try ai.parse_tool_arguments(text))
+    let _ = coding.position_text(std.bytes.of_str(text), d.below(text.len() + 1))
+    match kind {
+        "message" => message_group(v, mut d)
+        "entry" => if move (try coding.SessionEntry.from_json(v)) is .Ok(e) {
+            let _ = e.dump()
+            let _ = e.time_ms()
+        }
+        "header" => if move (try coding.SessionHeader.from_json(v)) is .Ok(h) {
+            let out = std.bytes.Bytes.new()
+            h.write_json(mut out)
+        }
+        "model" => model_group(v, mut d, desk)
+        "auth" => if move (try ai.AuthEntry.from_json(v)) is .Ok(e) { let _ = e.to_json().dump() }
+        "servers" => if move (try mcp.Config.from_json(v)) is .Ok(c) {
+            let _ = c.to_json().dump()
+            for pair in c.servers.entries { tried(try pair.1.validate(pair.0)) }
+        }
+        "settings" => settings_group(v, mut d)
+        "catalog" => catalog_group(text, mut d, desk)
+        "request" => {
+            if move (try sdk.decode_request(text)) is .Ok(r) { let _ = r.to_line() }
+            tried(try sdk.decode_line(text))
+        }
+        "script" => { tried(try sdk.MockScript.from_json(v)) }
+        "decision" => {
+            tried(try coding.parse_reasoning_response(text, [.Low, .High]))
+            let decisions: Vec<coding.Decision> = []
+            let stats = coding.DecisionStats {}
+            for _ in 0..3 { tried(try coding.read_decisions(text, 2, mut decisions, mut stats)) }
+            let _ = stats.to_json()
+        }
+        "schema" => schema_group(v)
+        "experiments" => {
+            let again = v.clone()
+            d.change(mut again)
+            let log = coding.ExperimentLog.parse("$text\n${again.dump()}\n${v.dump()}")
+            let _ = coding.ExperimentLog.best(log)
+            let _ = coding.ExperimentLog.baseline(log)
+            let _ = coding.ExperimentLog.failure_streak(log)
+        }
+        "search" => search_group(v, desk)
+        "trust" => {
+            let _ = put("${desk.dir}/.kiss/agent", "trust.json", text)
+            let _ = coding.is_trusted(desk.client.env, "/a/b", .None)
+        }
+        "keys" => {
+            let keys = tui.Keybindings.new()
+            let _ = keys.apply_overrides(text, "keys")
+        }
+        _ => {
+            let _ = v.dump_pretty()
+            let prepared = textdiff.prepare_arguments(v.clone())
+            tried(try textdiff.parse_edits(prepared))
+        }
+    }
+}
