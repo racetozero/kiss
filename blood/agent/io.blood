@@ -1,0 +1,4 @@
+/// What the tools need from their caller.
+namespace agent
+
+pub bundle Io = { ai.Io }

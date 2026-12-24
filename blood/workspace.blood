@@ -1,5 +1,5 @@
 /// The Blood implementation of KISS. Each member is one layer; `core` depends on nothing else here.
 Workspace {
-    members: ["core", "net", "ai", "oracle/*"]
+    members: ["core", "net", "ai", "agent", "oracle/*"]
     toolchain: "0.0.22"
 }

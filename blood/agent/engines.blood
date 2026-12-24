@@ -1,0 +1,32 @@
+/// The only calls into the packages `schema` (arguments against a JSON schema) and `textdiff`
+/// (the edit tool's text logic). Both are written at the same time as this package, so the bodies
+/// here are stand-ins: every call is valid, and no edit is possible. When the packages are in the
+/// workspace, add them to `deps` and replace each body by the call in its comment.
+namespace agent
+
+/// `schema.coerce_arguments(parameters, move args)`
+priv fn coerce_arguments(parameters: core.Json, move args: core.Json) -> core.Json { args }
+
+/// `schema.validate_arguments(parameters, args)`; the text of the failure goes to the model.
+priv fn validate_arguments(parameters: core.Json, args: core.Json) fails { ai.Error } {}
+
+/// A file after an edit.
+priv struct Edited {
+    content: str
+    patch: str
+    first_changed_line: Option<u64>
+    /// How many blocks were replaced.
+    blocks: u64
+}
+
+/// `textdiff.prepare_arguments(move args)`
+priv fn prepare_edit_arguments(move args: core.Json) -> core.Json { args }
+
+/// Whether the arguments have edits at all, which the tool checks before it reads the file:
+/// `let _ = textdiff.parse_edits(args)?`
+priv fn check_edits(args: core.Json) fails { ai.Error } {}
+
+/// `textdiff.apply(raw, textdiff.parse_edits(args)?, path)?`
+priv fn apply_edits(raw: str, args: core.Json, path: str) -> Edited fails { ai.Error } {
+    fail ai.Error.new("The edit tool has no text engine in this build. Merge the package `textdiff` and call it from `blood/agent/engines.blood`.")
+}

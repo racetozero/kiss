@@ -47,6 +47,13 @@ pub enum ContentBlock {
 
 pub fn ContentBlock.text(text: str) -> ContentBlock { .Text(TextContent { text: text.clone() }) }
 
+pub fn ContentBlock.as_tool_call(b: ContentBlock) -> Option<view ToolCall> {
+    match b {
+        .ToolCall(c) => .Some(c)
+        _ => .None
+    }
+}
+
 @derive(Eq, Copy, Default)
 pub struct Cost {
     pub input: f64 = 0.0

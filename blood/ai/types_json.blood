@@ -1,5 +1,5 @@
 /// The JSON form of the message model. Writing appends straight to a byte buffer, so a session line
-/// needs no JSON tree.
+/// needs no JSON tree. The packages above read and write their own records with the same helpers.
 namespace ai
 
 /// What a function could not do. `text` is for the user; `cause` is the reason underneath it.
@@ -45,25 +45,25 @@ priv fn unexpected(v: core.Json) -> str {
     }
 }
 
-priv fn wrong_type(v: core.Json, expected: str) -> Error {
+pub fn wrong_type(v: core.Json, expected: str) -> Error {
     Error { text: "invalid type: ${unexpected(v)}, expected $expected" }
 }
 
 /// The member `key`, which the format requires.
-priv fn need(v: core.Json, key: str) -> view core.Json fails { Error } {
+pub fn need(v: core.Json, key: str) -> view core.Json fails { Error } {
     let .Some(x) = v.get(key) else { fail Error { text: "missing field `$key`" } }
     x
 }
 
 /// The member `key`, or `.None` when it is absent or `null`.
-priv fn given(v: core.Json, key: str) -> Option<view core.Json> {
+pub fn given(v: core.Json, key: str) -> Option<view core.Json> {
     let .Some(x) = v.get(key) else { return .None }
     if x.is_null() { .None } else { .Some(x) }
 }
 
 /// The variant name of an enum that serde tags with the member `key`. Inside a list serde also
 /// knows a variant by its number, so `variants` is how many there are, or 0 at the top.
-priv fn need_tag(v: core.Json, key: str, owner: str, variants: u64) -> str fails { Error } {
+pub fn need_tag(v: core.Json, key: str, owner: str, variants: u64) -> str fails { Error } {
     // serde reads a list as the members in order, so an empty one lacks the tag.
     if !v.is_object() && !(v.is_array() && v.count() == 0) { fail wrong_type(v, "internally tagged enum $owner") }
     let x = need(v, key)?
@@ -99,32 +99,32 @@ priv fn as_number(x: core.Json) -> f64 fails { Error } {
     n
 }
 
-priv fn as_flag(x: core.Json) -> bool fails { Error } {
+pub fn as_flag(x: core.Json) -> bool fails { Error } {
     let .Some(b) = x.as_bool() else { fail wrong_type(x, "a boolean") }
     b
 }
 
-priv fn need_text(v: core.Json, key: str) -> str fails { Error } { as_text(need(v, key)?)? }
-priv fn need_count(v: core.Json, key: str) -> u64 fails { Error } { as_count(need(v, key)?)? }
+pub fn need_text(v: core.Json, key: str) -> str fails { Error } { as_text(need(v, key)?)? }
+pub fn need_count(v: core.Json, key: str) -> u64 fails { Error } { as_count(need(v, key)?)? }
 priv fn need_number(v: core.Json, key: str) -> f64 fails { Error } { as_number(need(v, key)?)? }
 
-priv fn opt_text(v: core.Json, key: str) -> Option<str> fails { Error } {
+pub fn opt_text(v: core.Json, key: str) -> Option<str> fails { Error } {
     if given(v, key) is .Some(x) { .Some(as_text(x)?) } else { .None }
 }
 
 /// A flag that defaults to false when it is absent. serde refuses `null` here.
-priv fn flag(v: core.Json, key: str) -> bool fails { Error } {
+pub fn flag(v: core.Json, key: str) -> bool fails { Error } {
     if v.get(key) is .Some(x) { as_flag(x)? } else { false }
 }
 
-priv fn need_timestamp(v: core.Json, key: str) -> i64 fails { Error } {
+pub fn need_timestamp(v: core.Json, key: str) -> i64 fails { Error } {
     let x = need(v, key)?
     let .Some(n) = x.as_i64() else { fail wrong_type(x, "i64") }
     n
 }
 
 /// `,"key":"text"` when there is a text.
-priv fn push_opt(mut out: std.bytes.Bytes, key: str, value: Option<str>) {
+pub fn push_opt(mut out: std.bytes.Bytes, key: str, value: Option<str>) {
     if value is .Some(text) {
         out.push_str(",\"")
         out.push_str(key)
@@ -134,7 +134,7 @@ priv fn push_opt(mut out: std.bytes.Bytes, key: str, value: Option<str>) {
 }
 
 /// `"key":"text"` behind `lead`, which is `{` or `,`.
-priv fn push_text(mut out: std.bytes.Bytes, lead: str, key: str, value: str) {
+pub fn push_text(mut out: std.bytes.Bytes, lead: str, key: str, value: str) {
     out.push_str(lead)
     out.push_byte('"')
     out.push_str(key)
@@ -332,25 +332,38 @@ pub fn Message.write_json(m: Message, mut out: std.bytes.Bytes) {
             a.write_members(mut out)
         }
         .ToolResult(r) => {
-            push_text(mut out, "{\"role\":\"toolResult\",", "toolCallId", r.tool_call_id)
-            push_text(mut out, ",", "toolName", r.tool_name)
-            out.push_str(",\"content\":")
-            write_blocks(r.content, mut out)
-            if r.details is .Some(d) {
-                out.push_str(",\"details\":")
-                d.dump_into(mut out)
-            }
-            if r.usage is .Some(u) {
-                out.push_str(",\"usage\":")
-                u.write_json(mut out)
-            }
-            out.push_str(if r.is_error { ",\"isError\":true" } else { ",\"isError\":false" })
-            push_timestamp(mut out, r.timestamp)
+            out.push_str("{\"role\":\"toolResult\",")
+            r.write_members(mut out)
         }
     }
 }
 
-priv fn push_timestamp(mut out: std.bytes.Bytes, timestamp: i64) {
+/// The message without the `role` tag, as events carry it.
+pub fn ToolResultMessage.write_json(r: ToolResultMessage, mut out: std.bytes.Bytes) {
+    out.push_byte('{')
+    r.write_members(mut out)
+}
+
+/// The members without the opening brace, for a caller that writes its own tag first.
+pub fn ToolResultMessage.write_members(r: ToolResultMessage, mut out: std.bytes.Bytes) {
+    push_text(mut out, "", "toolCallId", r.tool_call_id)
+    push_text(mut out, ",", "toolName", r.tool_name)
+    out.push_str(",\"content\":")
+    write_blocks(r.content, mut out)
+    if r.details is .Some(d) {
+        out.push_str(",\"details\":")
+        d.dump_into(mut out)
+    }
+    if r.usage is .Some(u) {
+        out.push_str(",\"usage\":")
+        u.write_json(mut out)
+    }
+    out.push_str(if r.is_error { ",\"isError\":true" } else { ",\"isError\":false" })
+    push_timestamp(mut out, r.timestamp)
+}
+
+/// The last member of every message, and the closing brace.
+pub fn push_timestamp(mut out: std.bytes.Bytes, timestamp: i64) {
     out.push_str(",\"timestamp\":")
     out.push_i64(timestamp)
     out.push_byte('}')
@@ -362,7 +375,8 @@ pub fn AssistantMessage.write_json(a: AssistantMessage, mut out: std.bytes.Bytes
     a.write_members(mut out)
 }
 
-priv fn AssistantMessage.write_members(a: AssistantMessage, mut out: std.bytes.Bytes) {
+/// The members without the opening brace, for a caller that writes its own tag first.
+pub fn AssistantMessage.write_members(a: AssistantMessage, mut out: std.bytes.Bytes) {
     out.push_str("\"content\":")
     write_blocks(a.content, mut out)
     push_text(mut out, ",", "api", a.api)
