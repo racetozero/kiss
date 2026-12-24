@@ -1,0 +1,6 @@
+/// `kiss mcp`.
+namespace kiss
+
+priv fn run_mcp(_run: Run, _c: ai.Client, _command: cmdline.McpCommand) -> u8 needs { Io, Console } fails { ai.Error } {
+    fail ai.Error.new("this build of kiss has no MCP client yet. Use the Rust build for `kiss mcp`")
+}

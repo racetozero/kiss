@@ -1,0 +1,62 @@
+namespace parts
+
+/// Sends `request` to a local port and answers everything that comes back.
+priv fn ask(port: u16, request: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, request)?
+    let out = std.bytes.Bytes.new()
+    while std.sys.Net.recv(fd, mut out)? > 0 {}
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn received(listener: std.os.Fd, redirect: str) -> str needs { std.sys.Net, std.sys.Poll } {
+    receive_callback(listener, redirect) catch { e => e.full() }
+}
+
+test "a request that is not a url gets 400 and the login keeps waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let redirect = "http://127.0.0.1:$port/callback"
+        scope {
+            let waiting = fork { received(listener, redirect) }
+            let first = ask(port, "GET http://[::1 HTTP/1.1\r\n\r\n") ?? ""
+            let second = ask(port, "GET /callback?code=c&state=s HTTP/1.1\r\n\r\n") ?? ""
+            let url = waiting.join_ok()
+            assert first.starts_with("HTTP/1.1 400")
+            assert second.starts_with("HTTP/1.1 200")
+            assert url == "http://127.0.0.1:$port/callback?code=c&state=s"
+        }
+    }
+}
+
+test "browser opens only web urls" {
+    provide { std.sys.Host } {
+        for url in ["file:///Applications/Calculator.app", "javascript:alert(1)", "x-custom:run", "/etc/passwd"] {
+            assert !open_browser(ai.Environment.empty("/"), url)
+        }
+    }
+}
+
+/// Whether [[callback_listener]] opens a listener, or why it does not.
+priv fn listens(redirect: str) -> str needs { std.sys.Net } {
+    try {
+        match move callback_listener(redirect)? {
+            .Some(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                "here"
+            }
+            .None => "elsewhere"
+        }
+    } catch { e => e.text.clone() }
+}
+
+test "only a redirect to this machine gets a listener" {
+    provide { std.sys.Host } {
+        assert listens("https://example.com/callback") == "elsewhere"
+        assert listens("no url").contains("no url is not a valid URL")
+        assert listens("http://localhost:0/callback") == "here"
+    }
+}
