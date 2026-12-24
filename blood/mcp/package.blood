@@ -1,0 +1,14 @@
+/// The client for Model Context Protocol tool servers: configuration, connections, sign-in and the
+/// `mcp` tool.
+///
+/// `child.c` starts a server in its own process group; waiting and all decisions are in Blood.
+Package {
+    name: "mcp"
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "net", caps: [.Clock, .Random, .Net, .Scheduler, .Env], allow_ffi: true }
+        Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+    ]
+    caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]
+    test_caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]
+}

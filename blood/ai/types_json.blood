@@ -45,7 +45,8 @@ priv fn unexpected(v: core.Json) -> str {
     }
 }
 
-priv fn wrong_type(v: core.Json, expected: str) -> Error {
+/// The error of serde for a value of the wrong type.
+pub fn wrong_type(v: core.Json, expected: str) -> Error {
     Error { text: "invalid type: ${unexpected(v)}, expected $expected" }
 }
 
@@ -56,7 +57,7 @@ priv fn need(v: core.Json, key: str) -> view core.Json fails { Error } {
 }
 
 /// The member `key`, or `.None` when it is absent or `null`.
-priv fn given(v: core.Json, key: str) -> Option<view core.Json> {
+pub fn given(v: core.Json, key: str) -> Option<view core.Json> {
     let .Some(x) = v.get(key) else { return .None }
     if x.is_null() { .None } else { .Some(x) }
 }
@@ -84,11 +85,13 @@ priv fn check_struct(v: core.Json, owner: str) fails { Error } {
     if !v.is_object() { fail wrong_type(v, "struct ${owner.split(" ")[0]}") }
 }
 
-priv fn as_text(x: core.Json) -> str from {} fails { Error } {
+/// The text of a string value, or the error of serde.
+pub fn as_text(x: core.Json) -> str from {} fails { Error } {
     if x is .Str(s) { s.clone() } else { fail wrong_type(x, "a string") }
 }
 
-priv fn as_count(x: core.Json) -> u64 fails { Error } {
+/// The value of an unsigned number, or the error of serde.
+pub fn as_count(x: core.Json) -> u64 fails { Error } {
     if x is .Int(n) && n < 0 { fail Error { text: "invalid value: integer `$n`, expected u64" } }
     let .Some(n) = x.as_u64() else { fail wrong_type(x, "u64") }
     n
@@ -99,7 +102,8 @@ priv fn as_number(x: core.Json) -> f64 fails { Error } {
     n
 }
 
-priv fn as_flag(x: core.Json) -> bool fails { Error } {
+/// The value of a boolean, or the error of serde.
+pub fn as_flag(x: core.Json) -> bool fails { Error } {
     let .Some(b) = x.as_bool() else { fail wrong_type(x, "a boolean") }
     b
 }

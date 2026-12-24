@@ -3,7 +3,7 @@
 namespace ai
 
 /// `s` without the spaces around it. Like Rust's `trim`, it removes every Unicode space.
-priv fn trim(s: str) -> view str {
+pub fn trim(s: str) -> view str {
     let end: view str = trim_end(s)
     let from: u64 = 0
     while from < end.len() {
@@ -14,7 +14,8 @@ priv fn trim(s: str) -> view str {
     s[from..end.len()]
 }
 
-priv fn trim_end(s: str) -> view str {
+/// `s` without the spaces after it, as Rust trims.
+pub fn trim_end(s: str) -> view str {
     let end = s.len()
     while end > 0 {
         let at = s.floor_char_boundary(end - 1)
