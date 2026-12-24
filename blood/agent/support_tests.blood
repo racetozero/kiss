@@ -146,7 +146,7 @@ priv layer ScriptTools(s: Script): Tools needs { Tools, std.tasks.Tasks } {
                     if active <= peak || s.peak.compare_exchange(peak, active, .SeqCst, .SeqCst).1 { break }
                 }
                 let index = std.num.min(std.num.parse_u64(value) ?? 0, 10)
-                let _ = try std.tasks.sleep(std.time.millis((s.settings.delay_ms + 10 - index).to_i64()))
+                pause((s.settings.delay_ms + 10 - index).to_i64())
                 let _ = s.active.fetch_sub(1, .SeqCst)
                 ToolResult.text(value)
             }
@@ -161,6 +161,9 @@ priv const VALUE_SCHEMA: str = r#"{"type":"object","properties":{"value":{"type"
 priv fn script_tools() -> Vec<ToolSpec> {
     [ToolSpec.new("echo", "echo", VALUE_SCHEMA), ToolSpec.new("finish", "finish the loop", r#"{"type":"object"}"#), ToolSpec.new("measured", "measure parallel tool dispatch", VALUE_SCHEMA)]
 }
+
+/// Real time, for tests of processes and of tools that take a while.
+priv fn pause(ms: i64) needs { std.tasks.Tasks } { std.tasks.sleep(std.time.millis(ms)) ?? () }
 
 priv fn json(text: str) -> core.Json { core.parse_json(text) ?? .Null }
 

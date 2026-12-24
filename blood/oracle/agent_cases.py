@@ -54,9 +54,9 @@ def damaged(r: random.Random, m: dict) -> dict:
     return m
 
 
-def tool_call(r: random.Random, index: int, name: str, args: dict) -> dict:
+def tool_call(r: random.Random, index: int, name: str, args: dict, can_fail: bool = True) -> dict:
     out = {"type": "toolCall", "id": f"call_{index}", "name": name, "arguments": args}
-    if r.random() < 0.03:
+    if can_fail and r.random() < 0.03:
         out["argumentsError"] = "expected value at line 1 column 1"
     return out
 
@@ -126,6 +126,7 @@ def conversation(r: random.Random) -> dict:
     limit = max(1, case.get("limit", 32))
 
     index = 0
+    timed = set()  # calls that must run, because the times of a full batch count on them
     answers = []
     for _ in range(r.randint(1, 4)):
         m = {
@@ -140,8 +141,11 @@ def conversation(r: random.Random) -> dict:
         elif shape < 0.55:
             count = r.randint(2, 5)
             times = waits(r, count, limit)
-            m["content"] += [tool_call(r, index + i, "wait", {"value": f"v{index + i}", "ms": ms}) for i, ms in enumerate(times)]
-            if r.random() < 0.3:
+            is_full = count > limit
+            if is_full:
+                timed |= {index + i for i in range(count)}
+            m["content"] += [tool_call(r, index + i, "wait", {"value": f"v{index + i}", "ms": ms}, not is_full) for i, ms in enumerate(times)]
+            if not is_full and r.random() < 0.3:
                 m["content"].insert(r.randint(0, len(m["content"])), tool_call(r, index + count, "missing", {}))
                 count += 1
         else:
@@ -198,7 +202,7 @@ def conversation(r: random.Random) -> dict:
         return out
 
     if r.random() < 0.3:
-        hooks["block"] = {f"v{i}": block() for i in range(index) if r.random() < 0.4}
+        hooks["block"] = {f"v{i}": block() for i in range(index) if i not in timed and r.random() < 0.4}
     if r.random() < 0.3:
         hooks["after"] = {f"v{i}": after() for i in range(index) if r.random() < 0.5}
     if r.random() < 0.3:

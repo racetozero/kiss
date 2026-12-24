@@ -79,7 +79,7 @@ pub layer ScriptTools: agent.Tools needs { agent.Tools, std.tasks.Tasks } {
         match call.name {
             "echo" | "alone" => agent.ToolResult.text("${call.id}: $value")
             "wait" => {
-                let _ = try std.tasks.sleep(std.time.millis((call.args.get_u64("ms") ?? 0).to_i64()))
+                std.tasks.sleep(std.time.millis((call.args.get_u64("ms") ?? 0).to_i64())) ?? ()
                 agent.ToolResult.text(value)
             }
             "chatty" => {

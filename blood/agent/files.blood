@@ -9,8 +9,15 @@ pub struct Place {
     pub temp: str
 }
 
-pub fn Place.new(env: ai.Environment, cwd: str) -> Place {
-    Place { cwd: cwd.clone(), home: env.home.clone(), temp: if env.vars.get_view("TMPDIR") is .Some(t) { t.to_owned() } else { "/tmp" } }
+pub fn Place.new(env: ai.Environment, cwd: view str) -> Place needs { Proc } {
+    Place { cwd: cwd.to_owned(), home: env.home.clone(), temp: if env.vars.get_view("TMPDIR") is .Some(t) { t.to_owned() } else { system_temp() } }
+}
+
+/// The directory for temporary files when the environment names none.
+priv fn system_temp() -> str needs { Proc } {
+    let out = std.bytes.Bytes.zeroed(1024)
+    let n = Proc.temp(mut out.slice_mut(0, 1024))
+    if n > 0 { std.text.from_utf8_lossy(out.view_range(0, n)) } else { "/tmp" }
 }
 
 /// The file that a tool argument names: relative to the working directory, with a leading `~` as

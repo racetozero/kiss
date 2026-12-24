@@ -85,7 +85,7 @@ fn run_call(tools: agent.BasicTools, call: core.Json, cancel: core.Cancel) -> ag
 }
 
 fn cancel_later(cancel: core.Cancel, ms: u64) needs { std.tasks.Tasks } {
-    if ms > 0 { let _ = try std.tasks.sleep(std.time.millis(ms.to_i64())) }
+    if ms > 0 { std.tasks.sleep(std.time.millis(ms.to_i64())) ?? () }
     cancel.cancel()
 }
 

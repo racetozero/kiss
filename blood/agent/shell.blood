@@ -7,6 +7,7 @@ pub shareable extern service Proc {
     priv fn spawn(args: [u8], cwd: std.ffi.CStr, extra: std.ffi.CStr, mut out: [i32]) -> i32 = "kp_spawn"
     priv fn reap(pid: i32) -> i32 = "kp_reap"
     priv fn kill(pid: i32, is_reaped: i32) = "kp_kill"
+    priv fn temp(mut out: [u8]) -> u64 = "kp_temp"
 }
 
 /// The shell of a session.

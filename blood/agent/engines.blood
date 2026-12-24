@@ -1,14 +1,19 @@
 /// The only calls into the packages `schema` (arguments against a JSON schema) and `textdiff`
 /// (the edit tool's text logic). Both are written at the same time as this package, so the bodies
-/// here are stand-ins: every call is valid, and no edit is possible. When the packages are in the
-/// workspace, add them to `deps` and replace each body by the call in its comment.
+/// here are stand-ins: they check only that arguments are an object, and no edit is possible. When
+/// the packages are in the workspace, add them to `deps` and replace each body by the call in its
+/// comment.
 namespace agent
 
 /// `schema.coerce_arguments(parameters, move args)`
 priv fn coerce_arguments(parameters: core.Json, move args: core.Json) -> core.Json { args }
 
 /// `schema.validate_arguments(parameters, args)`; the text of the failure goes to the model.
-priv fn validate_arguments(parameters: core.Json, args: core.Json) fails { ai.Error } {}
+priv fn validate_arguments(parameters: core.Json, args: core.Json) fails { ai.Error } {
+    if parameters.get_str("type") == .Some("object") && !args.is_object() {
+        fail ai.Error.new("Invalid tool arguments: ${args.dump()} is not of type \"object\"")
+    }
+}
 
 /// A file after an edit.
 priv struct Edited {
@@ -24,7 +29,9 @@ priv fn prepare_edit_arguments(move args: core.Json) -> core.Json { args }
 
 /// Whether the arguments have edits at all, which the tool checks before it reads the file:
 /// `let _ = textdiff.parse_edits(args)?`
-priv fn check_edits(args: core.Json) fails { ai.Error } {}
+priv fn check_edits(args: core.Json) fails { ai.Error } {
+    if args.get("edits") is .None { fail ai.Error.new("Edit tool input is invalid. edits must contain at least one replacement.") }
+}
 
 /// `textdiff.apply(raw, textdiff.parse_edits(args)?, path)?`
 priv fn apply_edits(raw: str, args: core.Json, path: str) -> Edited fails { ai.Error } {

@@ -111,9 +111,9 @@ test "timeout after the shell exited reports its exit code" {
             assert r.is_error
             assert r.output_text().contains("Command timed out after 1 seconds. The shell exited with code 3 after 0.")
             // The end of the group reached the background loop too.
-            let _ = try std.tasks.sleep(std.time.millis(300))
+            pause(300)
             std.sys.Fs.remove("$dir/alive") ?? ()
-            let _ = try std.tasks.sleep(std.time.millis(300))
+            pause(300)
             assert !(std.sys.Fs.exists("$dir/alive") ?? true)
         })?
     }
@@ -135,7 +135,7 @@ priv fn aborted(dir: str, args: str) -> ToolResult needs { Io } {
     let r = ToolResult {}
     scope {
         let soon = fork {
-            let _ = try std.tasks.sleep(std.time.millis(200))
+            pause(200)
             cancel.cancel()
         }
         r = call_tool(tools_in(dir), "bash", args, cancel)
@@ -148,7 +148,7 @@ test "cancel does not run the next command of a list" {
     provide { Io, std.sys.SystemEnv } {
         in_temp_dir({ dir =>
             assert aborted(dir, r#"{"command":"sleep 1; touch next-ran"}"#).is_error
-            let _ = try std.tasks.sleep(std.time.millis(1500))
+            pause(1500)
             assert !(std.sys.Fs.exists("$dir/next-ran") ?? true)
         })?
     }
