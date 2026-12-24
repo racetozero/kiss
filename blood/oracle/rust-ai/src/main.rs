@@ -1,6 +1,9 @@
 //! What the Rust crate makes of the oracle cases. The Blood programs in `blood/oracle/ai-*` print
 //! the same lines; `blood/oracle/ai_check.sh` compares them.
 
+mod signin;
+mod tls;
+
 use kiss_ai::auth::accounts;
 use kiss_ai::json_salvage::{parse_salvage, parse_tool_arguments};
 use kiss_ai::sse::SseParser;
@@ -150,6 +153,7 @@ fn options(value: &Value) -> StreamOptions {
         fast_mode: value["fastMode"] == true,
         session_id: value["sessionId"].as_str().map(str::to_string),
         disable_continuation: value["disableContinuation"] == true,
+        transport: serde_json::from_value(value["transport"].clone()).unwrap_or_default(),
         ..Default::default()
     }
 }
@@ -194,29 +198,92 @@ fn event_line(event: &AssistantEvent) -> String {
 }
 
 /// The request line, the headers that matter, and the body.
-fn print_request(request: &[u8], split: usize) {
+fn request_text(request: &[u8], split: usize) -> String {
     let head = String::from_utf8_lossy(&request[..split]).into_owned();
     let mut lines = head.lines();
-    println!("> {}", lines.next().unwrap());
+    let first = lines.next().unwrap();
+    let signed = head.to_ascii_lowercase().contains("\nx-amz-date:");
     let mut headers: Vec<String> = lines
         .filter_map(|line| line.split_once(':'))
         .map(|(name, value)| (name.to_ascii_lowercase(), value.trim().to_string()))
         .filter(|(name, value)| {
-            !matches!(name.as_str(), "host" | "accept-encoding" | "connection")
+            // The check of an AWS signature needs the host and leaves out what only the AWS SDK sends.
+            !matches!(name.as_str(), "accept-encoding" | "connection" | "amz-sdk-invocation-id" | "amz-sdk-request" | "x-amz-user-agent")
+                && (signed || name != "host")
+                && !(name == "user-agent" && value.starts_with("aws-sdk-rust"))
                 && !(name == "accept" && value == "*/*")
         })
         .map(|(name, value)| {
             // The Claude Code form sends a random request ID.
-            let random = name == "x-client-request-id" && value.len() == 36;
+            let random = name == "x-client-request-id" && (value.len() == 36 || value.len() == 32)
+                || name == "session-id" && value.len() == 32
+                || name == "sec-websocket-key";
             format!("> {name}: {}", if random { "random" } else { &value })
         })
         .collect();
     headers.sort();
-    println!("{}", headers.join("\n"));
-    println!("> {}", String::from_utf8_lossy(&request[split..]));
+    format!("> {first}\n{}\n> {}", headers.join("\n"), String::from_utf8_lossy(&request[split..]))
+}
+
+/// One step of a WebSocket conversation. Answers false when the client left.
+async fn socket_step(socket: &mut tokio::net::TcpStream, head: &[u8], step: &serde_json::Map<String, Value>) -> bool {
+    let frame = |op: u8, body: &[u8]| {
+        let mut out = vec![0x80 | op];
+        match body.len() {
+            n if n < 126 => out.push(n as u8),
+            n if n < 65536 => {
+                out.push(126);
+                out.extend_from_slice(&(n as u16).to_be_bytes());
+            }
+            n => {
+                out.push(127);
+                out.extend_from_slice(&(n as u64).to_be_bytes());
+            }
+        }
+        out.extend_from_slice(body);
+        out
+    };
+    let out = if let Some(raw) = step.get("raw") {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.decode(raw.as_str().unwrap()).unwrap()
+    } else if let Some(more) = step.get("upgrade") {
+        let head = String::from_utf8_lossy(head);
+        let key = head.lines().find_map(|line| line.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("sec-websocket-key"))).unwrap().1.trim();
+        let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(key.as_bytes());
+        format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n{}\r\n", more.as_str().unwrap()).into_bytes()
+    } else if let Some(text) = step.get("frame") {
+        frame(1, text.as_str().unwrap().as_bytes())
+    } else if let Some(close) = step.get("close") {
+        let mut body = (close[0].as_u64().unwrap() as u16).to_be_bytes().to_vec();
+        body.extend_from_slice(close[1].as_str().unwrap().as_bytes());
+        frame(8, &body)
+    } else {
+        let Ok(first) = socket.read_u8().await else { return false };
+        let short = socket.read_u8().await.unwrap() & 0x7f;
+        let length = match short {
+            126 => socket.read_u16().await.unwrap() as usize,
+            127 => socket.read_u64().await.unwrap() as usize,
+            n => n as usize,
+        };
+        let mask = socket.read_u32().await.unwrap().to_be_bytes();
+        let mut body = vec![0; length];
+        socket.read_exact(&mut body).await.unwrap();
+        body.iter_mut().enumerate().for_each(|(i, byte)| *byte ^= mask[i % 4]);
+        if first & 15 != 1 {
+            return false;
+        }
+        println!("ws> {}", String::from_utf8(body).unwrap());
+        return true;
+    };
+    socket.write_all(&out).await.is_ok()
 }
 
 async fn serve(listener: &TcpListener, replies: &[Value]) {
+    serve_into(listener, replies, &|text| println!("{text}")).await
+}
+
+/// Answers one request with each reply, and gives the text of each request to `keep`.
+async fn serve_into(listener: &TcpListener, replies: &[Value], keep: &(dyn Fn(String) + Send + Sync)) {
     for reply in replies {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
@@ -236,9 +303,14 @@ async fn serve(listener: &TcpListener, replies: &[Value]) {
             let read = socket.read(&mut buffer).await.unwrap();
             request.extend_from_slice(&buffer[..read]);
         }
-        print_request(&request, split);
+        keep(request_text(&request, split));
         for step in reply.as_array().unwrap() {
             match step {
+                Value::Object(step) => {
+                    if !socket_step(&mut socket, &request[..split], step).await {
+                        break;
+                    }
+                }
                 Value::String(text) => {
                     if socket.write_all(text.as_bytes()).await.is_err() {
                         break;
@@ -261,7 +333,7 @@ async fn streams(path: &str) {
         model.base_url = format!("{base}{}", model.base_url);
         let mut context = Context {
             system_prompt: case["system"].as_str().map(str::to_string),
-            openai_responses_input: None,
+            openai_responses_input: case["responsesInput"].as_array().cloned(),
             messages: serde_json::from_value(case["messages"].clone()).unwrap(),
             tools: serde_json::from_value(case["tools"].clone()).unwrap(),
         };
@@ -273,16 +345,25 @@ async fn streams(path: &str) {
                     .unwrap(),
             );
         }
-        let options = options(&case["options"]);
+        let mut options = options(&case["options"]);
+        let one = [case["options"]["transport"].clone()];
+        let turns = case["turns"].as_array().map_or(&one[..], Vec::as_slice);
         let cancel_at = case["cancelAt"].as_u64().unwrap_or(u64::MAX);
         let mut lines = Vec::new();
         let read = async {
-            let mut stream = stream_simple(&model, &context, &options);
-            while let Some(event) = stream.next().await {
-                lines.push(event_line(&event));
-                last = event.terminal_message().cloned().or(last.take());
-                if lines.len() as u64 == cancel_at {
-                    options.cancel.cancel();
+            for (turn, transport) in turns.iter().enumerate() {
+                if turn > 0 {
+                    context.messages.extend(last.clone().map(Message::Assistant));
+                    context.messages.push(serde_json::from_value(json!({"role": "user", "content": "next", "timestamp": 60})).unwrap());
+                }
+                options.transport = serde_json::from_value(transport.clone()).unwrap_or_default();
+                let mut stream = stream_simple(&model, &context, &options);
+                while let Some(event) = stream.next().await {
+                    lines.push(event_line(&event));
+                    last = event.terminal_message().cloned().or(last.take());
+                    if lines.len() as u64 == cancel_at {
+                        options.cancel.cancel();
+                    }
                 }
             }
         };
@@ -292,6 +373,71 @@ async fn streams(path: &str) {
 }
 
 /// Runs the public credential functions on the home directory of the process.
+/// Sends one request with each API of each provider to `endpoint`.
+async fn probe(endpoint: &str) {
+    let mut models = std::collections::BTreeMap::new();
+    for model in Registry::from_builtin().all() {
+        models.entry((model.provider.clone(), model.api.clone())).or_insert_with(|| model.clone());
+    }
+    let mut case = 0;
+    for mut model in models.into_values() {
+        let sockets = matches!(model.api.as_str(), "openai-codex-responses" | "azure-openai-responses") || model.provider == "openai" && model.api == "openai-responses";
+        for websocket in if sockets { vec![false, true] } else { vec![false] } {
+            model.base_url = if model.provider == "cursor" { format!("{endpoint}/proxy-case-{case}") } else { endpoint.into() };
+            model.id = format!("proxy-case-{case}");
+            model.headers.insert("x-kiss-proxy-case".into(), case.to_string());
+            let key = if model.provider == "openai-codex" { "e30.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoidGVzdC1hY2NvdW50In19.test" } else { "test-key" };
+            let options = StreamOptions {
+                credential: Some(ResolvedCredential::api_key(key)),
+                transport: if websocket { kiss_ai::Transport::WebSocket } else { kiss_ai::Transport::Sse },
+                max_tokens: Some(16),
+                ..Default::default()
+            };
+            let context = Context { messages: vec![serde_json::from_value(json!({"role": "user", "content": "TLS proxy test", "timestamp": 0})).unwrap()], ..Default::default() };
+            let error = match tokio::time::timeout(Duration::from_secs(3), stream_simple(&model, &context, &options).result()).await {
+                Ok(reply) => reply.error_message.clone().unwrap_or_else(|| reply.text()),
+                Err(_) => "request timed out".into(),
+            };
+            println!("{}", json!({"case": case, "provider": model.provider, "api": model.api, "websocket": websocket, "error": error}));
+            case += 1;
+        }
+    }
+}
+
+/// Plays the turns of each Cursor case against `endpoint`, and prints what the user sees.
+async fn cursor(path: &str, endpoint: &str) {
+    for (number, line) in std::fs::read_to_string(path).unwrap().lines().enumerate() {
+        println!("# {number}");
+        let case: Value = serde_json::from_str(line).unwrap();
+        let mut model: Model = serde_json::from_value(case["model"].clone()).unwrap();
+        model.base_url = format!("{endpoint}/proxy-case-{number}");
+        let mut context = Context {
+            system_prompt: case["system"].as_str().map(str::to_string),
+            messages: serde_json::from_value(case["messages"].clone()).unwrap(),
+            tools: serde_json::from_value(case["tools"].clone()).unwrap(),
+            ..Default::default()
+        };
+        let options = options(&case["options"]);
+        let mut results = case["results"].as_array().unwrap().iter();
+        loop {
+            let mut stream = stream_simple(&model, &context, &options);
+            while let Some(event) = stream.next().await {
+                println!("{}", event_line(&event));
+            }
+            let reply = stream.result().await;
+            let call = reply.tool_calls().next().map(|call| (call.id.clone(), call.name.clone()));
+            let (Some((id, name)), Some(result)) = (call, results.next()) else { break };
+            context.messages.push(Message::Assistant(reply));
+            let mut result = result.clone();
+            result["role"] = json!("toolResult");
+            result["toolCallId"] = json!(id);
+            result["toolName"] = json!(name);
+            result["timestamp"] = json!(0);
+            context.messages.push(serde_json::from_value(result).unwrap());
+        }
+    }
+}
+
 fn accounts_file() {
     use kiss_ai::auth;
     let show = |step: &str| {
@@ -396,22 +542,13 @@ fn bench(path: &str) {
 }
 
 /// Streams one large reply several times and prints the best time.
-async fn bench_stream(api: &str) {
+/// Streams the large reply in `folder` for `api` several times and prints the best time.
+async fn bench_stream(api: &str, folder: &str) {
     const DELTAS: usize = 20_000;
-    let mut body = String::new();
-    if api == "anthropic-messages" {
-        body.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"m\",\"usage\":{\"input_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n");
-        for _ in 0..DELTAS {
-            body.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"01234567890123456789\"}}\n\n");
-        }
-        body.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
-    } else {
-        for _ in 0..DELTAS {
-            body.push_str("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"01234567890123456789\"},\"finish_reason\":null}],\"usage\":null}\n\n");
-        }
-        body.push_str("data: {\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
-    }
-    let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+    let body = std::fs::read(format!("{folder}/bench-{api}.body")).unwrap();
+    let kind = if api == "bedrock-converse-stream" { "application/vnd.amazon.eventstream" } else { "text/event-stream" };
+    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+    let reply = [head.as_bytes(), &body].concat();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let model: Model = serde_json::from_value(json!({"id": "m", "api": api, "provider": "p", "baseUrl": base})).unwrap();
@@ -430,7 +567,7 @@ async fn bench_stream(api: &str) {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buffer = [0; 16384];
             let _ = socket.read(&mut buffer).await.unwrap();
-            socket.write_all(reply.as_bytes()).await.unwrap();
+            socket.write_all(&reply).await.unwrap();
         };
         tokio::join!(read, write);
         assert!(events > DELTAS);
@@ -447,10 +584,20 @@ async fn main() {
         "models" => models(),
         "patterns" => patterns(path),
         "texts" => texts(path),
-        "streams" => streams(path).await,
+        "streams" | "rest" | "bedrock" | "sockets" => streams(path).await,
         "accounts" => accounts_file(),
+        "signin" => signin::signins(path).await,
+        "proofs" => signin::proofs(path),
+        "external" => signin::externals(path),
+        "credential" => signin::credential(path).await,
+        "matrix" => std::process::exit(i32::from(tls::matrix(path).await > 0)),
+        "cursor-runs" => tls::cursor(path, &args[2]).await,
+        "host-flows" => tls::hosts(path, &args[2]).await,
+        "hosted" => signin::hosted(path).await,
+        "probe" => probe(path).await,
+        "cursor" => cursor(path, &args[2]).await,
         "bench" => bench(path),
-        "bench-stream" => bench_stream(path).await,
+        "bench-stream" => bench_stream(path, &args[2]).await,
         other => panic!("unknown mode {other}"),
     }
 }

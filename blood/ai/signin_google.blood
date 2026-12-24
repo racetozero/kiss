@@ -1,0 +1,220 @@
+/// The sign-in for the Google AI Ultra plan: Google OAuth for a desktop app, with a loopback
+/// redirect, PKCE and DPoP (RFC 9449).
+///
+/// Google binds the refresh token to a P-256 key of this computer, and every call to the token
+/// endpoint carries a proof that is signed with that key. Model calls use the access token alone.
+namespace ai
+
+/// Google's branding rules ask for this notice at sign-in.
+pub const UNPAID_SERVICES_NOTICE: str = "Requests on the Google AI Ultra plan follow Google's Unpaid Services terms: Google may log and review prompts and responses. See https://ai.google.dev/gemini-api/terms#unpaid-services"
+
+priv const GOOGLE_QUOTA_SCOPE: str = "https://www.googleapis.com/auth/generative-language.peruserquota"
+priv const GOOGLE_CALLBACK_PATH: str = "/oauth2callback"
+priv const GOOGLE_SIGN_IN_AGAIN: str = "your Google AI Ultra plan sign-in is no longer valid (Google ends it after 7 days or when access is revoked). Run `kiss login google-ai-ultra` or `/login google-ai-ultra` to sign in again"
+
+pub struct GoogleUltraLogin {
+    pub authorize_url: str = "https://accounts.google.com/o/oauth2/v2/auth"
+    pub token_url: str = "https://oauth2.googleapis.com/token"
+    pub client_id: str = "1023131902207-qip7ip8p3hl0hi4cptjkv2dkigkt03om.apps.googleusercontent.com"
+    /// The secret of an installed app is public by design (RFC 8252 8.5): the loopback redirect,
+    /// PKCE and DPoP protect the sign-in.
+    pub client_secret: str = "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"
+    /// Long enough to finish a plan upgrade checkout in the browser.
+    pub timeout_ms: u64 = 600_000
+}
+
+pub struct GoogleUltraPending {
+    pub authorization_url: str
+    priv redirect_uri: str
+    priv verifier: str
+    priv state: str
+    priv nonce: str
+    priv key: DpopKey
+}
+
+priv fn new_dpop_key() -> DpopKey needs { net.Kc } fails { Error } {
+    let made = net.SigningKey.generate() ?? fail Error { text: "could not create the Google sign-in DPoP key" }
+    DpopKey { kty: "EC", crv: "P-256", x: std.enc.base64_str(made.x, .UrlNoPad), y: std.enc.base64_str(made.y, .UrlNoPad), d: std.enc.base64_str(made.d, .UrlNoPad) }
+}
+
+/// A proof for a POST to `url`. The header holds only the public members of the key, because
+/// Google refuses more.
+priv fn dpop_proof(k: DpopKey, url: str, jti: str, nonce: Option<str>, iat: i64) -> str needs { net.Kc } fails { Error } {
+    let secret = net.SigningKey {
+        x: std.enc.base64_decode_vec(k.x, .UrlNoPad) ?? [], y: std.enc.base64_decode_vec(k.y, .UrlNoPad) ?? [], d: std.enc.base64_decode_vec(k.d, .UrlNoPad) ?? []
+    }
+    let jwk = core.Json.object()
+    jwk.set_str("kty", k.kty)
+    jwk.set_str("crv", k.crv)
+    jwk.set_str("x", k.x)
+    jwk.set_str("y", k.y)
+    let header = member("typ", core.Json.str("dpop+jwt"))
+    header.set_str("alg", "ES256")
+    header.set("jwk", move jwk)
+    let payload = member("jti", core.Json.str(jti))
+    payload.set_str("htm", "POST")
+    payload.set_str("htu", url)
+    payload.set("iat", .Int(iat))
+    if nonce is .Some(n) { payload.set_str("nonce", n) }
+    let input = "${std.enc.base64_str(header.dump(), .UrlNoPad)}.${std.enc.base64_str(payload.dump(), .UrlNoPad)}"
+    let signature = secret.sign(input) ?? fail Error { text: GOOGLE_SIGN_IN_AGAIN }
+    "$input.${std.enc.base64_str(signature, .UrlNoPad)}"
+}
+
+/// Starts a sign-in that Google sends back to `redirect_uri`, a loopback URL.
+pub fn GoogleUltraLogin.start(l: GoogleUltraLogin, redirect_uri: str) -> GoogleUltraPending needs { std.sys.Random, net.Kc } fails { Error } {
+    let pkce = new_pkce(64)?
+    let state = random_token(32)?
+    let nonce = random_token(32)?
+    let url = with_query(l.authorize_url, [
+        ("client_id", l.client_id.clone()), ("redirect_uri", redirect_uri.clone()), ("response_type", "code"), ("scope", "openid email profile $GOOGLE_QUOTA_SCOPE"),
+        ("code_challenge", pkce.challenge.clone()), ("code_challenge_method", "S256"), ("state", state.clone()), ("nonce", nonce.clone()),
+    ])?
+    GoogleUltraPending { authorization_url: url, redirect_uri: redirect_uri.clone(), verifier: pkce.verifier.clone(), state, nonce, key: new_dpop_key()? }
+}
+
+/// The authorization code in the URL that Google sent the browser to, after a check that it belongs
+/// to this sign-in.
+priv fn google_code(pending: GoogleUltraPending, input: str) -> str fails { Error } {
+    let text = trim(input).to_owned()
+    let bare = text.clone()
+    while bare.starts_with("?") { bare = bare[1..].clone() }
+    let url = std.url.parse(text) ?? std.url.parse("http://127.0.0.1/?$bare")
+        ?? fail Error { text: "the pasted text is not a URL. Paste the full URL from the browser's address bar after you allow access" }
+    if (query_value(url, "state") ?? "") != pending.state {
+        fail Error { text: "the Google sign-in URL is from another sign-in (state mismatch). Paste the URL from the browser window that this sign-in opened, or start the sign-in again" }
+    }
+    if query_value(url, "error") is .Some(error) {
+        if error == "access_denied" { fail Error { text: "Google sign-in was canceled in the browser" } }
+        fail Error { text: "Google sign-in failed: ${query_value(url, "error_description") ?? error}" }
+    }
+    let code = query_value(url, "code") ?? ""
+    if code.is_empty() { fail Error { text: "the Google sign-in URL has no authorization code. Paste the full URL from the browser's address bar after you allow access" } }
+    code
+}
+
+/// What the token endpoint answered.
+priv struct GoogleReply { status: u16, body: core.Json, nonce: Option<str>, server_time: Option<i64> }
+
+priv fn google_problem(r: GoogleReply, lead: str) -> Error {
+    Error { text: "$lead: HTTP ${r.status} ${r.body.get_str("error") ?? ""} ${r.body.get_str("error_description") ?? ""}" }
+}
+
+/// The Unix time of a `Date` header, such as `Mon, 01 Jan 2024 00:00:00 GMT`.
+priv fn http_date(text: str) -> Option<i64> {
+    let words = text.split(" ")
+    if words.len() != 6 || words[5] != "GMT" { return .None }
+    let month = (try "JanFebMarAprMayJunJulAugSepOctNovDec".find(words[2])).ok() ?? { return .None }
+    if words[2].len() != 3 || month % 3 != 0 { return .None }
+    let number = month / 3 + 1
+    let stamp = "${words[3]}-${if number < 10 { "0" } else { "" }}$number-${words[1]}T${words[4]}Z"
+    let parsed = std.time.parse_rfc3339(stamp) ?? { return .None }
+    .Some(parsed.ns / 1_000_000_000)
+}
+
+priv fn GoogleUltraLogin.post(l: GoogleUltraLogin, c: Client, form: Vec<(str, str)>, proof: str) -> GoogleReply needs { Io } fails { Error } {
+    let fields = form.clone()
+    fields.push(("client_id", l.client_id.clone()))
+    fields.push(("client_secret", l.client_secret.clone()))
+    let reply = auth_send(c, AuthCall { url: l.token_url.clone(), headers: [("accept", "application/json"), ("dpop", proof.clone())], form: fields, total_ms: 30_000 })?
+    let body = core.parse_json(reply.text) ?? {
+        let v = member("error", core.Json.str("HTTP ${reply.status}"))
+        v.set_str("error_description", reply.text)
+        v
+    }
+    let nonce: Option<str> = if reply.headers.get("dpop-nonce") is .Some(n) { .Some("$n") } else { .None }
+    GoogleReply { status: reply.status, body: move body, nonce, server_time: http_date("${reply.headers.get("date") ?? ""}") }
+}
+
+/// When to refresh: Google asks for a refresh five minutes before the token expires, and
+/// [[OAuthCredential.is_expired]] adds one minute.
+priv fn google_expiry(body: core.Json) -> i64 needs { std.sys.Clock } { expires_after(seconds_of(body, "expires_in") ?? 3599, 240_000) }
+
+/// Checks the issuer, the audience, the expiry and the nonce of an ID token, as Google asks. The
+/// token comes straight from the token endpoint over TLS, so the claims are read without a check
+/// of the signature (OpenID Connect Core 3.1.3.7).
+priv fn check_id_token(id_token: str, nonce: str, client_id: str) needs { std.sys.Clock } fails { Error } {
+    let claims = jwt_claims(id_token)
+    if claims.is_null() { fail Error { text: "Google sign-in returned no readable ID token. Start the sign-in again" } }
+    let issuer = claims.get_str("iss") ?? ""
+    let ends = seconds_of(claims, "exp") ?? 0
+    if issuer != "https://accounts.google.com" && issuer != "accounts.google.com" || (claims.get_str("aud") ?? "") != client_id
+        || !(claims.get_str("nonce") is .Some(own) && own == nonce) || ends <= now_ms() / 1000 - 60 {
+        fail Error { text: "Google sign-in returned an ID token that failed validation (issuer, audience, nonce, or expiry). Start the sign-in again" }
+    }
+}
+
+priv fn GoogleUltraLogin.exchange(l: GoogleUltraLogin, c: Client, pending: GoogleUltraPending, code: str) -> OAuthCredential needs { Io } fails { Error } {
+    // The proof of the code exchange has the hash of the code as its ID: Google refuses a random
+    // one, and the code is then used up.
+    let jti = std.enc.base64_str(std.crypto.sha256(code), .UrlNoPad)
+    let proof = dpop_proof(pending.key, l.token_url, jti, .None, now_ms() / 1000)?
+    let r = l.post(c, [("grant_type", "authorization_code"), ("code", code.clone()), ("code_verifier", pending.verifier.clone()), ("redirect_uri", pending.redirect_uri.clone())], proof)?
+    let access = r.body.get_str("access_token")
+    let refresh = r.body.get_str("refresh_token")
+    if r.status != 200 || access is .None || refresh is .None { fail google_problem(r, "Google sign-in failed") }
+    if !(r.body.get_str("scope") ?? "").to_owned().split(" ").any({ scope => scope == GOOGLE_QUOTA_SCOPE }) {
+        fail Error { text: "Google did not grant access to the Google AI Ultra plan. Sign in again and allow access to the Gemini API quota when Google asks" }
+    }
+    check_id_token((r.body.get_str("id_token") ?? "").to_owned(), pending.nonce, l.client_id)?
+    OAuthCredential { access: (access ?? "").to_owned(), refresh: (refresh ?? "").to_owned(), expires: google_expiry(r.body), dpop_key: .Some(pending.key.clone()) }
+}
+
+/// Finishes a sign-in from the URL that Google sent the browser to.
+pub fn GoogleUltraLogin.finish(l: GoogleUltraLogin, c: Client, pending: GoogleUltraPending, input: str) -> OAuthCredential needs { Io } fails { Error } {
+    l.exchange(c, pending, google_code(pending, input)?)?
+}
+
+/// Signs in through a loopback redirect on a free port. `show` gets the URL to open.
+pub fn GoogleUltraLogin.browser(l: GoogleUltraLogin, c: Client, show: (str) -> ()) -> OAuthCredential needs { Io, std.sys.Net, std.sys.Dns } fails { Error } {
+    // Google does not allow `0.0.0.0`, so the setting for the address does not count here.
+    let server = listen_or_fail("127.0.0.1", 0, "")?
+    defer server.close()
+    let pending = l.start("http://127.0.0.1:${server.port}$GOOGLE_CALLBACK_PATH")?
+    show(pending.authorization_url)
+    let late = "Google AI Ultra sign-in timed out after ${l.timeout_ms / 60_000} minutes. Run the login again and finish it in the browser"
+    let end = await_callback(server, l.timeout_ms, late) { url =>
+        let .Some(u) = url else { return CallbackAnswer { page: "Bad request." } }
+        if u.path != GOOGLE_CALLBACK_PATH { return CallbackAnswer { status: "404 Not Found", page: "Not found." } }
+        if (query_value(u, "state") ?? "") != pending.state { return CallbackAnswer { page: "State mismatch." } }
+        try {
+            CallbackAnswer { status: "200 OK", page: "Google AI Ultra plan connected. You can close this window.", end: .Some(.Login(l.finish(c, pending, u.href())?)) }
+        } catch { e => CallbackAnswer { page: "Google AI Ultra sign-in failed. Return to KISS for details.", end: .Some(.Failed(e.clone())) } }
+    }?
+    login_of(end)?
+}
+
+/// Gets a new access token. One retry each heals two refusals, in either order: `use_dpop_nonce`
+/// with a fresh nonce, which is also the first refresh after a sign-in, and `invalid_dpop_proof`
+/// from a clock that is ahead of Google's, with the time of the reply's `Date` header.
+pub fn GoogleUltraLogin.refresh(l: GoogleUltraLogin, c: Client, login: OAuthCredential) -> OAuthCredential needs { Io } fails { Error } {
+    let .Some(key) = login.dpop_key else { fail Error { text: GOOGLE_SIGN_IN_AGAIN } }
+    let nonce = login.dpop_nonce.clone()
+    let clock: Option<i64> = .None
+    let form: Vec<(str, str)> = [("grant_type", "refresh_token"), ("refresh_token", login.refresh.clone())]
+    let r = l.post(c, form, dpop_proof(key, l.token_url, random_token(24)?, nonce, now_ms() / 1000)?)?
+    for _ in 0..2u64 {
+        let error = r.body.get_str("error") ?? ""
+        if error == "use_dpop_nonce" && r.nonce is .Some(_) && r.nonce != nonce {
+            nonce = r.nonce.clone()
+        } else if error == "invalid_dpop_proof" && clock is .None && r.server_time is .Some(_) {
+            clock = r.server_time
+        } else {
+            break
+        }
+        r = l.post(c, form, dpop_proof(key, l.token_url, random_token(24)?, nonce, clock ?? now_ms() / 1000)?)?
+    }
+    let access = r.body.get_str("access_token")
+    if r.status != 200 || access is .None {
+        // These two are final: the grant ended or was revoked, or the client may not use it.
+        let error = r.body.get_str("error") ?? ""
+        fail if error == "invalid_grant" || error == "unauthorized_client" { Error { text: GOOGLE_SIGN_IN_AGAIN } } else { google_problem(r, "Google AI Ultra token refresh failed") }
+    }
+    let out = login.clone()
+    out.access = (access ?? "").to_owned()
+    out.expires = google_expiry(r.body)
+    // Keep Google's newest nonce, or else the one that this request used.
+    out.dpop_nonce = if r.nonce is .Some(_) { r.nonce.clone() } else { nonce }
+    out.gateway = .None
+    out
+}

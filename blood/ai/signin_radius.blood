@@ -1,0 +1,115 @@
+/// The browser and the device login of a Radius gateway.
+namespace ai
+
+priv const RADIUS_CLIENT_ID: str = "pi-gateway"
+priv const RADIUS_SCOPE: str = "gateway offline_access"
+
+pub struct RadiusLogin {
+    pub gateway: str = "https://radius.pi.dev"
+    pub callback_host: str = "127.0.0.1"
+    pub callback_port: u16 = 1456
+    pub timeout_ms: u64 = 300_000
+}
+
+pub fn RadiusLogin.from_env(env: Environment) -> RadiusLogin {
+    RadiusLogin { gateway: (env.vars.get_view("RADIUS_GATEWAY") ?? "https://radius.pi.dev").to_owned(), callback_host: callback_host(env) }
+}
+
+/// The gateway's origin, as stored in the credentials it issues.
+priv fn radius_origin(l: RadiusLogin) -> str {
+    if (try std.url.parse(l.gateway)).ok() is .Some(url) { url.origin() } else { without_end_slashes(l.gateway) }
+}
+
+/// Refuses a sign-in that another gateway issued, so that its tokens never go to this one. A
+/// sign-in without a gateway passes.
+pub fn RadiusLogin.check_issuer(l: RadiusLogin, login: OAuthCredential) fails { Error } {
+    let .Some(issuer) = login.gateway else { return }
+    let origin = radius_origin(l)
+    if issuer != origin {
+        fail Error { text: "This Radius sign-in is from $issuer, but RADIUS_GATEWAY is $origin. Run `kiss login radius` to sign in to $origin, or set RADIUS_GATEWAY=$issuer" }
+    }
+}
+
+priv struct RadiusRefusal { code: str = "", text: str }
+
+priv fn radius_refusal(status: u16, detail: str) -> RadiusRefusal { RadiusRefusal { text: "Radius OAuth failed (HTTP ${status_text(status)}): $detail" } }
+
+priv fn radius_url(l: RadiusLogin, path: str) -> str { "${without_end_slashes(l.gateway)}$path" }
+
+priv fn radius_token(l: RadiusLogin, c: Client, form: Vec<(str, str)>, total_ms: u64) -> OAuthCredential needs { Io } fails { RadiusRefusal } {
+    let reply = try { auth_send(c, AuthCall { url: radius_url(l, "/v1/oauth/token"), headers: [("accept", "application/json")], form: form.clone(), total_ms })? } catch {
+        e => fail radius_refusal(if e.text == "login cancelled" { 408 } else { 500 }, e.text)
+    }
+    let v = reply_or_null(reply)
+    if !reply.ok {
+        let refusal = radius_refusal(reply.status, (v.get_str("error_description") ?? v.get_str("error") ?? "unknown error").to_owned())
+        refusal.code = (v.get_str("error") ?? "").to_owned()
+        fail refusal
+    }
+    let access = login_text(v, "access_token", "Radius OAuth response") ?? fail radius_refusal(reply.status, "Radius OAuth response has no access_token")
+    let refresh = login_text(v, "refresh_token", "Radius OAuth response") ?? fail radius_refusal(reply.status, "Radius OAuth response has no refresh_token")
+    OAuthCredential { access, refresh, expires: expires_after(seconds_of(v, "expires_in") ?? 3600, 60_000), gateway: .Some(radius_origin(l)) }
+}
+
+pub fn RadiusLogin.start_device(l: RadiusLogin, c: Client) -> DeviceLogin needs { Io } fails { Error } {
+    let reply = auth_send(c, AuthCall { url: radius_url(l, "/v1/oauth/device"), headers: [("accept", "application/json")], form: [("client_id", RADIUS_CLIENT_ID), ("scope", RADIUS_SCOPE)] })?
+    if !reply.ok { fail Error { text: "Radius device authorization failed (HTTP ${status_text(reply.status)})" } }
+    let v = reply_or_null(reply)
+    let device_code = (v.get_str("device_code") ?? fail Error { text: "Radius device response has no device_code" }).to_owned()
+    let user_code = (v.get_str("user_code") ?? fail Error { text: "Radius device response has no user_code" }).to_owned()
+    let page = (v.get_str("verification_uri") ?? fail Error { text: "Radius device response has no verification_uri" }).to_owned()
+    let (interval_ms, expires_ms) = device_times(v, 900)
+    DeviceLogin { device_code, user_code, verification_uri: trusted_http_url(page, "Radius")?, interval_ms, expires_ms }
+}
+
+pub fn RadiusLogin.finish_device(l: RadiusLogin, c: Client, device: DeviceLogin) -> OAuthCredential needs { Io } fails { Error } {
+    poll_device(device.interval_ms, device.expires_ms, false) { left =>
+        try {
+            Poll.Complete(radius_token(l, c, [("grant_type", DEVICE_GRANT), ("client_id", RADIUS_CLIENT_ID), ("device_code", device.device_code.clone())], left)?)
+        } catch { e => {
+            match e.code {
+                "authorization_pending" => Poll.Pending
+                "slow_down" => Poll.SlowDown(.None)
+                "expired_token" => Poll.Failed(Error { text: "Radius device authorization expired" })
+                "access_denied" => Poll.Failed(Error { text: "Radius device authorization was denied" })
+                _ => Poll.Failed(Error { text: e.text.clone() })
+            }
+        } }
+    }?
+}
+
+/// Starts a browser login and waits for the callback. `show` gets the URL to open.
+pub fn RadiusLogin.browser(l: RadiusLogin, c: Client, show: (str) -> ()) -> OAuthCredential needs { Io, std.sys.Net, std.sys.Dns } fails { Error } {
+    let discovery = auth_send(c, AuthCall { method: "GET", url: radius_url(l, "/v1/oauth"), headers: [("accept", "application/json")] })?
+    if !discovery.ok { fail Error { text: "could not load Radius OAuth config (HTTP ${status_text(discovery.status)})" } }
+    let v = reply_or_null(discovery)
+    let page = trusted_http_url((v.get_str("authorizationEndpoint") ?? fail Error { text: "Radius OAuth config has no authorizationEndpoint" }).to_owned(), "Radius")?
+    let server = listen_or_fail(l.callback_host, l.callback_port, "")?
+    defer server.close()
+    let pkce = new_pkce(64)?
+    let state = (std.Uuid.v4() ?? std.Uuid.nil()).text()
+    let redirect = "http://${l.callback_host}:${l.callback_port}/oauth/callback"
+    show(with_query(page, [
+        ("response_type", "code"), ("client_id", RADIUS_CLIENT_ID), ("redirect_uri", redirect.clone()), ("scope", RADIUS_SCOPE), ("code_challenge", pkce.challenge.clone()),
+        ("code_challenge_method", "S256"), ("handoff", "url"), ("state", state.clone()),
+    ])?)
+    let end = await_callback(server, l.timeout_ms, "Radius OAuth login timed out") { url =>
+        let bad = CallbackAnswer { page: "The Radius OAuth callback is invalid." }
+        let .Some(u) = url else { return bad }
+        if u.path != "/oauth/callback" || !has_query(u, "state", state) { return bad }
+        let .Some(code) = query_value(u, "code") else { return bad }
+        CallbackAnswer { status: "200 OK", page: "Radius authentication is complete. You can close this window.", end: .Some(.Code { code, client_id: "" }) }
+    }?
+    match end {
+        .Code { code, .. } => {
+            let form: Vec<(str, str)> = [("grant_type", "authorization_code"), ("client_id", RADIUS_CLIENT_ID), ("redirect_uri", redirect), ("code", code.clone()), ("code_verifier", pkce.verifier.clone())]
+            try { radius_token(l, c, form, 0)? } catch { e => fail Error { text: e.text.clone() } }
+        }
+        _ => login_of(end)?
+    }
+}
+
+pub fn RadiusLogin.refresh(l: RadiusLogin, c: Client, login: OAuthCredential) -> OAuthCredential needs { Io } fails { Error } {
+    l.check_issuer(login)?
+    try { radius_token(l, c, [("grant_type", "refresh_token"), ("client_id", RADIUS_CLIENT_ID), ("refresh_token", login.refresh.clone())], 0)? } catch { e => fail Error { text: e.text.clone() } }
+}

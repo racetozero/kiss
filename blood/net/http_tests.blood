@@ -91,6 +91,12 @@ test "a redirect to another origin drops the credentials and turns a 302 POST in
     }
 }
 
+/// Cancels when the server has the request.
+priv fn cancel_when_seen(s: ScriptServer, c: core.Cancel) needs { std.tasks.Tasks } {
+    while s.seen.with({ seen => seen.len() == 0 }) { std.tasks.sleep(std.time.millis(5)) ?? break }
+    c.cancel()
+}
+
 test "cancelling ends a stalled read at once" {
     provide { Io, std.sys.Net.Live, std.tasks.PoolTasks } {
         let s = ScriptServer.new()?
@@ -102,10 +108,7 @@ test "cancelling ends a stalled read at once" {
         let from = std.perf.now_ns()
         scope {
             let t = fork { try s.serve([[.Send("HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nab"), .Wait(400), .Hangup]]) }
-            let u = fork {
-                let _ = try std.tasks.sleep(std.time.millis(50))
-                c.cancel()
-            }
+            let u = fork { cancel_when_seen(s, c) }
             c.run() { got = fetch(p, Request.get(s.url("/"))) }
             assert std.perf.now_ns() - from < 300_000_000
             u.join_ok()

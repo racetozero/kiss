@@ -45,7 +45,6 @@ pub fn parse_front_matter(text: view str) -> FrontMatter fails { ai.Error } {
             for i in 0..items.len() / 2 {
                 let key = scalar_text(tree, items[i * 2])
                 if tree.nodes[items[i * 2].to_u64()].kind is .Scalar { kind, .. } && kind is .Merge {
-                    if merged && !merges_texts(tree, items[i * 2 + 1]) { return FrontMatter {} }
                     if merged { merge_keys(tree, items[i * 2 + 1], mut out) }
                 } else if !merged {
                     set_key(tree, key, items[i * 2 + 1], mut out)
@@ -61,24 +60,6 @@ priv fn scalar_text(tree: YamlTree, id: u32) -> view str {
         .Scalar { text, .. } => text
         _ => ""
     }
-}
-
-/// Whether all keys that a merge brings are texts. The Rust build drops the whole header otherwise.
-priv fn merges_texts(tree: YamlTree, id: u32) -> bool {
-    match tree.nodes[id.to_u64()].kind {
-        .Mapping(items) => {
-            for i in 0..items.len() / 2 {
-                if !(tree.nodes[items[i * 2].to_u64()].kind is .Scalar { kind, .. }) || kind is .Null { return false }
-            }
-        }
-        .Sequence(list) => {
-            for x in list {
-                if !merges_texts(tree, x) { return false }
-            }
-        }
-        _ => {}
-    }
-    true
 }
 
 /// Takes the keys of a mapping, or of a list of mappings, whose first one wins.

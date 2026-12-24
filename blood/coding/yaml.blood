@@ -141,7 +141,11 @@ priv fn parse_key(mut p: YamlParser, mut items: Vec<u32>, block: bool, is_missin
     p.at_root_key = false
     if is_root { p.in_root_key = false }
     push_key(mut p, mut items, key)?
-    if !is_root { return }
+    if is_root { note_key(mut p, key) }
+}
+
+/// Notes a key of the root that is no text.
+priv fn note_key(mut p: YamlParser, key: u32) {
     let at = p.tree.nodes[key.to_u64()].at
     match p.tree.nodes[key.to_u64()].kind {
         .Scalar { kind, .. } => { if kind is .Null { note_misfit(mut p, "cannot deserialize null into string; use Option<String>", at) } }
@@ -210,10 +214,30 @@ priv fn parse_content(mut p: YamlParser, block: bool, indentless: bool, tag: str
         p.depth += 1
         let items = if kind is .FlowMappingStart { flow_mapping(mut p)? } else { block_mapping(mut p)? }
         p.depth -= 1
+        if p.depth == 0 {
+            for i in 0..items.len() / 2 {
+                let is_merge = p.tree.nodes[items[i * 2].to_u64()].kind is .Scalar { kind: key, .. } && key is .Merge
+                if is_merge { note_merged(mut p, items[i * 2 + 1]) }
+            }
+        }
         return add_node(mut p, .Mapping(move items), at)
     }
     if properties_at is .Some(where_) { return empty_node(mut p, where_) }
     fail yaml_fault(at, if !block { "unexpected EOF while parsing an implicit flow mapping" } else if indentless { "unexpected EOF while parsing a block mapping" } else { "unexpected EOF while parsing a block sequence" })
+}
+
+/// Notes the keys that the merges of the root bring. They count only after all keys of its own.
+priv fn note_merged(mut p: YamlParser, id: u32) {
+    let below: Vec<u32> = match p.tree.nodes[id.to_u64()].kind {
+        .Mapping(items) => {
+            let keys: Vec<u32> = [items[i * 2] for i in 0..items.len() / 2]
+            for key in keys { note_key(mut p, key) }
+            return
+        }
+        .Sequence(list) => list.clone()
+        _ => return
+    }
+    for x in below { note_merged(mut p, x) }
 }
 
 /// Adds a key, and refuses one that the mapping already has. A null, a whole number and a text are

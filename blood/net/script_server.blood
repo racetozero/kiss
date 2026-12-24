@@ -2,8 +2,20 @@
 /// each client sent. Every layer that talks to a provider tests against it.
 namespace net
 
-/// One step of a reply.
-pub enum Step { Send(str), Wait(u64), Hangup }
+/// One step of a reply. The WebSocket steps follow a request that asks for an upgrade.
+pub enum Step {
+    Send(str)
+    Bytes(Vec<u8>)
+    Wait(u64)
+    Hangup
+    /// Accepts the upgrade. The text holds more header lines, each with its line end.
+    Upgrade(str)
+    /// Sends a text message.
+    Frame(str)
+    Close { code: u16, reason: str }
+    /// Waits for a message and keeps its text in [[ScriptServer.seen]].
+    Expect
+}
 
 pub struct ScriptServer {
     priv listener: std.os.Fd
@@ -11,12 +23,13 @@ pub struct ScriptServer {
     /// Each request as it arrived, head and body.
     pub seen: Mutex<Vec<str>>
     pub connections: Atomic<u64>
+    priv stopped: Atomic<u64>
 }
 
 pub fn ScriptServer.new() -> ScriptServer needs { std.sys.Net } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     let port = std.sys.Net.local_port(listener) ?? 0
-    ScriptServer { listener: move listener, port, seen: Mutex.new([]), connections: Atomic.new(0) }
+    ScriptServer { listener: move listener, port, seen: Mutex.new([]), connections: Atomic.new(0), stopped: Atomic.new(0) }
 }
 
 pub fn ScriptServer.url(s: ScriptServer, path: str) -> str { "http://127.0.0.1:${s.port}$path" }
@@ -27,6 +40,13 @@ pub fn ScriptServer.close(move s: ScriptServer) -> Vec<str> needs { std.sys.Net 
     Mutex.into_inner(move seen)
 }
 
+/// Ends [[ScriptServer.serve]] while it waits for a client, when fewer requests came than replies.
+pub fn ScriptServer.stop(s: ScriptServer) needs { std.sys.Net } {
+    s.stopped.store(1, .Release)
+    // A cancelled task still waits in `accept`, and only a client ends that.
+    if move (try std.sys.Net.connect(std.sys.SocketAddr.localhost(s.port), .None)) is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+}
+
 /// Serves `replies` one after another, then returns. A reply that ends without [[Step.Hangup]]
 /// leaves its connection open for the next request.
 pub fn ScriptServer.serve(s: ScriptServer, replies: Vec<Vec<Step>>) needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -34,26 +54,74 @@ pub fn ScriptServer.serve(s: ScriptServer, replies: Vec<Vec<Step>>) needs { std.
     while i < replies.len() {
         let fd = std.sys.Net.accept(s.listener)?
         defer std.sys.Net.close_quiet(move fd)
+        if s.stopped.load(.Acquire) != 0 { return }
         let _ = s.connections.fetch_add(1, .Relaxed)
         let rx = std.bytes.Bytes.new()
         while i < replies.len() {
             let .Some(text) = read_request(fd, mut rx)? else { break }
             s.seen.with { mut seen => seen.push(text.clone()) }
             i += 1
-            if !play(fd, replies[i - 1])? { break }
+            // A client that left early ends its reply, not the script.
+            if !(play(s, fd, text, replies[i - 1], mut rx) ?? false) { break }
         }
     }
 }
 
-priv fn play(fd: std.os.Fd, steps: Vec<Step>) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+priv fn play(s: ScriptServer, fd: std.os.Fd, request: str, steps: Vec<Step>, mut rx: std.bytes.Bytes) -> bool needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let codec = WsCodec.new(true)
     for step in steps {
         match step {
             .Send(text) => std.sys.Net.send(fd, text)?
-            .Wait(ms) => { let _ = try std.tasks.sleep(std.time.millis(ms.to_i64())) }
+            .Bytes(raw) => std.sys.Net.send(fd, raw)?
+            .Upgrade(more) => {
+                let accept = ws_accept(header_in(request, "sec-websocket-key"))
+                std.sys.Net.send(fd, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: $accept\r\n$more\r\n")?
+            }
+            .Frame(text) => {
+                let out = std.bytes.Bytes.new()
+                codec.encode(.Text(text.clone()), 0, mut out)
+                std.sys.Net.send(fd, out)?
+            }
+            .Close { code, reason } => {
+                let out = std.bytes.Bytes.new()
+                codec.encode(.Close { code, reason: reason.clone() }, 0, mut out)
+                std.sys.Net.send(fd, out)?
+            }
+            .Expect => {
+                let .Some(text) = expect_message(fd, mut codec, mut rx)? else { return false }
+                s.seen.with { mut seen => seen.push(text.clone()) }
+            }
+            .Wait(ms) => std.tasks.sleep(std.time.millis(ms.to_i64())) ?? ()
             .Hangup => return false
         }
     }
     true
+}
+
+/// The value of a header in the text of a request, or `""`.
+pub fn header_in(request: str, name: str) -> str {
+    for line in request.lines() {
+        if line.is_empty() { break }
+        if (try line.find(":")).ok() is .Some(at) && line[..at].eq_ignore_ascii_case(name) { return line[at + 1..].trim() }
+    }
+    ""
+}
+
+/// The text of the next message, or `.None` when the client left.
+priv fn expect_message(fd: std.os.Fd, mut codec: WsCodec, mut rx: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let pong = std.bytes.Bytes.new()
+    while true {
+        let next = codec.next(0, mut pong) ?? return .None
+        match next {
+            .Some(.Text(text)) => return .Some(text.clone())
+            .Some(.Close { .. }) => return .None
+            _ => {}
+        }
+        if rx.len() == 0 && std.sys.Net.recv(fd, mut rx)? == 0 { return .None }
+        codec.feed(rx)
+        rx.clear()
+    }
+    .None
 }
 
 /// Reads one request with its `Content-Length` body, or nothing when the client hung up.

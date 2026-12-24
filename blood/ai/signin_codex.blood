@@ -1,0 +1,165 @@
+/// The logins for ChatGPT subscriptions: OpenAI Codex, in the browser or with a device code, and
+/// direct access to the Responses API.
+namespace ai
+
+priv const CODEX_CLIENT_ID: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+priv const DIRECT_SCOPE: str = "chatgpt.tokens.use.direct"
+
+pub struct CodexLogin {
+    pub auth_base_url: str = "https://auth.openai.com"
+    pub client_id: str = "app_EMoamEEZ73f0CkXaXp7hrann"
+    pub browser_redirect_uri: str = "http://localhost:1455/auth/callback"
+    pub device_redirect_uri: str = "https://auth.openai.com/deviceauth/callback"
+    pub device_timeout_ms: u64 = 900_000
+    pub minimum_poll_ms: u64 = 1_000
+    /// Direct ChatGPT access to the Responses API, whose client ID the server gives.
+    pub direct_token: bool = false
+    pub device_id: Option<str> = .None
+}
+
+/// Direct ChatGPT subscription access to the OpenAI Responses API.
+pub fn CodexLogin.chatgpt(device_id: Option<str>) -> CodexLogin {
+    CodexLogin { client_id: "dynamic_agent_client", browser_redirect_uri: "http://127.0.0.1:1455/auth/callback", direct_token: true, device_id: device_id.clone() }
+}
+
+priv fn codex_url(l: CodexLogin, path: str) -> str { "${without_end_slashes(l.auth_base_url)}$path" }
+
+priv fn codex_token_url(l: CodexLogin) -> str { codex_url(l, if l.direct_token { "/api/accounts/oauth/token" } else { "/oauth/token" }) }
+
+/// The page where the user types the device code.
+pub fn CodexLogin.verification_uri(l: CodexLogin) -> str { codex_url(l, "/codex/device") }
+
+priv fn codex_authorization_url(l: CodexLogin, state: str, challenge: str) -> str needs { std.sys.Random } fails { Error } {
+    let scope = if l.direct_token { "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct" } else { "openid profile email offline_access" }
+    let pairs: Vec<(str, str)> = [
+        ("response_type", "code"), ("client_id", l.client_id.clone()), ("redirect_uri", l.browser_redirect_uri.clone()), ("scope", scope),
+        ("code_challenge", challenge.clone()), ("code_challenge_method", "S256"), ("state", state.clone()),
+    ]
+    if l.direct_token {
+        let device = parse_uuid(l.device_id ?? "") ?? fail Error { text: "ChatGPT login has no valid installation UUID. Start login from KISS to create a device ID." }
+        pairs.push(("agent_name_hint", "KISS"))
+        pairs.push(("ext_agent_host_id", "urn:uuid:$device"))
+        pairs.push(("resource", "https://api.openai.com/v1"))
+        pairs.push(("nonce", random_token(32)?))
+    } else {
+        pairs.push(("id_token_add_organizations", "true"))
+        pairs.push(("codex_cli_simplified_flow", "true"))
+        pairs.push(("originator", "kiss"))
+    }
+    with_query(codex_url(l, if l.direct_token { "/api/accounts/authorize" } else { "/oauth/authorize" }), pairs)?
+}
+
+/// The credential in a token reply. `client_id` is the one that the server gave a direct login.
+priv fn codex_credential(v: core.Json, client_id: Option<str>, context: str) -> OAuthCredential needs { std.sys.Clock } fails { Error } {
+    let (access, refresh, seconds) = token_fields(v, context)?
+    if trim(access).is_empty() || trim(refresh).is_empty() || seconds <= 0 {
+        fail Error { text: "OpenAI login returned an invalid token. Non-empty access and refresh tokens and a positive expiry are required. Run login again." }
+    }
+    if client_id is .Some(_) {
+        let granted = (v.get_str("scope") ?? "").to_owned()
+        if !granted.split_whitespace().any({ scope => scope == DIRECT_SCOPE }) {
+            fail Error { text: "ChatGPT login did not grant direct token use. The chatgpt.tokens.use.direct scope is required. Run `kiss login openai` and approve this scope." }
+        }
+        return OAuthCredential { access, refresh, expires: expires_after(seconds, 180_000), client_id: client_id.clone() }
+    }
+    let account_id = jwt_account_id(access) ?? fail Error { text: "OpenAI Codex token has no ChatGPT account ID" }
+    OAuthCredential { access, refresh, expires: expires_after(seconds, 0), account_id }
+}
+
+priv fn codex_reply(l: CodexLogin, c: Client, form: Vec<(str, str)>, operation: str) -> core.Json needs { Io } fails { Error } {
+    let fields = form.clone()
+    if l.direct_token { fields.push(("resource", "https://api.openai.com/v1")) }
+    let reply = auth_send(c, AuthCall { url: codex_token_url(l), form: fields })?
+    if !reply.ok { fail Error { text: "OpenAI Codex token $operation failed (${status_text(reply.status)})" } }
+    reply_json(reply, "OpenAI Codex token $operation response has invalid fields")?
+}
+
+priv fn codex_exchange(l: CodexLogin, c: Client, code: str, verifier: str, redirect: str, issued: Option<str>) -> OAuthCredential needs { Io } fails { Error } {
+    let client_id = if issued is .Some(id) { id.clone() } else { l.client_id.clone() }
+    let v = codex_reply(l, c, [("grant_type", "authorization_code"), ("client_id", client_id), ("code", code.clone()), ("code_verifier", verifier.clone()), ("redirect_uri", redirect.clone())], "exchange")?
+    let context = "OpenAI Codex token exchange response has invalid fields"
+    let _ = token_fields(v, context)?
+    if l.direct_token && trim(v.get_str("id_token") ?? "").is_empty() {
+        fail Error { text: "ChatGPT login returned no ID token. A non-empty ID token is required. Run `kiss login openai` again." }
+    }
+    codex_credential(v, issued, context)?
+}
+
+/// Starts a browser login and waits for the callback. `show` gets the URL to open.
+pub fn CodexLogin.browser(l: CodexLogin, c: Client, show: (str) -> ()) -> OAuthCredential needs { Io, std.sys.Net, std.sys.Dns } fails { Error } {
+    let redirect = std.url.parse(l.browser_redirect_uri) ?? fail Error { text: "invalid callback URL", cause: url_problem(l.browser_redirect_uri) }
+    let port = known_port(redirect) ?? fail Error { text: "callback URL has no port" }
+    let server = listen_or_fail("127.0.0.1", port, "listen for OAuth callback on port $port")?
+    defer server.close()
+    let pkce = new_pkce(64)?
+    let state = random_token(24)?
+    show(codex_authorization_url(l, state, pkce.challenge)?)
+    let end = await_callback(server, l.device_timeout_ms, "browser login timed out") { url =>
+        let bad = CallbackAnswer { page: "The OAuth callback is invalid." }
+        let .Some(u) = url else { return bad }
+        if u.path != redirect.path || (query_value(u, "state") ?? "") != state { return bad }
+        if query_value(u, "error") is .Some(_) {
+            bad.end = .Some(.Failed(Error { text: "OpenAI browser login was refused. Successful authorization is required. Run login again and approve access." }))
+            return bad
+        }
+        let code = query_value(u, "code") ?? ""
+        let client_id = trim(query_value(u, "client_id") ?? "").to_owned()
+        if code.is_empty() || l.direct_token && client_id.is_empty() { return bad }
+        CallbackAnswer { status: "200 OK", page: "OpenAI authentication is complete. You can close this window.", end: .Some(.Code { code, client_id }) }
+    }?
+    match end {
+        .Code { code, client_id } => codex_exchange(l, c, code, pkce.verifier, l.browser_redirect_uri, if l.direct_token { .Some(client_id.clone()) } else { .None })?
+        _ => login_of(end)?
+    }
+}
+
+/// Starts a device login. [[DeviceLogin.device_code]] is the ID that OpenAI gives it.
+pub fn CodexLogin.start_device(l: CodexLogin, c: Client) -> DeviceLogin needs { Io } fails { Error } {
+    let reply = auth_send(c, AuthCall { url: codex_url(l, "/api/accounts/deviceauth/usercode"), json: .Some(member("client_id", core.Json.str(l.client_id))) })?
+    if !reply.ok { fail Error { text: "OpenAI Codex device code request failed (${status_text(reply.status)}): ${truncate_err(reply.text)}" } }
+    let v = reply_json(reply, "")?
+    let device_code = (v.get_str("device_auth_id") ?? fail Error { text: "device code response has no device_auth_id" }).to_owned()
+    let user_code = (v.get_str("user_code") ?? fail Error { text: "device code response has no user_code" }).to_owned()
+    let seconds: Option<f64> = .None
+    if v.get("interval") is .Some(n) { seconds = if n is .Str(text) { (try std.num.parse_f64(text)).ok() } else { n.as_f64() } }
+    let interval = seconds ?? fail Error { text: "device code response has no valid interval" }
+    if !(interval >= 0.0 && interval < 1.0e300) { fail Error { text: "device code response has an invalid interval" } }
+    let interval_ms = std.num.max((std.num.min(interval, 3_155_760_000.0) * 1000.0).to_u64(), l.minimum_poll_ms)
+    DeviceLogin { device_code, user_code, verification_uri: l.verification_uri(), interval_ms, expires_ms: l.device_timeout_ms }
+}
+
+/// Asks for the code until the user finished the login, and trades it for the tokens.
+pub fn CodexLogin.finish_device(l: CodexLogin, c: Client, device: DeviceLogin) -> OAuthCredential needs { Io } fails { Error } {
+    let end = now_ms() + l.device_timeout_ms.to_i64()
+    let interval = std.num.max(device.interval_ms, l.minimum_poll_ms).to_i64()
+    loop {
+        if now_ms() >= end { fail Error { text: "device login timed out" } }
+        let body = member("device_auth_id", core.Json.str(device.device_code))
+        body.set_str("user_code", device.user_code)
+        let reply = auth_send(c, AuthCall { url: codex_url(l, "/api/accounts/deviceauth/token"), json: .Some(move body) })?
+        if reply.ok {
+            let v = reply_json(reply, "")?
+            let code = (v.get_str("authorization_code") ?? fail Error { text: "device token response has no authorization_code" }).to_owned()
+            let verifier = (v.get_str("code_verifier") ?? fail Error { text: "device token response has no code_verifier" }).to_owned()
+            return codex_exchange(l, c, code, verifier, l.device_redirect_uri, .None)?
+        }
+        let v = reply_or_null(reply)
+        let null: core.Json = .Null
+        let error = v.get_str("error") ?? (v.get("error") ?? null).get_str("code") ?? ""
+        if error == "slow_down" {
+            interval += 5_000
+        } else if error != "deviceauth_authorization_pending" && reply.status != 403 && reply.status != 404 {
+            fail Error { text: "OpenAI Codex device login failed (${status_text(reply.status)}): ${truncate_err(reply.text)}" }
+        }
+        std.tasks.sleep(std.time.millis(std.num.max(std.num.min(interval, end - now_ms()), 0))) ?? fail Error { text: "login cancelled" }
+    }
+}
+
+pub fn CodexLogin.refresh(l: CodexLogin, c: Client, login: OAuthCredential) -> OAuthCredential needs { Io } fails { Error } {
+    let client_id = if l.direct_token { (login.client_id ?? "").clone() } else { l.client_id.clone() }
+    if l.direct_token && trim(client_id).is_empty() {
+        fail Error { text: "Stored ChatGPT login has no issued client ID. A valid client ID is required. Run `kiss login openai` again." }
+    }
+    let v = codex_reply(l, c, [("grant_type", "refresh_token"), ("refresh_token", login.refresh.clone()), ("client_id", client_id.clone())], "refresh")?
+    codex_credential(v, if l.direct_token { .Some(client_id) } else { .None }, "OpenAI Codex token refresh response has invalid fields")?
+}

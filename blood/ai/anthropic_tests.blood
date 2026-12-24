@@ -54,20 +54,6 @@ test "a refusal ends the stream as an error" {
     }
 }
 
-/// A local server for `replies`, and what `f` makes of its URL. The requests that it saw follow.
-priv fn against(replies: Vec<Vec<net.Step>>, f: (Client, str) -> str) -> (str, Vec<str>) needs { Io, std.sys.Net } fails { std.sys.IoError } {
-    let s = net.ScriptServer.new()?
-    let c = bare_client()
-    defer c.release()
-    let out = ""
-    scope {
-        let t = fork { try s.serve(replies) }
-        out = f(c, s.url(""))
-        let _ = t.join_ok()
-    }
-    (out, s.close())
-}
-
 test "federated token uses bearer auth and the oauth beta" {
     provide { Io, std.sys.Net.Live } {
         let (_, seen) = against([net.reply("400 Bad Request", "content-type: application/json\r\nconnection: close\r\n", "{\"type\":\"error\",\"error\":{\"message\":\"stop\"}}")]) { c, url =>

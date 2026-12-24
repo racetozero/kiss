@@ -1,0 +1,38 @@
+namespace ai
+
+test "sends pi messages payload and decodes gateway events" {
+    provide { Io, std.sys.Net.Live } {
+        let (out, seen) = against([sse_reply([
+            "{\"type\":\"start\"}", "{\"type\":\"text_start\",\"contentIndex\":0}", "{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"hello\"}",
+            "{\"type\":\"text_end\",\"contentIndex\":0,\"content\":\"hello\"}",
+            "{\"type\":\"done\",\"reason\":\"stop\",\"responseId\":\"radius-response\",\"responseModel\":\"claude-opus-5-5\",\"providerThinkingLevel\":\"xhigh\",\"usage\":{\"input\":4,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":5,\"cost\":{\"input\":0.0,\"output\":0.0,\"cacheRead\":0.0,\"cacheWrite\":0.0,\"total\":0.0}}}",
+        ])]) { c, url =>
+            let m = Model { id: "radius-model", name: "Radius model", api: "pi-messages", provider: "radius", base_url: url.clone(), context_window: 1000, max_tokens: 100 }
+            let context = Context { system_prompt: .Some("system"), messages: [Message.user("hi", 1)] }
+            let done = stream(c, m, context, StreamOptions { credential: .Some(.ApiKey("radius-key")) }, { _ => {} })
+            "${done.stop_reason.as_str()} ${done.text()} ${done.response_id ?? ""} ${done.provider_thinking_level ?? ""} ${done.response_model ?? ""} ${done.usage.input}"
+        }?
+        assert out == "stop hello radius-response xhigh claude-opus-5-5 4"
+        assert seen[0].starts_with("POST /messages HTTP/1.1") && seen[0].lower().contains("authorization: bearer radius-key")
+        let body = json(seen[0][(try seen[0].find("\r\n\r\n")).ok() ?? 0..])
+        assert pick_str(body, "model") == "radius-model" && pick_str(body, "context.systemPrompt") == "system" && pick_str(body, "context.messages.0.role") == "user"
+        assert pick(body, "options").dump() == "{\"temperature\":null,\"maxTokens\":null,\"reasoning\":\"off\",\"sessionId\":null}"
+    }
+}
+
+test "content indices out of range end the stream" {
+    provide { Io } {
+        for events in [
+            ["{\"type\":\"text_start\",\"contentIndex\":1}"].to_vec(), ["{\"type\":\"text_delta\",\"contentIndex\":0,\"delta\":\"x\"}"].to_vec(),
+            ["{\"type\":\"text_start\",\"contentIndex\":0}", "{\"type\":\"toolcall_delta\",\"contentIndex\":\"0\",\"delta\":\"{}\"}"].to_vec(),
+            ["{\"type\":\"text_start\",\"contentIndex\":-1}"].to_vec(),
+        ] {
+            let b = Builder.new(test_model("pi-messages", "radius"))
+            let state = PiState {}
+            let last: Flow = .Continue
+            for event in events { last = pi_event(event, mut b, mut state, { _ => {} }) }
+            let why = if last is .Failed(text) { text.clone() } else { "" }
+            assert why.starts_with("Invalid contentIndex")
+        }
+    }
+}

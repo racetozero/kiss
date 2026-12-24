@@ -10,6 +10,6 @@ Package {
     test_caps: [.Clock, .Random, .Net, .Scheduler, .Env]
     ffi: Ffi {
         symbols: ["kc_*"]
-        common: Link { c_sources: ["kc.c"], libs: ["curl"] }
+        common: Link { c_sources: ["kc.c", "p256.c"], libs: ["curl"] }
     }
 }

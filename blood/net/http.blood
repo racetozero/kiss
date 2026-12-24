@@ -37,7 +37,9 @@ pub struct Request {
     /// The limit for the whole exchange, body included; `0` for none.
     pub total_ms: u64 = 0
     pub http1: bool = false
-    /// How many redirects to follow, as reqwest does by default.
+    /// Fails before any byte of the request goes out when the server does not agree on HTTP/2.
+    pub http2_only: bool = false
+    /// How many redirects to follow, as reqwest does by default. With `0` the redirect is the reply.
     pub redirects: u32 = 10
 }
 
@@ -163,6 +165,8 @@ pub linear struct Exchange {
     priv events: Vec<std.sys.PollEvent>
     pub status: u16
     pub headers: Headers
+    /// The reply came over HTTP/2.
+    pub http2: bool = false
 }
 
 priv fn exchange_fault(x: Exchange, kind: ErrorKind, detail: str) -> Error {
@@ -267,7 +271,7 @@ pub fn Pool.open(p: Pool, move req: Request) -> Exchange needs { Io } fails { Er
         let x = p.send_once(mut req)?
         let to = ""
         if x.status is 301 | 302 | 303 | 307 | 308 && x.headers.get("location") is .Some(l) { to = l.to_owned() }
-        if to.len() == 0 { return x }
+        if to.len() == 0 || req.redirects == 0 { return x }
         let status = x.status
         if req.body is .Some(_) { req.body = .Some(std.mem.take(mut x.body)) }
         p.finish(move x)
@@ -275,7 +279,7 @@ pub fn Pool.open(p: Pool, move req: Request) -> Exchange needs { Io } fails { Er
             let to_url = std.url.resolve(req.url, to) ?? fail Error { kind: .Redirect, url: req.url.clone(), detail: "the location is not a URL" }
             to_url.href()
         }
-        if req.redirects == 0 || hops >= req.redirects {
+        if hops >= req.redirects {
             fail Error { kind: .Redirect, url: req.url.clone(), detail: "too many redirects" }
         }
         hops += 1
@@ -292,7 +296,8 @@ pub fn Pool.open(p: Pool, move req: Request) -> Exchange needs { Io } fails { Er
 }
 
 priv fn Pool.send_once(p: Pool, mut req: Request) -> Exchange needs { Io } fails { Error } {
-    let conn = p.take(origin_of(req.url))?
+    // A connection that agreed on HTTP/2 must not serve a request that wants HTTP/1.
+    let conn = p.take(if req.http1 { "${origin_of(req.url)} http1" } else { origin_of(req.url) })?
     let has_body = req.body is .Some(_)
     let body = std.mem.replace(mut req.body, if has_body { .Some([]) } else { .None }) ?? []
     let x = Exchange { conn: move conn, url: req.url.clone(), body: move body, events: [], status: 0, headers: Headers.new() }
@@ -301,7 +306,7 @@ priv fn Pool.send_once(p: Pool, mut req: Request) -> Exchange needs { Io } fails
     for h in req.headers.list { lines.push("\n${h.0}: ${h.1}") }
     let opts = KcOpts {
         connect_ms: req.connect_ms.to_i64(), total_ms: req.total_ms.to_i64(),
-        http1: if req.http1 { 1 } else { 0 }, websocket: 0,
+        http1: if req.http1 { 1 } else { 0 }, http2_only: if req.http2_only { 1 } else { 0 }, websocket: 0,
         has_body: if has_body { 1 } else { 0 }, stream_body: if req.more_body { 1 } else { 0 },
     }
     conn_begin(x.conn, x.url, req.method, lines, x.body, opts, p.route)?
@@ -310,6 +315,7 @@ priv fn Pool.send_once(p: Pool, mut req: Request) -> Exchange needs { Io } fails
     // A failure after the head belongs to the read that meets it.
     if Kc.head_len(x.conn.kc) == 0 { exchange_check(x, false)? }
     x.status = Kc.status(x.conn.kc).to_u16()
+    x.http2 = Kc.http2(x.conn.kc) == 1
     let raw = std.bytes.Bytes.zeroed(Kc.head_len(x.conn.kc))
     let len = raw.len()
     let _ = Kc.head(x.conn.kc, mut raw.slice_mut(0, len))

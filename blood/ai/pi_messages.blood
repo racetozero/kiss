@@ -1,0 +1,136 @@
+/// The adapter for Pi Messages, which Radius and compatible gateways speak: KISS's own messages go
+/// out, and its own events come back.
+namespace ai
+
+priv fn stream_pi_messages(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
+    let b = Builder.new(model)
+    let .Some(credential) = options.credential else { return b.fail("no API key for provider ${model.provider}", false, model, emit) }
+    let headers = net.Headers.new()
+    headers.push("authorization", "Bearer ${credential.value()}")
+    headers.push("accept", "text/event-stream")
+    headers.push("content-type", "application/json")
+    for h in model.headers.entries { headers.push(h.0, h.1) }
+    let x = try { open_reply(client, "${without_end_slashes(model.base_url)}/messages", headers, pi_request(model, context, options))? } catch {
+        e => return b.fail(e.text, e.aborted, model, emit)
+    }
+    let state = PiState {}
+    let flow = read_pi(mut x, mut b, mut state, emit)
+    client.pool.finish(move x)
+    match flow {
+        .Done => b.finish(state.stop_reason, model, emit)
+        // The Rust build shows a broken connection without its cause here.
+        .Failed(why) => b.fail(if state.reported { why.clone() } else { "stream failed: error decoding response body" }, false, model, emit)
+        .Aborted => b.fail(if state.reported { state.error } else { "Request aborted" }, true, model, emit)
+        .Continue => b.fail(stream_error("the gateway response ended without a terminal event"), false, model, emit)
+    }
+}
+
+priv struct PiState {
+    stop_reason: StopReason = .Stop
+    /// The gateway itself ended the stream with an error.
+    reported: bool = false
+    error: str = ""
+}
+
+priv fn pi_request(model: Model, context: Context, options: StreamOptions) -> str {
+    // The conversation is written straight into the body.
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    core.push_json_str(mut out, model.id)
+    out.push_str(",\"context\":{\"systemPrompt\":")
+    if context.system_prompt is .Some(system) { core.push_json_str(mut out, system) } else { out.push_str("null") }
+    out.push_str(",\"messages\":[")
+    for i in 0..context.messages.len() {
+        if i > 0 { out.push_byte(',') }
+        context.messages[i].write_json(mut out)
+    }
+    out.push_str("],\"tools\":[")
+    for i in 0..context.tools.len() {
+        if i > 0 { out.push_byte(',') }
+        let tool = member("name", core.Json.str(context.tools[i].name))
+        tool.set_str("description", context.tools[i].description)
+        tool.set("parameters", context.tools[i].parameters.clone())
+        tool.dump_into(mut out)
+    }
+    out.push_str("]},\"options\":")
+    let v = member("temperature", if options.temperature is .Some(t) { core.Json.from_f64(t) } else { .Null })
+    v.set("maxTokens", if options.max_tokens is .Some(n) { core.Json.from_u64(n) } else { .Null })
+    v.set_str("reasoning", options.reasoning.as_str())
+    v.set("sessionId", if options.session_id is .Some(id) { core.Json.str(id) } else { .Null })
+    v.dump_into(mut out)
+    out.push_byte('}')
+    out.into_str() ?? ""
+}
+
+priv fn read_pi(mut x: net.Exchange, mut b: Builder, mut state: PiState, emit: Event -> ()) -> Flow needs { Io } {
+    read_sse(mut x) { p, e => pi_event(p.data(e), mut b, mut state, emit) }
+}
+
+/// Reads one event. Data that is not JSON is skipped.
+priv fn pi_event(data: [u8], mut b: Builder, mut state: PiState, emit: Event -> ()) -> Flow {
+    let v = core.parse_json(std.text.from_utf8_lossy(data)) ?? { return .Continue }
+    let kind = v.get_str("type") ?? ""
+    let at: u64 = 0
+    if v.get("contentIndex") is .Some(index) {
+        // A start adds the next block. Every other event needs a block that exists.
+        let blocks = b.message.content.len()
+        let n = index.as_u64()
+        let valid = if n is .Some(i) { if kind.ends_with("_start") { i == blocks } else { i < blocks } } else { false }
+        if !valid {
+            state.reported = true
+            return .Failed("Invalid contentIndex ${index.dump()} in pi-messages $kind event")
+        }
+        at = n ?? 0
+    }
+    match kind {
+        "start" => b.start(emit)
+        "text_start" => { let _ = b.begin_text(emit) }
+        "text_delta" => { if v.get_str("delta") is .Some(delta) { b.append_text(at, delta, emit) } }
+        "text_end" => {
+            if v.get_str("contentSignature") is .Some(signature) { b.set_text_signature(at, signature) }
+            b.end_text(at, emit)
+        }
+        "thinking_start" => { let _ = b.begin_thinking(emit) }
+        "thinking_delta" => { if v.get_str("delta") is .Some(delta) { b.append_thinking(at, delta, emit) } }
+        "thinking_end" => {
+            if v.get_str("contentSignature") is .Some(signature) { b.set_thinking_signature(at, signature) }
+            if v.get_bool("redacted") ?? false { b.set_redacted(at) }
+            b.end_thinking(at, emit)
+        }
+        "toolcall_start" => { let _ = b.begin_tool_call(v.get_str("id") ?? "", v.get_str("toolName") ?? "", emit) }
+        "toolcall_delta" => { if v.get_str("delta") is .Some(delta) { b.append_tool_args(at, delta, emit) } }
+        "toolcall_end" => {
+            let arguments: Option<core.Json> = .None
+            if v.get("toolCall") is .Some(call) && (try ToolCall.from_json(call)).ok() is .Some(whole) { arguments = .Some(whole.arguments.clone()) }
+            b.end_tool_call(at, move arguments, emit)
+        }
+        "done" => {
+            pi_terminal_fields(v, mut b)
+            state.stop_reason = match v.get_str("reason") ?? "" {
+                "length" => .Length
+                "toolUse" => .ToolUse
+                _ => .Stop
+            }
+            return .Done
+        }
+        "error" => {
+            pi_terminal_fields(v, mut b)
+            state.reported = true
+            state.error = (v.get_str("errorMessage") ?? "gateway request failed").to_owned()
+            return if (v.get_str("reason") ?? "") == "aborted" { .Aborted } else { .Failed(state.error.clone()) }
+        }
+        _ => {}
+    }
+    .Continue
+}
+
+priv fn pi_terminal_fields(v: core.Json, mut b: Builder) {
+    if v.get("usage") is .Some(counts) && (try Usage.from_json(counts)).ok() is .Some(usage) {
+        b.message.usage = usage.clone()
+        if counts.get("cacheRead") is .Some(_) || counts.get("cacheWrite") is .Some(_) { b.message.usage.cache_read_available = true }
+    }
+    if v.get_str("responseId") is .Some(id) { b.message.response_id = .Some(id.to_owned()) }
+    if v.get_str("providerThinkingLevel") is .Some(level) { b.message.provider_thinking_level = .Some(level.to_owned()) }
+    // The model that answered, also when the request named a virtual one.
+    if v.get_str("responseModel") is .Some(m) { b.message.response_model = .Some(m.to_owned()) }
+}
