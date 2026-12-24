@@ -33,6 +33,22 @@ test "a connection serves the next request to the same origin" {
     }
 }
 
+test "a pinned address replaces the name server" {
+    provide { Io, std.sys.Net.Live, std.tasks.PoolTasks } {
+        let s = ScriptServer.new()?
+        let p = Pool.new()
+        defer p.release()
+        scope {
+            let t = fork { try s.serve([reply("200 OK", "", "pinned")]) }
+            let req = Request.get("http://no-such-host.invalid:${s.port}/")
+            req.pin = "no-such-host.invalid:${s.port}:127.0.0.1"
+            assert fetch(p, move req) == "200 pinned"
+            assert t.join_ok().is_ok()
+        }
+        let _ = s.close()
+    }
+}
+
 priv struct Paced { first: str, first_ns: u64, all: str, header: str }
 
 priv fn read_paced(p: Pool, url: str) -> Paced needs { Io } fails { Error } {

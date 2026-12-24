@@ -12,11 +12,15 @@ priv enum LinkAuth {
     /// The login of this KISS provider. Its token is looked up for every request, so that a refresh
     /// applies at once.
     Provider(str)
+    /// A sign-in that kiss saved for this server.
+    Login(SignIn)
 }
 
 /// Where the messages of one connection go, and what goes with each.
 priv struct Endpoint {
     url: str
+    /// One task at a time reads or refreshes the saved sign-in.
+    gate: std.sync.Semaphore = std.sync.Semaphore.new(1)
     auth: LinkAuth
     custom: Vec<(str, str)>
     /// The transport type as `rmcp` names it in errors.
@@ -81,14 +85,41 @@ priv fn endpoint_token(client: ai.Client, e: Endpoint) -> Option<str> needs { Io
             }
             .Some(credential.value().to_owned())
         }
+        .Login(s) => login_token(client, e, s, false)?
     }
+}
+
+/// The token of a saved sign-in, or `.None` when only a new login helps.
+priv fn login_token(client: ai.Client, e: Endpoint, s: SignIn, must_refresh: bool) -> Option<str> needs { Io } fails { HttpFault } {
+    // The wait on the gate does not end with the scope by itself.
+    while !e.gate.acquire_timeout(1, std.time.millis(50)) {
+        if std.tasks.scope_cancelled() { fail HttpFault { kind: .Cancelled, text: "request cancelled" } }
+    }
+    defer e.gate.release(1)
+    let got = try { if must_refresh { refresh_login(client, s)? } else { current_token(client, s)? } } catch {
+        LoginFault.Required => return .None
+        LoginFault.Other(why) => fail auth_fault(why.full())
+    }
+    .Some(got)
 }
 
 priv fn auth_fault(why: str) -> HttpFault { HttpFault { text: "Auth error: $why", chain: ": $why" } }
 
 /// Sends one request. A stream comes back open; everything else is read to its end.
 priv fn perform(client: ai.Client, e: Endpoint, call: HttpCall) -> Reached needs { Io } fails { HttpFault } {
-    perform_with(client, e, call, endpoint_token(client, e)?)?
+    let token = endpoint_token(client, e)?
+    let r = try perform_with(client, e, call, token)
+    match move r {
+        .Ok(got) => move got
+        .Err(why) => {
+            // A server may refuse a token before its time is over. A new one gets one more try.
+            if e.auth is .Login(s) && token is .Some(sent) && why.text == "Auth required" {
+                let fresh = login_token(client, e, s, true)?
+                if fresh is .Some(next) && next != sent { return perform_with(client, e, call, fresh)? }
+            }
+            fail why
+        }
+    }
 }
 
 priv fn perform_with(client: ai.Client, e: Endpoint, call: HttpCall, token: Option<str>) -> Reached needs { Io } fails { HttpFault } {

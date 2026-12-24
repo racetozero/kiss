@@ -96,6 +96,12 @@ priv fn plain_endpoint(env: ai.Environment, s: ServerEntry) -> Endpoint fails { 
 
 priv fn endpoint_of(m: Manager, client: ai.Client, s: Slot) -> Endpoint needs { Io } fails { ai.Error } {
     let e = plain_endpoint(client.env, s.entry)?
+    if s.entry.auth_mode() is .Some(.OAuth) {
+        let store = Store { path: m.credential_path.clone(), server: s.name.clone(), url: e.url.clone() }
+        let none = OAuthConfig {}
+        e.auth = .Login(restore_login(client, store, if s.entry.oauth is .Some(o) { o } else { none })?)
+        e.name = transport_name("rmcp::transport::auth::AuthClient<$PLAIN_CLIENT>")
+    }
     if s.entry.auth_provider() is .Some(provider) {
         e.auth = .Provider(provider)
         e.name = transport_name("kiss_mcp::provider_auth::ProviderTokenClient")
@@ -114,19 +120,21 @@ priv fn link_release(move l: Link) {
 }
 
 /// The headers of `message` in the current session.
-priv fn message_headers(l: Link, message: core.Json) -> Vec<(str, str)> {
-    let out = l.at.custom.clone()
+priv fn message_headers(at: Endpoint, v: Live, message: core.Json) -> Vec<(str, str)> {
+    let out = at.custom.clone()
     let tool = if message.get("params") is .Some(p) { (p.get_str("name") ?? "").to_owned() } else { "" }
-    let (version, schema) = l.live.with { mut v => 
-        let known: Option<core.Json> = if v.schemas.get(tool) is .Some(x) { .Some(x.to_owned()) } else { .None }
-        (v.version.clone(), known)
-    }
-    if !version.is_empty() { add_message_headers(mut out, message, version, schema) }
+    let known: Option<core.Json> = if v.schemas.get(tool) is .Some(x) { .Some(x.to_owned()) } else { .None }
+    if !v.version.is_empty() { add_message_headers(mut out, message, v.version, known) }
     out
 }
 
+/// The POST of `message` in the session `v`.
+priv fn post_call(at: Endpoint, v: Live, message: core.Json, limit_ms: u64) -> HttpCall {
+    HttpCall { verb: .Post, message: message.clone(), session: v.session.clone(), headers: message_headers(at, v, message), limit_ms }
+}
+
 priv fn link_call(l: Link, message: core.Json, limit_ms: u64) -> HttpCall {
-    HttpCall { verb: .Post, message: message.clone(), session: l.live.with { mut v => v.session.clone() }, headers: message_headers(l, message), limit_ms }
+    l.live.with { mut v => post_call(l.at, v, message, limit_ms) }
 }
 
 /// Reads a reply to its first response or error, as the handshake needs it.
@@ -192,7 +200,7 @@ priv fn link_handshake(client: ai.Client, l: Link, mode: Mode, end: Option<u64>)
                     v.version = version.clone()
                     v.session = session.clone()
                 }
-                if last is .Some(notice) && !send_notice(client, l, notice, ms_left(end) ?? 0) {
+                if last is .Some(notice) && !send_notice(client, l.at, link_call(l, notice, ms_left(end) ?? 0)) {
                     return .Err(.Refused(Refusal { text: "Send message error Transport [${l.at.name}] error: Transport channel closed, when send initialized notification" }))
                 }
                 return .Ok((version.clone(), h.id + 1))
@@ -209,8 +217,8 @@ priv fn ms_left(end: Option<u64>) -> Option<u64> {
 }
 
 /// Sends a message that gets no reply, and answers whether the server took it.
-priv fn send_notice(client: ai.Client, l: Link, message: core.Json, limit_ms: u64) -> bool needs { Io } {
-    let r = try perform(client, l.at, link_call(l, message, limit_ms))
+priv fn send_notice(client: ai.Client, at: Endpoint, call: HttpCall) -> bool needs { Io } {
+    let r = try perform(client, at, call)
     match move r {
         .Ok(got) => !close_stream(move got)
         .Err(_) => false
@@ -231,9 +239,8 @@ priv fn close_stream(move r: Reached) -> bool needs { Io } {
 
 /// Ends the session at the server.
 priv fn delete_session(client: ai.Client, l: Link) needs { Io } {
-    let session = l.live.with { mut v => std.mem.replace(mut v.session, .None) }
-    if session is .None { return }
-    let call = HttpCall { verb: .Delete, session, headers: message_headers(l, .Null), limit_ms: CONTROL_MS }
+    let call = l.live.with { mut v => HttpCall { verb: .Delete, session: v.session.clone(), headers: message_headers(l.at, v, .Null), limit_ms: CONTROL_MS } }
+    if call.session is .None { return }
     let r = try perform(client, l.at, call)
     if move r is .Ok(got) { let _ = close_stream(move got) }
 }
@@ -468,28 +475,22 @@ priv fn renew_session(client: ai.Client, s: Slot, l: Link, mut st: LinkState, mu
     st.refused_until = 0
     st.wants_session = false
     let end = std.perf.now_ns() + RECOVERY_NS
-    let next = link_new(l.at.clone(), .Initialize)
+    let next = Live {}
     let fault: Option<HttpFault> = .None
-    let hello = initialize_request(0)
-    match move (try perform(client, next.at, link_call(next, hello, CONTROL_MS))) {
+    match move (try perform(client, l.at, post_call(l.at, next, initialize_request(0), CONTROL_MS))) {
         .Err(why) => { fault = .Some(why.clone()) }
         .Ok(r) => match first_answer(client, move r) {
             .Some((.Response { result, .. }, session)) => {
                 let got = classify(result)
-                let version = if got.kind is .Initialize { (got.value.get_str("protocolVersion") ?? "").to_owned() } else { STATELESS_VERSION }
-                next.live.with { mut v =>
-                    v.version = version.clone()
-                    v.session = session.clone()
-                }
-                if !send_notice(client, next, initialized_notification(), ms_left(.Some(end)) ?? 1) { fault = .Some(other_fault("unexpected server response: expect accepted or json")) }
+                next.version = if got.kind is .Initialize { (got.value.get_str("protocolVersion") ?? "").to_owned() } else { STATELESS_VERSION }
+                next.session = session.clone()
+                if !send_notice(client, l.at, post_call(l.at, next, initialized_notification(), ms_left(.Some(end)) ?? 1)) { fault = .Some(other_fault("unexpected server response: expect accepted or json")) }
             }
             .Some((.Error { error, .. }, _)) => { fault = .Some(other_fault("Session re-initialization failed: $error")) }
             _ => { fault = .Some(other_fault("unexpected server response: empty sse stream")) }
         }
     }
     if std.perf.now_ns() >= end { fault = .Some(other_fault("Session recovery timed out; the server may have processed the POST")) }
-    let (session, version) = next.live.with { mut v => (v.session.clone(), v.version.clone()) }
-    link_release(move next)
     if fault is .Some(why) {
         for i in 0..st.refused.len() { not_sent(s, l, st.refused[i].id, if i == 0 { why.clone() } else { expired_fault() }) }
         st.refused.clear()
@@ -508,14 +509,14 @@ priv fn renew_session(client: ai.Client, s: Slot, l: Link, mut st: LinkState, mu
         if !is_kept { settle(s, id, .Refused(RpcError { code: INTERNAL_ERROR, message: "streamable HTTP session was re-initialized before the response arrived" })) }
     }
     l.live.with { mut v =>
-        v.session = session.clone()
-        v.version = version.clone()
+        v.session = next.session.clone()
+        v.version = next.version.clone()
         v.done.clear()
         v.jobs.clear()
     }
     st.controls.clear()
     st.is_retrying = st.refused.len() > 0
-    session is .Some(_)
+    next.session is .Some(_)
 }
 
 /// Whether the request is still in the event list, so that no session has seen it.
@@ -555,7 +556,7 @@ priv fn link_work(client: ai.Client, s: Slot, l: Link, worker: u64) needs { Io }
 }
 
 priv fn listen_call(l: Link, last_event: Option<str>) -> HttpCall {
-    HttpCall { verb: .Get, session: l.live.with { mut v => v.session.clone() }, last_event: last_event.clone(), headers: message_headers(l, .Null) }
+    l.live.with { mut v => HttpCall { verb: .Get, session: v.session.clone(), last_event: last_event.clone(), headers: message_headers(l.at, v, .Null) } }
 }
 
 /// A list of tools of the stateless version without the tools whose header annotations are wrong.

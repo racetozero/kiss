@@ -9,6 +9,8 @@ priv enum FixtureKind {
     /// Gives sessions. The first one ends when the tool `gone` is called, and the tool `resume`
     /// answers on a stream that breaks before the reply.
     Sessions
+    /// Is an authorization server.
+    SignIn
 }
 
 /// An HTTP server that records each message it receives. Every task of it serves one connection at
@@ -88,7 +90,7 @@ priv fn fixture_answer(f: Fixture, fd: std.os.Fd) needs { std.sys.Net, std.tasks
     f.heads.with { mut h => h.push(shown.clone()) }
     let message = core.parse_json(rx.into_str_lossy()) ?? .Null
     if message.is_object() { f.seen.with { mut s => s.push(message.clone()) } }
-    let answer = if message.is_object() { fixture_reply(f, shown, message) } else { fixture_stream(shown) }
+    let answer = if f.kind is .SignIn { sign_in_reply("http://127.0.0.1:${f.port}", kept[0]) } else if message.is_object() { fixture_reply(f, shown, message) } else { fixture_stream(shown) }
     if message.get("params") is .Some(p) && p.get_str("name") == .Some("slow") { let _ = try std.tasks.sleep(std.time.millis(250)) }
     std.sys.Net.send(fd, answer)?
 }
