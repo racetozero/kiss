@@ -251,6 +251,18 @@ pub fn decode_line(line: str) -> Incoming fails { ProtocolError } {
     let (v, kind) = parse_line(line)?
     if kind != "response" { return .Event(v) }
     try {
+        // A wrong type counts before a missing member, as in [[decode_request]].
+        if v.as_object() is .Some(members) {
+            for i in 0..members.len() {
+                let x = members.value_at(i)
+                match members.key_at(i) {
+                    "command" => check_text(x)?
+                    "id" | "error" => { if !x.is_null() { check_text(x)? } }
+                    "success" => { let _ = ai.as_flag(x)? }
+                    _ => {}
+                }
+            }
+        }
         .Response(Response {
             id: ai.opt_text(v, "id")?
             command: ai.need_text(v, "command")?
@@ -371,7 +383,9 @@ priv fn images_from(x: core.Json) -> Vec<ImageInput> fails { ai.Error } {
 
 priv fn image_from(x: core.Json) -> ImageInput fails { ai.Error } {
     if x.as_array() is .Some(parts) {
-        // serde also takes the members as a list.
+        // serde also takes the members as a list. Its first one has a default, so an empty list
+        // lacks the second.
+        if parts.is_empty() { fail ai.Error.new("invalid length 1, expected struct ImageInput with 3 elements") }
         for i in 0u64..3 {
             if i >= parts.len() { fail ai.Error.new("invalid length $i, expected struct ImageInput with 3 elements") }
             check_text(parts[i])?
