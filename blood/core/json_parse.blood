@@ -54,26 +54,31 @@ pub fn parse_json(text: str) -> Json fails { JsonError } { parse_json_bytes(text
 
 pub fn parse_json_bytes(b: [u8]) -> Json fails { JsonError } {
     let at: u64 = 0
-    let v = parse_value(b, mut at, 0)?
+    let v = parse_json_prefix(b, mut at)?
     at = skip_ws(b, at)
     if at < b.len() { fail stop(b, at + 1, "trailing characters") }
     v
 }
 
 /// Parses the value that starts at `at` and leaves `at` just after it, for streams of values.
-pub fn parse_json_prefix(b: [u8], mut at: u64) -> Json fails { JsonError } { parse_value(b, mut at, 0)? }
+pub fn parse_json_prefix(b: [u8], mut at: u64) -> Json fails { JsonError } {
+    let scratch: Vec<u8> = []
+    parse_value(b, mut at, 0, mut scratch)?
+}
 
-priv fn parse_value(b: [u8], mut at: u64, depth: u64) -> Json fails { JsonError } {
+/// `scratch` holds the text of a string with escapes while it is read, so that the value gets a
+/// text of exactly its size.
+priv fn parse_value(b: [u8], mut at: u64, depth: u64, mut scratch: Vec<u8>) -> Json fails { JsonError } {
     at = skip_ws(b, at)
     if at >= b.len() { fail stop(b, at, "EOF while parsing a value") }
     let c = b[at]
     match c {
         '"' => {
             at += 1
-            .Str(parse_string(b, mut at)?)
+            .Str(parse_string(b, mut at, mut scratch)?)
         }
-        '{' => parse_object(b, mut at, depth)?
-        '[' => parse_array(b, mut at, depth)?
+        '{' => parse_object(b, mut at, depth, mut scratch)?
+        '[' => parse_array(b, mut at, depth, mut scratch)?
         't' => {
             expect_word(b, mut at, b"true")?
             .Bool(true)
@@ -99,7 +104,7 @@ priv fn expect_word(b: [u8], mut at: u64, word: [u8]) fails { JsonError } {
     }
 }
 
-priv fn parse_array(b: [u8], mut at: u64, depth: u64) -> Json fails { JsonError } {
+priv fn parse_array(b: [u8], mut at: u64, depth: u64, mut scratch: Vec<u8>) -> Json fails { JsonError } {
     if depth + 1 >= MAX_DEPTH { fail stop(b, at + 1, "recursion limit exceeded") }
     at += 1
     let xs: Vec<Json> = []
@@ -116,12 +121,12 @@ priv fn parse_array(b: [u8], mut at: u64, depth: u64) -> Json fails { JsonError 
             if at >= b.len() { fail stop(b, at, "EOF while parsing a value") }
             if b[at] == ']' { fail stop(b, at + 1, "trailing comma") }
         }
-        xs.push(parse_value(b, mut at, depth + 1)?)
+        xs.push(parse_value(b, mut at, depth + 1, mut scratch)?)
     }
     .Array(move xs)
 }
 
-priv fn parse_object(b: [u8], mut at: u64, depth: u64) -> Json fails { JsonError } {
+priv fn parse_object(b: [u8], mut at: u64, depth: u64, mut scratch: Vec<u8>) -> Json fails { JsonError } {
     if depth + 1 >= MAX_DEPTH { fail stop(b, at + 1, "recursion limit exceeded") }
     at += 1
     let o = JsonObject.new()
@@ -142,18 +147,18 @@ priv fn parse_object(b: [u8], mut at: u64, depth: u64) -> Json fails { JsonError
         first = false
         if b[at] != '"' { fail stop(b, at + 1, "key must be a string") }
         at += 1
-        let key = parse_string(b, mut at)?
+        let key = parse_string(b, mut at, mut scratch)?
         at = skip_ws(b, at)
         if at >= b.len() { fail stop(b, at, "EOF while parsing an object") }
         if b[at] != ':' { fail stop(b, at + 1, "expected `:`") }
         at += 1
-        o.set_owned(move key, parse_value(b, mut at, depth + 1)?)
+        o.set_owned(move key, parse_value(b, mut at, depth + 1, mut scratch)?)
     }
     .Object(move o)
 }
 
 /// Reads a string whose opening quote is already consumed.
-priv fn parse_string(b: [u8], mut at: u64) -> str fails { JsonError } {
+priv fn parse_string(b: [u8], mut at: u64, mut scratch: Vec<u8>) -> str fails { JsonError } {
     let from = at
     at = std.json.find_escape(b, at)
     if at < b.len() && b[at] == '"' {
@@ -161,8 +166,9 @@ priv fn parse_string(b: [u8], mut at: u64) -> str fails { JsonError } {
         let raw = b[from..at - 1]
         return std.text.from_utf8_slice(raw) ?? fail bad_utf8(b, at, raw)
     }
-    let out = std.bytes.Bytes.with_capacity(at - from + 32)
-    out.push_bytes(b[from..at])
+    let len = at - from
+    make_room(mut scratch, 0, len + ROOM, b.len())
+    scratch.items.copy_from_slice(0, b, from, len)
     while true {
         if at >= b.len() { fail stop(b, at, "EOF while parsing a string") }
         let c = b[at]
@@ -174,22 +180,83 @@ priv fn parse_string(b: [u8], mut at: u64) -> str fails { JsonError } {
         if at >= b.len() { fail stop(b, at, "EOF while parsing a string") }
         let e = b[at]
         at += 1
-        match e {
-            '"' | '\\' | '/' => out.push_byte(e)
-            'b' => out.push_byte(8)
-            'f' => out.push_byte(12)
-            'n' => out.push_byte('\n')
-            'r' => out.push_byte('\r')
-            't' => out.push_byte('\t')
-            'u' => parse_unicode(b, mut at, mut out)?
-            _ => fail stop(b, at, "invalid escape")
+        if len + ROOM > scratch.len() { make_room(mut scratch, len, ROOM, b.len()) }
+        if e == 'u' {
+            len = put_scalar(mut scratch, len, parse_unicode(b, mut at)?)
+        } else {
+            scratch[len] = match e {
+                '"' | '\\' | '/' => e
+                'b' => 8
+                'f' => 12
+                'n' => '\n'
+                'r' => '\r'
+                't' => '\t'
+                _ => fail stop(b, at, "invalid escape")
+            }
+            len += 1
         }
-        let next = std.json.find_escape(b, at)
-        out.push_bytes(b[at..next])
-        at = next
+        copy_plain(b, mut at, mut scratch, mut len)
     }
-    if !out.view_of().is_valid_utf8() { fail bad_utf8(b, at, out) }
-    out.into_str() ?? ""
+    let text = scratch.view_of()[..len]
+    std.text.from_utf8_slice(text) ?? fail bad_utf8(b, at, text)
+}
+
+/// What [[copy_plain]] can write behind the text, and an escape before it.
+priv const ROOM: u64 = 24
+
+/// Makes `scratch` at least `len + more` long and keeps its first `len` bytes. A document of a usual
+/// size needs this once.
+priv fn make_room(mut scratch: Vec<u8>, len: u64, more: u64, document: u64) {
+    if scratch.len() >= len + more { return }
+    let larger = Vec.filled<u8>(std.num.max(len + more, std.num.max(scratch.len() * 2, std.num.min(document + ROOM, 4096))), 0)
+    if len > 0 { larger.items.copy_from_slice(0, scratch, 0, len) }
+    scratch = move larger
+}
+
+/// Copies the bytes up to the next quote, backslash or control character. Runs between two escapes
+/// are short, so this looks and copies 16 bytes at once.
+@overflow(wrap)
+priv fn copy_plain(b: [u8], mut at: u64, mut scratch: Vec<u8>, mut len: u64) {
+    while at + 16 <= b.len() {
+        if len + ROOM > scratch.len() { make_room(mut scratch, len, ROOM, b.len()) }
+        let x = std.simd.u8x16.load_slice(b, at)
+        std.simd.u8x16.store_slice(x, mut scratch, len)
+        let special = ((x < std.simd.u8x16.splat(32)) | (x == std.simd.u8x16.splat('"')) | (x == std.simd.u8x16.splat('\\'))).bitmask()
+        let plain = if special == 0 { 16u64 } else { special.trailing_zeros().to_u64() }
+        at += plain
+        len += plain
+        if special != 0 { return }
+    }
+    let end = std.json.find_escape(b, at)
+    let rest = end - at
+    make_room(mut scratch, len, rest + ROOM, b.len())
+    scratch.items.copy_from_slice(len, b, at, rest)
+    len += rest
+    at = end
+}
+
+/// Writes the character `c` at `at` and answers the offset after it.
+priv fn put_scalar(mut out: Vec<u8>, at: u64, c: u32) -> u64 {
+    if c < 0x80 {
+        out[at] = c.to_u8()
+        return at + 1
+    }
+    if c < 0x800 {
+        out[at] = (0xC0 | (c >> 6)).to_u8()
+        out[at + 1] = (0x80 | (c & 0x3F)).to_u8()
+        return at + 2
+    }
+    if c < 0x10000 {
+        out[at] = (0xE0 | (c >> 12)).to_u8()
+        out[at + 1] = (0x80 | ((c >> 6) & 0x3F)).to_u8()
+        out[at + 2] = (0x80 | (c & 0x3F)).to_u8()
+        return at + 3
+    }
+    out[at] = (0xF0 | (c >> 18)).to_u8()
+    out[at + 1] = (0x80 | ((c >> 12) & 0x3F)).to_u8()
+    out[at + 2] = (0x80 | ((c >> 6) & 0x3F)).to_u8()
+    out[at + 3] = (0x80 | (c & 0x3F)).to_u8()
+    at + 4
 }
 
 /// serde_json points at the first bad byte by counting back from the closing quote.
@@ -221,13 +288,10 @@ priv fn hex4(b: [u8], mut at: u64) -> u32 fails { JsonError } {
     n
 }
 
-priv fn parse_unicode(b: [u8], mut at: u64, mut out: std.bytes.Bytes) fails { JsonError } {
+priv fn parse_unicode(b: [u8], mut at: u64) -> u32 fails { JsonError } {
     let n = hex4(b, mut at)?
     if n >= 0xDC00 && n <= 0xDFFF { fail stop(b, at, "lone leading surrogate in hex escape") }
-    if n < 0xD800 || n > 0xDBFF {
-        let _ = out.push_scalar(n)
-        return
-    }
+    if n < 0xD800 || n > 0xDBFF { return n }
     if at >= b.len() { fail stop(b, at, "EOF while parsing a string") }
     if b[at] != '\\' { fail stop(b, at + 1, "unexpected end of hex escape") }
     at += 1
@@ -236,7 +300,7 @@ priv fn parse_unicode(b: [u8], mut at: u64, mut out: std.bytes.Bytes) fails { Js
     at += 1
     let low = hex4(b, mut at)?
     if low < 0xDC00 || low > 0xDFFF { fail stop(b, at, "lone leading surrogate in hex escape") }
-    let _ = out.push_scalar(0x10000 + ((n - 0xD800) << 10) + (low - 0xDC00))
+    0x10000 + ((n - 0xD800) << 10) + (low - 0xDC00)
 }
 
 priv fn digit(b: [u8], at: u64) -> bool { at < b.len() && b[at] >= '0' && b[at] <= '9' }

@@ -90,7 +90,7 @@ priv fn check_model(m: ai.Model) fails { ai.Error } {
 priv fn read_prompt(text: [u8]) -> ai.UserContent fails { ai.Error } {
     let content = try {
         let v = parse_value(text)?
-        if v.is_str() { ai.UserContent.from_json(v)? } else { ai.UserContent.from_json(ai.need(v, "content")?)? }
+        if v.is_str() { ai.UserContent.from_json(move v)? } else { ai.UserContent.from_json(ai.take(mut v, "content")?)? }
     } catch { _ => fail ai.Error.new("KISS_INVALID_PROMPT: Error: data did not match any variant of untagged enum PromptInput") }
     let out = std.bytes.Bytes.new()
     content.write_json(mut out)
@@ -188,11 +188,11 @@ priv fn forward_event(text: str, emit: ai.Event -> ()) needs { Page } {
                 emit(.ThinkingEnd { index, content })
             }
             "toolcall_start" => {
-                let call = ai.ToolCall.from_json(ai.need(v, "toolCall")?)?
+                let call = ai.ToolCall.from_json(ai.need(v, "toolCall")?.to_owned())?
                 emit(.ToolCallStart { index, call })
             }
             "toolcall_end" => {
-                let call = ai.ToolCall.from_json(ai.need(v, "toolCall")?)?
+                let call = ai.ToolCall.from_json(ai.need(v, "toolCall")?.to_owned())?
                 emit(.ToolCallEnd { index, call })
             }
             _ => fail ai.Error.new("unknown variant `$kind`, expected one of `text_start`, `text_delta`, `text_end`, `thinking_start`, `thinking_delta`, `thinking_end`, `toolcall_start`, `toolcall_delta`, `toolcall_end`")
@@ -207,7 +207,7 @@ priv fn read_response(text: str, mut answer: ai.AssistantMessage) fails { ai.Err
     try {
         let v = parse_value(text)?
         check_fields(v, "HostModelResponse")?
-        let content: Vec<ai.ContentBlock> = if v.get("content") is .Some(x) { ai.blocks_from_json(x)? } else { [] }
+        let content: Vec<ai.ContentBlock> = if v.get("content") is .Some(x) { ai.blocks_from_json(x.to_owned())? } else { [] }
         let usage = if v.get("usage") is .Some(x) { ai.Usage.from_json(x)? } else { ai.Usage {} }
         let stop: Option<ai.StopReason> = if ai.given(v, "stopReason") is .Some(x) { .Some(ai.StopReason.from_json(x)?) } else { .None }
         let response_model = ai.opt_text(v, "responseModel")?
@@ -244,7 +244,7 @@ priv fn read_tool_result(text: str) -> agent.ToolResult fails { ai.Error } {
 priv fn read_result_object(v: core.Json) -> agent.ToolResult fails { ai.Error } {
     check_fields(v, "ToolResultObject")?
     let content: Vec<ai.ContentBlock> = []
-    if ai.given(v, "content") is .Some(x) { content = if x.as_str() is .Some(text) { [ai.ContentBlock.text(text.to_owned())] } else { ai.blocks_from_json(x)? } }
+    if ai.given(v, "content") is .Some(x) { content = if x.as_str() is .Some(text) { [ai.ContentBlock.text(text.to_owned())] } else { ai.blocks_from_json(x.to_owned())? } }
     agent.ToolResult {
         content
         details: if v.get("details") is .Some(d) { d.to_owned() } else { .Null }
@@ -263,7 +263,7 @@ priv fn read_checkpoint(bytes: [u8]) -> Vec<agent.AgentMessage> fails { ai.Error
         let list = ai.need(v, "messages")?
         let .Some(items) = list.as_array() else { fail ai.wrong_type(list, "a sequence") }
         let messages: Vec<agent.AgentMessage> = Vec.with_capacity(items.len())
-        for item in items { messages.push(agent.AgentMessage.from_json(item)?) }
+        for item in items { messages.push(agent.AgentMessage.from_json(item.clone())?) }
         (version, messages)
     } catch { e => fail ai.Error.new("KISS_CHECKPOINT: ${e.text}") }
     if version != 1 { fail ai.Error.new("KISS_CHECKPOINT_VERSION: unsupported version $version") }

@@ -80,10 +80,10 @@ fn step(move m: coding.SessionManager, op: core.Json, dir: str) -> coding.Sessio
     let file = owned(m.session_file())
     let saved = file is .Some(_) && m.entry_count() > 0
     match text(op, "op") {
-        "message" => { let _ = m.append_message(agent.AgentMessage.from_json(ai.need(op, "message")?)?) }
+        "message" => { let _ = m.append_message(agent.AgentMessage.from_json(ai.need(op, "message")?.to_owned())?) }
         "batch" => {
             let messages: Vec<agent.AgentMessage> = []
-            for v in ai.need(op, "messages")?.as_array() ?? [] { messages.push(agent.AgentMessage.from_json(v)?) }
+            for v in ai.need(op, "messages")?.as_array() ?? [] { messages.push(agent.AgentMessage.from_json(v.clone())?) }
             m.append_messages_with_session_info(move messages, text(op, "name"))
         }
         "model" => { let _ = m.append_model_change(text(op, "provider"), text(op, "model")) }

@@ -208,7 +208,7 @@ fn run_case(c: ai.Client, case: core.Json, base: str, mut last: Option<ai.Assist
     if case.get_str("system") is .Some(system) { context.system_prompt = .Some(system.to_owned()) }
     if case.get("responsesInput") is .Some(.Array(input)) { context.openai_responses_input = .Some(input.clone()) }
     if case.get("messages") is .Some(.Array(messages)) {
-        for m in messages { context.messages.push(ai.Message.from_json(m)?) }
+        for m in messages { context.messages.push(ai.Message.from_json(m.clone())?) }
     }
     // The next turn of a conversation: the last reply and a new prompt follow the messages.
     if case.get_bool("appendReply") ?? false {
