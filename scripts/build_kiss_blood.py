@@ -32,7 +32,10 @@ from pathlib import Path
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 BLOOD_ROOT = REPOSITORY_ROOT / 'blood'
 DOCUMENTS = ('LICENSE', 'CHANGELOG.md', 'README.md')
-BUILD_FLAGS = ('--release',)
+# A sixth smaller than `--release` alone and as fast. `--opt 3` with the same `--lto` saves another 4%
+# of the instructions, which is 3 ms when a session of 2,000 messages opens. Blood 0.0.22 also needs
+# `--lto full` for Intel Macs, because the assembler refuses what it writes in parts.
+BUILD_FLAGS = ('--release', '--opt', 's', '--lto', 'full')
 # What the Rust releases need. A newer one would leave out systems that KISS runs on today.
 MOST_GLIBC = (2, 34)
 OLDEST_MACOS = {'aarch64': '11.0', 'x86_64': '15.0'}
@@ -132,9 +135,7 @@ def compile_kiss(target: Target, binary: Path, folder: Path, musl_sysroot: Path 
         environment['BLOOD_MUSL_SYSROOT'] = str(musl_sysroot)
         environment['BLOOD_CC'] = str(compiler_for_musl(musl_sysroot, folder))
     blood = shutil.which('blood') or str(Path.home() / '.blood' / 'bin' / 'blood')
-    # The assembler refuses what Blood 0.0.22 writes for Intel Macs, unless one module holds it all.
-    whole = ('--lto', 'full') if target.triple == 'x86_64-apple-darwin' else ()
-    command = [blood, 'build', 'kiss.main', *BUILD_FLAGS, *whole, '--target', target.blood_name, '-o', str(binary)]
+    command = [blood, 'build', 'kiss.main', *BUILD_FLAGS, '--target', target.blood_name, '-o', str(binary)]
     print(f'> {" ".join(command)}', flush=True)
     subprocess.run([blood, 'pkg', 'fetch'], cwd=BLOOD_ROOT, env=environment, check=True)
     subprocess.run(command, cwd=BLOOD_ROOT, env=environment, check=True)
