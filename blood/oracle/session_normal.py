@@ -38,8 +38,8 @@ QUEUE = '{"type":"queue_update"'
 
 def round_costs(line: str) -> str:
     """A cost that was read back from the file may differ in the last digit, because `serde_json`
-    rounds so, and the builds read a message back at different times. This is for the context, and
-    for the tail that a compaction keeps."""
+    rounds so, and the builds read a message back at different times. This is for the context
+    and the totals after an operation, for the tail that a compaction keeps, and for a forked file."""
     return re.sub(r'(?<=":)\d+\.\d+(e-\d+)?', lambda m: f"{float(m[0]):.12g}", line)
 
 
@@ -71,13 +71,15 @@ def main() -> None:
             # Tools that run at the same time end in any order.
             ends = iter(sorted(line for line in block if line.startswith(TOOL_END)))
             lines += [next(ends) if line.startswith(TOOL_END) else line for line in block] if is_open else block
-        out.append(clean("=== case " + "\n".join(round_costs(line) if line.startswith("context ") else line for line in lines)))
+        out.append(clean("=== case " + "\n".join(round_costs(line) if line.startswith(("context ", "after ")) else line for line in lines)))
         texts: list[tuple[str, str]] = []
         folder = side / "files" / str(number)
         for path in folder.rglob("*"):
             if path.is_file() and ".git" not in path.parts:
                 content = path.read_text(errors="surrogateescape")
-                if '{"type":"compaction"' in content:
+                if '"parentSession":' in content.split("\n", 1)[0]:
+                    content = round_costs(content)
+                elif '{"type":"compaction"' in content:
                     content = "\n".join(round_costs(line) if line.startswith('{"type":"compaction"') else line for line in content.split("\n"))
                 texts.append((path.relative_to(folder).as_posix(), content))
         # The names of session files are random, so their content gives the order. A session comes
