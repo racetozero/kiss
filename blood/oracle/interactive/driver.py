@@ -306,8 +306,10 @@ class Session:
     def close(self) -> None:
         if self.status is None:
             os.kill(self.pid, signal.SIGKILL)
-            os.waitpid(self.pid, 0)
+        # macOS keeps a process that ends until somebody reads what it wrote or closes the terminal.
         os.close(self.master)
+        if self.status is None:
+            os.waitpid(self.pid, 0)
 
 
 @dataclass
