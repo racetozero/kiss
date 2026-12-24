@@ -226,7 +226,7 @@ priv fn Compiler.vocabulary(mut c: Compiler, place: Place, at: u32, draft: Draft
     let id = c.registry.uri(uri[..end].clone())
     let .Some((meta, _)) = c.registry.resources.get_cloned(id) else { return all }
     let listed = c.registry.docs.get(meta, "$$vocabulary") ?? return all
-    let .Members { keys, kids } = c.registry.docs.items[listed.to_u64()] else { return all }
+    let .Members { keys, kids, .. } = c.registry.docs.items[listed.to_u64()] else { return all }
     let out = Vocabulary { applicator: false, unevaluated: false, validation: false, asserts_formats: false }
     for i in 0..keys.len() {
         let is_on = c.registry.docs.flag(kids[i]) == .Some(true)
@@ -317,7 +317,7 @@ priv fn Compiler.pattern(mut c: Compiler, source: str) -> u32 fails { BrokenSche
 
 /// The members of an object, or a broken schema when it is not one.
 priv fn Compiler.members(c: Compiler, at: u32) -> Vec<(str, u32)> fails { BrokenSchema } {
-    let .Members { keys, kids } = c.registry.docs.items[at.to_u64()] else { fail BrokenSchema {} }
+    let .Members { keys, kids, .. } = c.registry.docs.items[at.to_u64()] else { fail BrokenSchema {} }
     let out: Vec<(str, u32)> = []
     for i in 0..keys.len() { out.push((keys[i].clone(), kids[i])) }
     out
