@@ -534,6 +534,18 @@ int32_t kc_ws_fd(const struct kc *k) {
   return (int32_t)fd;
 }
 
+#if defined __APPLE__ && defined __x86_64__
+/* On Intel Macs, Blood 0.0.22 calls the old forms of these functions, which fill another
+ * `struct stat`, so nothing would be a directory. The names in a program win over those of the
+ * system, and the C header gives the new forms. */
+int old_fstat(int fd, struct stat *out) __asm("_fstat");
+int old_fstat(int fd, struct stat *out) { return fstat(fd, out); }
+int old_lstat(const char *path, struct stat *out) __asm("_lstat");
+int old_lstat(const char *path, struct stat *out) { return lstat(path, out); }
+int old_fstatat(int fd, const char *path, struct stat *out, int flags) __asm("_fstatat");
+int old_fstatat(int fd, const char *path, struct stat *out, int flags) { return fstatat(fd, path, out, flags); }
+#endif
+
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdio.h>

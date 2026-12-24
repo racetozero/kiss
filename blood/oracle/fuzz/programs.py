@@ -412,7 +412,8 @@ def main() -> int:
     parser.add_argument("--runs", type=int, default=20, help="runs of each group; the number of a run is its seed")
     parser.add_argument("--jobs", type=int, default=4)
     args = parser.parse_args()
-    if sys.platform != "darwin" and not Path("/.dockerenv").exists():
+    # The machine of a CI job is thrown away after it, like a container.
+    if sys.platform != "darwin" and not Path("/.dockerenv").exists() and os.environ.get("CI") != "true":
         parser.error("this system has no sandbox-exec. Run the script in a Docker container")
     wrong = set(args.groups.split(",")) - set(GROUPS)
     if wrong:

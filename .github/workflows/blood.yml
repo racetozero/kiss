@@ -1,0 +1,113 @@
+# Checks and builds the Blood implementation of KISS in `blood/`. It publishes nothing: the releases
+# still come from release.yml.
+name: Blood
+
+on:
+  push:
+    branches: [main]
+    paths: [blood/**, scripts/build_kiss_blood.py, install.sh, .github/workflows/blood.yml]
+  pull_request:
+    paths: [blood/**, scripts/build_kiss_blood.py, install.sh, .github/workflows/blood.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: blood-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Clang and the headers of libcurl
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang libcurl4-openssl-dev
+      - name: Install Blood
+        run: |
+          sh blood/scripts/install_blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check
+        working-directory: blood
+        run: |
+          blood pkg fetch
+          blood check
+      - name: Lint
+        working-directory: blood
+        run: blood lint
+      - name: Test
+        working-directory: blood
+        run: blood test --timeout 120
+      - name: Test with one thread
+        working-directory: blood
+        env:
+          BLOOD_THREADS: '1'
+          BLOOD_NO_VERDICT_CACHE: '1'
+        run: blood test net core agent mcp sdk coding interactive --timeout 120
+      - name: Fuzz the readers of outside data
+        run: |
+          (cd blood && blood build oracle.fuzz.main -o build/fuzz)
+          python3 blood/oracle/fuzz/fuzz.py blood/build/fuzz --seed "$GITHUB_RUN_NUMBER" --count 300
+      - name: Fuzz the program
+        run: |
+          (cd blood && blood build kiss.main -o build/kiss)
+          python3 blood/oracle/fuzz/programs.py blood/build/kiss --seed "$GITHUB_RUN_NUMBER" --runs 10
+
+  archive:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: macos-15, target: aarch64-apple-darwin }
+          - { runner: macos-15, target: x86_64-apple-darwin }
+          # Debian 12 has the oldest C library that also has Clang 16.
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu, container: 'debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e' }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, container: 'debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e' }
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 60
+    steps:
+      - name: Install the tools of the container
+        if: matrix.container
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq binutils ca-certificates clang-16 curl git libcurl4-openssl-dev python3
+          echo 'BLOOD_CC=/usr/bin/clang-16' >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          sh blood/scripts/install_blood.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Collect the static libraries
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang
+          docker run --rm -v "$PWD":/src alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f \
+            sh /src/blood/scripts/musl_sysroot.sh /src/target/musl-sysroot
+      - name: Date the archive like the commit
+        run: echo "SOURCE_DATE_EPOCH=$(git -c safe.directory='*' log -1 --format=%ct)" >> "$GITHUB_ENV"
+      - name: Build, check and install the archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: python3 scripts/build_kiss_blood.py --target "$TARGET" --musl-sysroot target/musl-sysroot --check-install
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: blood-${{ matrix.target }}
+          path: target/blood-distrib/kiss-*
+          if-no-files-found: error

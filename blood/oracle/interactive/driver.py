@@ -177,7 +177,7 @@ class Session:
         command = [str(program), *args]
         if sys.platform == "darwin":
             command = ["/usr/bin/sandbox-exec", "-p", SANDBOX.replace("HOME", str(Path.home())), *command]
-        elif not Path("/.dockerenv").exists():
+        elif not Path("/.dockerenv").exists() and os.environ.get("CI") != "true":
             raise SystemExit("this system has no sandbox-exec. Run the oracle in a Docker container without a network")
         self.pid, self.master = pty.fork()
         if self.pid == 0:

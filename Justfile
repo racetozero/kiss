@@ -67,3 +67,22 @@ release-check version target="":
 # Check, confirm, tag, and publish a release from a clean main branch.
 release version target="":
     @scripts/release.sh release "{{ version }}" "{{ target }}"
+
+# Check, lint and test the Blood implementation.
+blood-test:
+    @cd blood && blood pkg fetch && blood check && blood lint && blood test --timeout 120
+
+# Feed damaged and extreme input to the Blood implementation.
+blood-fuzz seed="1" count="1000":
+    @cd blood && blood build oracle.fuzz.main -o build/fuzz && blood build kiss.main -o build/kiss
+    @python3 blood/oracle/fuzz/fuzz.py blood/build/fuzz --seed {{ seed }} --count {{ count }}
+    @python3 blood/oracle/fuzz/programs.py blood/build/kiss --seed {{ seed }}
+
+# Build one release archive of the Blood implementation and install it into a temporary home.
+blood-archive target="":
+    @python3 scripts/build_kiss_blood.py --check-install {{ if target == "" { "" } else { "--target=" + target } }}
+
+# Collect the static libraries for the musl archive of this processor, then build it. Run it on Linux.
+blood-archive-musl:
+    @docker run --rm -v "$PWD":/src alpine:3.22 sh /src/blood/scripts/musl_sysroot.sh /src/target/musl-sysroot
+    @python3 scripts/build_kiss_blood.py --check-install --target "$(uname -m)-unknown-linux-musl" --musl-sysroot target/musl-sysroot
