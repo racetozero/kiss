@@ -380,22 +380,15 @@ fn bench(c: ai.Client, path: str) needs { ai.Io, std.sys.Stdio } fails { Broken 
     })
 }
 
-/// Streams one large reply several times and prints the best time.
-fn bench_stream(c: ai.Client, api: str) needs { ai.Io, std.sys.Net, std.sys.Stdio } fails { Broken } {
+/// Streams the large reply in `folder` for `api` several times and prints the best time.
+fn bench_stream(c: ai.Client, api: str, folder: str) needs { ai.Io, std.sys.Net, std.sys.Stdio } fails { Broken } {
     let deltas: u64 = 20_000
-    let body = std.bytes.Bytes.new()
-    if api == "anthropic-messages" {
-        body.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"m\",\"usage\":{\"input_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
-        for _ in 0..deltas { body.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"01234567890123456789\"}}\n\n") }
-        body.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
-    } else {
-        for _ in 0..deltas { body.push_str("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"01234567890123456789\"},\"finish_reason\":null}],\"usage\":null}\n\n") }
-        body.push_str("data: {\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
-    }
+    let body = std.sys.Fs.read("$folder/bench-$api.body") ?? fail Broken { why: "no reply for $api in $folder" }
     let s = net.ScriptServer.new() ?? fail Broken { why: "no server" }
     let model = ai.Model { id: "m", api: api.clone(), provider: "p", base_url: s.url("") }
     let options = ai.StreamOptions { credential: .Some(.ApiKey("k")) }
-    let reply: Vec<net.Step> = [.Send("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n${body.to_str() ?? ""}"), .Hangup]
+    let kind = if api == "bedrock-converse-stream" { "application/vnd.amazon.eventstream" } else { "text/event-stream" }
+    let reply: Vec<net.Step> = [.Send("HTTP/1.1 200 OK\r\ncontent-type: $kind\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n"), .Bytes(body), .Hangup]
     let replies: Vec<Vec<net.Step>> = [move reply]
     let best = std.u64.MAX
     for _ in 0..15 {
@@ -431,7 +424,7 @@ fn run(c: ai.Client, mode: str, path: str, more: str) needs { ai.Io, std.sys.Net
         } }
         "cursor" => cursor(c, path, more)?
         "bench" => bench(c, path)?
-        "bench-stream" => bench_stream(c, path)?
+        "bench-stream" => bench_stream(c, path, more)?
         _ => fail Broken { why: "unknown mode $mode" }
     }
 }

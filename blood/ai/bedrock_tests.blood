@@ -116,17 +116,18 @@ priv fn aws_frame(headers: Vec<(str, str)>, payload: str) -> Vec<u8> {
 test "frames arrive in pieces and a changed byte is found" {
     let raw = aws_frame([(":event-type", "messageStop")], "{}")
     let buffer = std.bytes.Bytes.new()
+    let at: u64 = 0
     for i in 0..raw.len() - 1 {
         buffer.push_byte(raw[i])
-        assert next_aws_frame(mut buffer)? is .None
+        assert next_aws_frame(mut buffer, mut at)? is .None
     }
     buffer.push_byte(raw[raw.len() - 1])
-    let f = next_aws_frame(mut buffer)? ?? AwsFrame { headers: [], payload: [] }
-    assert (frame_header(f, ":event-type") ?? "") == "messageStop" && f.payload == b"{}" && buffer.len() == 0
+    let f = next_aws_frame(mut buffer, mut at)? ?? AwsFrame { headers: [], payload: [] }
+    assert (frame_header(f, ":event-type") ?? "") == "messageStop" && f.payload == b"{}" && at == raw.len()
     raw[20] = raw[20] ^ 1
     buffer.push_bytes(raw)
     let why = ""
-    try { let _ = next_aws_frame(mut buffer)? } catch { e => { why = e.text } }
+    try { let _ = next_aws_frame(mut buffer, mut at)? } catch { e => { why = e.text } }
     assert why.starts_with("message checksum 0x")
 }
 

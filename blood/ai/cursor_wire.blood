@@ -13,18 +13,22 @@ priv fn cursor_frame(message: [u8]) -> std.bytes.Bytes {
     out
 }
 
-/// Takes the first complete frame from the front of `buffer`: its flags and its message.
-priv fn next_cursor_frame(mut buffer: std.bytes.Bytes) -> Option<(u8, Vec<u8>)> fails { Error } {
-    let b = buffer.view_of()
-    if b.len() < 5 { return .None }
-    let len = be32(b, 1)
+/// Reads the complete frame at `at`, its flags and its message, and moves `at` behind it. Without one
+/// it drops what was read from the buffer.
+priv fn next_cursor_frame(mut buffer: std.bytes.Bytes, mut at: u64) -> Option<(u8, Vec<u8>)> fails { Error } {
+    let b = buffer.view_of()[at..]
+    let len: u64 = if b.len() < 5 { 0 } else { be32(b, 1) }
     if len > CURSOR_MAX_FRAME {
         fail Error { text: "Cursor sent a frame of $len bytes. Frames must be at most $CURSOR_MAX_FRAME bytes. Reduce the response size and try again." }
     }
-    if b.len() < len + 5 { return .None }
+    if b.len() < len + 5 {
+        buffer.consume(at)
+        at = 0
+        return .None
+    }
     let flags = b[0]
     let message = b[5..len + 5].to_vec()
-    buffer.consume(len + 5)
+    at += len + 5
     .Some((flags, message))
 }
 

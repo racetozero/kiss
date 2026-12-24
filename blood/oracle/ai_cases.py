@@ -773,6 +773,28 @@ def bench_messages(r: random.Random) -> list[str]:
     return [json.dumps(m) for m in out]
 
 
+def bench_replies() -> dict[str, bytes]:
+    """One large reply for each API: 20,000 small pieces of text."""
+    piece, count = "01234567890123456789", 20_000
+    item = {"type": "message", "id": "m", "role": "assistant", "content": [{"type": "output_text", "text": piece * count}]}
+    chat = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "created": 1, "model": "m"}
+    events = {
+        "openai-completions": [*[chat | {"choices": [{"index": 0, "delta": {"content": piece}, "finish_reason": None}], "usage": None}] * count, chat | {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}, "[DONE]"],
+        "openai-responses": [{"type": "response.created", "response": {"id": "r"}}, {"type": "response.output_item.added", "output_index": 0, "item": item | {"content": []}}, *[{"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "item_id": "m", "delta": piece}] * count,
+                             {"type": "response.output_item.done", "output_index": 0, "item": item}, {"type": "response.completed", "response": {"id": "r", "status": "completed", "usage": {"input_tokens": 1, "output_tokens": 1}}}],
+        "google-generative-ai": [*[{"candidates": [{"content": {"parts": [{"text": piece}], "role": "model"}}]}] * count, {"candidates": [{"finishReason": "STOP"}]}],
+        "google-interactions": [{"event_type": "interaction.start"}, {"event_type": "step.start", "index": 0, "step": {"type": "model_output"}}, *[{"event_type": "step.delta", "index": 0, "delta": {"type": "text", "text": piece}}] * count, {"event_type": "step.stop", "index": 0},
+                                {"event_type": "interaction.completed", "interaction": {"status": "completed", "id": "i"}}, "[DONE]"],
+        "pi-messages": [{"type": "start"}, {"type": "text_start", "contentIndex": 0}, *[{"type": "text_delta", "contentIndex": 0, "delta": piece}] * count, {"type": "text_end", "contentIndex": 0}, {"type": "done", "reason": "stop"}],
+    }
+    out = {api: "".join(f"data: {e if isinstance(e, str) else json.dumps(e, separators=(',', ':'))}\n\n" for e in rows).encode() for api, rows in events.items()}
+    anthropic = [("message_start", {"message": {"id": "m", "model": "m", "usage": {"input_tokens": 1}}}), ("content_block_start", {"index": 0, "content_block": {"type": "text", "text": ""}}), *[("content_block_delta", {"index": 0, "delta": {"type": "text_delta", "text": piece}})] * count,
+                 ("message_delta", {"delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 1}}), ("message_stop", {})]
+    out["anthropic-messages"] = "".join(f"event: {kind}\ndata: {json.dumps({'type': kind} | body, separators=(',', ':'))}\n\n" for kind, body in anthropic).encode()
+    out["bedrock-converse-stream"] = event("messageStart", {"role": "assistant"}) + event("contentBlockDelta", {"contentBlockIndex": 0, "delta": {"text": piece}}) * count + event("contentBlockStop", {"contentBlockIndex": 0}) + event("messageStop", {"stopReason": "end_turn"})
+    return out
+
+
 def main() -> None:
     folder = Path(sys.argv[1])
     seed, streams, texts = (int(sys.argv[i]) if len(sys.argv) > i else default for i, default in ((2, 1), (3, 1500), (4, 20000)))
@@ -786,6 +808,8 @@ def main() -> None:
     ai_signin_cases.write(folder, random.Random(seed + 4))
     (folder / "texts.bin").write_bytes(b"\0".join(text_cases(r, texts)))
     (folder / "patterns.tsv").write_text("\n".join(patterns(r, 1500)))
+    for api, body in bench_replies().items():
+        (folder / f"bench-{api}.body").write_bytes(body)
     (folder / "messages.jsonl").write_text("\n".join(bench_messages(r)))
     # Homes for the two programs: one with logins and custom providers, and one that is empty.
     for name in ["rust", "blood"]:

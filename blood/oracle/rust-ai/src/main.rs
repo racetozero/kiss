@@ -542,22 +542,13 @@ fn bench(path: &str) {
 }
 
 /// Streams one large reply several times and prints the best time.
-async fn bench_stream(api: &str) {
+/// Streams the large reply in `folder` for `api` several times and prints the best time.
+async fn bench_stream(api: &str, folder: &str) {
     const DELTAS: usize = 20_000;
-    let mut body = String::new();
-    if api == "anthropic-messages" {
-        body.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"m\",\"usage\":{\"input_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n");
-        for _ in 0..DELTAS {
-            body.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"01234567890123456789\"}}\n\n");
-        }
-        body.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
-    } else {
-        for _ in 0..DELTAS {
-            body.push_str("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"01234567890123456789\"},\"finish_reason\":null}],\"usage\":null}\n\n");
-        }
-        body.push_str("data: {\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n");
-    }
-    let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+    let body = std::fs::read(format!("{folder}/bench-{api}.body")).unwrap();
+    let kind = if api == "bedrock-converse-stream" { "application/vnd.amazon.eventstream" } else { "text/event-stream" };
+    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {kind}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+    let reply = [head.as_bytes(), &body].concat();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let model: Model = serde_json::from_value(json!({"id": "m", "api": api, "provider": "p", "baseUrl": base})).unwrap();
@@ -576,7 +567,7 @@ async fn bench_stream(api: &str) {
             let (mut socket, _) = listener.accept().await.unwrap();
             let mut buffer = [0; 16384];
             let _ = socket.read(&mut buffer).await.unwrap();
-            socket.write_all(reply.as_bytes()).await.unwrap();
+            socket.write_all(&reply).await.unwrap();
         };
         tokio::join!(read, write);
         assert!(events > DELTAS);
@@ -606,7 +597,7 @@ async fn main() {
         "probe" => probe(path).await,
         "cursor" => cursor(path, &args[2]).await,
         "bench" => bench(path),
-        "bench-stream" => bench_stream(path).await,
+        "bench-stream" => bench_stream(path, &args[2]).await,
         other => panic!("unknown mode {other}"),
     }
 }

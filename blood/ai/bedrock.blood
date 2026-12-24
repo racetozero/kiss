@@ -74,10 +74,11 @@ priv struct BedrockState {
 
 priv fn read_bedrock(mut x: net.Exchange, mut b: Builder, mut state: BedrockState, emit: Event -> ()) -> Flow needs { Io } {
     let buffer = std.bytes.Bytes.new()
+    let at: u64 = 0
     loop {
         let open = try { x.read(mut buffer)? } catch { e => return if e.kind is .Cancelled { .Aborted } else { .Failed("dispatch failure: $e") } }
         while true {
-            let frame = try { next_aws_frame(mut buffer)? } catch { e => return .Failed("response error: ${e.text}") }
+            let frame = try { next_aws_frame(mut buffer, mut at)? } catch { e => return .Failed("response error: ${e.text}") }
             let .Some(f) = frame else { break }
             if bedrock_frame(f, mut b, mut state, emit) is .Failed(why) { return .Failed(why) }
         }

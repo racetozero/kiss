@@ -24,10 +24,11 @@ test "connect decoder accepts split and joined frames" {
     for text in ["one", "two", "三"] { all.push_bytes(cursor_frame(text_delta(text))) }
     let raw = all.into_vec()
     let buffer = std.bytes.Bytes.new()
+    let at: u64 = 0
     let texts: Vec<str> = []
     for b in raw {
         buffer.push_byte(b)
-        while next_cursor_frame(mut buffer)? is .Some(frame) {
+        while next_cursor_frame(mut buffer, mut at)? is .Some(frame) {
             assert frame.0 == 0
             texts.push(pb_string(read_pb(frame.1)?, 1))
         }
@@ -35,7 +36,7 @@ test "connect decoder accepts split and joined frames" {
     assert texts == ["one", "two", "三"]
     buffer.push_bytes([0u8, 2, 0, 0, 1])
     let why = ""
-    try { let _ = next_cursor_frame(mut buffer)? } catch { e => { why = e.text } }
+    try { let _ = next_cursor_frame(mut buffer, mut at)? } catch { e => { why = e.text } }
     assert why.starts_with("Cursor sent a frame of 33554433 bytes. Frames must be at most 33554432 bytes.")
 }
 

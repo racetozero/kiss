@@ -19,15 +19,19 @@ priv fn checksum_text(what: str, sent: u64, own: u64) -> str {
     "$what checksum 0x${std.text.fmt_hex_u64(sent, 2).upper()} didn't match expected checksum 0x${std.text.fmt_hex_u64(own, 2).upper()}"
 }
 
-/// Takes the first complete frame from the front of `buffer`, or answers `.None` until more bytes
-/// come. As in the SDK, nothing is checked before the whole frame is there.
-priv fn next_aws_frame(mut buffer: std.bytes.Bytes) -> Option<AwsFrame> fails { Error } {
-    let b = buffer.view_of()
-    if b.len() < 12 { return .None }
+/// Reads the complete frame at `at` and moves `at` behind it. Without one it drops what was read from
+/// the buffer and answers `.None`, until more bytes come. As in the SDK, nothing is checked before
+/// the whole frame is there.
+priv fn next_aws_frame(mut buffer: std.bytes.Bytes, mut at: u64) -> Option<AwsFrame> fails { Error } {
+    let b = buffer.view_of()[at..]
+    if b.len() < 12 || be32(b, 0) >= 12 && b.len() < be32(b, 0) {
+        buffer.consume(at)
+        at = 0
+        return .None
+    }
     let total = be32(b, 0)
     let head = be32(b, 4)
     if total < 12 { fail Error { text: "invalid message length" } }
-    if b.len() < total { return .None }
     let prelude = std.hash.crc32(b[..8]).to_u64()
     if prelude != be32(b, 8) { fail Error { text: checksum_text("prelude", be32(b, 8), prelude) } }
     if head == 1 { fail Error { text: "invalid headers length" } }
@@ -37,7 +41,7 @@ priv fn next_aws_frame(mut buffer: std.bytes.Bytes) -> Option<AwsFrame> fails { 
     let whole = std.hash.crc32(b[..total - 4]).to_u64()
     if whole != be32(b, total - 4) { fail Error { text: checksum_text("message", be32(b, total - 4), whole) } }
     let payload = b[12 + head..total - 4].to_vec()
-    buffer.consume(total)
+    at += total
     .Some(AwsFrame { headers, payload })
 }
 

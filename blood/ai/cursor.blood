@@ -136,6 +136,8 @@ priv linear struct CursorRun {
     sequence: i64
     x: net.Exchange
     received: std.bytes.Bytes
+    /// How much of `received` has been read.
+    read_to: u64
     blobs: CursorBlobs
     /// Messages that still have to go out.
     outbox: Vec<Vec<u8>>
@@ -264,7 +266,7 @@ priv fn start_cursor_run(c: Client, model: Model, context: Context, options: Str
     }
     CursorRun {
         key: if options.session_id is .Some(session) { session.clone() } else { response_id.clone() }, response_id, model: model.clone(), system: (context.system_prompt ?? "").clone()
-        tools: context.tools.clone(), callee, request_id, sequence: 1, x: move x, received: std.bytes.Bytes.new(), blobs, outbox: [], wait: .None
+        tools: context.tools.clone(), callee, request_id, sequence: 1, x: move x, received: std.bytes.Bytes.new(), read_to: 0, blobs, outbox: [], wait: .None
         next_beat: std.perf.now_ns(), next_tool_beat: 0, parked_until: 0
     }
 }
@@ -381,7 +383,7 @@ priv fn drive_cursor_run(c: Client, move run: CursorRun, emit: Event -> ()) -> A
 priv fn cursor_turn(c: Client, mut run: CursorRun, mut b: Builder, emit: Event -> ()) -> CursorEnd needs { Io } fails { Error } {
     let open = CursorBlocks {}
     loop {
-        while next_cursor_frame(mut run.received)? is .Some(frame) {
+        while next_cursor_frame(mut run.received, mut run.read_to)? is .Some(frame) {
             if frame.0 & 2 != 0 {
                 // The last frame holds an error, or no error.
                 let text = std.text.from_utf8_lossy(frame.1)

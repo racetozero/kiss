@@ -40,7 +40,7 @@ def tokens(r: random.Random, access: str = "new-access") -> list[str]:
     body = {"access_token": access, "refresh_token": "new-refresh", "expires_in": r.choice([3600, 3600, 60, 0, -5, 86400])}
     for key in list(body):
         if r.random() < 0.06:
-            body[key] = r.choice([None, "", " ", 5, 1.5])
+            body[key] = r.choice([None, "", " ", 3, 1.5])
         elif r.random() < 0.05:
             del body[key]
     if r.random() < 0.5:
