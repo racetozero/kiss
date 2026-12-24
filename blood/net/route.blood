@@ -9,6 +9,9 @@ pub struct Route {
     /// Replaces the system's roots, as `SSL_CERT_FILE` and `SSL_CERT_DIR` ask for.
     pub ca_file: str = ""
     pub ca_dir: str = ""
+    /// Whether the system's settings (macOS) count where the variables name no proxy. They are read
+    /// when the first connection needs them, because that loads a system framework.
+    pub system: bool = false
     /// A CGI program must not take a proxy from a request header, nor from anywhere else.
     priv cgi: bool = false
 }
@@ -50,19 +53,11 @@ pub fn Route.from_env(env: std.sys.EnvMap) -> Route {
     r
 }
 
-/// Fills the proxies that the environment leaves open from the system's settings (macOS). Call it
-/// when the first request is near: it loads a system framework.
-pub fn Route.add_system(mut r: Route) needs { Kc } {
-    if r.cgi { return }
+/// The proxy that the system's settings name for `kind`, which is `HTTP` or `HTTPS` (macOS).
+priv fn system_proxy(kind: std.ffi.CStr) -> str needs { Kc } {
     let text = [0u8; 272]
-    if r.http.len() == 0 {
-        let n = Kc.system_proxy(c"HTTP", mut text)
-        r.http = proxy_url(std.text.from_utf8_lossy(text[..n]))
-    }
-    if r.https.len() == 0 {
-        let n = Kc.system_proxy(c"HTTPS", mut text)
-        r.https = proxy_url(std.text.from_utf8_lossy(text[..n]))
-    }
+    let n = Kc.system_proxy(kind, mut text)
+    proxy_url(std.text.from_utf8_lossy(text[..n]))
 }
 
 priv fn parse_network(text: str) -> Option<Network> {
@@ -117,10 +112,11 @@ priv fn Route.skips(r: Route, host: str) -> bool {
 }
 
 /// The proxy for `url`, or `""` to connect directly.
-pub fn Route.proxy_for(r: Route, url: str) -> str {
+pub fn Route.proxy_for(r: Route, url: str) -> str needs { Kc } {
     let secure = url.starts_with("https://") || url.starts_with("wss://")
     let proxy = if secure { r.https.clone() } else { r.http.clone() }
-    if proxy.len() == 0 { return proxy }
+    if proxy.is_empty() && (!r.system || r.cgi) { return proxy }
     let host = try { std.url.parse(url)?.host } catch { std.Malformed { .. } => return proxy }
-    if r.skips(host) { "" } else { proxy }
+    if r.skips(host) { return "" }
+    if proxy.is_empty() { system_proxy(if secure { c"HTTPS" } else { c"HTTP" }) } else { proxy }
 }

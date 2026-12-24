@@ -13,8 +13,7 @@ pub bundle Io = {
 pub struct Environment {
     pub vars: Map<str, str>
     pub home: Option<str>
-    /// The proxies and root certificates that the variables name. The program root may add the
-    /// system's proxies with `route.add_system()` before it makes the client.
+    /// The proxies and root certificates.
     pub route: net.Route
     /// Whether KISS may look for the login of Claude Code in the macOS Keychain. The Keychain belongs
     /// to the user, whatever `home` says, so an environment that was made by hand has no access.
@@ -26,7 +25,9 @@ pub struct Environment {
 pub fn Environment.read() -> Environment needs { std.sys.Env } {
     let vars = Map.new<str, str>()
     for pair in std.sys.Env.vars() { vars.insert(pair.0.clone(), pair.1.clone()) }
-    Environment { vars: move vars, home: std.sys.home_dir(), route: net.Route.from_env(std.sys.Env.snapshot()), keychain: true }
+    let route = net.Route.from_env(std.sys.Env.snapshot())
+    route.system = true
+    Environment { vars: move vars, home: std.sys.home_dir(), route: move route, keychain: true }
 }
 
 /// An environment without variables, for tests.

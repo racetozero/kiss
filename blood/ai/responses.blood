@@ -127,7 +127,8 @@ priv fn responses_auth(server: ResponsesServer, bearer: bool, secret: str) -> (s
     if server is .Azure && !bearer { ("api-key", secret.clone()) } else { ("authorization", "Bearer $secret") }
 }
 
-priv fn responses_url(env: Environment, model: Model, base_url: str) -> str fails { Error } {
+/// Where the requests of a Responses model go. `base_url` is that of the account.
+pub fn responses_url(env: Environment, model: Model, base_url: str) -> str fails { Error } {
     let base = without_end_slashes(base_url)
     match model.api {
         "openai-codex-responses" => {

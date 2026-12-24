@@ -3,7 +3,7 @@
 namespace coding
 
 /// ` at line 1 column 7`, for the first `at` bytes of `b`.
-priv fn position_text(b: [u8], at: u64) -> str {
+pub fn position_text(b: [u8], at: u64) -> str {
     let line: u64 = 1
     let column: u64 = 0
     for i in 0..std.num.min(at, b.len()) {
@@ -23,7 +23,7 @@ priv fn skip_json_space(b: [u8], from: u64) -> u64 {
 }
 
 /// Where the value of the member `key` starts and ends, in the object that starts at `from`.
-priv fn member_place(b: [u8], from: u64, key: str) -> Option<(u64, u64)> {
+pub fn member_place(b: [u8], from: u64, key: str) -> Option<(u64, u64)> {
     let at = skip_json_space(b, from)
     if at >= b.len() || b[at] != '{' { return .None }
     at += 1
@@ -60,7 +60,7 @@ priv fn leading_members(b: [u8]) -> core.Json {
 
 /// Where serde_json points for a value that starts at `start` and ends at `end`: it does not read a
 /// list or an object of the wrong type.
-priv fn wrong_value_at(b: [u8], start: u64, end: u64) -> u64 { if b[start] == '{' || b[start] == '[' { start } else { end } }
+pub fn wrong_value_at(b: [u8], start: u64, end: u64) -> u64 { if b[start] == '{' || b[start] == '[' { start } else { end } }
 
 /// Where serde points when the tag `key` of the object at `from` is wrong: behind its value, or
 /// behind the whole object when it is not there.

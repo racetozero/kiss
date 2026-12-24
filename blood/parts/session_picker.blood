@@ -1,0 +1,284 @@
+/// The `/resume` session browser.
+///
+/// It draws a framed panel with a search field, a scope switch, a list of two-row session cards with
+/// relative times, and a row of key hints. The panel keeps one height while the user types, so the
+/// rows above and below it do not move with each key press.
+namespace parts
+
+/// Two-row session cards in the panel: 19 rows in all with the frame.
+priv const CARDS: u64 = 6
+
+pub enum SessionPickerAction {
+    None
+    Close
+    Resume(SessionRecord)
+    /// Show the sessions of all projects, or only of this one: make a new picker with them.
+    ToggleScope
+    Rename { path: str, name: str }
+}
+
+pub struct SessionPicker {
+    priv records: Vec<SessionRecord>
+    pub global: bool
+    /// The file of the open session.
+    priv current: Option<str>
+    pub query: str
+    /// The records that match `query`, newest first.
+    priv matches: Vec<u64> = []
+    /// A position in `matches`.
+    priv selected: u64 = 0
+    /// The first visible position in `matches`.
+    priv scroll: u64 = 0
+    /// The new name while an inline rename is open.
+    priv rename: Option<str> = .None
+    /// A one-line message on the status row, such as the result of a rename.
+    pub notice: Option<str> = .None
+    /// Knows the home directory that paths show as `~`.
+    priv env: ai.Environment
+}
+
+pub fn SessionPicker.new(env: ai.Environment, move records: Vec<SessionRecord>, global: bool, current: Option<str>, query: str) -> SessionPicker {
+    let p = SessionPicker { records: move records, global, current: current.clone(), query: query.clone(), env: ai.Environment.empty(env.home ?? "") }
+    p.refilter()
+    p
+}
+
+/// Shows a new name in the list after the caller saved it.
+pub fn SessionPicker.renamed(mut p: SessionPicker, path: str, name: str) {
+    for r in mut p.records { if r.source == .Kiss(path.clone()) { r.title = name.clone() } }
+    p.notice = .Some("Renamed to “$name”")
+}
+
+/// Every word must be in the title, the directory or the name of the program. The order stays
+/// newest first, which is easier to predict for sessions than a fuzzy score.
+priv fn SessionPicker.refilter(mut p: SessionPicker) {
+    let terms = [tui.lower_text(w) for w in words_of(p.query)]
+    p.matches = []
+    for i in 0..p.records.len() {
+        let r: view SessionRecord = p.records[i]
+        let text = tui.lower_text("${r.title}\n${r.cwd}\n${r.source.name()}")
+        if !terms.any({ t => !text.contains(t) }) { p.matches.push(i) }
+    }
+    p.selected = 0
+    p.scroll = 0
+}
+
+priv fn SessionPicker.move_by(mut p: SessionPicker, count: u64, down: bool) {
+    p.selected = std.num.min(if down { p.selected + count } else { less(p.selected, count) }, less(p.matches.len(), 1))
+}
+
+/// The selected record, if the list has one.
+priv fn SessionPicker.chosen(p: SessionPicker) -> Option<view SessionRecord> {
+    if p.selected < p.matches.len() { .Some(p.records[p.matches[p.selected]]) } else { .None }
+}
+
+pub fn SessionPicker.handle_key(mut p: SessionPicker, key: tui.KeyEvent) -> SessionPickerAction {
+    p.notice = .None
+    if p.rename is .Some(_) { return p.rename_key(key) }
+    let page = p.card_count()
+    match key.key {
+        .Escape if !p.query.is_empty() => {
+            p.query = ""
+            p.refilter()
+        }
+        .Escape => return .Close
+        .Enter => { if p.chosen() is .Some(r) { return .Resume(r.to_owned()) } }
+        .Tab | .BackTab => return .ToggleScope
+        .Up => p.move_by(1, false)
+        .Down => p.move_by(1, true)
+        .PageUp => p.move_by(page, false)
+        .PageDown => p.move_by(page, true)
+        .Home => { p.selected = 0 }
+        .End => { p.selected = less(p.matches.len(), 1) }
+        .Char(c) if key.ctrl && (c == 'c' || c == 'g' || c == 'r' || c == 'p' || c == 'n') => match c {
+            'c' => return .Close
+            'g' => return .ToggleScope
+            'r' => p.start_rename()
+            'p' => p.move_by(1, false)
+            _ => p.move_by(1, true)
+        }
+        _ => { if tui.edit_single_line(mut p.query, key) { p.refilter() } }
+    }
+    .None
+}
+
+priv fn SessionPicker.start_rename(mut p: SessionPicker) {
+    let title: Option<str> = .None
+    let notice: Option<str> = .None
+    if p.chosen() is .Some(r) {
+        if r.source is .Kiss(_) { title = .Some(r.title.clone()) } else {
+            notice = .Some("${r.source.name()} sessions are read-only here. Resume it first, then rename the KISS copy")
+        }
+    }
+    p.rename = move title
+    p.notice = move notice
+}
+
+/// A key while the user types a new name.
+priv fn SessionPicker.rename_key(mut p: SessionPicker, key: tui.KeyEvent) -> SessionPickerAction {
+    let text = if p.rename is .Some(typed) { typed.clone() } else { "" }
+    match key.key {
+        .Escape => { p.rename = .None }
+        .Enter => {
+            let name = ai.trim(text).to_owned()
+            if name.is_empty() {
+                p.notice = .Some("Type a name with at least one character, or press esc to cancel")
+                return .None
+            }
+            let path: Option<str> = if p.chosen() is .Some(r) && r.source is .Kiss(file) { .Some(file.clone()) } else { .None }
+            if path is .Some(file) {
+                p.rename = .None
+                return .Rename { path: file.clone(), name }
+            }
+        }
+        _ => {
+            let _ = tui.edit_single_line(mut text, key)
+            p.rename = .Some(move text)
+        }
+    }
+    .None
+}
+
+/// Counted from all records and not from the matches, so the panel does not shrink while the user
+/// types.
+priv fn SessionPicker.card_count(p: SessionPicker) -> u64 { std.num.min(CARDS, std.num.max(p.records.len(), 1)) }
+
+pub fn SessionPicker.render(mut p: SessionPicker, wanted_width: u64, theme: tui.Theme) -> Vec<str> needs { std.sys.Clock } {
+    let width = std.num.max(wanted_width, 24)
+    let inner = width - 4
+    let cards = p.card_count()
+    if p.selected < p.scroll { p.scroll = p.selected } else if p.selected >= p.scroll + cards { p.scroll = p.selected + 1 - cards }
+
+    let title = " Resume a session "
+    let rule = "─".repeat(less(width, 3 + tui.display_width(title)))
+    let lines: Vec<str> = ["${theme.fg("border", "╭─")}${theme.fg("accent", theme.bold(title))}${theme.fg("border", "$rule╮")}"]
+    lines.push(panel_row(p.search_row(inner, theme), inner, theme))
+    lines.push(panel_row("", inner, theme))
+    for slot in 0..cards {
+        let position = p.scroll + slot
+        if position < p.matches.len() {
+            let (first, second) = p.card(p.records[p.matches[position]], position == p.selected, inner, theme)
+            lines.push(panel_row(first, inner, theme))
+            lines.push(panel_row(second, inner, theme))
+            continue
+        }
+        let message = if slot > 0 { "" } else if !p.records.is_empty() { "No sessions match “${p.query}”" } else if p.global { "No saved sessions yet" } else { "No sessions in this project. Press tab to see all projects" }
+        lines.push(panel_row(theme.fg("muted", tui.truncate_to_width(message, inner)), inner, theme))
+        lines.push(panel_row("", inner, theme))
+    }
+    lines.push(panel_row("", inner, theme))
+    lines.push(panel_row(p.status_row(inner, cards, theme), inner, theme))
+    lines.push(theme.fg("border", "╰${"─".repeat(width - 2)}╯"))
+
+    let keys: Vec<(str, str)> = if p.rename is .Some(_) { [("enter", "save"), ("esc", "cancel")] } else {
+        [("↑↓", "select"), ("enter", "resume"), ("tab", if p.global { "this project" } else { "all projects" }), ("ctrl+r", "rename"), ("esc", "close")]
+    }
+    let hints = ["${theme.fg("accent", theme.bold(k.0))} ${theme.fg("dim", k.1)}" for k in keys]
+    lines.push(tui.truncate_to_width(" ${std.text.join(hints, "   ")}", width))
+    lines
+}
+
+priv fn panel_row(content: str, inner: u64, theme: tui.Theme) -> str {
+    let side = theme.fg("border", "│")
+    "$side ${tui.fit_to_width(content, inner)} $side"
+}
+
+/// The search field on the left and the scope switch on the right, as far as both fit.
+priv fn SessionPicker.search_row(p: SessionPicker, inner: u64, theme: tui.Theme) -> str {
+    let scope_text = if p.global {
+        "${theme.fg("dim", "○ This project")}  ${theme.fg("accent", theme.bold("● All projects"))}"
+    } else {
+        "${theme.fg("accent", theme.bold("● This project"))}  ${theme.fg("dim", "○ All projects")}"
+    }
+    let scope_width = tui.display_width(scope_text)
+    let field = if p.rename is .Some(name) {
+        "${theme.fg("warning", "✎ Rename:")} ${tui.truncate_to_width(name, less(inner, 12))}${tui.CURSOR_MARKER}"
+    } else if p.query.is_empty() {
+        "${theme.fg("accent", "⌕")} ${tui.CURSOR_MARKER}${theme.fg("dim", "Search titles and folders")}"
+    } else {
+        "${theme.fg("accent", "⌕")} ${tui.truncate_to_width(p.query, less(inner, scope_width + 4))}${tui.CURSOR_MARKER}"
+    }
+    let field_width = tui.display_width(field)
+    if p.rename is .Some(_) || field_width + scope_width + 2 > inner { return field }
+    "$field${" ".repeat(inner - field_width - scope_width)}$scope_text"
+}
+
+priv fn SessionPicker.status_row(p: SessionPicker, inner: u64, cards: u64, theme: tui.Theme) -> str {
+    if p.notice is .Some(notice) { return theme.fg("warning", tui.truncate_to_width(notice, inner)) }
+    let count = if p.query.is_empty() { "${p.records.len()} sessions" } else { "${p.matches.len()} of ${p.records.len()} sessions" }
+    let position = ""
+    if p.matches.len() > cards {
+        let up = if p.scroll > 0 { "▲" } else { " " }
+        let down = if p.scroll + cards < p.matches.len() { "▼" } else { " " }
+        position = "$up$down ${p.selected + 1}/${p.matches.len()}"
+    }
+    let gap = less(inner, tui.display_width(count) + tui.display_width(position))
+    theme.fg("dim", "$count${" ".repeat(gap)}$position")
+}
+
+/// Two rows: the title with its age on the right, then the program and the details.
+priv fn SessionPicker.card(p: SessionPicker, r: SessionRecord, is_selected: bool, inner: u64, theme: tui.Theme) -> (str, str) needs { std.sys.Clock } {
+    let age = pad_start(relative_time(r.modified, std.time.wall_ns()), 9)
+    let age_width = tui.display_width(age)
+    let plain = tui.truncate_to_width(r.title, std.num.max(less(inner, age_width + 4), 8))
+    let title = highlight_terms(plain, p.query, theme, is_selected)
+    let gap = less(inner, 2 + tui.display_width(title) + age_width)
+    let bar = if is_selected { theme.fg("accent", "▌ ") } else { "  " }
+    let first = "$bar$title"
+    if gap >= 2 { first.push("${" ".repeat(gap)}${theme.fg("muted", age)}") }
+
+    let is_kiss = r.source is .Kiss(_)
+    let details: Vec<str> = [r.source.name()]
+    if p.global { details.push(p.env.abbreviate_home(r.cwd)) }
+    if r.entry_count is .Some(n) { details.push("$n ${if n == 1 { "entry" } else { "entries" }}") }
+    if is_selected && !is_kiss { details.push("resumes as a new KISS copy") }
+    let second = "$bar${theme.fg("muted", tui.truncate_to_width(std.text.join(details, " · "), less(inner, 12)))}"
+    if is_kiss && p.current is .Some(path) && r.source == .Kiss(path.clone()) { second.push(theme.fg("success", "  ● current")) }
+    if !is_selected { return (first, second) }
+    let background = theme.color("selectedBg").bg_code()
+    ("$background${tui.fit_to_width(first, inner)}\x1b[49m", "$background${tui.fit_to_width(second, inner)}\x1b[49m")
+}
+
+/// Marks the words of the search in a plain title that is already cut.
+priv fn highlight_terms(title: str, query: str, theme: tui.Theme, is_selected: bool) -> str {
+    let lower = tui.lower_text(title)
+    let terms = [tui.lower_text(w) for w in words_of(query)]
+    if title.is_empty() { return if !terms.is_empty() { "" } else if is_selected { theme.bold("") } else { theme.fg("text", "") } }
+    // Positions in the lower case copy are right only when each character keeps its length.
+    let is_marked: Vec<bool> = Vec.filled(title.len(), false)
+    if lower.len() == title.len() {
+        for term in terms {
+            let from: u64 = 0
+            while (try lower.find_from(term, from)).ok() is .Some(at) {
+                for i in at..at + term.len() { is_marked[i] = true }
+                from = at + term.len()
+            }
+        }
+    }
+    let out = ""
+    let start: u64 = 0
+    while start < title.len() {
+        let end = start
+        while end < title.len() && is_marked[end] == is_marked[start] { end += 1 }
+        while !title.is_char_boundary(end) { end += 1 }
+        let part = title[start..end].clone()
+        if is_marked[start] { out.push(theme.fg("accent", theme.bold(part))) } else { out.push(if is_selected { theme.bold(part) } else { theme.fg("text", part) }) }
+        start = end
+    }
+    out
+}
+
+/// Both times are nanoseconds since 1970.
+priv fn relative_time(then: i64, now: i64) -> str needs { std.sys.Clock } {
+    let age = std.num.max(now - then, 0) / 1_000_000_000
+    if age < 60 { return "just now" }
+    if age < 3600 { return "${age / 60}m ago" }
+    if age < 86_400 { return "${age / 3600}h ago" }
+    if age < 172_800 { return "yesterday" }
+    if age < 604_800 { return "${age / 86_400}d ago" }
+    if age < 2_419_200 { return "${age / 604_800}w ago" }
+    let day = std.time.local(std.time.Timestamp { ns: then }) ?? return ""
+    let today = std.time.local(std.time.Timestamp { ns: now }) ?? return ""
+    let month = std.time.month_short(day.date.month)
+    if day.date.year == today.date.year { "$month ${day.date.day.to_u64()}" } else { "$month ${day.date.year}" }
+}

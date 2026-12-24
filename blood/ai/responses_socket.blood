@@ -159,7 +159,7 @@ priv fn socket_url(server: ResponsesServer, url: str) -> str fails { SocketFailu
 }
 
 /// Why `std.url.parse` refused `url`, in the words of Rust's `url` crate as far as they are known.
-priv fn url_problem(url: str) -> str {
+pub fn url_problem(url: str) -> str {
     let at = (try url.find(":")).ok() ?? return "relative URL without a base"
     let scheme = url[..at]
     if scheme.is_empty() || !std.text.is_ascii_alpha(scheme.byte(0)) { return "relative URL without a base" }

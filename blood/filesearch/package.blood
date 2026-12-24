@@ -2,7 +2,11 @@
 /// paths, a fuzzy ranking, and a service that keeps two roots fresh in the background.
 Package {
     name: "filesearch"
-    caps: [.Fs, .Env, .Scheduler, .Clock]
-    test_caps: [.Fs, .Env, .Scheduler, .Clock]
+    deps: [
+        Dep { name: "search", caps: [.Fs, .Env, .Scheduler], allow_ffi: true }
+        Dep { name: "tui", caps: [.Fs, .Stdio, .Env], allow_ffi: true }
+    ]
+    caps: [.Fs, .Env, .Scheduler, .Clock, .Stdio]
+    test_caps: [.Fs, .Env, .Scheduler, .Clock, .Stdio]
     ffi: Ffi { symbols: [] }
 }

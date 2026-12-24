@@ -1,0 +1,210 @@
+/// `kiss login` and `kiss auth`.
+namespace kiss
+
+priv fn run_login(c: ai.Client, login: cmdline.LoginArgs) needs { Io, Console } fails { ai.Error } {
+    let provider = login.provider
+    if login.add_account { c.begin_add(provider)? } else { c.cancel_add(provider)? }
+    try { finish_login(c, login)? } catch { e => {
+        if login.add_account { c.cancel_owned_add(provider)? }
+        fail e
+    } }
+}
+
+priv fn finish_login(c: ai.Client, login: cmdline.LoginArgs) needs { Io, Console } fails { ai.Error } {
+    let provider = login.provider
+    if login.entra_id && provider != "azure" {
+        fail ai.Error.new("--entra-id works only with the azure provider, but you gave $provider. Run kiss login azure --entra-id")
+    }
+    let is_gateway = provider is "databricks-unity-gateway" | "snowflake-cortex"
+    if login.entra_id {
+        c.store_azure_entra_id()?
+        say("Saved Microsoft Entra ID credentials for $provider.")
+    } else if login.base_url is .Some(_) && !is_gateway {
+        fail ai.Error.new("provider '$provider' does not accept --base-url. Omit it and use the provider's normal login command")
+    } else if login.api_key is .None && ai.login_methods(provider).any({ m => m is .BrowserOAuth | .DeviceOAuth | .ManualOAuth }) {
+        oauth_login(c, provider, login.device_auth)?
+        say("Saved OAuth credentials for $provider.")
+    } else {
+        let given = login.api_key ?? prompt_secret("API key for $provider: ")?
+        let key = ai.trim(given).to_owned()
+        if key.is_empty() {
+            fail ai.Error.new("the credential for provider '$provider' is empty. Enter a non-empty API key or bearer token and retry login")
+        }
+        if is_gateway {
+            c.store_gateway_credential(provider, key, login.base_url ?? ask_gateway_url(provider)?)?
+            say("Saved bearer token and base URL for $provider.")
+        } else {
+            c.store_api_key(provider, key)?
+            say("Saved API key for $provider.")
+        }
+    }
+    if !login.add_account { return }
+    if c.finish_add(provider, login.account_label)? is .Some(added) {
+        say(c.added_message(provider, added))
+    } else {
+        say("That $provider account is already in the pool.")
+    }
+}
+
+priv fn ask_gateway_url(provider: str) -> str needs { std.sys.Stdio } fails { ai.Error } {
+    if !std.sys.Stdio.is_tty(0) {
+        fail ai.Error.new("provider '$provider' needs an account URL. Pass --base-url with an HTTP or HTTPS workspace, Cortex, or AI Gateway URL")
+    }
+    prompt_line(if provider == "databricks-unity-gateway" { "Databricks workspace URL: " } else { "Snowflake account, Cortex, or AI Gateway URL: " })?
+}
+
+/// Signs in and stores the login. Ctrl+C ends it with an error, so that an account that was being
+/// added is taken back. The signals belong to this task, so the login runs in another one.
+priv fn oauth_login(c: ai.Client, provider: str, headless: bool) needs { Io, Console } fails { ai.Error } {
+    let signals = std.sys.Signals.open([.Int]) catch { e => fail coding.io_error(e) }
+    defer { signals.close() ?? () }
+    let slot = std.sync.IoSlot.new()
+    defer { slot.close() ?? () }
+    let inbox = slot.inbox()
+    let .Some(done) = slot.inbox_signal(inbox) else { return }
+    defer done.release()
+    let sources: Vec<std.sync.WaitSource> = [inbox]
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { if (try slot.io(fd, std.sys.Interest.of(.Readable))).ok() is .Some(s) { sources.push(s) } }
+    let failure: Option<ai.Error> = .None
+    scope {
+        let login = fork { sign_in_and_tell(c, provider, headless, done) }
+        let first = std.sync.wait_any(mut slot, sources, .None) ?? .None
+        if first != .Some(0) { login.cancel() } else { failure = login.join_ok() }
+        if first != .Some(0) { failure = .Some(ai.Error.new("login cancelled")) }
+    }
+    if failure is .Some(e) { fail e.clone() }
+}
+
+/// [[sign_in]] with its failure as data. It fires `done` at the end.
+priv fn sign_in_and_tell(c: ai.Client, provider: str, headless: bool, done: std.sync.InboxSignal) -> Option<ai.Error> needs { Io, std.sys.Stdio, TtyCalls } {
+    let result = try sign_in(c, provider, headless)
+    let _ = done.signal()
+    result.err()
+}
+
+priv fn sign_in(c: ai.Client, provider: str, headless: bool) needs { Io, std.sys.Stdio, TtyCalls } fails { ai.Error } {
+    if (!headless || provider == "cursor") && ai.login_methods(provider).contains(.BrowserOAuth) {
+        parts.login_browser(c, provider) { url =>
+            say("Open this URL to sign in:\n$url")
+            if provider == "google-ai-ultra" { say(ai.UNPAID_SERVICES_NOTICE) }
+            if !headless && !parts.open_browser(c.env, url) { std.sys.Stdio.eprintln("The browser did not open. Open the URL manually.") }
+        }?
+        return
+    }
+    let env: view ai.Environment = c.env
+    let credential = match provider {
+        "openai-codex" => {
+            let l = ai.CodexLogin {}
+            let device = l.start_device(c)?
+            show_device_code(device)
+            l.finish_device(c, device)?
+        }
+        "anthropic" => {
+            let l = ai.AnthropicLogin.from_env(env)
+            let pending = l.start()?
+            say("Open this URL to sign in:\n${pending.authorization_url}")
+            l.finish(c, pending, prompt_secret("Paste the final callback URL or authorization code: ")?)?
+        }
+        "google-ai-ultra" => {
+            let l = ai.GoogleUltraLogin {}
+            // A Desktop app client accepts any loopback port. Nothing listens here: the user pastes
+            // the URL that the browser shows.
+            let pending = l.start("http://127.0.0.1:8085/oauth2callback")?
+            say("Open this URL to sign in:\n${pending.authorization_url}")
+            say(ai.UNPAID_SERVICES_NOTICE)
+            l.finish(c, pending, prompt_line("Paste the final URL from the browser's address bar after you allow access: ")?)?
+        }
+        "openrouter" => {
+            let l = ai.OpenRouterLogin.from_env(env)
+            let pending = l.start("http://localhost:8484/oauth/callback")?
+            say("Open this URL to sign in:\n${pending.authorization_url}")
+            l.finish(c, pending, prompt_secret("Paste the final callback URL or authorization code: ")?)?
+        }
+        "github-copilot" => {
+            let domain = prompt_line("GitHub Enterprise domain (blank for github.com): ")?
+            let l = ai.CopilotLogin { domain: ai.github_domain(domain)? }
+            let device = l.start(c)?
+            show_device_code(device)
+            l.finish(c, device)?
+        }
+        "kimi-coding" => {
+            let l = ai.KimiLogin.from_env(env)
+            let device = l.start(c)?
+            show_device_code(device)
+            l.finish(c, device)?
+        }
+        "meta" => {
+            let l = ai.MetaLogin {}
+            let device = l.start(c)?
+            show_device_code(device)
+            l.finish(c, device)?
+        }
+        "xai" => {
+            let l = ai.XaiLogin {}
+            let device = l.start(c)?
+            show_device_code(device)
+            l.finish(c, device)?
+        }
+        "radius" => {
+            let l = ai.RadiusLogin.from_env(env)
+            let device = l.start_device(c)?
+            show_device_code(device)
+            l.finish_device(c, device)?
+        }
+        _ => fail ai.Error.new("$provider does not support OAuth login")
+    }
+    c.store_oauth(provider, credential)?
+}
+
+priv fn show_device_code(device: ai.DeviceLogin) needs { std.sys.Stdio } { say("Open ${device.verification_uri}\nEnter code: ${device.user_code}") }
+
+/// `kiss auth [PROVIDER]`: where each credential comes from, and never the secret.
+priv fn show_credentials(c: ai.Client, provider: Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let providers: Vec<str> = if provider is .Some(p) { [ai.canonical_provider_id(p)] } else { ai.builtin_provider_ids() }
+    // The search looks into the Keychain, so it waits until a provider has no other credential.
+    let external: Option<Vec<ai.ExternalSource>> = .None
+    for p in providers {
+        let source: Option<str> = match c.stored_auth_kind(p) {
+            .Some(.OAuth) => .Some("saved OAuth")
+            .Some(.AzureEntraId) => .Some("saved Microsoft Entra ID")
+            .Some(.ApiKey) => .Some("saved API key")
+            .None => ai.env_var_names(p).find({ name => c.env.var(name) is .Some(_) })
+        }
+        if source is .None {
+            if external is .None { external = .Some(c.external_logins()) }
+            for found in external ?? [] {
+                if found.provider != p { continue }
+                source = .Some("external ${found.application} (${found.location})")
+                break
+            }
+        }
+        say("$p\t${source ?? "not configured"}")
+    }
+}
+
+/// `kiss auth import [PROVIDER] [--yes]`
+priv fn import_credentials(c: ai.Client, provider: Option<str>, yes: bool) needs { Io, std.sys.Stdio } fails { ai.Error } {
+    let selected: Vec<ai.ExternalSource> = []
+    for source in c.external_logins() {
+        if provider is .Some(p) && p != source.provider { continue }
+        if !selected.any({ s => s.provider == source.provider }) { selected.push(source.clone()) }
+    }
+    if selected.is_empty() {
+        say(if provider is .Some(p) { "No supported external credentials found for $p." } else { "No supported external credentials found." })
+        return
+    }
+    say("Found external credentials:")
+    for s in selected { say("  ${s.provider}\t${s.application}\t${s.location}") }
+    if !yes {
+        if !std.sys.Stdio.is_tty(0) { fail ai.Error.new("credential import needs a terminal or --yes") }
+        let answer = prompt_line("Import these credentials into ~/.kiss/agent/auth.json? [y/N] ")?
+        if !(std.text.ascii_lower_str(answer) is "y" | "yes") {
+            say("Import cancelled.")
+            return
+        }
+    }
+    for s in selected {
+        c.import_external(s)?
+        say("Imported ${s.provider} credentials from ${s.application}.")
+    }
+}

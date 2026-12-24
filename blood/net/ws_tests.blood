@@ -124,17 +124,19 @@ test "a refused upgrade reports the status and the body" {
 }
 
 test "proxies follow the environment and NO_PROXY" {
-    let r = Route.from_env(std.sys.EnvMap.from([
-        ("https_proxy", "http://p:1"), ("ALL_PROXY", "q:2"), ("NO_PROXY", "example.com, .inner.org,10.0.0.0/8, 192.168.1.5"),
-    ])?)
-    assert r.proxy_for("https://api.openai.com/v1") == "http://p:1"
-    assert r.proxy_for("http://api.openai.com/v1") == "http://q:2"
-    for direct in ["https://example.com/", "https://a.example.com/", "https://inner.org/", "https://x.inner.org/", "http://10.1.2.3/", "http://192.168.1.5:80/"] {
-        assert r.proxy_for(direct) == ""
+    provide { Kc } {
+        let r = Route.from_env(std.sys.EnvMap.from([
+            ("https_proxy", "http://p:1"), ("ALL_PROXY", "q:2"), ("NO_PROXY", "example.com, .inner.org,10.0.0.0/8, 192.168.1.5"),
+        ])?)
+        assert r.proxy_for("https://api.openai.com/v1") == "http://p:1"
+        assert r.proxy_for("http://api.openai.com/v1") == "http://q:2"
+        for direct in ["https://example.com/", "https://a.example.com/", "https://inner.org/", "https://x.inner.org/", "http://10.1.2.3/", "http://192.168.1.5:80/"] {
+            assert r.proxy_for(direct) == ""
+        }
+        assert r.proxy_for("https://notexample.com/") == "http://p:1"
+        assert r.proxy_for("http://192.168.1.6/") == "http://q:2"
+        assert Route.from_env(std.sys.EnvMap.from([("HTTPS_PROXY", "ftp://p"), ("SSL_CERT_FILE", "/a")])?).ca_file == "/a"
     }
-    assert r.proxy_for("https://notexample.com/") == "http://p:1"
-    assert r.proxy_for("http://192.168.1.6/") == "http://q:2"
-    assert Route.from_env(std.sys.EnvMap.from([("HTTPS_PROXY", "ftp://p"), ("SSL_CERT_FILE", "/a")])?).ca_file == "/a"
 }
 
 test "a streamed body goes out while the reply comes in, and another task can wake the reader" {
@@ -197,11 +199,11 @@ priv fn duplex_client(p: Pool, url: str) -> str needs { Io, std.tasks.Tasks } {
 
 test "the environment wins over the system's proxies" {
     provide { Kc } {
-        let r = Route.from_env(std.sys.EnvMap.from([("ALL_PROXY", "http://p:1")])?)
-        r.add_system()
-        assert r.http == "http://p:1" && r.https == "http://p:1"
-        let open = Route {}
-        open.add_system()
-        assert open.http == "" || open.http.starts_with("http")
+        let r = Route.from_env(std.sys.EnvMap.from([("ALL_PROXY", "http://p:1"), ("NO_PROXY", "direct.org")])?)
+        r.system = true
+        assert r.proxy_for("http://a.org/") == "http://p:1" && r.proxy_for("https://a.org/") == "http://p:1"
+        assert r.proxy_for("https://direct.org/") == ""
+        let found = Route { system: true }.proxy_for("http://a.org/")
+        assert found == "" || found.starts_with("http")
     }
 }

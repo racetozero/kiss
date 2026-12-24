@@ -1,0 +1,140 @@
+/// The start of the program. Only what a command needs is read, opened or loaded: `--version` and
+/// `--help` end before the environment is copied, and libcurl loads with the first connection.
+namespace kiss
+
+/// What the commands and the modes need from the program root, beside the streams and the variables.
+pub bundle Io = { parts.Io }
+
+/// The streams, the terminal and the signals. Only the task that runs [[main]] has them.
+pub bundle Console = { std.sys.SystemStdio, TtyCalls, std.sys.Signals.Live }
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.FsSys } {
+    let args = cmdline.Args.parse(cmdline.argv(), cmdline.terminal_width()) catch { stop => return stop.print() }
+    // Every mode resolves paths from the working directory.
+    let cwd = std.sys.cwd() catch { e => {
+        std.sys.Stdio.eprintln("error: KISS cannot read the current working directory (${ai.io_text(e)}). It may have been deleted. Change to an existing directory, for example with `cd ~`, and run kiss again")
+        return 1
+    } }
+    let env = ai.Environment.read()
+    provide { Io, Console, Environ } {
+        let resume_token = take_program_resume_token(mut env)
+        let run = Run { args: move args, cwd: move cwd, resume_token }
+        try {
+            if run.args.command is .Some(command) { return run_command(run, move env, command)? }
+            if run.args.list_models is .Some(search) { return list_models(move env, search)? }
+            if run.args.export is .Some(files) { return export(env, files)? }
+            run_mode(run, move env)?
+        } catch { e => {
+            std.sys.Stdio.eprintln("error: ${e.full()}")
+            1
+        } }
+    }
+}
+
+/// What the user asked for, as every command and mode gets it.
+pub struct Run {
+    pub args: cmdline.Args
+    pub cwd: str
+    /// The secret for reports to a terminal that brings programs back; see [[parts.TerminalHosts]].
+    pub resume_token: Option<str>
+}
+
+/// Runs a mode that has an agent session.
+priv fn run_mode(run: Run, move env: ai.Environment) -> u8 needs { Io, Console } fails { ai.Error } {
+    // A reader that closed standard output or a tool's input is an error for a mode, not its end.
+    std.sys.Process.ignore_sigpipe()
+    let c = ai.Client.new(move env)
+    defer c.release()
+    scope {
+        // Closes idle WebSockets and keeps the runs of Cursor alive that wait for a tool.
+        let upkeep = fork { c.upkeep() }
+        defer upkeep.cancel()
+        match run.args.mode {
+            _ if run.args.command is .Some(_) => run_acp(run, c)?
+            .Some(mode) => match mode {
+                "json" => run_json(run, c)?
+                "rpc" => run_rpc(run, c)?
+                _ => fail ai.Error.new("unknown mode: $mode (supported: json, rpc)")
+            }
+            .None => if run.args.print { run_print(run, c)? } else { run_interactive(run, c)? }
+        }
+    }
+}
+
+priv fn run_command(run: Run, move env: ai.Environment, command: cmdline.KissCommand) -> u8 needs { Io, Console } fails { ai.Error } {
+    if command is .Acp { return run_mode(run, move env)? }
+    if command is .CacheUsage { session, provider } {
+        let settings = coding.Settings.load(env, run.cwd, coding.is_trusted(env, run.cwd, run.args.trust_override()))
+        let dir = coding.session_dir(env, run.args.session_dir, settings.session_dir)
+        say(parts.saved_cache_report(env, dir, session, provider)?)
+        return 0
+    }
+    let c = ai.Client.new(move env)
+    defer c.release()
+    match command {
+        .Doctor(summary) => return doctor(c, summary)?
+        .Update => {
+            std.sys.Stdio.eprintln("Checking for a KISS update...")
+            say(parts.update(c, run.cwd, .Terminal)?)
+        }
+        .Mcp(mcp) => return run_mcp(run, c, mcp)?
+        .Provider(provider) => run_provider(c, provider)?
+        .Login(login) => run_login(c, login)?
+        .Logout(provider) => say(if c.remove_api_key(provider)? { "Removed saved credentials for $provider." } else { "No saved credentials for $provider." })
+        .Auth { action_or_provider, provider, yes } => if action_or_provider == .Some("import") { import_credentials(c, provider, yes)? } else { show_credentials(c, action_or_provider) }
+        .Acp | .CacheUsage { .. } => {}
+    }
+    0
+}
+
+/// `--list-models [SEARCH]`
+priv fn list_models(move env: ai.Environment, search: str) -> u8 needs { ai.Io, std.sys.Stdio } fails { ai.Error } {
+    let c = ai.Client.new(move env)
+    defer c.release()
+    let registry = ai.Registry.load(c, .None)
+    let warnings = registry.refresh_dynamic(c, { _ => true })
+    for w in registry.problems { std.sys.Stdio.eprintln("warning: $w") }
+    for w in warnings { std.sys.Stdio.eprintln("warning: $w") }
+    let needle = tui.lower_text(search)
+    let out = std.bytes.Bytes.new()
+    for i in registry.available_models(c) {
+        let label = "${registry.provider(i)}/${registry.id(i)}"
+        if !needle.is_empty() && !tui.lower_text(label).contains(needle) { continue }
+        out.push_str("$label\t${registry.display_name(i)}\tctx ${registry.model(i).context_window / 1000}k\n")
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+    0
+}
+
+/// `--export IN [OUT]`
+priv fn export(env: ai.Environment, files: Vec<str>) -> u8 needs { coding.Io, std.sys.Stdio } fails { ai.Error } {
+    let input = files[0]
+    let m = coding.SessionManager.open(env, input, .Page)?
+    for w in m.warnings { std.sys.Stdio.eprintln("warning: $w") }
+    let output = if files.len() > 1 { files[1].clone() } else { with_html_extension(input) }
+    m.export(output, .None)?
+    say("exported to $output")
+    0
+}
+
+/// `Path::with_extension("html")`
+priv fn with_html_extension(path: str) -> str {
+    let .Some(name) = coding.file_name(path) else { return path.clone() }
+    let stem = coding.split_name(name).0
+    let folder = coding.parent(path) ?? ""
+    coding.join(folder.to_owned(), "$stem.html")
+}
+
+/// The C function that takes a variable out of the environment that child processes get.
+pub extern service Environ {
+    priv fn unsetenv(name: std.ffi.CStr) -> i32 = "unsetenv"
+}
+
+/// Takes the token of OSC 7577 out of the environment, so that no process KISS starts can replace
+/// the command of this session or register one that later runs with the user's rights.
+priv fn take_program_resume_token(mut env: ai.Environment) -> Option<str> needs { Environ } {
+    let found = env.vars.remove("OSC7577_TOKEN")
+    if found is .None { return .None }
+    let _ = Environ.unsetenv(c"OSC7577_TOKEN")
+    if found == .Some("") { .None } else { found }
+}

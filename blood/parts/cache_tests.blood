@@ -1,0 +1,94 @@
+namespace parts
+
+priv fn usage(input: u64, read: u64, write: u64, available: bool) -> ai.Usage {
+    ai.Usage { input, cache_read: read, cache_write: write, cache_read_available: available }
+}
+
+priv fn add_sample(mut m: coding.SessionManager, provider: str, timestamp: i64, u: ai.Usage) needs { coding.Io } {
+    let a = ai.AssistantMessage.empty("test", provider, "model")
+    a.timestamp = timestamp
+    a.usage = u.clone()
+    let _ = m.append_message(.Assistant(move a))
+}
+
+priv fn memory_session() -> coding.SessionManager needs { coding.Io } { coding.SessionManager.in_memory("/test", "/none") }
+
+test "rate includes uncached reads and writes in input" {
+    assert usage_rate(usage(25, 50, 25, true)) == .Some(50.0)
+    assert usage_rate(ai.Usage {}) is .None
+}
+
+test "report splits providers and shows cumulative history" {
+    provide { coding.Io } {
+        let m = memory_session()
+        add_sample(mut m, "anthropic", 1, usage(75, 25, 0, true))
+        add_sample(mut m, "openai", 2, usage(0, 100, 0, true))
+        let report = session_cache_report(mut m, .None)?
+        for part in ["Provider history", "anthropic", "openai", "62.5% · 125 / 200 input tokens", "100% │", "0% └"] { assert report.contains(part) }
+    }
+}
+
+test "provider filter changes total and session rows" {
+    provide { coding.Io } {
+        let m = memory_session()
+        add_sample(mut m, "anthropic", 1, usage(80, 20, 0, true))
+        add_sample(mut m, "openai", 2, usage(0, 100, 0, true))
+        let report = session_cache_report(mut m, .Some("anthropic"))?
+        assert report.contains("20.0% · 20 / 100 input tokens")
+        assert report.contains("anthropic")
+        assert !report.contains("\n  openai\n")
+    }
+}
+
+test "old positive cache counts are still available" {
+    provide { coding.Io } {
+        let m = memory_session()
+        add_sample(mut m, "legacy", 1, usage(50, 50, 0, false))
+        assert session_cache_report(mut m, .None)?.contains("50.0%")
+    }
+}
+
+test "all session total does not count forked entries twice" {
+    provide { coding.Io } {
+        let m = memory_session()
+        add_sample(mut m, "openai", 1, usage(50, 50, 0, true))
+        let leaf: Option<str> = if m.leaf_id() is .Some(id) { .Some(id.to_owned()) } else { .None }
+        let copy = m.fork_active_branch(leaf, true)?
+        let report = render_cache("all sessions", [cache_history(mut m)?, cache_history(mut copy)?], .None)
+        assert report.split("Provider history")[0].contains("50 / 100 input tokens · 1 responses")
+    }
+}
+
+test "saved report accepts a session id prefix" {
+    provide { coding.Io, std.sys.SystemStdio, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.with_prefix("cache")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let env = ai.Environment.empty(dir.path())
+        let sessions = "${dir.path()}/sessions"
+        let m = coding.SessionManager.create("${dir.path()}/project", sessions)
+        add_sample(mut m, "anthropic", 1, usage(20, 80, 0, true))
+        let report = saved_cache_report(env, sessions, .Some(short_id(m.session_id())), .Some("anthropic"))?
+        assert report.contains("80.0% · 80 / 100 input tokens")
+        let why = ""
+        try { let _ = saved_cache_report(env, sessions, .Some("missing"), .None)? } catch { e => { why = e.text.clone() } }
+        assert why.contains("existing session ID prefix")
+    }
+}
+
+test "unavailable metrics do not claim zero percent" {
+    provide { coding.Io } {
+        let m = memory_session()
+        add_sample(mut m, "unknown", 1, usage(100, 0, 0, false))
+        let report = session_cache_report(mut m, .None)?
+        assert report.contains("No upstream cache metrics were found")
+        assert !report.contains("0.0%")
+    }
+}
+
+test "area chart uses a fixed scale and width" {
+    let lines = area_chart([0.0, 100.0]).lines()
+    assert lines.len() == 6
+    assert lines[0] == "100% │                ████████████████"
+    assert lines[4] == "  0% └────────────────────────────────"
+    assert lines[5] == "      oldest                    newest"
+}
