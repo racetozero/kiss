@@ -74,12 +74,12 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("rust", type=Path)
     parser.add_argument("blood", type=Path)
-    parser.add_argument("-k", dest="pick", default="", help="run only the cases whose name contains this")
+    parser.add_argument("-k", dest="pick", default="", help="run only the cases whose name contains this, or one of several texts with commas between them")
     parser.add_argument("--keep", type=Path, help="write the pictures of both builds into this directory")
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--lines", type=int, default=30, help="how much of a difference to show")
     args = parser.parse_args()
-    chosen = [v for case in case_table.CASES for v in variants(case) if args.pick in v.name]
+    chosen = [v for case in case_table.CASES for v in variants(case) if any(part in v.name for part in args.pick.split(","))]
     # A short path, because the program cuts long ones.
     work = Path(tempfile.mkdtemp(prefix="ks-", dir="/tmp")).resolve()
 

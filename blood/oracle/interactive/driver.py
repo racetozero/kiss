@@ -54,6 +54,8 @@ KEYS: dict[str, bytes] = {
 def key_bytes(name: str) -> bytes:
     if name in KEYS:
         return KEYS[name]
+    if len(name) == 1:
+        return name.encode()
     if name.startswith("ctrl+") and len(name) == 6:
         return bytes([ord(name[5]) & 31])
     if name.startswith("alt+") and len(name) == 5:

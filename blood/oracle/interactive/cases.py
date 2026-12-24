@@ -795,6 +795,117 @@ def loop(s: Session) -> None:
     s.snap("jobs")
 
 
+OLD_SESSION = "\n".join([
+    '{"type":"session","version":3,"id":"01234567-89ab-7def-8123-456789abcdef","timestamp":"2026-01-02T03:04:05.000Z","cwd":"/nonexistent/project"}',
+    '{"type":"message","id":"00000001","parentId":null,"timestamp":"2026-01-02T03:04:05.000Z","message":{"role":"user","content":"an old question","timestamp":1}}',
+]) + "\n"
+
+
+@case(files={"old.jsonl": OLD_SESSION}, args=["--model", "mock/mock-1", "--session", "$ROOT/old.jsonl", "go on"], varies=True)
+def missing_directory(s: Session) -> None:
+    s.snap("question")
+    s.key("down", "up", "enter")
+    s.snap("answered")
+    s.enter("")
+    s.until("hello")
+    s.snap("continued")
+
+
+@case(files={"old.jsonl": OLD_SESSION}, args=["--session", "$ROOT/old.jsonl"])
+def missing_directory_refused(s: Session) -> None:
+    s.key("escape")
+    s.finish()
+
+
+PNG = bytes.fromhex(
+    "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000002000001e221bc330000000049454e44ae426082"
+)
+
+
+@case(files={"work/shot.png": PNG, "work/a b.txt": "x", "work/notes.txt": "x"})
+def dropped_files(s: Session) -> None:
+    s.paste(f"{s.root}/work/notes.txt")
+    s.snap("file")
+    s.paste(f"{s.root}/work/a\\ b.txt {s.root}/work/shot.png")
+    s.snap("two")
+    s.paste(f"{s.root}/work/missing.txt")
+    s.snap("no file")
+
+
+@case(replies=[text("answer one"), text("answer two")])
+def tree_tools(s: Session) -> None:
+    s.enter("question one")
+    s.until("answer one")
+    s.enter("/tree")
+    s.key("up", "ctrl+l")
+    s.snap("label prompt")
+    s.type("start here")
+    s.key("enter")
+    s.snap("labeled")
+    s.enter("/tree")
+    s.snap("with a label")
+    s.type("start")
+    s.snap("filtered")
+    s.key("ctrl+y")
+    s.snap("copied")
+
+
+@case(files={"home/.kiss/agent/settings.json": '{"webmcp":{"cdp":1}}'})
+def webmcp_without_a_browser(s: Session) -> None:
+    s.enter("/webmcp")
+    s.until("failed")
+    s.snap()
+
+
+@case(files={**SKILLS, "home/.kiss/agent/settings.json": "{}"})
+def reload(s: Session) -> None:
+    s.enter("hello there")
+    s.until("hello")
+    s.settle()
+    (s.root / "home/.kiss/agent/settings.json").write_text('{"theme":"light","hideThinkingBlock":true}')
+    (s.root / "home/.kiss/agent/prompts/second.md").write_text("Second template")
+    s.enter("/reload")
+    s.snap("reloaded")
+    s.type("/sec")
+    s.snap("new template")
+
+
+@case(files={"home/.kiss/agent/workflows/audit.js": WORKFLOW, "home/.kiss/agent/settings.json": SUBAGENTS}, replies=[Steps("", pieces=[frame({"content": "Looking."})], hangs=True)])
+def workflow_control(s: Session) -> None:
+    s.enter("/audit")
+    s.settle(0.5)
+    s.key("enter")
+    s.settle(0.5)
+    s.snap("progress", busy=True)
+    s.key("p")
+    s.snap("paused", busy=True)
+    s.key("p", "enter")
+    s.snap("agent", busy=True)
+    s.key("escape", "f")
+    s.snap("filter", busy=True)
+    s.key("x")
+    s.settle(0.5)
+    s.snap("stopped")
+
+
+@case(replies=[Steps("", pieces=[frame({"content": "Half"})], hangs=True)])
+def ctrl_c_while_it_works(s: Session) -> None:
+    s.enter("start")
+    s.until("Half")
+    s.key("ctrl+c")
+    s.snap("aborted")
+    s.type("draft")
+    s.key("ctrl+c")
+    s.snap("cleared")
+
+
+@case(replies=[Reply('{"error":{"message":"bad key"}}', status=401)], varies=True)
+def unauthorized(s: Session) -> None:
+    s.enter("hi")
+    s.until("bad key")
+    s.snap()
+
+
 @case()
 def double_escape_without_history(s: Session) -> None:
     s.key("escape", "escape")
