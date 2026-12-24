@@ -1,0 +1,155 @@
+/// Numbers and quoted texts as Rust's `parse` and `{:?}` treat them.
+namespace diagrams
+
+/// The places of `keys` from the smallest key to the largest; equal ones stay in order. Every sort of
+/// the package goes through here, because each `sort_by` adds 13 KB to the binary.
+priv fn rising(keys: Vec<u64>) -> Vec<u64> {
+    let pairs: Vec<(u64, u64)> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() { pairs.push((keys[i], i)) }
+    pairs.sort()
+    [p.1 for p in pairs]
+}
+
+/// `a / b` as a number that sorts exactly like the fraction, for counts below 65,536.
+priv fn ratio_key(a: u64, b: u64) -> u64 { (std.num.min(a, 0xFFFF_FFFF) << 32) / b }
+
+/// An optional `+` and digits, at most `max`.
+priv fn parse_uint(s: str, max: u64) -> Option<u64> {
+    let b: [u8] = s
+    let from: u64 = if b.len() > 0 && b[0] == '+' { 1 } else { 0 }
+    if from == b.len() { return .None }
+    let n: u64 = 0
+    for c in b[from..] {
+        if !std.text.is_ascii_digit(c) { return .None }
+        let digit: u64 = (c - '0').to_u64()
+        if n > (max - digit) / 10 { return .None }
+        n = n * 10 + digit
+    }
+    .Some(n)
+}
+
+/// A number with an optional sign, from `-max - 1` to `max`.
+priv fn parse_int(s: view str, max: u64) -> Option<i64> {
+    if !s.starts_with("-") {
+        let .Some(n) = parse_uint(s, max) else { return .None }
+        return .Some(n.to_i64())
+    }
+    if s.len() == 1 || s.byte(1) == '+' { return .None }
+    let .Some(n) = parse_uint(cut(s, 1, s.len()), max + 1) else { return .None }
+    .Some(-1 - (n.to_i64() - 1))
+}
+
+/// `x` as Rust's `{}` writes it: the shortest digits that read back the same, never an exponent.
+priv fn float_text(x: f64) -> str {
+    let short = ""
+    short.push_f64_shortest(x)
+    if short.ends_with(".0") { return short[..short.len() - 2].clone() }
+    let e = short.find("e") ?? NONE
+    if e == NONE { return short }
+    let negative = short.starts_with("-")
+    let digits = cut(short, if negative { 1 } else { 0 }, e).to_owned().replace(".", "")
+    let exponent = parse_int(cut(short, e + 1, short.len()), 400) ?? 0
+    let out = if negative { "-" } else { "" }
+    if exponent < 0 {
+        out.push("0.")
+        out.push(std.text.repeat("0", (-1 - exponent).to_u64()))
+        out.push(digits)
+        return out
+    }
+    let whole = exponent.to_u64() + 1
+    if digits.len() <= whole {
+        out.push(digits)
+        out.push(std.text.repeat("0", whole - digits.len()))
+    } else {
+        out.push(cut(digits, 0, whole))
+        out.push(".")
+        out.push(cut(digits, whole, digits.len()))
+    }
+    out
+}
+
+/// A value for people: whole, or with up to six digits after the point.
+priv fn short_float(x: f64) -> str {
+    if x == std.f64.trunc(x) && std.f64.abs(x) < 1e15 { return "${x.to_i64()}" }
+    let out = std.text.fmt_f64_fixed_ties_even(x, 6)
+    let end = out.len()
+    while out.byte(end - 1) == '0' { end -= 1 }
+    if out.byte(end - 1) == '.' { end += 1 }
+    out[..end].clone()
+}
+
+/// What Rust's `parse::<f64>` makes of `s`. It also reads `5.`, `.5`, `+1` and names like `inf`.
+priv fn parse_float(s: str) -> Option<f64> {
+    let b: [u8] = s
+    let at: u64 = 0
+    let sign: f64 = 1.0
+    if b.len() > 0 && (b[0] == '+' || b[0] == '-') {
+        if b[0] == '-' { sign = -1.0 }
+        at = 1
+    }
+    let name = s[at..].clone()
+    match std.text.ascii_lower_str(name) {
+        "inf" | "infinity" => return .Some(sign * std.f64.INFINITY)
+        "nan" => return .Some(std.f64.NAN)
+        _ => {}
+    }
+    let end = skip_digits(b, at)
+    let digits = end - at
+    let plain = "0"
+    plain.push(cut(s, at, end))
+    if end < b.len() && b[end] == '.' {
+        let from = end + 1
+        end = skip_digits(b, from)
+        digits += end - from
+        plain.push(".")
+        plain.push(cut(s, from, end))
+        plain.push("0")
+    }
+    if digits == 0 { return .None }
+    if end < b.len() && (b[end] == 'e' || b[end] == 'E') {
+        end += 1
+        let small = end < b.len() && b[end] == '-'
+        if end < b.len() && (b[end] == '-' || b[end] == '+') { end += 1 }
+        let from = end
+        end = skip_digits(b, from)
+        if end == from { return .None }
+        // Far beyond the range of a float every exponent gives the same value.
+        let exponent = parse_uint(cut(s, from, end), 99_999_999) ?? 99_999_999
+        plain.push(if small { "e-$exponent" } else { "e$exponent" })
+    }
+    if end != b.len() { return .None }
+    if (try std.num.parse_f64(plain)) is .Ok(x) { .Some(sign * x) } else { .None }
+}
+
+/// `s` as Rust's `{:?}` writes it, with the quotes.
+priv fn debug_text(s: str) -> str {
+    let out = "\""
+    for c in s.chars() {
+        if c == '"' || c == '\\' {
+            out.push("\\")
+            out.push_scalar(c)
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == 0 {
+            out.push("\\0")
+        } else if c < 32 || c == 127 || c >= 128 && in_ranges(ESCAPED, c) {
+            out.push("\\u{${std.text.fmt_hex_u64(c.to_u64(), 1)}}")
+        } else {
+            out.push_scalar(c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// A refusal whose message ends in a quoted text. Out of line, because there are a hundred of them.
+@cold
+priv fn broken(before: str, text: view str) -> Refusal { .Broken("$before${debug_text(text)}") }
+
+/// The same, with the line that the text is in.
+@cold
+priv fn broken_in(before: str, text: view str, line: view str) -> Refusal { .Broken("$before${debug_text(text)} in ${debug_text(line)}") }
