@@ -293,7 +293,7 @@ def main() -> None:
         "fuzzy": fuzzy_cases(),
         "editor": editor_cases(),
         "select": select_cases(),
-        "frames": [line(seed) for seed in range(1, 201)],
+        "frames": [line(seed) for seed in range(1, 1_001)],
         "events": events,
         "markdown": rendered,
         "link": link_cases(),

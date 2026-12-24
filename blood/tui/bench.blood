@@ -1,0 +1,69 @@
+/// The benchmarks of the Rust crate, with the same inputs: `blood bench -k bench_tui`.
+namespace tui
+
+priv fn bench_lines(count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..count {
+        let n = "${100_000 + i}"
+        out.push("\u{1b}[38;2;90;170;255m${n[1..]}\u{1b}[0m source/path/module_${n[1..]}.rs: deterministic renderer benchmark")
+    }
+    out
+}
+
+pub fn bench_tui_ansi_width_2000(mut b: std.perf.Bencher) -> u64 {
+    let lines: Vec<str> = []
+    for i in 0u64..2_000 {
+        let n = "${10_000 + i}"
+        lines.push("\u{1b}[38;2;120;200;255mrow ${n[1..]}\u{1b}[0m: source/path/module_${n[1..]}.rs 日本語")
+    }
+    let sum: u64 = 0
+    while b.step() { for line in lines { sum += display_width(line) } }
+    sum
+}
+
+pub fn bench_tui_renderer_full_1800(mut b: std.perf.Bencher) -> u64 {
+    let lines = bench_lines(1_800)
+    let sum: u64 = 0
+    while b.step() {
+        let r = DiffRenderer.new()
+        let out = std.bytes.Bytes.with_capacity(262_144)
+        r.render_frame(lines, 120, 40) { bytes => out.push_bytes(bytes) }
+        sum += out.len()
+    }
+    sum
+}
+
+pub fn bench_tui_renderer_same_10000(mut b: std.perf.Bencher) -> u64 {
+    let lines = bench_lines(10_000)
+    let r = DiffRenderer.new()
+    let sum: u64 = 0
+    r.render_frame(lines, 120, 40) { bytes => sum += bytes.len() }
+    while b.step() { r.render_frame(lines, 120, 40) { bytes => sum += bytes.len() } }
+    sum
+}
+
+pub fn bench_tui_renderer_last_change_10000(mut b: std.perf.Bencher) -> u64 {
+    let lines = bench_lines(10_000)
+    let r = DiffRenderer.new()
+    let sum: u64 = 0
+    r.render_frame(lines, 120, 40) { bytes => sum += bytes.len() }
+    let toggle = false
+    while b.step() {
+        toggle = !toggle
+        lines[9_999] = if toggle { "changed terminal row a" } else { "changed terminal row b" }
+        r.render_frame(lines, 120, 40) { bytes => sum += bytes.len() }
+    }
+    sum
+}
+
+pub fn bench_tui_renderer_resize_1800(mut b: std.perf.Bencher) -> u64 {
+    let lines = bench_lines(1_800)
+    let r = DiffRenderer.new()
+    let sum: u64 = 0
+    let wide = false
+    while b.step() {
+        wide = !wide
+        r.render_frame(lines, if wide { 120 } else { 100 }, 40) { bytes => sum += bytes.len() }
+    }
+    sum
+}

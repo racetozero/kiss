@@ -1,0 +1,118 @@
+/// The random walk of frames that `oracle/rust-tui` also makes.
+namespace oracle.tui
+
+priv struct Rng { state: u64 }
+
+@overflow(wrap)
+priv fn Rng.next(mut r: Rng, bound: u64) -> u64 {
+    r.state ^= r.state << 13
+    r.state ^= r.state >> 7
+    r.state ^= r.state << 17
+    r.state % bound
+}
+
+priv fn frame_row(mut r: Rng) -> str {
+    match r.next(12) {
+        0 => ""
+        1 => "\u{1b}[38;2;90;170;255mstyled ${r.next(1000)}\u{1b}[39m tail"
+        2 => {
+            let a = r.next(1000)
+            let b = r.next(90)
+            "wide 界 row $a ${"x".repeat(b)}"
+        }
+        3 => "\u{1b}[1mbold\u{1b}[22m ${"long ".repeat(r.next(30))}"
+        4 => {
+            let a = r.next(9)
+            let b = r.next(20)
+            "\u{1b}]8;;https://x.dev/$a\u{7}${"link ".repeat(b)}\u{1b}]8;;\u{7}"
+        }
+        5 => "${"日本".repeat(r.next(12))}👩‍👩‍👧 é${tui.CURSOR_MARKER}"
+        _ => "plain row ${r.next(100_000)}"
+    }
+}
+
+/// The first `count` rows, as the caller's frozen rows.
+priv struct Prefix { rows: Vec<str>, count: u64 }
+impl tui.FrozenRows for Prefix {
+    fn count(p: Self) -> u64 { p.count }
+    fn each(p: Self, row: str -> ()) { for i in 0..p.count { row(p.rows[i]) } }
+}
+
+/// The rows from `from` on.
+priv struct Tail { rows: Vec<str>, from: u64 }
+impl tui.Lines for Tail {
+    fn count(t: Self) -> u64 { t.rows.len() - t.from }
+    fn line(t: Self, i: u64) -> view str { t.rows[t.from + i] }
+}
+
+@overflow(wrap)
+priv fn frames(mut out: std.bytes.Bytes, case: Vec<Vec<u8>>) {
+    let r = Rng { state: number(case[0]) * 0x9e37_79b9 + 1 }
+    let rows: Vec<str> = []
+    let width: u64 = 40
+    let height: u64 = 12
+    let flat = tui.DiffRenderer.new()
+    let frozen = tui.DiffRenderer.new()
+    let count: u64 = 0
+    let epoch: u64 = 0
+    for _ in 0..200 {
+        let before = rows.clone()
+        let kind = r.next(16)
+        let any = !rows.is_empty()
+        if kind <= 4 {
+            for _ in 0..=r.next(4) { rows.push(frame_row(mut r)) }
+        } else if (kind == 5 || kind == 6) && any {
+            let back = r.next(std.num.min(rows.len(), height + 3))
+            rows[rows.len() - 1 - back] = frame_row(mut r)
+        } else if kind == 7 && rows.len() > 2 {
+            let cut = 1 + r.next(2)
+            rows.truncate(rows.len() - cut)
+        } else if kind == 8 {
+            let resized = 1 + r.next(70)
+            if resized != width {
+                width = resized
+                count = 0
+                epoch += 1
+            }
+        } else if kind == 9 {
+            height = 1 + r.next(20)
+        } else if kind == 10 && any {
+            let at = r.next(rows.len())
+            rows[at] = frame_row(mut r)
+        } else if kind == 11 && any {
+            let at = r.next(rows.len())
+            let _ = rows.try_remove(at)
+        } else if kind == 12 {
+            flat.invalidate()
+            frozen.invalidate()
+        } else if kind == 13 {
+            count = r.next(count + 1)
+        } else if kind == 14 && r.next(8) == 0 {
+            rows.clear()
+        }
+        let same: u64 = 0
+        while same < rows.len() && same < before.len() && rows[same] == before[same] { same += 1 }
+        if same == rows.len() && same == before.len() { same = std.u64.MAX }
+        count = std.num.min(std.num.min(count, frozen.rows_above_viewport()), rows.len())
+        if same < count {
+            count = same
+            epoch += 1
+        }
+        let a = std.bytes.Bytes.new()
+        let b = std.bytes.Bytes.new()
+        flat.render_frame(rows, width, height) { bytes => a.push_bytes(bytes) }
+        let prefix = Prefix { rows: rows.clone(), count }
+        let tail = Tail { rows: rows.clone(), from: count }
+        frozen.render_frozen_frame(prefix, epoch, tail, width, height) { bytes => b.push_bytes(bytes) }
+        show_all(mut out, "flat", [a.into_str_lossy()])
+        show_all(mut out, "frozen", [b.into_str_lossy()])
+        out.push_str("${flat.line_count()} ${flat.rows_above_viewport()}\n")
+        while count < rows.len() && !rows[count].contains(tui.CURSOR_MARKER) && count < frozen.rows_above_viewport()
+            && frozen.holds_verbatim(count, rows[count], width) { count += 1 }
+        let above = count <= frozen.rows_above_viewport()
+        if r.next(2) == 0 && above && count > frozen.held_from() { frozen.release_rows(count) }
+        for row in mut rows {
+            if row.contains(tui.CURSOR_MARKER) { row = row.replace(tui.CURSOR_MARKER, "") }
+        }
+    }
+}

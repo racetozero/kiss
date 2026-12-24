@@ -1,0 +1,457 @@
+namespace tui
+
+/// The bytes a frame writes, as text.
+priv fn draw(mut r: DiffRenderer, lines: Vec<str>, width: u64, height: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    r.render_frame(lines, width, height) { bytes => out.push_bytes(bytes) }
+    out.into_str_lossy()
+}
+
+@derive(Show)
+priv struct Broken {}
+
+test "shared frames preserve terminal bytes and recover from write failure" {
+    let r = DiffRenderer.new()
+    let _ = draw(mut r, Vec.filled(2000, "old"), 80, 24)
+    assert draw(mut r, Vec.filled(2000, "old"), 80, 24) == ""
+
+    let rows = Vec.filled(20_000, "retry")
+    let writes: u64 = 0
+    let done = try r.render_frame(rows, 80, 24) { _ =>
+        writes += 1
+        fail Broken {}
+    }
+    assert done is .Err(_)
+    // Buffered output is not sent again after an error.
+    assert writes == 1
+    let recovered = draw(mut r, rows, 80, 24)
+    assert recovered.starts_with("\u{1b}[?2026h\u{1b}[2J\u{1b}[H\u{1b}[3J")
+    let t = VirtualTerminal.new(80, 24)
+    t.feed(recovered)
+    let history = t.history()
+    assert history[history.len() - 1] == "retry"
+}
+
+@overflow(wrap)
+priv fn fnv(mut hash: u64, bytes: [u8]) {
+    for b in bytes { hash = (hash ^ b.to_u64()) * 0x0100_0000_01b3 }
+}
+
+priv struct Walk { seed: u64 }
+
+@overflow(wrap)
+priv fn Walk.next(mut w: Walk, bound: u64) -> u64 {
+    w.seed ^= w.seed << 13
+    w.seed ^= w.seed >> 7
+    w.seed ^= w.seed << 17
+    w.seed % bound
+}
+
+priv fn walk_row(mut w: Walk) -> str {
+    match w.next(8) {
+        0 => ""
+        1 => "\u{1b}[38;2;90;170;255mstyled ${w.next(1000)}\u{1b}[39m tail"
+        2 => {
+            let n = w.next(1000)
+            "wide 界 row $n ${"x".repeat(w.next(90))}"
+        }
+        3 => "\u{1b}[1mbold\u{1b}[22m ${"long ".repeat(w.next(30))}"
+        _ => "plain row ${w.next(100_000)}"
+    }
+}
+
+/// Replays a fixed pseudo-random edit sequence and hashes every byte sent to the terminal. The
+/// expected values are those of the Rust renderer.
+test "a long edit sequence writes the recorded terminal bytes" {
+    let w = Walk { seed: 0x2545_f491_4f6c_dd1d }
+    let rows: Vec<str> = []
+    let width: u64 = 40
+    let height: u64 = 12
+    let r = DiffRenderer.new()
+    let hash: u64 = 0xcbf2_9ce4_8422_2325
+    let total: u64 = 0
+    for _ in 0..600 {
+        let kind = w.next(12)
+        let n = rows.len()
+        if kind <= 4 {
+            // Rust reads the bound first, then one row at a time.
+            for _ in 0..=w.next(4) { rows.push(walk_row(mut w)) }
+        } else if (kind == 5 || kind == 6) && n > 0 {
+            // Change a row near the end, usually inside the viewport.
+            let back = w.next(std.num.min(n, height + 3))
+            rows[n - 1 - back] = walk_row(mut w)
+        } else if kind == 7 && n > 2 {
+            rows.truncate(n - 1 - w.next(2))
+        } else if kind == 8 {
+            width = 20 + w.next(60)
+        } else if kind == 9 {
+            height = 5 + w.next(20)
+        } else if kind == 10 && n > 0 {
+            let index = n - 1 - w.next(std.num.min(n, 3))
+            let split: u64 = 0
+            let b: [u8] = rows[index]
+            for _ in 0..w.next(6) { if split < b.len() { split += utf8_size(b[split]) } }
+            // An escape sequence must stay whole.
+            if b.find_byte(0, split, ESC) == split { rows[index] = "${rows[index][0..split]}$CURSOR_MARKER${rows[index][split..]}" }
+        }
+        let out = draw(mut r, rows, width, height)
+        // The cursor marker belongs to one frame only.
+        for row in mut rows { if row.contains(CURSOR_MARKER) { row = row.replace(CURSOR_MARKER, "") } }
+        total += out.len()
+        fnv(mut hash, out)
+    }
+    assert total == 1_866_928
+    assert hash == 16_542_310_529_929_354_599
+}
+
+/// The first `count` rows, as a caller that freezes them passes them.
+priv struct Head { rows: Vec<str>, count: u64 }
+priv impl FrozenRows for Head {
+    fn count(h: Self) -> u64 { h.count }
+    fn each(h: Self, row: str -> ()) { for i in 0..h.count { row(h.rows[i]) } }
+}
+
+priv fn short_row(mut w: Walk) -> str {
+    match w.next(6) {
+        0 => ""
+        1 => "\u{1b}[38;2;90;170;255mstyled ${w.next(1000)}\u{1b}[39m"
+        // Mostly narrow, sometimes wider than the terminal.
+        2 => {
+            let limit = w.next(70) + 1
+            "wide 界 ${"x".repeat(w.next(limit))}"
+        }
+        _ => "plain row ${w.next(100_000)}"
+    }
+}
+
+/// How many leading rows can be frozen now, from `count` up.
+priv fn freeze_more(r: DiffRenderer, rows: Vec<str>, count: u64, limit: u64, width: u64) -> u64 {
+    let n = count
+    while n < rows.len() && n < limit && n < r.rows_above_viewport() && r.holds_verbatim(n, rows[n], width) { n += 1 }
+    n
+}
+
+/// A caller that freezes rows above the viewport must write the same bytes as a caller that passes
+/// every row in every frame.
+test "frozen prefix frames write the same bytes as full frames" {
+    let frozen_frames: u64 = 0
+    for seed in 1u64..=40 {
+        let w = Walk { seed: seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1 }
+        let rows: Vec<str> = []
+        let width: u64 = 40
+        let height: u64 = 8
+        let flat = DiffRenderer.new()
+        let frozen = DiffRenderer.new()
+        let count: u64 = 0
+        let epoch: u64 = 0
+        for _ in 0..300 {
+            let before = rows.clone()
+            let kind = w.next(14)
+            let n = rows.len()
+            if kind <= 5 {
+                for _ in 0..=w.next(5) { rows.push(short_row(mut w)) }
+            } else if kind == 6 && n > 0 {
+                let index = n - 1 - w.next(std.num.min(n, height + 3))
+                rows[index] = short_row(mut w)
+            } else if kind == 7 && n > 0 {
+                // An edit anywhere, often inside the frozen prefix.
+                let index = w.next(n)
+                rows[index] = short_row(mut w)
+            } else if kind == 8 && n > 2 {
+                rows.truncate(n - 1 - w.next(2))
+            } else if kind == 9 {
+                let resized = 20 + w.next(60)
+                if resized != width {
+                    width = resized
+                    count = 0
+                    epoch += 1
+                }
+            } else if kind == 10 {
+                height = 4 + w.next(16)
+            } else if kind == 11 && n > 0 {
+                let index = w.next(n)
+                rows.insert(index, short_row(mut w))?
+            } else if kind == 12 {
+                // Thaw unchanged rows without a new epoch.
+                count = w.next(count + 1)
+            }
+            let changed_from: u64 = 0
+            while changed_from < rows.len() && changed_from < before.len() && rows[changed_from] == before[changed_from] { changed_from += 1 }
+            if changed_from == rows.len() && changed_from == before.len() { changed_from = std.u64.MAX }
+            // Frozen rows must stay above the viewport of the last frame.
+            count = std.num.min(count, frozen.rows_above_viewport())
+            if changed_from < count {
+                count = changed_from
+                epoch += 1
+            }
+            count = freeze_more(frozen, rows, count, changed_from, width)
+            let expected = draw(mut flat, rows, width, height)
+            let actual = std.bytes.Bytes.new()
+            let tail: Vec<str> = rows.slice(count, rows.len())
+            frozen.render_frozen_frame(Head { rows: rows.clone(), count }, epoch, tail, width, height) { bytes => actual.push_bytes(bytes) }
+            assert std.bytes.eq(actual, expected)
+            assert frozen.line_count() == flat.line_count()
+            if count > 0 { frozen_frames += 1 }
+            // Sometimes freeze at once, as the transcript does after a frame.
+            if w.next(2) == 0 {
+                let more = freeze_more(frozen, rows, count, std.u64.MAX, width)
+                if more > count {
+                    count = more
+                    frozen.release_rows(count)
+                }
+            }
+        }
+    }
+    assert frozen_frames > 2_000
+}
+
+priv fn generated_lines(count: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..count {
+        let n = "${100_000 + i}"
+        out.push("\u{1b}[38;2;90;170;255m${n[1..]}\u{1b}[0m source/path/module_${n[1..]}.rs: deterministic renderer benchmark")
+    }
+    out
+}
+
+/// Just enough of a terminal to see where the renderer's output lands.
+priv struct VirtualTerminal { width: u64, height: u64, lines: Vec<Vec<u32>>, top: u64, row: u64, col: u64 }
+
+priv fn VirtualTerminal.new(width: u64, height: u64) -> VirtualTerminal {
+    VirtualTerminal { width, height, lines: [[] for _ in 0..height], top: 0, row: 0, col: 0 }
+}
+
+priv fn VirtualTerminal.feed(mut t: VirtualTerminal, input: str) {
+    let b: [u8] = input
+    let at: u64 = 0
+    while at < b.len() {
+        let c = b[at]
+        if c == ESC && at + 1 < b.len() && b[at + 1] == '[' {
+            let end = at + 2
+            while end < b.len() && !(b[end] >= 0x40 && b[end] <= 0x7E) { end += 1 }
+            if end >= b.len() { return }
+            t.csi(b[end], b[at + 2..end])
+            at = end + 1
+            continue
+        }
+        if c == ESC {
+            // APC and OSC sequences end at BEL in these tests.
+            at = b.find_byte(at, b.len(), 0x07) + 1
+            continue
+        }
+        if c == '\r' {
+            t.col = 0
+        } else if c == '\n' {
+            if t.row == t.top + t.height - 1 { t.top += 1 }
+            t.row += 1
+            t.ensure(t.row)
+        } else {
+            t.put(decode(b, at))
+        }
+        at += utf8_size(c)
+    }
+}
+
+priv fn VirtualTerminal.csi(mut t: VirtualTerminal, last: u8, params: [u8]) {
+    let n: u64 = 0
+    for c in params { if c >= '0' && c <= '9' { n = n * 10 + (c - '0').to_u64() } }
+    let count = std.num.max(n, 1)
+    if last == 'A' {
+        t.row = std.num.max(if t.row > count { t.row - count } else { 0 }, t.top)
+    } else if last == 'B' {
+        t.row = std.num.min(t.row + count, t.top + t.height - 1)
+    } else if last == 'G' {
+        t.col = count - 1
+    } else if last == 'H' {
+        t.row = t.top
+        t.col = 0
+    } else if last == 'J' && params.len() == 0 {
+        t.ensure(t.top + t.height - 1)
+        t.lines[t.row].truncate(t.col)
+        for row in t.row + 1..t.top + t.height { t.lines[row].clear() }
+    } else if last == 'J' && n == 2 {
+        t.ensure(t.top + t.height - 1)
+        for row in t.top..t.top + t.height { t.lines[row].clear() }
+    } else if last == 'J' && n == 3 {
+        t.lines.drop_front(t.top)
+        t.row = if t.row > t.top { t.row - t.top } else { 0 }
+        t.top = 0
+        t.ensure(t.height - 1)
+    } else if last == 'K' {
+        t.ensure(t.row)
+        t.lines[t.row].clear()
+        t.col = 0
+    }
+}
+
+priv fn VirtualTerminal.put(mut t: VirtualTerminal, c: u32) {
+    t.ensure(t.row)
+    while t.lines[t.row].len() < t.col { t.lines[t.row].push(' ') }
+    if t.col < t.lines[t.row].len() {
+        t.lines[t.row][t.col] = c
+    } else if t.col < t.width {
+        t.lines[t.row].push(c)
+    }
+    t.col = std.num.min(t.col + 1, t.width)
+}
+
+priv fn VirtualTerminal.ensure(mut t: VirtualTerminal, row: u64) { while t.lines.len() <= row { t.lines.push([]) } }
+
+priv fn VirtualTerminal.history(t: VirtualTerminal) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in t.lines {
+        let s: str = ""
+        for c in line { s.push_scalar(c) }
+        out.push(s.trim_end())
+    }
+    out
+}
+
+priv fn VirtualTerminal.viewport(t: VirtualTerminal) -> Vec<str> { t.history().slice(t.top, t.top + t.height) }
+
+test "identical frame is noop" {
+    let r = DiffRenderer.new()
+    let _ = draw(mut r, ["a", "b"], 80, 24)
+    assert draw(mut r, ["a", "b"], 80, 24).is_empty()
+}
+
+test "an unchanged frame allocates nothing" {
+    let r = DiffRenderer.new()
+    let lines = generated_lines(500)
+    let written: u64 = 0
+    for _ in 0..3 { r.render_frame(lines, 120, 40) { bytes => written += bytes.len() } }
+    let before = std.perf.heap_allocs()
+    r.render_frame(lines, 120, 40) { bytes => written += bytes.len() }
+    assert std.perf.heap_allocs() == before
+}
+
+test "overlong rows wrap instead of truncating" {
+    let r = DiffRenderer.new()
+    let t = VirtualTerminal.new(14, 5)
+    t.feed(draw(mut r, ["skills: ponytail, linkup-search"], 14, 5))
+    assert t.history().slice(0, 3) == ["skills: ponyta", "il, linkup-sea", "rch"]
+    assert r.line_count() == 3
+    // Unchanged wrapped text must not repaint.
+    assert draw(mut r, ["skills: ponytail, linkup-search"], 14, 5).is_empty()
+    let narrowed = VirtualTerminal.new(10, 5)
+    narrowed.feed(draw(mut r, ["skills: ponytail, linkup-search"], 10, 5))
+    assert narrowed.history().slice(0, 4) == ["skills: po", "nytail, li", "nkup-searc", "h"]
+}
+
+test "wrapped rows keep style changes" {
+    let r = DiffRenderer.new()
+    let _ = draw(mut r, ["\u{1b}[31mabcdef\u{1b}[0m"], 3, 5)
+    assert draw(mut r, ["\u{1b}[34mabcdef\u{1b}[0m"], 3, 5).contains("\u{1b}[34m")
+}
+
+test "append only does not repaint prefix" {
+    let r = DiffRenderer.new()
+    let _ = draw(mut r, ["line-one", "line-two"], 80, 24)
+    let output = draw(mut r, ["line-one", "line-two", "line-three"], 80, 24)
+    assert !output.contains("line-one")
+    assert !output.contains("line-two")
+    assert output.contains("line-three")
+}
+
+test "middle change preserves other rows" {
+    let r = DiffRenderer.new()
+    let t = VirtualTerminal.new(20, 5)
+    t.feed(draw(mut r, ["aaa", "bbb", "ccc"], 20, 5))
+    t.feed(draw(mut r, ["aaa", "BBB", "ccc"], 20, 5))
+    assert t.viewport().slice(0, 3) == ["aaa", "BBB", "ccc"]
+}
+
+test "overflow append preserves history" {
+    let r = DiffRenderer.new()
+    let t = VirtualTerminal.new(20, 5)
+    let rows: Vec<str> = ["PRE 0$i" for i in 0u64..8]
+    t.feed(draw(mut r, rows, 20, 5))
+    for i in 0u64..8 { rows.push("TOOL 0$i") }
+    t.feed(draw(mut r, rows, 20, 5))
+    for i in 0u64..3 { rows.push("POST 0$i") }
+    t.feed(draw(mut r, rows, 20, 5))
+    let history = t.history()
+    for row in rows { assert history.contains(row) }
+    assert t.viewport() == ["TOOL 06", "TOOL 07", "POST 00", "POST 01", "POST 02"]
+}
+
+test "change above viewport forces full redraw" {
+    let r = DiffRenderer.new()
+    let rows: Vec<str> = ["line $i" for i in 0u64..8]
+    let _ = draw(mut r, rows, 20, 5)
+    rows[0] = "changed"
+    assert draw(mut r, rows, 20, 5).contains("\u{1b}[2J\u{1b}[H\u{1b}[3J")
+}
+
+test "shrink clears stale rows and can grow again" {
+    let r = DiffRenderer.new()
+    let t = VirtualTerminal.new(20, 5)
+    t.feed(draw(mut r, ["a", "b", "c", "d"], 20, 5))
+    t.feed(draw(mut r, ["only"], 20, 5))
+    assert t.viewport() == ["only", "", "", "", ""]
+    t.feed(draw(mut r, ["new-0", "new-1"], 20, 5))
+    assert t.viewport() == ["new-0", "new-1", "", "", ""]
+}
+
+test "shrinking a tall frame keeps scrollback and repaints only the tail" {
+    let rows: Vec<str> = ["row $i" for i in 0u64..10]
+    let tall = rows.clone()
+    tall.append_cloned(["menu a", "menu b", "footer"])
+    let short = rows.clone()
+    short.push("footer")
+    let r = DiffRenderer.new()
+    let t = VirtualTerminal.new(20, 5)
+    t.feed(draw(mut r, tall, 20, 5))
+
+    let output = draw(mut r, short, 20, 5)
+    assert !output.contains("\u{1b}[2J") && !output.contains("\u{1b}[3J")
+    // Unchanged rows must not repaint.
+    assert !output.contains("row 8")
+    t.feed(output)
+    assert t.viewport() == ["row 8", "row 9", "footer", "", ""]
+    let history = t.history()
+    for row in rows { assert history.contains(row) }
+
+    let t = VirtualTerminal.new(20, 5)
+    let r = DiffRenderer.new()
+    t.feed(draw(mut r, tall, 20, 5))
+    t.feed(draw(mut r, short, 20, 5))
+    t.feed(draw(mut r, tall, 20, 5))
+    assert t.viewport() == ["row 8", "row 9", "menu a", "menu b", "footer"]
+    // Growing again must not duplicate rows.
+    let copies: u64 = 0
+    for row in t.history() { if row == "row 8" { copies += 1 } }
+    assert copies == 1
+}
+
+test "resize forces full redraw" {
+    let r = DiffRenderer.new()
+    let _ = draw(mut r, ["same"], 20, 5)
+    assert draw(mut r, ["same"], 21, 5).contains("\u{1b}[2J")
+    assert draw(mut r, ["same"], 21, 6).contains("\u{1b}[2J")
+}
+
+test "resize redraw is one complete synchronized frame" {
+    let r = DiffRenderer.new()
+    let lines = generated_lines(200)
+    let _ = draw(mut r, lines, 120, 40)
+    let output = draw(mut r, lines, 100, 40)
+    assert output.count("\u{1b}[?2026h") == 1
+    assert output.count("\u{1b}[?2026l") == 1
+    assert output.count("\u{1b}[2J\u{1b}[H\u{1b}[3J") == 1
+    assert output.count("deterministic renderer benchmark") == 200
+}
+
+test "cursor marker is removed and positions cursor" {
+    let r = DiffRenderer.new()
+    let output = draw(mut r, ["ab${CURSOR_MARKER}cd"], 20, 5)
+    assert !output.contains(CURSOR_MARKER)
+    assert output.contains("\u{1b}[3G\u{1b}[1 q\u{1b}[?25h")
+
+    let rows: Vec<str> = ["ab${CURSOR_MARKER}cd", "tail"]
+    let r = DiffRenderer.new()
+    assert !draw(mut r, rows, 20, 1).contains("\u{1b}[?25h")
+    let output = draw(mut r, rows, 20, 2)
+    assert !output.contains(CURSOR_MARKER)
+    assert output.contains("\u{1b}[3G\u{1b}[1 q\u{1b}[?25h")
+}

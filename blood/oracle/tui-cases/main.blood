@@ -239,6 +239,8 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
                 editor(mut out, case)
             } else if group == "select" {
                 select(mut out, case)
+            } else if group == "frames" {
+                frames(mut out, case)
             } else {
                 std.sys.Stdio.eprintln("unknown group $group")
                 return

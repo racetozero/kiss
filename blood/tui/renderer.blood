@@ -1,0 +1,468 @@
+/// Viewport-aware differential renderer for the terminal main screen.
+///
+/// The renderer keeps the complete logical frame and a map from logical rows to the visible part of
+/// the terminal, the viewport. This matters after output has scrolled: cursor movement works on
+/// screen rows, not on logical rows. The renderer is the only frame writer in the TUI.
+///
+/// A row that did not change costs one comparison and no copy: the previous frame is one buffer,
+/// and a new frame replaces only the part from the first row that needs work.
+namespace tui
+
+/// The rows of a frame, in any form the caller keeps them.
+pub trait Lines {
+    fn count(l: Self) -> u64
+    fn line(l: Self, i: u64) -> view str
+}
+
+pub impl Lines for Vec<str> {
+    @inline
+    fn count(l: Self) -> u64 { l.len() }
+    @inline
+    fn line(l: Self, i: u64) -> view str { l[i] }
+}
+
+/// Rows at the start of a frame that the caller keeps in its own compact form.
+///
+/// The renderer does not store these rows. While the epoch stays the same, the caller promises
+/// three things: each row is the same as when an earlier frame gave it, each row fits the width,
+/// and no row contains [[CURSOR_MARKER]]. The renderer reads the rows only to replay the whole
+/// frame, for example after a resize.
+pub trait FrozenRows {
+    fn count(r: Self) -> u64
+    /// Calls `row` once for each row, in order.
+    fn each(r: Self, row: str -> ())
+}
+
+/// A frame without frozen rows.
+priv struct NoRows {}
+priv impl FrozenRows for NoRows {
+    fn count(_r: Self) -> u64 { 0 }
+    fn each(_r: Self, _row: str -> ()) {}
+}
+
+/// One held row: where its source text ends in the frame's buffer, and which entry of `changed`
+/// (plus one) went to the terminal instead of the source, or 0 when the source did.
+@derive(Copy)
+priv struct Row { end: u64, changed: u64 }
+
+/// The rows of one frame: what the caller gave and what the terminal got.
+priv struct Frame {
+    text: std.bytes.Bytes
+    rows: Vec<Row>
+    changed: Vec<str>
+}
+
+priv fn Frame.new() -> Frame { Frame { text: std.bytes.Bytes.new(), rows: [], changed: [] } }
+
+@inline
+priv fn Frame.start(f: Frame, i: u64) -> u64 { if i == 0 { 0 } else { f.rows[i - 1].end } }
+
+@inline
+priv fn Frame.source(f: Frame, i: u64) -> [u8] { f.text.view_range(f.start(i), f.rows[i].end) }
+
+/// What row `i` is on the terminal.
+@inline
+priv fn Frame.prepared(f: Frame, i: u64) -> [u8] {
+    let changed = f.rows[i].changed
+    if changed == 0 { f.source(i) } else { f.changed[changed - 1] }
+}
+
+/// Drops the rows from `len` on.
+priv fn Frame.truncate(mut f: Frame, len: u64) {
+    if len >= f.rows.len() { return }
+    let gone: u64 = 0
+    for i in len..f.rows.len() { if f.rows[i].changed != 0 { gone += 1 } }
+    let end = f.start(len)
+    f.text.truncate(end)
+    f.changed.truncate(f.changed.len() - gone)
+    f.rows.truncate(len)
+}
+
+priv fn Frame.push(mut f: Frame, source: [u8]) {
+    f.text.push_bytes(source)
+    f.rows.push(Row { end: f.text.len(), changed: 0 })
+}
+
+/// Appends the rows of `more` and leaves it empty, with its storage.
+priv fn Frame.append(mut f: Frame, mut more: Frame) {
+    let text_from = f.text.len()
+    let changed_from = f.changed.len()
+    f.text.push_bytes(more.text)
+    for r in more.rows { f.rows.push(Row { end: text_from + r.end, changed: if r.changed == 0 { 0 } else { changed_from + r.changed } }) }
+    f.changed.append_move(std.mem.replace(mut more.changed, []))
+    more.clear()
+}
+
+priv fn Frame.clear(mut f: Frame) {
+    f.text.clear()
+    f.rows.clear()
+    f.changed.clear()
+}
+
+/// Drops the first `count` rows.
+priv fn Frame.drop_front(mut f: Frame, count: u64) {
+    if count == 0 { return }
+    let bytes = f.start(count)
+    let changed: u64 = 0
+    for i in 0..count { if f.rows[i].changed != 0 { changed += 1 } }
+    f.text.consume(bytes)
+    f.changed.drop_front(changed)
+    f.rows.drop_front(count)
+    for r in mut f.rows {
+        r.end -= bytes
+        if r.changed != 0 { r.changed -= changed }
+    }
+    // After a long transcript freezes, the buffers hold the viewport only.
+    if f.text.cap() > 4 * f.text.len() + 65536 {
+        let text = std.bytes.Bytes.with_capacity(f.text.len())
+        text.push_bytes(f.text)
+        f.text = move text
+        let rows: Vec<Row> = Vec.with_capacity(f.rows.len())
+        rows.append_copy(f.rows)
+        f.rows = move rows
+    }
+}
+
+/// Puts `count` rows of `lines` before the held rows.
+priv fn Frame.prepend<L: Lines>(mut f: Frame, lines: L, count: u64) {
+    let whole = Frame.new()
+    for i in 0..count { whole.push(lines.line(i)) }
+    whole.append(mut f)
+    f = move whole
+}
+
+/// A cell of the logical frame.
+@derive(Copy, Eq)
+priv struct Position { row: u64, col: u64 }
+
+pub struct DiffRenderer {
+    /// Rows from logical row `base` to the end of the previous frame. Rows before `base` belong to
+    /// the caller's frozen rows.
+    priv held: Frame
+    /// The new rows from the first one that needs work; kept for its storage.
+    priv next: Frame
+    priv out: std.bytes.Bytes
+    priv base: u64 = 0
+    /// The epoch of the previous frozen rows; `.None` for a frame without them.
+    priv epoch: Option<u64> = .None
+    priv width: u64 = 0
+    priv height: u64 = 0
+    /// Logical row that contains the real terminal cursor.
+    priv hardware_cursor_row: u64 = 0
+    /// Logical row at the top of the previous viewport.
+    priv previous_viewport_top: u64 = 0
+    priv cursor: Option<Position> = .None
+    priv invalidated: bool = false
+}
+
+/// Written after every row, so a style cannot continue into the next row.
+priv const ROW_RESET: [u8; 4] = b"\x1b[0m"
+
+/// A replay of a long transcript does not keep a larger output buffer than this.
+priv const KEEP_OUTPUT: u64 = 262_144
+
+pub fn DiffRenderer.new() -> DiffRenderer {
+    DiffRenderer { held: Frame.new(), next: Frame.new(), out: std.bytes.Bytes.new() }
+}
+
+/// Makes the next frame build the visible screen again from known content. Also call it when the
+/// terminal did not take a whole frame.
+pub fn DiffRenderer.invalidate(mut r: DiffRenderer) { r.invalidated = true }
+
+pub fn DiffRenderer.line_count(r: DiffRenderer) -> u64 { r.base + r.held.rows.len() }
+
+/// Logical rows above the viewport. A differential update never writes them; a change there
+/// replays the whole frame.
+pub fn DiffRenderer.rows_above_viewport(r: DiffRenderer) -> u64 { r.previous_viewport_top }
+
+/// Stops holding the rows before logical row `rows`, which the caller has frozen. They must be rows
+/// of the previous frame that it holds verbatim above the viewport; the next frame passes them as
+/// its frozen rows with the same epoch.
+pub fn DiffRenderer.release_rows(mut r: DiffRenderer, rows: u64) {
+    if rows <= r.base { return }
+    let leaving = std.num.min(rows - r.base, r.held.rows.len())
+    r.held.drop_front(leaving)
+    r.base += leaving
+}
+
+/// The first logical row that the renderer holds.
+pub fn DiffRenderer.held_from(r: DiffRenderer) -> u64 { r.base }
+
+/// Whether the previous frame, at `width`, wrote exactly `line` at logical `row`: the row fits the
+/// width and was not wrapped or changed. Only such rows can be frozen.
+pub fn DiffRenderer.holds_verbatim(r: DiffRenderer, row: u64, line: str, width: u64) -> bool {
+    if r.width != std.num.max(width, 1) || row < r.base || row - r.base >= r.held.rows.len() { return false }
+    std.bytes.eq(r.held.prepared(row - r.base), line)
+}
+
+/// Renders one logical frame for a terminal of `width` by `height` cells. `write` gets the bytes for
+/// the terminal in one call; when it fails, the next frame replays everything.
+pub fn DiffRenderer.render_frame<L: Lines>(mut r: DiffRenderer, lines: L, width: u64, height: u64, write: [u8] -> () fails E) fails E {
+    r.render(NoRows {}, .None, lines, width, height, write)?
+}
+
+/// Renders a frame that starts with `frozen` rows, followed by `lines`. Change `epoch` whenever a
+/// frozen row can differ from the previous frame. The bytes are the same as for
+/// [[DiffRenderer.render_frame]] with all rows.
+pub fn DiffRenderer.render_frozen_frame<F: FrozenRows, L: Lines>(mut r: DiffRenderer, frozen: F, epoch: u64, lines: L, width: u64, height: u64, write: [u8] -> () fails E) fails E {
+    r.render(frozen, .Some(epoch), lines, width, height, write)?
+}
+
+/// Lines the held rows up with the first unfrozen row of the new frame. Returns whether it could.
+priv fn DiffRenderer.align<L: Lines>(mut r: DiffRenderer, frozen: u64, epoch: Option<u64>, lines: L) -> bool {
+    if !((frozen == 0 && r.base == 0) || epoch == r.epoch) { return false }
+    if frozen >= r.base {
+        if frozen - r.base > r.held.rows.len() { return false }
+        r.release_rows(frozen)
+        return true
+    }
+    // The caller thawed unchanged rows, so the frame holds them again.
+    let returning = r.base - frozen
+    if returning > lines.count() { return false }
+    r.held.prepend(lines, returning)
+    r.base = frozen
+    true
+}
+
+priv fn DiffRenderer.render<F: FrozenRows, L: Lines>(mut r: DiffRenderer, frozen: F, epoch: Option<u64>, lines: L, full_width: u64, full_height: u64, write: [u8] -> () fails E) fails E {
+    let width = std.num.max(full_width, 1)
+    let height = std.num.max(full_height, 1)
+    let frozen_count = frozen.count()
+    let aligned = r.align(frozen_count, epoch, lines)
+    r.epoch = epoch
+    let reusable = aligned && r.width == width
+    let held = r.held.rows.len()
+    let first_render = r.width == 0 && r.height == 0 && held == 0 && r.base == 0
+
+    // The rows before `same` are the same as in the previous frame.
+    let count = lines.count()
+    let same: u64 = 0
+    if reusable {
+        let shared = std.num.min(count, held)
+        let start: u64 = 0
+        while same < shared {
+            let end = r.held.rows[same].end
+            if !std.bytes.eq(r.held.text.view_range(start, end), lines.line(same)) { break }
+            start = end
+            same += 1
+        }
+    }
+    let wide = false
+    for i in same..count {
+        let line = lines.line(i)
+        let unchanged = reusable && i < held && std.bytes.eq(r.held.source(i), line)
+        if !unchanged && line.len() > width && display_width(line) > width {
+            wide = true
+            break
+        }
+    }
+
+    let wrapped: Vec<str> = []
+    if wide {
+        for i in 0..count {
+            let line = lines.line(i)
+            if line.len() <= width || display_width(line) <= width { wrapped.push(line.to_owned()) } else { wrap_terminal_text_into(line, width, mut wrapped) }
+        }
+    }
+    let total = if wide { wrapped.len() } else { count }
+    let viewport_top: u64 = if frozen_count + total > height {
+        let top = frozen_count + total - height
+        if top > frozen_count { top - frozen_count } else { 0 }
+    } else {
+        0
+    }
+    // The cursor marker counts only inside the viewport, so its rows are always prepared again.
+    let start = std.num.min(if wide { 0 } else { same }, viewport_top)
+    let change = if wide {
+        r.prepare(wrapped, start, viewport_top, frozen_count, width, reusable)
+    } else {
+        r.prepare(lines, start, viewport_top, frozen_count, width, reusable)
+    }
+    let whole = first_render || !aligned || r.invalidated || total == 0
+        || (r.width != 0 && r.width != width) || (r.height != 0 && r.height != height)
+    r.width = width
+    r.height = height
+    if !whole && held == total && change.first == std.u64.MAX {
+        // Only the cursor can have moved. The held rows stay as the terminal got them.
+        r.place_cursor(change.cursor, false)
+        r.flush(write)?
+        return
+    }
+    r.held.truncate(start)
+    r.held.append(mut r.next)
+    if whole {
+        r.replay(frozen, frozen_count, change.cursor, !first_render || r.invalidated, write)?
+        return
+    }
+    let previous_len = r.base + held
+    let new_len = r.base + total
+    let first = r.base + std.num.min(change.first, std.num.min(held, total))
+    let last = if held == total { r.base + change.last } else { std.num.max(new_len, previous_len) - 1 }
+    // When only rows were dropped, rewrite the last kept row so the cursor ends on it and an erase
+    // can clear everything below.
+    let from = std.num.min(first, new_len - 1)
+    // A differential write cannot change a row that has left the viewport.
+    if from < r.previous_viewport_top {
+        r.replay(frozen, frozen_count, change.cursor, true, write)?
+        return
+    }
+    r.update(from, std.num.min(last, new_len - 1), new_len < previous_len, new_len > previous_len && from == previous_len && from > 0)
+    r.place_cursor(change.cursor, true)
+    r.flush(write)?
+}
+
+/// The first and last held row that differ from the new rows on the terminal, and the cursor.
+@derive(Copy)
+priv struct Change { first: u64, last: u64, cursor: Option<Position> }
+
+/// Prepares rows `start..` of `lines` into `next` and compares them with the previous frame.
+priv fn DiffRenderer.prepare<L: Lines>(mut r: DiffRenderer, lines: L, start: u64, viewport_top: u64, offset: u64, width: u64, reusable: bool) -> Change {
+    let held = r.held.rows.len()
+    let change = Change { first: std.u64.MAX, last: 0, cursor: .None }
+    let marker_len = CURSOR_MARKER.len()
+    r.next.clear()
+    for i in start..lines.count() {
+        let line = lines.line(i)
+        let b: [u8] = line
+        let marker = b.len()
+        if i >= viewport_top {
+            marker = b.find_byte(0, b.len(), ESC)
+            while marker < b.len() && !b[marker..].starts_with(CURSOR_MARKER) { marker = b.find_byte(marker + 1, b.len(), ESC) }
+        }
+        let marked = marker < b.len()
+        if marked && change.cursor is .None {
+            change.cursor = .Some(Position { row: offset + i, col: std.num.min(display_width(line[0..marker]), width - 1) })
+        }
+        r.next.push(b)
+        let at = i - start
+        if !marked && reusable && i < held && std.bytes.eq(r.held.source(i), b) {
+            // The previous frame prepared this row at the same width.
+            let changed = r.held.rows[i].changed
+            if changed != 0 { r.next.replace_last(r.held.changed[changed - 1]) }
+        } else if marked {
+            let clean = line.to_owned().replace(CURSOR_MARKER, "")
+            if display_width(clean) > width { clean = truncate_to_width(strip_ansi(clean), width) }
+            r.next.replace_last(clean)
+        } else if b.len() > width && display_width(line) > width {
+            r.next.replace_last(truncate_to_width(strip_ansi(line), width))
+        }
+        if i >= held || !std.bytes.eq(r.held.prepared(i), r.next.prepared(at)) {
+            if change.first == std.u64.MAX { change.first = i }
+            change.last = i
+        }
+    }
+    change
+}
+
+/// Makes `text` what the terminal gets for the last row.
+priv fn Frame.replace_last(mut f: Frame, text: str) {
+    f.changed.push(text.clone())
+    f.rows[f.rows.len() - 1].changed = f.changed.len()
+}
+
+/// Queues the rows `from..=to`. `append` means they only follow the previous frame.
+priv fn DiffRenderer.update(mut r: DiffRenderer, from: u64, to: u64, shrank: bool, append: bool) {
+    let top = r.previous_viewport_top
+    let bottom = top + r.height - 1
+    let target = if append { from - 1 } else { from }
+    let cursor = r.hardware_cursor_row
+    r.out.push_str("\u{1b}[?2026h")
+    // A cursor-down command cannot move below the viewport. Scroll with real newlines when the
+    // target row is below it.
+    if target > bottom {
+        let screen_row = std.num.min(if cursor > top { cursor - top } else { 0 }, r.height - 1)
+        if screen_row < r.height - 1 { push_csi(mut r.out, r.height - 1 - screen_row, 'B') }
+        for _ in bottom..target { r.out.push_str("\r\n") }
+        top += target - bottom
+        cursor = target
+    }
+    push_vertical_move(mut r.out, if cursor > top { cursor - top } else { 0 }, if target > top { target - top } else { 0 })
+    r.out.push_str(if append { "\r\n" } else { "\r" })
+    for row in from..=to {
+        if row > from { r.out.push_str("\r\n") }
+        push_row(mut r.out, r.held.prepared(row - r.base))
+    }
+    if shrank { r.out.push_str("\u{1b}[J") }
+    r.out.push_str("\u{1b}[?2026l")
+    r.hardware_cursor_row = to
+    r.previous_viewport_top = std.num.max(top, if to + 1 > r.height { to + 1 - r.height } else { 0 })
+}
+
+priv fn push_row(mut out: std.bytes.Bytes, line: [u8]) {
+    out.push_str("\u{1b}[2K")
+    out.push_bytes(line)
+    out.push_bytes(ROW_RESET)
+}
+
+/// Queues the frozen rows and holds those that stay visible, for differential writes.
+priv fn DiffRenderer.replay_frozen<F: FrozenRows>(mut r: DiffRenderer, frozen: F, viewport_top: u64) {
+    let visible = Frame.new()
+    let row: u64 = 0
+    frozen.each { line =>
+        if row >= viewport_top { visible.push(line) }
+        if row > 0 { r.out.push_str("\r\n") }
+        push_row(mut r.out, line)
+        row += 1
+    }
+    visible.append(mut r.held)
+    r.held = move visible
+}
+
+/// Writes the whole frame again.
+priv fn DiffRenderer.replay<F: FrozenRows>(mut r: DiffRenderer, frozen: F, frozen_count: u64, cursor: Option<Position>, clear: bool, write: [u8] -> () fails E) fails E {
+    let total = frozen_count + r.held.rows.len()
+    let viewport_top = if total > r.height { total - r.height } else { 0 }
+    let hidden = std.num.min(frozen_count, viewport_top)
+    // Clear the visible screen and stale scrollback before the frame is replayed.
+    r.out.push_str(if clear { "\u{1b}[?2026h\u{1b}[2J\u{1b}[H\u{1b}[3J" } else { "\u{1b}[?2026h\r" })
+    if frozen_count > 0 { r.replay_frozen(frozen, viewport_top) }
+    r.base = hidden
+    r.hardware_cursor_row = if total > 0 { total - 1 } else { 0 }
+    r.previous_viewport_top = viewport_top
+    r.cursor = .None
+    for i in frozen_count - hidden..r.held.rows.len() {
+        if hidden + i > 0 { r.out.push_str("\r\n") }
+        push_row(mut r.out, r.held.prepared(i))
+    }
+    r.out.push_str("\u{1b}[?2026l")
+    r.place_cursor(cursor, true)
+    r.flush(write)?
+}
+
+priv fn DiffRenderer.flush(mut r: DiffRenderer, write: [u8] -> () fails E) fails E {
+    if r.out.is_empty() { return }
+    r.invalidated = true
+    defer {
+        r.out.clear()
+        if r.out.cap() > KEEP_OUTPUT { r.out = std.bytes.Bytes.new() }
+    }
+    write(r.out)?
+    r.invalidated = false
+}
+
+priv fn DiffRenderer.place_cursor(mut r: DiffRenderer, position: Option<Position>, force: bool) {
+    if !force && position == r.cursor { return }
+    if position is .Some(p) {
+        push_vertical_move(mut r.out, r.hardware_cursor_row, p.row)
+        push_csi(mut r.out, p.col + 1, 'G')
+        r.out.push_str("\u{1b}[1 q\u{1b}[?25h")
+        r.hardware_cursor_row = p.row
+    } else {
+        r.out.push_str("\u{1b}[?25l")
+    }
+    r.cursor = position
+}
+
+priv fn push_vertical_move(mut out: std.bytes.Bytes, from: u64, to: u64) {
+    if to < from {
+        push_csi(mut out, from - to, 'A')
+    } else if to > from {
+        push_csi(mut out, to - from, 'B')
+    }
+}
+
+priv fn push_csi(mut out: std.bytes.Bytes, n: u64, last: u8) {
+    out.push_str("\u{1b}[")
+    out.push_u64(n)
+    out.push_byte(last)
+}

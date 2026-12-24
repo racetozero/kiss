@@ -270,9 +270,12 @@ fn frames(out: &mut String, case: &[Vec<u8>]) {
                 rows.truncate(rows.len() - cut);
             }
             8 => {
-                width = 1 + r.next(70);
-                count = 0;
-                epoch += 1;
+                let resized = 1 + r.next(70);
+                if resized != width {
+                    width = resized;
+                    count = 0;
+                    epoch += 1;
+                }
             }
             9 => height = 1 + r.next(20),
             10 if !rows.is_empty() => {
@@ -321,7 +324,8 @@ fn frames(out: &mut String, case: &[Vec<u8>]) {
         {
             count += 1;
         }
-        if r.next(2) == 0 && count > frozen.held_from() {
+        let above = count <= frozen.rows_above_viewport();
+        if r.next(2) == 0 && above && count > frozen.held_from() {
             frozen.release_rows(count);
         }
         for row in &mut rows {
