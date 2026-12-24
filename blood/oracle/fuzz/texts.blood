@@ -244,7 +244,7 @@ const OPENERS: [(str, str, str); 62] = [
 
 /// A text with very many levels, with and without its ends. A reader that calls itself for each
 /// level needs a limit, because running out of stack ends the program.
-fn deep_case(mut d: Dice) needs { std.tasks.Tasks } {
+fn deep_case(mut d: Dice) {
     let counts: [u64; 6] = [20, 130, 1000, 10_000, 40_000, 100_000]
     let opener = OPENERS[d.below(62)]
     // The time for a diagram grows with the square of its links, in Rust too; kiss draws at most 60.

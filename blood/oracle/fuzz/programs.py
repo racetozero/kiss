@@ -191,7 +191,8 @@ for line in sys.stdin:
         if r.random() < 0.2: sys.stdout.buffer.write(broken(r, json.dumps(damage(r, {"jsonrpc": "2.0", "method": "notifications/progress", "params": {"progressToken": 1, "progress": 5}}))))
         if r.random() < 0.1: whole = damage(r, {"jsonrpc": "2.0", "id": m["id"], "error": {"code": -5, "message": "no", "data": {}}})
         sys.stdout.buffer.write(broken(r, json.dumps(whole)))
-        if r.random() < 0.3: sys.stdout.buffer.write((json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": v}) + "\\n").encode())
+        # Without any answer to the handshake kiss waits until the user stops it, as the Rust program does.
+        if r.random() < 0.3 or method == "initialize": sys.stdout.buffer.write((json.dumps({"jsonrpc": "2.0", "id": m["id"], "result": v}) + "\\n").encode())
     else:
         sys.stdout.buffer.write((json.dumps(whole) + "\\n").encode())
     sys.stdout.buffer.flush()
@@ -230,7 +231,7 @@ def tools_run(program: Path, root: Path, r: random.Random, mcp: bool) -> str:
     settings: dict = {"subagents": {"enabled": True}, "workflows": {"enabled": True}, "advisorModel": "mock/mock-2", "retry": {"enabled": False}}
     files = {}
     if mcp:
-        files = {"work/server.py": MCP_SERVER, "home/.kiss/agent/mcp.json": json.dumps({"mcpServers": {"tiny": {"command": "/usr/bin/python3", "args": ["-B", str(root / "work/server.py")], "env": {"FUZZ": str(HERE), "FUZZ_SEED": str(r.randrange(10**9))}, "timeout": 2}}})}
+        files = {"work/server.py": MCP_SERVER, "home/.kiss/agent/mcp.json": json.dumps({"mcpServers": {"tiny": {"command": "/usr/bin/python3", "args": ["-B", str(root / "work/server.py")], "env": {"FUZZ": str(HERE), "FUZZ_SEED": str(r.randrange(10**9))}, "requestTimeoutMs": 1000}}})}
     env = make_tree(root, provider, settings, files)
     chosen = ["--tools", "mcp"] if mcp else []
     process = launch(program, root, env, ["--model", "mock/mock-1", "--mode", "json", *chosen, "use a workflow and every tool"])

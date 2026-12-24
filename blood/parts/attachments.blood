@@ -77,7 +77,14 @@ priv fn editor_image(f: ai.FittedImage) -> tui.EditorImage { tui.EditorImage { d
 pub fn file_mention(cwd: str, path: str) -> str needs { std.sys.Fs } {
     let shown = path.clone()
     let folder = if cwd.ends_with("/") { cwd.clone() } else { "$cwd/" }
-    if path.starts_with(folder) && path.len() > folder.len() { shown = path[folder.len()..].clone() }
+    if path.starts_with(folder) {
+        // As `Path::strip_prefix`: separators and `.` at both ends are no part of the name.
+        let rest: view str = path[folder.len()..]
+        while rest.starts_with("/") { rest = rest[1..] }
+        while rest.starts_with("./") { rest = rest[2..] }
+        while rest.ends_with("/") || rest.ends_with("/.") { rest = rest[..rest.len() - 1] }
+        if !rest.is_empty() && rest != "." { shown = rest.to_owned() }
+    }
     if coding.is_dir(path) && !shown.ends_with("/") { shown.push("/") }
     if shown.contains(" ") { "@\"$shown\"" } else { "@$shown" }
 }

@@ -28,6 +28,7 @@ test "dropped file mentions match the file menu" {
         std.sys.Fs.make_dir_all("$cwd/src")?
         assert file_mention(cwd, "$cwd/src") == "@src/"
         assert file_mention(cwd, "$cwd/a b.rs") == "@\"a b.rs\""
+        assert file_mention(cwd, "$cwd/src/.") == "@src/" && file_mention(cwd, "$cwd/src//") == "@src/"
         assert file_mention("$cwd/src", "$cwd/x.rs") == "@$cwd/x.rs"
     }
 }
