@@ -20,7 +20,7 @@ if [ ! -x "$folder/blood" ]; then
     temporary=$(mktemp -d)
     trap 'rm -rf "$temporary"' EXIT
     archive=$temporary/blood.tar.gz
-    curl --proto '=https' --tlsv1.2 -fsSL --retry 3 -o "$archive" \
+    curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors -o "$archive" \
         "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-$host.tar.gz"
     if command -v sha256sum >/dev/null; then actual=$(sha256sum "$archive"); else actual=$(shasum -a 256 "$archive"); fi
     [ "${actual%% *}" = "$digest" ] || { echo "the archive of Blood $version for $host has the digest ${actual%% *}, expected $digest" >&2; exit 1; }
