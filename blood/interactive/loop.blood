@@ -149,7 +149,7 @@ priv fn App.keep_time(mut app: App, x: Ctx, mut pace: Pace, now: u64) needs { st
 
 /// Tells the terminal and its host how things stand, and draws when it is time. Answers when the
 /// loop has to look again although nothing happened.
-priv fn Console.refresh(mut c: Console, mut app: App, mut pace: Pace, x: Ctx, hosts: parts.TerminalHosts) -> Option<u64> needs { RunIo } fails { tui.TerminalError } {
+pub fn Console.refresh(mut c: Console, mut app: App, mut pace: Pace, x: Ctx, hosts: parts.TerminalHosts) -> Option<u64> needs { RunIo } fails { tui.TerminalError } {
     let now = std.sync.wait_clock_ns()
     let status = app.status(x.session)
     if x.session.is_running() { app.notifications.started() }

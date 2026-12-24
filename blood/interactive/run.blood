@@ -20,7 +20,7 @@ priv const SPINNER_NS: u64 = 80_000_000
 priv const MESSAGES_PER_TURN: u64 = 256
 
 /// The terminal with what is needed to read and to write it.
-priv struct Console {
+pub struct Console {
     /// `.None` once the terminal is given back.
     raw: Option<tui.RawMode>
     terminal: tui.Terminal
@@ -146,12 +146,12 @@ priv fn run_console(mut c: Console, args: cmdline.Args, env: ai.Environment, cwd
     editor.placeholder = "Ask anything. / for commands, @ for files, ! for shell."
     let notifications = parts.Notifications.from_env(env)
     let made = std.sync.Channel.new<Result<modes.Startup, ai.Error>>(1)
-    let started = StartResult.Quit
-    scope {
+    let started = scope {
         let maker = fork { make_session(made, args, env, cwd) }
-        started = type_ahead(mut c, mut editor, mut notifications, made)
-        if !(started is .Ready { .. }) { std.tasks.scope_token().cancel() }
+        let how = type_ahead(mut c, mut editor, mut notifications, made)
+        if !(how is .Ready { .. }) { std.tasks.scope_token().cancel() }
         maker.join_ok()
+        how
     }
     let result: Result<(), ai.Error> = match move started {
         .Quit => .Ok(())
@@ -199,22 +199,25 @@ priv fn make_session(made: std.sync.Channel<Result<modes.Startup, ai.Error>>, ar
 
 /// Shows the editor and takes keys until the session is made.
 priv fn type_ahead(mut c: Console, mut editor: tui.Editor, mut notifications: parts.Notifications, made: std.sync.Channel<Result<modes.Startup, ai.Error>>) -> StartResult needs { RunIo } {
-    let theme = tui.Theme.dark()
     if (try c.terminal.set_activity(true, 0)) is .Err(e) { return .Failed(terminal_error(e)) }
     let ready = made.with_receiver { rx => c.slot.chan(rx) }
+    let result = c.await_session(mut editor, mut notifications, ready)
+    let late = c.slot.remove_chan(move ready)
+    if move late is .Some(item) { if move item is .Ok(s) { s.release() } }
+    result
+}
+
+priv fn Console.await_session(mut c: Console, mut editor: tui.Editor, mut notifications: parts.Notifications, ready: std.sync.ChanSource<Result<modes.Startup, ai.Error>>) -> StartResult needs { RunIo } {
+    let theme = tui.Theme.dark()
     let submits = false
     let dirty = true
     let render_at: u64 = 0
-    let result = StartResult.Quit
     loop {
         let now = std.sync.wait_clock_ns()
         if dirty && !c.resize.is_pending() && (now >= render_at || !c.has_input()) {
             let size = c.resize.accepted
             let written = try tui.write_terminal(c.renderer.render_frame(provisional_rows(mut editor, theme, size.width), size.width, size.height))
-            if written is .Err(e) {
-                result = .Failed(terminal_error(e))
-                break
-            }
+            if written is .Err(e) { return .Failed(terminal_error(e)) }
             dirty = false
             render_at = std.sync.wait_clock_ns() + FRAME_NS
         }
@@ -224,11 +227,10 @@ priv fn type_ahead(mut c: Console, mut editor: tui.Editor, mut notifications: pa
         let woken = std.sync.wait_any(mut c.slot, sources[..if c.keys_ended { 2 } else { 3 }], deadline) ?? break
         now = std.sync.wait_clock_ns()
         if c.slot.chan_recv(ready) is .Ok(startup) {
-            result = match move startup {
+            return match move startup {
                 .Ok(s) => .Ready { startup: s, submits }
                 .Err(error) => .Failed(error)
             }
-            break
         }
         if c.check_window(woken == .Some(1), now) {
             dirty = true
@@ -247,9 +249,7 @@ priv fn type_ahead(mut c: Console, mut editor: tui.Editor, mut notifications: pa
         }
         if quits { break }
     }
-    let late = c.slot.remove_chan(move ready)
-    if move late is .Some(item) { if move item is .Ok(s) { s.release() } }
-    result
+    .Quit
 }
 
 /// The frame before the session is there.
@@ -277,23 +277,26 @@ priv struct FirstState {
 priv fn with_session(mut c: Console, engine: coding.Engine, desk: Desk, x: Ctx, move first: FirstState, move editor: tui.Editor, move notifications: parts.Notifications, hosts: parts.TerminalHosts) -> Result<(), ai.Error> needs { RunIo } {
     let result: Result<(), ai.Error> = .Ok(())
     provide { coding.Provider.Live(engine.client), agent.Tools.None, SessionServers(desk.mcp.session, engine.client), Screen(desk) } {
-        x.session.live(x.engine) {
-            scope {
-                // Closes idle WebSockets, and keeps the runs of Cursor alive that wait for a tool.
-                let upkeep = fork { x.engine.client.upkeep() }
-                let work = fork { x.desk.serve(x.session, x.engine) }
-                let search_ = fork { x.files.run() }
-                result = drive(mut c, x, first, editor.clone(), notifications.clone(), hosts)
-                // The user gets the terminal back before the last work has ended.
-                c.leave()
-                if result is .Ok(_) { say_goodbye(x) }
-                x.desk.close()
-                x.files.close()
-                upkeep.cancel()
-                work.join_ok()
-                search_.join_ok()
-            }
+        let ended = core.Cancel.new()
+        scope {
+            // Closes idle WebSockets, and keeps the runs of Cursor alive that wait for a tool.
+            let upkeep = fork { x.engine.client.upkeep() }
+            let life = fork { x.session.live(x.engine) { let _ = ended.wait() } }
+            let work = fork { x.desk.serve(x.session, x.engine) }
+            let search_ = fork { x.files.run() }
+            result = drive(mut c, x, first, move editor, move notifications, hosts)
+            // The user gets the terminal back before the last work has ended.
+            c.leave()
+            if result is .Ok(_) { say_goodbye(x) }
+            ended.cancel()
+            x.desk.close()
+            x.files.close()
+            upkeep.cancel()
+            work.join_ok()
+            search_.join_ok()
+            life.join_ok()
         }
+        ended.release()
     }
     result
 }
