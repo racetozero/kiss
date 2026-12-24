@@ -60,11 +60,16 @@ pub layer Provider.Failover(client: ai.Client, registry: ai.Registry): Provider 
                     continue
                 }
             }
-            if start is .Some(m) { emit(.Start(m)) }
-            if failed_first { emit(.Error { reason: message.stop_reason, message }) }
+            emit_held(start, message, failed_first, emit)
             return message
         }
     }
+}
+
+/// Hands over the events that were held back.
+priv fn emit_held(start: Option<ai.AssistantMessage>, message: ai.AssistantMessage, failed: bool, emit: ai.Event -> ()) {
+    if start is .Some(m) { emit(.Start(m)) }
+    if failed { emit(.Error { reason: message.stop_reason, message }) }
 }
 
 /// The credential of the next account when `message` is a rate limit of the one that was used.

@@ -6,7 +6,8 @@ test "frontmatter split" {
     assert header == .Some("name: x") && body == "body here"
     let (none, all) = split_front_matter("no frontmatter")
     assert none is .None && all == "no frontmatter"
-    assert split_front_matter("---\r\na: b\r\n---").0 == .Some("a: b")
+    // The Rust build keeps the carriage return here too, and YAML takes it as a line break.
+    assert split_front_matter("---\r\na: b\r\n---").0 == .Some("a: b\r")
 }
 
 /// The name, the description and the flag of a header.

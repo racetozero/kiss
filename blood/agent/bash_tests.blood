@@ -21,7 +21,7 @@ test "bounded output matches full truncation and spill" {
                         at = end
                     }
                     finish_output(mut o)
-                    let expected = truncate_tail(std.text.from_utf8_lossy(bytes), DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
+                    let expected = core.truncate_tail(std.text.from_utf8_lossy(bytes), core.DEFAULT_MAX_LINES, core.DEFAULT_MAX_BYTES)
                     let seen = shown(o)
                     let path = o.path.clone()
                     let bounded = o.tail.len() <= TAIL_ROOM
@@ -64,7 +64,7 @@ test "large command preserves full output on disk" {
         std.sys.Fs.remove(path) ?? ()
         assert full.len() == 70_005
         assert full.ends_with("\nend\n")
-        let expected = truncate_tail(full, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
+        let expected = core.truncate_tail(full, core.DEFAULT_MAX_LINES, core.DEFAULT_MAX_BYTES)
         assert if r.details.get("truncation") is .Some(t) { t.to_owned() == expected.to_json() } else { false }
         assert r.output_text() == "end\n\n\n[Showing lines 2-3 of 3 (50.0KB limit). Full output: $path]"
     }
@@ -76,7 +76,7 @@ test "long line before blank lines shows its end and size" {
         std.sys.Fs.remove(r.details.get_str("fullOutputPath") ?? "") ?? ()
         let text = r.output_text()
         assert text.starts_with("0000")
-        assert text.contains("of line 1 (line is ${format_size(70_000)}).")
+        assert text.contains("of line 1 (line is ${core.format_size(70_000)}).")
     }
 }
 

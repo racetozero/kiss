@@ -6,7 +6,7 @@ priv const READ_CHUNK: u64 = 65_536
 priv const READ_SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)"},"offset":{"type":"number","description":"Line number to start reading from (1-indexed)"},"limit":{"type":"number","description":"Maximum number of lines to read"}},"required":["path"]}"#
 
 pub fn read_spec() -> ToolSpec {
-    ToolSpec.new("read", "Read the contents of a file. Supports text files and images (jpg, png, gif, webp). Images are sent as attachments. For text files, output is truncated to $DEFAULT_MAX_LINES lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.", READ_SCHEMA)
+    ToolSpec.new("read", "Read the contents of a file. Supports text files and images (jpg, png, gif, webp). Images are sent as attachments. For text files, output is truncated to ${core.DEFAULT_MAX_LINES} lines or ${core.DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.", READ_SCHEMA)
 }
 
 /// Models send `null` for a member that they mean to leave out.
@@ -78,7 +78,7 @@ priv fn pick_lines(mut p: Pieces, start: u64, wanted: u64) -> Picked needs { std
     let size: u64 = 0
     let ends_with_break = false
     while p.fill()? {
-        if out.lines >= wanted || out.lines > DEFAULT_MAX_LINES || size > DEFAULT_MAX_BYTES {
+        if out.lines >= wanted || out.lines > core.DEFAULT_MAX_LINES || size > core.DEFAULT_MAX_BYTES {
             out.has_more = true
             break
         }
@@ -97,7 +97,7 @@ priv fn pick_lines(mut p: Pieces, start: u64, wanted: u64) -> Picked needs { std
         out.lines += 1
     }
     if !out.has_more && ends_with_break {
-        if out.lines >= wanted || out.lines > DEFAULT_MAX_LINES || size > DEFAULT_MAX_BYTES {
+        if out.lines >= wanted || out.lines > core.DEFAULT_MAX_LINES || size > core.DEFAULT_MAX_BYTES {
             out.has_more = true
         } else {
             text.push_byte('\n')
@@ -135,24 +135,24 @@ priv fn read_open(mut p: Pieces, path: str, call: Call) -> ToolResult needs { st
     if detect_image_mime(p.buf.view_of()) is .Some(mime) { return read_image(mut p, path, mime)? }
     if call.cancel.is_cancelled() { fail ai.Error.new("Read cancelled") }
 
-    let picked = pick_lines(mut p, start, limit ?? DEFAULT_MAX_LINES + 1) catch { e => fail ai.Error.new(ai.io_text(e)) }
+    let picked = pick_lines(mut p, start, limit ?? core.DEFAULT_MAX_LINES + 1) catch { e => fail ai.Error.new(ai.io_text(e)) }
     if picked.lines == 0 && !picked.has_more {
         fail ai.Error.new("Offset ${number ?? 1} is beyond end of file (${picked.total} lines total)")
     }
     let first = start + 1
-    let cut = truncate_head(picked.text, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
+    let cut = core.truncate_head(picked.text, core.DEFAULT_MAX_LINES, core.DEFAULT_MAX_BYTES)
     if cut.first_line_exceeds_limit {
-        let size = format_size(picked.text.find("\n") ?? picked.text.len())
+        let size = core.format_size(picked.text.find("\n") ?? picked.text.len())
         return ToolResult {
             details: cut_details(cut)
-            ..ToolResult.text("[Line $first is $size, exceeds ${format_size(DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '${first}p' $path | head -c $DEFAULT_MAX_BYTES]")
+            ..ToolResult.text("[Line $first is $size, exceeds ${core.format_size(core.DEFAULT_MAX_BYTES)} limit. Use bash: sed -n '${first}p' $path | head -c ${core.DEFAULT_MAX_BYTES}]")
         }
     }
     let text = cut.content.clone()
     if cut.is_truncated() {
         let last = first + cut.output_lines - 1
         text.push("\n\n[Showing lines $first-$last")
-        if cut.truncated_by is .Some(.Bytes) { text.push(" (${format_size(DEFAULT_MAX_BYTES)} limit)") }
+        if cut.truncated_by is .Some(.Bytes) { text.push(" (${core.format_size(core.DEFAULT_MAX_BYTES)} limit)") }
         text.push(". Use offset=${last + 1} to continue.]")
         return ToolResult { details: cut_details(cut), ..ToolResult.text(text) }
     }
@@ -160,7 +160,7 @@ priv fn read_open(mut p: Pieces, path: str, call: Call) -> ToolResult needs { st
     ToolResult.text(text)
 }
 
-priv fn cut_details(t: Truncation) -> core.Json {
+priv fn cut_details(t: core.Truncation) -> core.Json {
     let v = core.Json.object()
     v.set("truncation", t.to_json())
     v

@@ -10,7 +10,7 @@ priv const SPILL_CHUNK: u64 = 65_536
 
 /// `BashOutput.tail` grows to this size and is then cut back, so that a long output moves each
 /// byte once and not once for each piece.
-priv const TAIL_ROOM: u64 = 4 * DEFAULT_MAX_BYTES
+priv const TAIL_ROOM: u64 = 4 * core.DEFAULT_MAX_BYTES
 
 priv const BASH_SCHEMA: str = r#"{"type":"object","properties":{"command":{"type":"string","description":"Command to execute in the shell specified in this tool's description"},"timeout":{"type":"number","description":"Timeout in seconds (optional, no default timeout)"},"cwd":{"type":"string","description":"Working directory (optional, defaults to the session directory)"}},"required":["command"]}"#
 
@@ -21,7 +21,7 @@ pub fn bash_spec(shell: Shell) -> ToolSpec {
         "cmd" => "Use cmd.exe syntax. Do not use POSIX shell or PowerShell syntax."
         _ => "Use POSIX shell syntax."
     }
-    ToolSpec.new("bash", "Execute shell commands using ${shell.path} in the current working directory. $syntax Returns stdout and stderr. Output is truncated to last $DEFAULT_MAX_LINES lines or ${DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.", BASH_SCHEMA)
+    ToolSpec.new("bash", "Execute shell commands using ${shell.path} in the current working directory. $syntax Returns stdout and stderr. Output is truncated to last ${core.DEFAULT_MAX_LINES} lines or ${core.DEFAULT_MAX_BYTES / 1024}KB (whichever is hit first). If truncated, full output is saved to a temp file. Optionally provide a timeout in seconds.", BASH_SCHEMA)
 }
 
 /// The output of a command as text: the end of it, the counts for all of it, and the file with the
@@ -82,7 +82,7 @@ priv fn append_output(mut o: BashOutput, piece: [u8]) needs { std.sys.Fs, std.sy
     }
     if o.file is .Some(_) {
         if o.unsaved.len() >= SPILL_CHUNK { save(mut o) }
-    } else if o.save_error is .None && (o.total_bytes + (if o.partial.is_empty() { 0 } else { 3 }) > DEFAULT_MAX_BYTES || o.breaks >= DEFAULT_MAX_LINES) {
+    } else if o.save_error is .None && (o.total_bytes + (if o.partial.is_empty() { 0 } else { 3 }) > core.DEFAULT_MAX_BYTES || o.breaks >= core.DEFAULT_MAX_LINES) {
         open_output_file(mut o)
         save(mut o)
     }
@@ -129,7 +129,7 @@ priv fn record_text(mut o: BashOutput, b: [u8]) {
         o.tail.clear()
         o.tail.push_bytes(b[b.len() - TAIL_ROOM..])
     } else {
-        if o.tail.len() + b.len() > TAIL_ROOM { o.tail.consume(o.tail.len().saturating_sub(DEFAULT_MAX_BYTES + 8)) }
+        if o.tail.len() + b.len() > TAIL_ROOM { o.tail.consume(o.tail.len().saturating_sub(core.DEFAULT_MAX_BYTES + 8)) }
         o.tail.push_bytes(b)
     }
 }
@@ -189,13 +189,13 @@ priv fn finish_output(mut o: BashOutput) needs { std.sys.Fs } {
     set_file(mut o, .None)
 }
 
-/// What is shown of the output: the same as [[truncate_tail]] of all of it.
-priv fn shown(o: BashOutput) -> Truncation {
+/// What is shown of the output: the same as [[core.truncate_tail]] of all of it.
+priv fn shown(o: BashOutput) -> core.Truncation {
     let b = o.tail.view_of()
     let from: u64 = 0
     let is_cut_line = false
-    if b.len() > DEFAULT_MAX_BYTES + 1 {
-        from = b.len() - DEFAULT_MAX_BYTES - 1
+    if b.len() > core.DEFAULT_MAX_BYTES + 1 {
+        from = b.len() - core.DEFAULT_MAX_BYTES - 1
         while from < b.len() && b[from] & 0xc0 == 0x80 { from += 1 }
         is_cut_line = b[from - 1] != '\n'
     }
@@ -208,11 +208,11 @@ priv fn shown(o: BashOutput) -> Truncation {
         }
     }
     let text = std.text.from_utf8_lossy(b[from..])
-    let t = truncate_tail(text, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES)
+    let t = core.truncate_tail(text, core.DEFAULT_MAX_LINES, core.DEFAULT_MAX_BYTES)
     t.total_lines = o.breaks + 1
     t.total_bytes = o.total_bytes
     t.last_line_partial = is_cut_line
-    t.truncated_by = if t.output_lines < t.total_lines || t.output_bytes < t.total_bytes { .Some(limit_after(t.output_lines, DEFAULT_MAX_LINES)) } else { .None }
+    t.truncated_by = if t.output_lines < t.total_lines || t.output_bytes < t.total_bytes { .Some(core.limit_after(t.output_lines, core.DEFAULT_MAX_LINES)) } else { .None }
     t
 }
 
@@ -280,9 +280,9 @@ priv fn report(o: BashOutput, ended: Result<ShellResult, ai.Error>, timeout: Opt
         if t.last_line_partial {
             // Only blank lines can follow the cut line.
             let size = if o.last_line_has_text { o.last_line_bytes } else { o.text_line_bytes }
-            text.push("\n\n[Showing last ${format_size(t.output_bytes)} of line $first (line is ${format_size(size)}). $saved]")
+            text.push("\n\n[Showing last ${core.format_size(t.output_bytes)} of line $first (line is ${core.format_size(size)}). $saved]")
         } else {
-            let limit = if t.truncated_by is .Some(.Lines) { "" } else { " (${format_size(DEFAULT_MAX_BYTES)} limit)" }
+            let limit = if t.truncated_by is .Some(.Lines) { "" } else { " (${core.format_size(core.DEFAULT_MAX_BYTES)} limit)" }
             text.push("\n\n[Showing lines $first-${t.total_lines} of ${t.total_lines}$limit. $saved]")
         }
     }

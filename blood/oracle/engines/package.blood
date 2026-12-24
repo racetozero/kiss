@@ -1,0 +1,8 @@
+/// Answers the requests of `oracle/rust-engines` from the Blood engines, one JSON line for each.
+Package {
+    name: "oracle.engines"
+    entry: "oracle.engines.main"
+    caps: [.Stdio, .Env, .Fs, .Scheduler]
+    ffi: Ffi {}
+    deps: [Dep { name: "core" }, Dep { name: "rx" }, Dep { name: "schema" }, Dep { name: "search", caps: [.Env, .Fs, .Scheduler], allow_ffi: true }, Dep { name: "textdiff" }]
+}

@@ -1,6 +1,6 @@
 /// The limits on tool output, 2000 lines or 50 KiB, whichever comes first. A line is never cut,
 /// except the last one of a tail that is over the byte limit by itself.
-namespace agent
+namespace core
 
 pub const DEFAULT_MAX_LINES: u64 = 2000
 pub const DEFAULT_MAX_BYTES: u64 = 51_200
@@ -14,7 +14,7 @@ pub const EXTERNAL_MAX_BYTES: u64 = 100_000
 pub enum TruncatedBy { Lines, Bytes }
 
 /// The limit that applies when `lines` output lines reached `max_lines`.
-priv fn limit_after(lines: u64, max_lines: u64) -> TruncatedBy { if lines >= max_lines { .Lines } else { .Bytes } }
+pub fn limit_after(lines: u64, max_lines: u64) -> TruncatedBy { if lines >= max_lines { .Lines } else { .Bytes } }
 
 @derive(Eq)
 pub struct Truncation {
@@ -32,18 +32,18 @@ pub struct Truncation {
 pub fn Truncation.is_truncated(t: Truncation) -> bool { t.truncated_by is .Some(_) }
 
 /// The object that tools put into their details.
-pub fn Truncation.to_json(t: Truncation) -> core.Json {
-    let v = core.Json.object()
+pub fn Truncation.to_json(t: Truncation) -> Json {
+    let v = Json.object()
     v.set_str("content", t.content)
     v.set("truncated", .Bool(t.is_truncated()))
     v.set("truncatedBy", match t.truncated_by {
         .None => .Null
-        .Some(by) => core.Json.str(if by is .Lines { "lines" } else { "bytes" })
+        .Some(by) => Json.str(if by is .Lines { "lines" } else { "bytes" })
     })
-    v.set("totalLines", core.Json.from_u64(t.total_lines))
-    v.set("totalBytes", core.Json.from_u64(t.total_bytes))
-    v.set("outputLines", core.Json.from_u64(t.output_lines))
-    v.set("outputBytes", core.Json.from_u64(t.output_bytes))
+    v.set("totalLines", Json.from_u64(t.total_lines))
+    v.set("totalBytes", Json.from_u64(t.total_bytes))
+    v.set("outputLines", Json.from_u64(t.output_lines))
+    v.set("outputBytes", Json.from_u64(t.output_bytes))
     v.set("lastLinePartial", .Bool(t.last_line_partial))
     v.set("firstLineExceedsLimit", .Bool(t.first_line_exceeds_limit))
     v

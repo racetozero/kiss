@@ -50,6 +50,8 @@ Package {
     name: "agent"
     deps: [
         Dep { name: "core" }
+        Dep { name: "schema" }
+        Dep { name: "textdiff" }
         Dep { name: "net", caps: [.Clock, .Random, .Net, .Scheduler, .Env], allow_ffi: true }
         Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
     ]

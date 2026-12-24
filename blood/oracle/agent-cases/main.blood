@@ -30,11 +30,11 @@ fn text_case(row: str) needs { std.sys.Stdio } {
     let text = case.get_str("text") ?? ""
     let lines = case.get_u64("lines") ?? 0
     let bytes = case.get_u64("bytes") ?? 0
-    line(agent.truncate_head(text, lines, bytes).to_json().dump())
-    line(agent.truncate_tail(text, lines, bytes).to_json().dump())
-    let (cut, is_cut) = agent.truncate_line(text, lines)
+    line(core.truncate_head(text, lines, bytes).to_json().dump())
+    line(core.truncate_tail(text, lines, bytes).to_json().dump())
+    let (cut, is_cut) = core.truncate_line(text, lines)
     line("${core.Json.str(cut).dump()} $is_cut")
-    line(agent.format_size(bytes * 37))
+    line(core.format_size(bytes * 37))
 }
 
 /// The name of an output file is random, and its directory belongs to the machine.

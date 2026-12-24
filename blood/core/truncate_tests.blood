@@ -1,4 +1,4 @@
-namespace agent
+namespace core
 
 test "head no truncation" {
     let r = truncate_head("a\nb\nc", 10, 100)
