@@ -1,0 +1,115 @@
+namespace oracle.workflow
+
+/// One request as the runner saw it, ready to print.
+priv struct Asked { index: u32, line: str }
+
+/// Answers by the words of the prompt, so that a script can ask for each kind of outcome.
+priv struct Runner { seen: Mutex<Vec<Asked>> }
+
+impl workflow.AgentRunner for Runner {
+    fn run_agent(r: Self, request: workflow.AgentRequest, cancel: core.Cancel) -> workflow.AgentOutcome {
+        let prompt = request.prompt
+        let line = "asked ${request.index} ${quoted(prompt)} label ${maybe(request.label)} phase ${quoted(request.phase)}"
+        line.push(" model ${maybe(request.model)} effort ${maybe(request.effort)}")
+        line.push(" schema ${if request.schema is .Some(s) { s.dump() } else { "null" }}")
+        line.push(" timeout ${if request.timeout_ms is .Some(ms) { "$ms" } else { "null" }}")
+        let attempt: u64 = 0
+        r.seen.with { mut seen =>
+            seen.push(Asked { index: request.index, line: line.clone() })
+            for a in seen { if a.index == request.index { attempt += 1 } }
+        }
+        if cancel.is_cancelled() || prompt.starts_with("stop") { return .Stopped }
+        if prompt.starts_with("json ") {
+            return try { .Done(core.parse_json(prompt[5..])?) } catch { e => .Failed("$e") }
+        }
+        if prompt.starts_with("fail") || prompt.starts_with("flaky") && attempt < 3 { return .Failed("failed on attempt $attempt") }
+        if prompt.starts_with("long ") {
+            let word = prompt[5..].clone()
+            return .Done(.Str(word.repeat(3000)))
+        }
+        .Done(.Str("answer to $prompt"))
+    }
+    fn tokens_used(r: Self, index: u32) -> u64 { index.to_u64() * 10 + 1 }
+}
+
+priv fn quoted(s: str) -> str { core.Json.str(s).dump() }
+priv fn maybe(s: Option<str>) -> str { if s is .Some(text) { quoted(text) } else { "null" } }
+priv fn list(items: Vec<str>) -> str { "[${std.text.join([quoted(x) for x in items], ",")}]" }
+
+priv fn print_snapshot(mut out: str, end: workflow.RunSnapshot) {
+    let active = if end.active_phase() is .Some(p) { quoted(p.title) } else { "null" }
+    out.push("end ${end.status.label()} tokens ${end.tokens} agents ${end.finished_agents()}/${end.total_agents()}")
+    out.push(" active $active error ${maybe(end.error)} log ${list(end.log)}\n")
+    for p in end.phases {
+        out.push("phase ${quoted(p.title)} tokens ${p.tokens}\n")
+        for a in p.agents {
+            out.push("agent ${a.id} ${quoted(a.label)} ${a.status.label()} ${a.tokens} ${quoted(a.prompt)} ${maybe(a.result)} ${maybe(a.error)}\n")
+        }
+    }
+}
+
+priv fn run_case(mut out: str, options: core.Json, source: str) needs { std.tasks.Tasks } {
+    let script = workflow.Script.parse(source) catch { e => {
+        out.push("refused $e\n${e.render(source)}\n")
+        return
+    } }
+    out.push("meta ${quoted(script.meta.name)} ${quoted(script.meta.description)} ${list(script.phases)}")
+    out.push(" agents ${if script.estimated_agents is .Some(n) { "$n" } else { "null" }}\n")
+    let limits = workflow.Limits {
+        max_concurrency: options.get_u64("concurrency") ?? 1
+        max_agents: (options.get_u64("agents") ?? 1000).to_u32()
+        max_fanout: options.get_u64("fanout") ?? 4096
+        max_steps: options.get_u64("steps") ?? 50_000_000
+    }
+    let args: core.Json = if options.get("args") is .Some(given) { given.to_owned() } else { .Null }
+    let w = workflow.Workflow.new(move script, move args, "/repo", limits)
+    if options.get_bool("stopped") ?? false { w.state.stop() }
+    let runner = Runner { seen: Mutex.new([]) }
+    try { out.push("result ${w.run(runner)?.dump()}\n") } catch { e => out.push("failed $e\n") }
+    let Runner { seen } = move runner
+    let asked = Mutex.into_inner(move seen)
+    // Several workers may start agents in any order, so requests are shown by number.
+    asked.sort_by { a, b => a.index.cmp(b.index) }
+    for a in asked { out.push("${a.line}\n") }
+    let end = w.state.snapshot()
+    end.with { s => print_snapshot(mut out, s) }
+    Shared.release(move end)
+    workflow.Workflow.release(move w)
+}
+
+/// Every character outside ASCII whose lower or upper form differs from itself.
+priv fn print_mapping(mut out: str) {
+    for c in 0x80u32..0x110000 {
+        if c >= 0xD800 && c <= 0xDFFF { continue }
+        let s = std.text.from_scalar(c)
+        let lower = workflow.to_lower(s)
+        let upper = workflow.to_upper(s)
+        if lower != s || upper != s { out.push("${std.text.fmt_hex_u64(c.to_u64(), 0)} $lower $upper\n") }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let out = ""
+    let args = std.os.args()
+    if args.len() > 0 && args[0] == "mapping" {
+        print_mapping(mut out)
+    } else {
+        let input = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut input)? > 0 {}
+        let text = std.text.from_utf8_lossy(input)
+        provide { std.tasks.PoolTasks } {
+            let from = (try text.find("\n=== ")).ok() ?? text.len()
+            while from < text.len() {
+                let end = (try text.find_from("\n=== ", from + 1)).ok() ?? text.len()
+                let case: view str = text[from + 5..end]
+                let line = (try case.find("\n")).ok() ?? case.len()
+                let space = (try case[..line].find(" ")).ok() ?? line
+                out.push("=== ${case[..space]}\n")
+                let options: core.Json = if space < line { core.parse_json(case[space + 1..line]) ?? .Null } else { .Null }
+                run_case(mut out, options, case[if line < case.len() { line + 1 } else { line }..])
+                from = end
+            }
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}

@@ -1,0 +1,49 @@
+/// Script errors that a model can act on: a position, a message, and help.
+namespace workflow
+
+@derive(Eq)
+pub struct Diagnostic {
+    pub line: u32
+    pub column: u32
+    pub message: str
+    pub help: Option<str> = .None
+}
+
+/// The error with the offending source line and a caret.
+///
+/// This block is what the `run_workflow` tool returns to the model when a script does not parse,
+/// so it names both the problem and a supported alternative.
+pub fn Diagnostic.render(d: Diagnostic, source: str) -> str {
+    let out = "workflow script error at line ${d.line}, column ${d.column}\n\n"
+    if line_at(source, d.line) is .Some(text) {
+        let gutter = ""
+        for _ in std.text.decimal_len(d.line.to_u64())..4 { gutter.push(" ") }
+        gutter.push("${d.line} | ")
+        out.push("$gutter$text\n")
+        for _ in 1..gutter.len() + d.column.to_u64() { out.push(" ") }
+        out.push("^\n")
+    }
+    out.push(d.message)
+    if d.help is .Some(help) { out.push("\nhelp: $help") }
+    out
+}
+
+/// Line `n`, counted from one, without its line end.
+priv fn line_at(source: str, n: u32) -> Option<view str> {
+    let from: u64 = 0
+    for _ in 1..n {
+        from = (try source.find_from("\n", from)).ok() ?? return .None
+        from += 1
+    }
+    if from >= source.len() { return .None }
+    let end = (try source.find_from("\n", from)).ok() ?? return .Some(source[from..])
+    if end > from && source.byte(end - 1) == '\r' { end -= 1 }
+    .Some(source[from..end])
+}
+
+impl std.Show for Diagnostic {
+    fn show(d: Self, mut s: str) {
+        s.push("line ${d.line}:${d.column}: ${d.message}")
+        if d.help is .Some(help) { s.push(" (help: $help)") }
+    }
+}

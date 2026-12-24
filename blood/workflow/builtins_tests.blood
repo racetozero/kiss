@@ -1,0 +1,48 @@
+namespace workflow
+
+priv fn bounds(args: Vec<Value>) -> (u64, u64) { slice_bounds(args, 5) }
+
+test "slice bounds handle offsets from the end" {
+    assert bounds([]) == (0, 5)
+    assert bounds([.Number(1.0)]) == (1, 5)
+    assert bounds([.Number(1.0), .Number(3.0)]) == (1, 3)
+    assert bounds([.Number(-2.0)]) == (3, 5)
+    // An end before the start yields an empty range rather than a panic.
+    assert bounds([.Number(4.0), .Number(1.0)]) == (4, 4)
+    // An offset past the end is clamped.
+    assert bounds([.Number(99.0)]) == (5, 5)
+}
+
+test "parse leading number stops at the first other character" {
+    assert parse_leading_number("42abc", true) == 42.0
+    assert parse_leading_number("  -7 ", true) == -7.0
+    assert parse_leading_number("3.9", true) == 3.0
+    assert parse_leading_number("3.9", false) == 3.9
+    assert parse_leading_number("abc", true).is_nan()
+}
+
+test "a long agent answer is shortened for the progress view" {
+    let shown = summarize(.Str("x".repeat(9000)))
+    assert shown.ends_with("… truncated")
+    assert shown.char_count() < 4100
+}
+
+/// Options read from a JSON object, or the message that refuses it.
+priv fn options_from(json: str) -> Result<AgentOptions, str> {
+    let h = empty_heap()
+    let v = h.from_json(core.parse_json(json) ?? .Null)
+    try { .Ok(read_options(h, v)?) } catch { Fault { message } => .Err(message) }
+}
+
+test "unknown agent options are rejected by name" {
+    let message = if options_from(r#"{"labell": "x"}"#) is .Err(m) { m } else { "" }
+    assert message.contains("`labell` is not an option")
+    assert message.contains("timeoutMs")
+}
+
+test "agent options are read from an object" {
+    let .Ok(read) = options_from(r#"{"label": "audit a.rs", "model": "sonnet", "retries": 2}"#) else { fail std.NotFound {} }
+    assert read.label == .Some("audit a.rs")
+    assert read.model == .Some("sonnet")
+    assert read.retries == 2
+}

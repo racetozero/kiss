@@ -1,0 +1,88 @@
+/// The parsed script, stored as a flat arena.
+///
+/// Nodes live in vectors and refer to each other by index rather than through boxes, so they sit
+/// together in memory and cost no allocation each.
+namespace workflow
+
+/// A run of entries in [[Ast.lists]].
+@derive(Copy)
+pub struct Span { pub start: u32 = 0, pub len: u32 = 0 }
+
+@derive(Copy)
+pub enum UnOp { Not, Negate }
+
+@derive(Copy)
+pub enum BinOp { Add, Subtract, Multiply, Divide, Remainder, Equal, NotEqual, Less, LessOrEqual, Greater, GreaterOrEqual }
+
+@derive(Copy)
+pub enum LogOp { And, Or, NullCoalesce }
+
+/// Numbers in a payload are indexes: of an expression, a name, a text or a function.
+@derive(Copy)
+pub enum Expr {
+    Null
+    Bool(bool)
+    Number(f64)
+    Text(u32)
+    /// Pairs of a tag and an index: [[CHUNK]] with a text, or [[HOLE]] with an expression.
+    Template(Span)
+    Name(u32)
+    Array(Span)
+    /// Pairs of a field name and an expression.
+    Object(Span)
+    Member { object: u32, name: u32 }
+    Index { object: u32, index: u32 }
+    Call { callee: u32, args: Span }
+    Arrow(u32)
+    Await(u32)
+    Unary { op: UnOp, operand: u32 }
+    Binary { op: BinOp, left: u32, right: u32 }
+    Logical { op: LogOp, left: u32, right: u32 }
+    Conditional { cond: u32, consequent: u32, alternate: u32 }
+    /// `new X(...)`. Parsed so that the evaluator can explain why constructors are unavailable,
+    /// naming `new Date()` in particular.
+    New(u32)
+}
+
+pub const CHUNK: u32 = 0
+pub const HOLE: u32 = 1
+
+@derive(Copy)
+pub enum Stmt {
+    Declare { name: u32, value: u32 }
+    Assign { target: u32, value: u32 }
+    Expr(u32)
+    If { cond: u32, consequent: Span, alternate: Span }
+    ForOf { name: u32, iterable: u32, body: Span }
+    While { cond: u32, body: Span }
+    Return(Option<u32>)
+    Break
+    Continue
+}
+
+@derive(Copy)
+pub enum FnBody {
+    /// `x => expression`
+    Expr(u32)
+    /// `x => { statements }`
+    Block(Span)
+}
+
+@derive(Copy)
+pub struct FnDef { pub params: Span, pub body: FnBody }
+
+pub struct Ast {
+    pub exprs: Vec<Expr>
+    /// The place of each expression, so that a runtime error can point at it.
+    pub expr_pos: Vec<Pos>
+    pub stmts: Vec<Stmt>
+    pub stmt_pos: Vec<Pos>
+    /// Backing storage for every list: array elements, arguments, blocks, parameters, fields.
+    pub lists: Vec<u32>
+    pub functions: Vec<FnDef>
+    pub names: Names
+    pub texts: Vec<str>
+}
+
+@inline
+pub fn Ast.list(a: Ast, span: Span) -> [u32] { a.lists.view_of()[span.start..span.start + span.len] }

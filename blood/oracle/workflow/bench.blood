@@ -1,0 +1,85 @@
+/// The three benchmarks of the Rust crate, with the same names, work and output line. Compare with
+/// `cargo test -p kiss-workflow --release -- --ignored --nocapture --test-threads=1`.
+namespace oracle.workflow.bench
+
+/// Answers instantly, so a measurement is evaluator time and nothing else.
+@derive(Copy)
+priv struct InstantRunner {}
+impl workflow.AgentRunner for InstantRunner {
+    fn run_agent(r: Self, request: workflow.AgentRequest, cancel: core.Cancel) -> workflow.AgentOutcome { .Done(.Str("ok")) }
+}
+
+/// A script of about 200 lines, the shape a model writes for a large task.
+priv fn representative_script() -> str {
+    let source = "export const meta = {\n  name: 'benchmark',\n  description: 'A representative workflow',\n  phases: [{ title: 'Discover' }, { title: 'Audit' }, { title: 'Report' }],\n}\n\n"
+    for round in 0u64..18 {
+        source.push("phase('Audit $round')\nconst found$round = await agent(`list the files in group $round`, {\n")
+        source.push("  schema: { type: 'object', required: ['files'] },\n})\nconst audits$round = await pipeline(\n  found$round.files,\n")
+        source.push("  file => agent(`audit $${file} in round $round`, { label: file }),\n)\nif (audits$round.length > 0) {\n")
+        source.push("  log(`round $round produced $${audits$round.length} findings`)\n}\n\n")
+    }
+    source.push("return 'done'\n")
+    source
+}
+
+/// Times `work` as the Rust helper `kiss_bench::measure` does and prints its line. A program argument picks one benchmark by name.
+priv fn measure(name: str, samples: u64, iterations: u64, label: str, work: () -> ()) needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let picked = std.os.args()
+    if picked.len() > 0 && picked[0] != name { return }
+    for _ in 0..std.num.min(iterations, 3) { work() }
+    let times: Vec<u64> = []
+    for _ in 0..samples {
+        let from = std.perf.now_ns()
+        for _ in 0..iterations { work() }
+        times.push((std.perf.now_ns() - from) / iterations)
+    }
+    times.sort()
+    let mean = times.fold(0u64, { sum, t => sum + t }) / samples
+    let p95 = times[std.num.min(samples * 95 / 100, samples - 1)]
+    std.sys.Stdio.write_out("KISS_BENCH\t$name\tmean_ns=$mean\tmedian_ns=${times[samples / 2]}\tp95_ns=$p95\tsamples=$samples\titerations=$iterations\twork=$label\n")?
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let source = representative_script()
+    measure("workflow_script_parse", 21, 200, "parse_200_line_script") {
+        assert (try workflow.Script.parse(source)).is_ok()
+    }?
+
+    let bench = "export const meta = { name: 'bench', description: 'Interpreter benchmark' }\nconst out = await pipeline(args, item => agent(`check $${item}`))\nreturn out.filter(Boolean).length"
+    let args = core.Json.array()
+    for i in 0i64..1000 { args.push(.Int(i)) }
+    provide { std.tasks.PoolTasks } {
+        // A second program argument sets how many agents run at once.
+        let given = std.os.args()
+        let limits = workflow.Limits.default()
+        if given.len() > 1 { limits.max_concurrency = std.num.parse_u64(given[1]) ?? limits.max_concurrency }
+        let answered: u64 = 0
+        measure("workflow_interpreter_1000_agents", 41, 1, "pipeline_over_1000_items_instant_runner") {
+            if (try workflow.Script.parse(bench)).ok() is .Some(script) {
+                let w = workflow.Workflow.new(script, args.clone(), "/repo", limits)
+                if (try w.run(InstantRunner {})).ok() is .Some(.Int(1000)) { answered += 1 }
+                workflow.Workflow.release(move w)
+            }
+        }?
+        assert answered == 0 || answered == 42
+    }
+
+    // The terminal rebuilds a snapshot once per change, so this is the per-frame cost of watching
+    // a large run.
+    let titles: Vec<str> = ["Discover", "Audit", "Verify", "Rank", "Report"]
+    let state = workflow.RunState.new(titles)
+    defer workflow.RunState.release(move state)
+    for title in titles {
+        state.set_phase(title)
+        for i in 0u32..100 {
+            state.register_agent(i, "$title agent $i", "prompt")
+            state.agent_started(i)
+            state.agent_finished(i, .Completed, .Some("a result"), .None, 1234)
+        }
+    }
+    measure("workflow_snapshot_500_agents", 21, 200, "rebuild_snapshot_5_phases_500_agents") {
+        // A change first, so each sample builds a snapshot rather than returning the cached one.
+        state.log("tick")
+        Shared.release(state.snapshot())
+    }?
+}
