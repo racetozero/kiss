@@ -1,0 +1,69 @@
+namespace oracle.highlight
+
+/// Usage: `highlight SAMPLES`, `highlight --exact SAMPLES` or `highlight --bench FILE LANGUAGE`.
+///
+/// `--exact` searches as syntect does, pattern by pattern, which must not change the output.
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let out = std.bytes.Bytes.new()
+    if args[0] == "--bench" {
+        bench(std.sys.Fs.read_text(args[1])?, args[2], if args.len() > 3 { 801 } else { 21 }, mut out)
+        std.sys.Stdio.write_out(out)?
+        return
+    }
+    let e = highlight.Engine.new()
+    if args[0] == "--exact" { e = highlight.Engine.new_exact() }
+    let b = std.sys.Fs.read(args[args.len() - 1])?
+    let items: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == 0 {
+            items.push(std.text.from_utf8_slice(b[from..i])?)
+            from = i + 1
+        }
+    }
+    for i in 0..items.len() / 2 {
+        for light in 0..2u64 {
+            let name = if light == 1 { "light" } else { "dark" }
+            out.push_str("== $i ${items[i * 2]} $name\n")
+            let theme: highlight.ThemeName = if light == 1 { .CatppuccinLatte } else { .CatppuccinMocha }
+            match e.highlight_block(items[i * 2 + 1], items[i * 2], theme) {
+                .None => out.push_str("none\n")
+                .Some(lines) => {
+                    for l in lines {
+                        out.push_str(l)
+                        out.push_byte('\n')
+                    }
+                }
+            }
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+fn bench(code: str, language: str, engines: u64, mut out: std.bytes.Bytes) {
+    let firsts: Vec<u64> = []
+    for _i in 0..engines {
+        let started = std.perf.now_ns()
+        let _ = highlight.highlight_block(code, language, .CatppuccinMocha)
+        firsts.push(std.perf.now_ns() - started)
+    }
+    firsts.sort()
+    let times: Vec<u64> = []
+    let count: u64 = 0
+    let e = highlight.Engine.new()
+    for _i in 0..21u64 {
+        let started = std.perf.now_ns()
+        let lines = e.highlight_block(code, language, .CatppuccinMocha) ?? []
+        times.push(std.perf.now_ns() - started)
+        count = lines.len()
+    }
+    times.sort()
+    out.push_str("blood: $count lines, new engine ${ms(firsts[engines / 2])} ms, median ${ms(times[10])} ms, best ${ms(times[0])} ms\n")
+}
+
+fn ms(ns: u64) -> str {
+    let hundredths = ns / 10_000
+    let rest = hundredths % 100
+    if rest < 10 { "${hundredths / 100}.0$rest" } else { "${hundredths / 100}.$rest" }
+}

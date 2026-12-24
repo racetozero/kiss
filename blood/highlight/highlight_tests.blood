@@ -1,0 +1,216 @@
+namespace highlight
+
+// `oracle/rust-highlight/run.sh` compares whole files with the Rust renderer. These tests pin what
+// it cannot see: the incremental form, the limits, and single rules of the matcher.
+
+priv fn plain(line: str) -> str {
+    let out: str = ""
+    let rest: view str = line
+    loop {
+        let at = try { rest.find("\x1b[")? } catch { NotFound => rest.len() }
+        out.push(rest[..at])
+        if at == rest.len() { return out }
+        let end = try { rest.find_from("m", at)? } catch { NotFound => return out }
+        rest = rest[end + 1..]
+    }
+}
+
+/// The places of the groups of the first match, as `0-3 1-2 none`, or `no match`.
+priv fn spans(pattern: str, text: str) -> str fails { BadPattern } {
+    let g = Programs.new()
+    let m = Matcher {}
+    let r = g.compile(pattern, true)?
+    if !m.search(g, r, text, 0) { return "no match" }
+    let parts: Vec<str> = []
+    for i in 0..(r.groups / 2).to_u64() {
+        let a = m.slots[i * 2]
+        parts.push(if a == NOWHERE { "none" } else { "$a-${m.slots[i * 2 + 1]}" })
+    }
+    std.text.join(parts, " ")
+}
+
+test "fenced code uses syntax highlighting" {
+    let .Some(lines) = highlight_block("fn main() { let answer = 42; }", "rust", .CatppuccinMocha) else {
+        fail NotFound {}
+    }
+    assert lines.len() == 1
+    assert lines[0].starts_with("\x1b[38;2;203;166;247mfn\x1b[0m\x1b[38;2;205;214;244m \x1b[0m\x1b[38;2;137;180;250m\x1b[3mmain\x1b[0m")
+    assert plain(lines[0]) == "fn main() { let answer = 42; }"
+}
+
+test "the light theme has other colors" {
+    let .Some(lines) = highlight_block("fn", "rs", .CatppuccinLatte) else { fail NotFound {} }
+    assert lines[0] == "\x1b[38;2;136;57;239mfn\x1b[0m"
+}
+
+test "a language is an extension or a name in any case" {
+    let e = Engine.new()
+    for name in ["rs", "RS", "Rust", "c++", "C#", "objective-c", "Dockerfile", "json"] {
+        assert e.start(name, .CatppuccinMocha) is .Some(_)
+    }
+    for name in ["", "no-such-language", "\n", "rs\t"] {
+        assert e.start(name, .CatppuccinMocha) is .None
+    }
+}
+
+test "an extension wins over a name and a later syntax over an earlier one" {
+    // `fs` is F# and GLSL, `r` is R and `R`, `v` is Verilog and SystemVerilog.
+    assert syntax_for("fs") == .Some(139)
+    assert syntax_for("rust") == .Some(75)
+    assert syntax_for("h") == .Some(55)
+}
+
+test "code past the limits stays plain" {
+    let line = std.text.repeat("x", 4096)
+    assert highlight_block(line, "txt", .CatppuccinMocha) is .Some(_)
+    assert highlight_block("${line}x", "txt", .CatppuccinMocha) is .None
+    assert highlight_block("a\n${line}x\nb", "txt", .CatppuccinMocha) is .None
+    assert highlight_block(std.text.repeat("a\n", 10_000), "txt", .CatppuccinMocha) is .Some(_)
+    assert highlight_block(std.text.repeat("a\n", 10_001), "txt", .CatppuccinMocha) is .None
+}
+
+test "trailing newlines give no lines and empty code gives one" {
+    let .Some(lines) = highlight_block("a\n\nb\n\n\n", "txt", .CatppuccinMocha) else { fail NotFound {} }
+    assert lines.len() == 3
+    assert lines[1] == ""
+    let .Some(empty) = highlight_block("", "rust", .CatppuccinMocha) else { fail NotFound {} }
+    assert empty.len() == 1
+    assert empty[0] == ""
+}
+
+priv const MIXED: str = r##"<html><script>let a = `x ${1 + 2}`; /* open
+still */ f("</b>")</script>
+<style>a:hover { color: red }</style>
+<?php echo <<<EOT
+ a $x
+EOT; ?>
+```"##
+
+test "line by line gives the same as the whole block" {
+    let e = Engine.new()
+    for language in ["html", "php", "js", "md", "rb", "py"] {
+        let .Some(whole) = e.highlight_block(MIXED, language, .CatppuccinMocha) else { fail NotFound {} }
+        let .Some(lines) = e.start(language, .CatppuccinMocha) else { fail NotFound {} }
+        let texts = MIXED.split("\n")
+        assert whole.len() == texts.len()
+        for i in 0..texts.len() {
+            let .Some(one) = lines.push_line(mut e, texts[i]) else { fail NotFound {} }
+            assert one == whole[i]
+            assert plain(one) == texts[i]
+        }
+    }
+}
+
+test "one pass per line finds what one search per pattern finds" {
+    let fast = Engine.new()
+    let slow = Engine.new_exact()
+    let deep = "${std.text.repeat("[(", 60)}1, \"x\"${std.text.repeat(")]", 60)}; x = {a: 1}"
+    for language in ["html", "php", "ts", "md", "rb", "py", "scala", "yaml"] {
+        for code in [MIXED, deep.clone()] {
+            assert fast.highlight_block(code, language, .CatppuccinLatte) == slow.highlight_block(code, language, .CatppuccinLatte)
+        }
+    }
+}
+
+test "an engine that starts over ends the lines it has given out" {
+    let e = Engine.new()
+    let .Some(lines) = e.start("rust", .CatppuccinMocha) else { fail NotFound {} }
+    assert lines.push_line(mut e, "fn a() {") is .Some(_)
+    e.trim()
+    assert lines.push_line(mut e, "}") is .Some(_)
+    let empty: Vec<u32> = []
+    while e.plans.len() <= 6_000 { e.plans.push(Plan { entries: [], cells: empty.clone(), lists: [], anchored: false }) }
+    let .Some(after) = e.highlight_block("fn", "rust", .CatppuccinLatte) else { fail NotFound {} }
+    assert after[0] == "\x1b[38;2;136;57;239mfn\x1b[0m"
+    assert e.plans.len() < 10
+    assert lines.push_line(mut e, "}") is .None
+}
+
+test "every syntax decodes and its patterns compile" {
+    let e = Engine.new()
+    for i in 0..RECORD_PLACES.len() { e.syntaxes.load(i) }
+    assert e.syntaxes.contexts.len() == 12_939
+    assert e.syntaxes.rules.len() == 22_926
+    let broken: u64 = 0
+    for i in 0..e.syntaxes.rules.len() {
+        if e.regex_for(i.to_u32(), NONE) != BROKEN { continue }
+        // Only patterns that wait for the text of an earlier match may fail, as in Oniguruma.
+        assert e.syntaxes.rules[i].has_backrefs
+        broken += 1
+        let saved = e.save_texts([" a", "b", "c", "d", "e"])
+        assert e.regex_for(i.to_u32(), saved) != BROKEN
+    }
+    assert broken > 0
+}
+
+test "can compile refs" {
+    let saved: Vec<str> = ["\\[]()bcde", "\\[]()", "b", "c", "d", "e"]
+    assert fill(r"lol \\ \2 \1 '\9' \wz", saved) == r"lol \\ b \\\[\]\(\) '' \wz"
+}
+
+test "line anchors know the last newline" {
+    assert spans("^", "a\n")? == "0-0"
+    assert spans("a\\n^", "a\n")? == "no match"
+    assert spans("a$", "a\nb")? == "0-1"
+    assert spans("\\n$", "a\n")? == "1-2"
+    assert spans("a\\Z", "a\n")? == "0-1"
+    assert spans("a\\z", "a\n")? == "no match"
+}
+
+test "escapes have Oniguruma's meaning" {
+    assert spans("\\h+", "xyz1fG")? == "3-5"
+    assert spans("[\\h&&[^0-9]]+", "12ab3")? == "2-4"
+    assert spans("(?i)strasse", "Straße")? == "0-7"
+    assert spans("(?i)K", "\u{212a}")? == "0-3"
+    assert spans("[[:^ascii:]]+", "aéb")? == "1-3"
+    assert spans("\\w+", " naïve_1 ")? == "1-9"
+}
+
+test "groups, choices and loops" {
+    assert spans("(a|ab)(c|bcd)?", "abcd")? == "0-4 0-1 1-4"
+    assert spans("(?:(a)|b)*", "ab")? == "0-2 0-1"
+    assert spans("(a*)+", "aa")? == "0-2 2-2"
+    assert spans("(a|b*)*c", "aabbc")? == "0-5 4-4"
+    assert spans("a{,2}", "aaa")? == "0-2"
+    assert spans("(?:ab){2}?", "abab")? == "0-4"
+    assert spans("a.*?c", "abcbc")? == "0-3"
+    assert spans("a.*c", "abcbd")? == "0-3"
+    assert spans("(?>a+)ab", "aaab")? == "no match"
+    assert spans("a++b", "aaab")? == "0-4"
+}
+
+test "options in a group reach its later alternatives" {
+    assert spans("a(?i)b|c", "aC")? == "0-2"
+    assert spans("(?:a(?i)b|c)d", "aBD")? == "no match"
+    assert spans("(?x) a b # c\n  c", "abc")? == "0-3"
+    assert spans("(?m:a.b)", "a\nb")? == "0-3"
+}
+
+test "look-arounds" {
+    assert spans("(?<=ab|c)d", "abd")? == "2-3"
+    assert spans("(?<!ab|c)d", "abdxd")? == "4-5"
+    assert spans("(?<=a.{1,2})d", "abcd")? == "3-4"
+    assert spans("(?=(a+))a", "aaa")? == "0-1 0-3"
+    assert spans("(?!ab)a.", "abac")? == "2-4"
+}
+
+test "back-references and calls" {
+    assert spans("(a|b)x\\1", "axbxb")? == "2-5 2-3"
+    assert spans("(\\((?>[^()]+|\\g<1>)*\\))", "f(a(b)c)")? == "1-8 1-8"
+    assert spans("(?<n>[ab])\\g<n>\\k<n>", "abb")? == "0-3 1-2"
+    // Oniguruma allows twenty calls inside each other.
+    let nested = "${std.text.repeat("(", 21)}${std.text.repeat(")", 21)}"
+    assert spans("(\\((?>[^()]+|\\g<1>)*\\))", nested)? == "1-41 1-41"
+}
+
+test "a hopeless match gives up like Oniguruma" {
+    // Without the quote there is no match at all, and with it the first place takes too long.
+    let text = "${std.text.repeat("a", 60)}} \""
+    assert spans("(?:[^}\"]+|\"\")+(?=\"(?!\"))", text)? == "no match"
+    assert spans("(?:[^}\"]+|\"\")+(?=\"(?!\"))", "aaaa} \"")? == "5-6"
+}
+
+test "a bad pattern says what is wrong" {
+    let missing: Result<str, BadPattern> = try spans("a(b", "")
+    if missing is .Err(e) { assert e.why == "a group has no `)`" } else { fail NotFound {} }
+}

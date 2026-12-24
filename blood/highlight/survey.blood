@@ -1,0 +1,61 @@
+namespace highlight
+
+/// Runs single patterns for `oracle/spans`, which compares this matcher with Oniguruma.
+pub struct SpanSurvey {
+    programs: Programs
+    matcher: Matcher
+}
+
+pub fn SpanSurvey.new() -> SpanSurvey {
+    SpanSurvey { programs: Programs.new(), matcher: Matcher {} }
+}
+
+@overflow(wrap)
+priv fn mix(hash: u64, v: u32) -> u64 { (hash ^ v.to_u64()) * 0x100000001b3 }
+
+/// Appends a hash of all groups of all matches of `pattern` in `lines`, and the number of matches;
+/// or `refused` and the reason. `each` also appends every match.
+pub fn SpanSurvey.run(mut s: SpanSurvey, pattern: str, lines: Vec<str>, each: bool, mut out: std.bytes.Bytes) {
+    // The programs of all patterns together would only slow this survey down.
+    s.programs = Programs.new()
+    let compiled: Result<Regex, BadPattern> = try s.programs.compile(pattern, true)
+    let r = match compiled {
+        .Ok(r) => r
+        .Err(e) => {
+            out.push_str("refused at ${e.at}: ${e.why}")
+            return
+        }
+    }
+    let hash: u64 = 0xcbf29ce484222325
+    let count: u64 = 0
+    for k in 0..lines.len() {
+        let text: [u8] = lines[k]
+        let at: u64 = 0
+        while s.matcher.search(s.programs, r, text, at) {
+            count += 1
+            if each { out.push_str("\nline $k from $at:") }
+            for g in 0..(r.groups / 2).to_u64() {
+                let a = s.matcher.slots[g * 2]
+                let b = s.matcher.slots[g * 2 + 1]
+                let set = a != NOWHERE && b != NOWHERE
+                hash = mix(mix(hash, if set { a } else { NOWHERE }), if set { b } else { NOWHERE })
+                if each { out.push_str(if set { " $a-$b" } else { " none" }) }
+            }
+            let start = s.matcher.slots[0].to_u64()
+            let end = s.matcher.slots[1].to_u64()
+            s.matcher.reset(r)
+            if end > start && end > at { at = end } else {
+                at = if start > at { start } else { at }
+                if at >= text.len() { break }
+                at += width(text[at])
+            }
+        }
+        if each && s.matcher.gave_up { out.push_str("\nline $k from $at: gave up") }
+    }
+    if each { out.push_byte('\n') }
+    for i in 0..16u64 {
+        let d = ((hash >> (60 - 4 * i)) & 15).to_u8()
+        out.push_byte(if d < 10 { d + 48 } else { d + 87 })
+    }
+    out.push_str(" $count")
+}
