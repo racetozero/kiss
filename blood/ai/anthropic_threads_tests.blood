@@ -1,0 +1,55 @@
+namespace ai
+
+/// A full request with these messages.
+priv fn thread_body(messages: str) -> core.Json {
+    json("{\"model\":\"claude-test\",\"system\":[{\"type\":\"text\",\"text\":\"s\"}],\"tools\":[],\"messages\":$messages}")
+}
+
+test "a request that extends the last one continues the thread" {
+    provide { Io } {
+        let c = bare_client()
+        defer c.release()
+        let m = claude(Compat {})
+        let first = thread_body("[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]")
+        assert pick(prepare_thread(c, m, "s", first, "b") ?? .Null, "thread").dump() == "{\"type\":\"create\"}"
+        let reply = "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}"
+        record_thread(c, m, "s", first, "b", .Some(json(reply)), "msg_1")
+        let second = thread_body("[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]},$reply,{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"next\",\"cache_control\":{\"type\":\"ephemeral\"}}]}]")
+        let sent = prepare_thread(c, m, "s", second, "b") ?? .Null
+        assert pick(sent, "thread").dump() == "{\"type\":\"continue\",\"previous_message_id\":\"msg_1\"}"
+        assert pick(sent, "messages").count() == 1
+        assert sent.get("system") is .None && sent.get("tools") is .None
+        // A reply can be continued once.
+        assert pick_str(prepare_thread(c, m, "s", second, "b") ?? .Null, "thread.type") == "create"
+    }
+}
+
+test "a changed prefix or setting starts a new thread" {
+    provide { Io } {
+        let c = bare_client()
+        defer c.release()
+        let m = claude(Compat {})
+        let first = thread_body("[{\"role\":\"user\",\"content\":\"hi\"}]")
+        record_thread(c, m, "s", first, "b", .None, "msg_1")
+        let edited = thread_body("[{\"role\":\"user\",\"content\":\"changed\"},{\"role\":\"user\",\"content\":\"x\"}]")
+        assert pick_str(prepare_thread(c, m, "s", edited, "b") ?? .Null, "thread.type") == "create"
+        record_thread(c, m, "s", first, "b", .None, "msg_1")
+        let other = thread_body("[{\"role\":\"user\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"x\"}]")
+        other.set_str("system", "other")
+        assert pick_str(prepare_thread(c, m, "s", other, "b") ?? .Null, "thread.type") == "create"
+    }
+}
+
+test "thread rejections choose a fallback" {
+    provide { Io } {
+        assert thread_fallback(400, "{\"error\":{\"details\":{\"error_code\":\"thread_not_found\"}}}") == .Some(.NewThread)
+        assert thread_fallback(400, "{\"error\":{\"details\":{\"error_code\":\"thread_unsupported_request\"}}}") == .Some(.WithoutThread)
+        assert thread_fallback(400, "{\"error\":{\"message\":\"thread: Extra inputs are not permitted\"}}") == .Some(.WithoutThread)
+        assert thread_fallback(400, "{\"error\":{\"message\":\"prompt is too long\"}}") == .None
+        assert thread_fallback(500, "{\"error\":{\"details\":{\"error_code\":\"overloaded\"}}}") == .None
+        let c = bare_client()
+        defer c.release()
+        set_thread(c, "off", .Off)
+        assert prepare_thread(c, claude(Compat {}), "off", thread_body("[]"), "b") is .None
+    }
+}

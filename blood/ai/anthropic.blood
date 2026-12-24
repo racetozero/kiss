@@ -14,7 +14,7 @@ priv struct Refusal {
 }
 
 /// Sends a JSON body and waits for the head of the reply.
-priv fn Client.post_json(c: Client, url: str, headers: net.Headers, body: str) -> net.Exchange needs { Io } fails { Refusal } {
+priv fn post_json(c: Client, url: str, headers: net.Headers, body: str) -> net.Exchange needs { Io } fails { Refusal } {
     let req = net.Request.post(url, std.bytes.of_str(body))
     req.headers = headers.clone()
     try { c.pool.open(move req)? } catch {
@@ -23,7 +23,7 @@ priv fn Client.post_json(c: Client, url: str, headers: net.Headers, body: str) -
 }
 
 /// Reads the body of a refused request, as far as it arrives.
-priv fn Client.refused_body(c: Client, move x: net.Exchange) -> str needs { Io } {
+priv fn refused_body(c: Client, move x: net.Exchange) -> str needs { Io } {
     let body = std.bytes.Bytes.new()
     while x.read(mut body) ?? false {}
     c.pool.finish(move x)
@@ -31,32 +31,32 @@ priv fn Client.refused_body(c: Client, move x: net.Exchange) -> str needs { Io }
 }
 
 /// The refusal of a reply with an error status.
-priv fn Client.http_refusal(c: Client, move x: net.Exchange) -> Refusal needs { Io } {
+priv fn http_refusal(c: Client, move x: net.Exchange) -> Refusal needs { Io } {
     let status = x.status
     let headers = x.headers.clone()
-    let body = c.refused_body(move x)
+    let body = refused_body(c, move x)
     Refusal { text: http_error_text(status, headers, body) }
 }
 
 /// Opens the reply. A refusal of the thread, which never is a started stream, is sent again once in
 /// full: as a new thread when the old one cannot be continued, or without `thread` when the
 /// endpoint has no threads. `thread` is the body that was sent in the end.
-priv fn Client.open_thread(c: Client, url: str, headers: net.Headers, body: core.Json, session: str, mut thread: Option<core.Json>) -> net.Exchange
+priv fn open_thread(c: Client, url: str, headers: net.Headers, body: core.Json, session: str, mut thread: Option<core.Json>) -> net.Exchange
     needs { Io } fails { Refusal } {
-    let x = c.post_json(url, headers, if thread is .Some(t) { t.dump() } else { body.dump() })?
+    let x = post_json(c, url, headers, if thread is .Some(t) { t.dump() } else { body.dump() })?
     if x.status == 400 && thread is .Some(_) {
-        let text = c.refused_body(move x)
+        let text = refused_body(c, move x)
         let .Some(fallback) = thread_fallback(400, text) else { fail Refusal { text: "HTTP ${status_text(400)}: ${truncate_err(text)}" } }
         if fallback is .NewThread {
             thread = .Some(created_thread(body))
-            x = c.post_json(url, headers, (thread ?? .Null).dump())?
+            x = post_json(c, url, headers, (thread ?? .Null).dump())?
         } else {
             thread = .None
-            c.set_thread(session, .Off)
-            x = c.post_json(url, headers, body.dump())?
+            set_thread(c, session, .Off)
+            x = post_json(c, url, headers, body.dump())?
         }
     }
-    if x.status < 200 || x.status > 299 { fail c.http_refusal(move x) }
+    if x.status < 200 || x.status > 299 { fail http_refusal(c, move x) }
     x
 }
 
@@ -83,8 +83,8 @@ priv fn stream_anthropic(client: Client, model: Model, context: Context, options
     headers.push("anthropic-version", "2023-06-01")
     headers.push("content-type", "application/json")
     let features = beta_features(model, oauth, options.fast_mode)
-    if federated { features.insert(0, OAUTH_BETA) ?? () }
-    if threaded { features.push(THREADS_BETA) }
+    if federated { features.insert(0, OAUTH_BETA.clone()) ?? () }
+    if threaded { features.push(THREADS_BETA.clone()) }
     let betas = std.text.join(features, ",")
     if oauth {
         headers.push("authorization", "Bearer $secret")
@@ -102,17 +102,17 @@ priv fn stream_anthropic(client: Client, model: Model, context: Context, options
     for h in model.headers.entries { headers.push(h.0, h.1) }
     apply_provider_headers(mut headers, model, context, options)
 
-    let thread: Option<core.Json> = if threaded { client.prepare_thread(model, session, body, betas) } else { .None }
+    let thread: Option<core.Json> = if threaded { prepare_thread(client, model, session, body, betas) } else { .None }
     let x = try {
         if oauth {
-            let text = try { client.claude_code_request(body, context, options.session_id)? } catch {
+            let text = try { claude_code_request(client, body, context, options.session_id)? } catch {
                 e => fail Refusal { text: "could not build Anthropic OAuth request: $e" }
             }
-            let reply = client.post_json(url, headers, text)?
-            if reply.status < 200 || reply.status > 299 { fail client.http_refusal(move reply) }
+            let reply = post_json(client, url, headers, text)?
+            if reply.status < 200 || reply.status > 299 { fail http_refusal(client, move reply) }
             reply
         } else {
-            client.open_thread(url, headers, body, session, mut thread)?
+            open_thread(client, url, headers, body, session, mut thread)?
         }
     } catch { e => return b.fail(e.text, e.aborted, model, emit) }
 
@@ -130,8 +130,8 @@ priv fn stream_anthropic(client: Client, model: Model, context: Context, options
     if thread is .Some(_) && message.response_id is .Some(id) && message.response_model is .None {
         let blocks = assistant_blocks(model, message)
         let reply: Option<core.Json> = .None
-        if blocks.len() > 0 { reply = .Some(WireMessage { role: "assistant", content: move blocks }.to_json()) }
-        client.record_thread(model, session, body, betas, reply, id)
+        if blocks.len() > 0 { reply = .Some(wire_json(WireMessage { role: "assistant", content: move blocks })) }
+        record_thread(client, model, session, body, betas, reply, id)
     }
     message
 }
@@ -186,72 +186,53 @@ priv fn read_anthropic(mut x: net.Exchange, mut b: Builder, mut state: Anthropic
 }
 
 /// Reads the text of a delta without a JSON tree. `.None` leaves the event to [[anthropic_event]].
-/// The walk visits the whole document, so broken JSON is never used.
+/// The whole document is checked first, so broken JSON is never used.
 priv fn anthropic_delta(data: [u8], named: bool, mut b: Builder, mut state: AnthropicState, emit: Event -> ()) -> Option<Flow> fails { std.json.Bad } {
+    if !is_one_document(data) { return .None }
     let c = std.json.Cursor.new(data)
-    let right = named
-    let index: u64 = 0
-    let delta: Option<std.json.Cursor> = .None
-    while c.next_field()? is .Some(f) {
-        if f.key_raw == b"type" {
-            if !named { right = (f.value.kind()? is .Str) && f.value.as_str_raw()? == b"content_block_delta" }
-        } else if f.key_raw == b"index" {
-            index = f.value.as_u64() ?? 0
-        } else if f.key_raw == b"delta" {
-            delta = .Some(f.value)
-        }
-    }
-    if !right || !c.at_end() { return .None }
+    if !named && !text_is(c.get_field("type")?, b"content_block_delta") { return .None }
+    let index: u64 = if c.get_field("index")? is .Some(n) { n.as_u64() ?? 0 } else { 0 }
     let ours = for i in 0..state.blocks.len() { if state.blocks[i].0 == index { break state.blocks[i].1 } } else { return .Some(.Continue) }
-    let .Some(d) = delta else { return .Some(.Continue) }
+    let .Some(d) = c.get_field("delta")? else { return .Some(.Continue) }
     if !(d.kind()? is .Object) { return .Some(.Continue) }
-    let kind: DeltaKind = .Other
-    let texts: [Option<std.json.Cursor>; 4] = [.None, .None, .None, .None]
-    while d.next_field()? is .Some(f) {
-        if !(f.value.kind()? is .Str) { continue }
-        if f.key_raw == b"type" {
-            let name = f.value.as_str_raw()?
-            kind = if name == b"text_delta" { .Text } else if name == b"thinking_delta" { .Thinking } else if name == b"signature_delta" { .Signature } else if name == b"input_json_delta" { .Input } else { .Other }
-        } else if f.key_raw == b"text" {
-            texts[0] = .Some(f.value)
-        } else if f.key_raw == b"thinking" {
-            texts[1] = .Some(f.value)
-        } else if f.key_raw == b"signature" {
-            texts[2] = .Some(f.value)
-        } else if f.key_raw == b"partial_json" {
-            texts[3] = .Some(f.value)
-        }
-    }
-    let slot: u64 = match kind {
-        .Text => 0
-        .Thinking => 1
-        .Signature => 2
-        .Input => 3
-        .Other => return .Some(.Continue)
-    }
-    let .Some(text) = texts[slot] else { return .Some(.Continue) }
-    read_json_text(text, mut state.delta)?
-    match kind {
-        .Text => b.append_text(ours, state.delta, emit)
-        .Thinking => b.append_thinking(ours, state.delta, emit)
-        .Signature => b.set_thinking_signature(ours, state.delta)
-        _ => b.append_tool_args(ours, state.delta, emit)
+    let kind = d.get_field("type")?
+    if text_is(kind, b"text_delta") {
+        if json_text(d.get_field("text")?, mut state.delta) { b.append_text(ours, state.delta, emit) }
+    } else if text_is(kind, b"input_json_delta") {
+        if json_text(d.get_field("partial_json")?, mut state.delta) { b.append_tool_args(ours, state.delta, emit) }
+    } else if text_is(kind, b"thinking_delta") {
+        if json_text(d.get_field("thinking")?, mut state.delta) { b.append_thinking(ours, state.delta, emit) }
+    } else if text_is(kind, b"signature_delta") {
+        if json_text(d.get_field("signature")?, mut state.delta) { b.set_thinking_signature(ours, state.delta) }
     }
     .Some(.Continue)
 }
 
-@derive(Copy, Eq)
-priv enum DeltaKind { Text, Thinking, Signature, Input, Other }
+/// Whether `data` is one complete JSON text.
+priv fn is_one_document(data: [u8]) -> bool {
+    let c = std.json.Cursor.new(data)
+    (try c.skip_value()).is_ok() && c.at_end()
+}
 
-/// Puts the string at `c` into `out`, whose memory is used again.
-priv fn read_json_text(c: std.json.Cursor, mut out: str) fails { std.json.Bad } {
+/// Whether `c` is the string `want`, which needs no escapes.
+priv fn text_is(c: Option<std.json.Cursor>, want: [u8]) -> bool {
+    let .Some(x) = c else { return false }
+    let raw = x.as_str_raw() ?? { return false }
+    raw == want
+}
+
+/// Puts the string at `c` into `out`, whose memory is used again. Answers `false` when `c` is no
+/// string.
+priv fn json_text(c: Option<std.json.Cursor>, mut out: str) -> bool {
+    let .Some(x) = c else { return false }
+    let raw = x.as_str_raw() ?? { return false }
     out.clear()
-    let raw = c.as_str_raw()?
     if std.bytes.find_byte(raw, 0, raw.len(), '\\') < raw.len() {
-        out = c.as_str()?
+        out = x.as_str() ?? ""
     } else {
         out.push_utf8(raw) ?? ()
     }
+    true
 }
 
 /// A count in the object `v`, when there is one.
@@ -370,12 +351,12 @@ priv fn adaptive_effort(model: Model, level: ThinkingLevel) -> str {
 }
 
 priv fn beta_features(model: Model, oauth: bool, fast_mode: bool) -> Vec<str> {
-    let features: Vec<str> = if oauth { ["claude-code-20250219", OAUTH_BETA] } else { [] }
+    let features: Vec<str> = if oauth { ["claude-code-20250219", OAUTH_BETA.clone()] } else { [] }
     if model.compat.supports_mid_convo_effort ?? false {
-        features.push(EFFORT_BETA)
-        features.push(THINKING_BINDING_BETA)
+        features.push(EFFORT_BETA.clone())
+        features.push(THINKING_BINDING_BETA.clone())
     }
-    if fast_mode && model.supports_fast_mode() { features.push(FAST_MODE_BETA) }
+    if fast_mode && model.supports_fast_mode() { features.push(FAST_MODE_BETA.clone()) }
     features
 }
 
@@ -387,11 +368,12 @@ priv struct WireMessage {
     effort: str = ""
 }
 
-priv fn WireMessage.to_json(m: WireMessage) -> core.Json {
+priv fn wire_json(move m: WireMessage) -> core.Json {
+    let WireMessage { role, content, effort } = move m
     let v = core.Json.object()
-    v.set_str("role", m.role)
-    v.set("content", .Array(m.content.clone()))
-    if !m.effort.is_empty() { v.set("output_config", member("effort", core.Json.str(m.effort))) }
+    v.set_str("role", role)
+    v.set("content", .Array(move content))
+    if !effort.is_empty() { v.set("output_config", member("effort", core.Json.str(effort))) }
     v
 }
 
@@ -460,7 +442,9 @@ priv fn anthropic_request(client: Client, model: Model, context: Context, option
         if parts > 0 { messages[last].content[parts - 1].set("cache_control", ephemeral()) }
     }
     if managed { messages.push(WireMessage { role: "system", effort: adaptive_effort(model, options.reasoning) }) }
-    body.set("messages", .Array([m.to_json() for m in messages]))
+    let list: Vec<core.Json> = Vec.with_capacity(messages.len())
+    for m in move messages { list.push(wire_json(move m)) }
+    body.set("messages", .Array(move list))
     body
 }
 

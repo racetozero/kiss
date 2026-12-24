@@ -155,6 +155,6 @@ priv fn patch_cch(serialized: str) -> str fails { Error } {
 }
 
 /// The text of `body` as Claude Code sends it.
-priv fn Client.claude_code_request(c: Client, body: core.Json, context: Context, session_id: Option<str>) -> str needs { std.sys.Fs } fails { Error } {
+priv fn claude_code_request(c: Client, body: core.Json, context: Context, session_id: Option<str>) -> str needs { std.sys.Fs } fails { Error } {
     patch_cch(claude_payload(body.clone(), context, session_id, c.discover_claude_identity()).dump())?
 }

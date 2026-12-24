@@ -32,14 +32,6 @@ priv fn stream_pi_messages(client: Client, model: Model, context: Context, optio
     not_ported(model, emit)
 }
 
-priv fn stream_anthropic(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
-    not_ported(model, emit)
-}
-
-priv fn stream_completions(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
-    not_ported(model, emit)
-}
-
 /// Refreshes the OAuth login of `provider`, which is one of the names in `refreshes`.
 priv fn refresh_oauth(client: Client, provider: str, login: OAuthCredential) -> OAuthCredential needs { Io } fails { Error } {
     fail Error { text: "this build cannot refresh the $provider login yet. Use the Rust build of kiss once, which saves a fresh token, or sign in with an API key" }

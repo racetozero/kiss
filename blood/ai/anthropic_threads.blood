@@ -32,7 +32,7 @@ priv struct ThreadSessions {
     clock: u64 = 0
 }
 
-priv fn Client.set_thread(c: Client, session: str, move state: ThreadState) {
+priv fn set_thread(c: Client, session: str, move state: ThreadState) {
     c.threads.with { mut t =>
         t.clock += 1
         t.states.insert(session.clone(), (move state, t.clock))
@@ -116,11 +116,11 @@ priv fn thread_hash(model: Model, body: core.Json, betas: str, count: u64, reply
 /// The body to send for `body`, the full request of `session`: a `continue` with only the new
 /// messages when the request starts with the last request and its reply, otherwise a new thread.
 /// `.None` when the endpoint refused threads for the session.
-priv fn Client.prepare_thread(c: Client, model: Model, session: str, body: core.Json, betas: str) -> Option<core.Json> {
-    let state = c.threads.with { mut t => if t.states.get_view(session) is .Some(entry) { .Some(entry.0.clone()) } else { Option<ThreadState>.None } }
+priv fn prepare_thread(c: Client, model: Model, session: str, body: core.Json, betas: str) -> Option<core.Json> {
+    let state: Option<(ThreadState, u64)> = c.threads.with { mut t => t.states.get_cloned(session) }
     match state {
-        .Some(.Off) => return .None
-        .Some(.Ready { count, hash, reply_id }) => {
+        .Some((.Off, _)) => return .None
+        .Some((.Ready { count, hash, reply_id }, _)) => {
             let total = if body.get("messages") is .Some(messages) { messages.count() } else { 0 }
             if total > count && thread_hash(model, body, betas, count, .None) == hash {
                 // A reply can be continued once. The first request that removes the state has it.
@@ -196,8 +196,8 @@ priv fn pick_text(v: core.Json, a: str, b: str, c: str) -> str {
 
 /// Records where the next request of the session can continue: after `reply`, the converted message
 /// that answered `body`.
-priv fn Client.record_thread(c: Client, model: Model, session: str, body: core.Json, betas: str, reply: Option<core.Json>, reply_id: str) {
+priv fn record_thread(c: Client, model: Model, session: str, body: core.Json, betas: str, reply: Option<core.Json>, reply_id: str) {
     let sent = if body.get("messages") is .Some(messages) { messages.count() } else { 0 }
     let hash = thread_hash(model, body, betas, sent, reply)
-    c.set_thread(session, .Ready { count: if reply is .Some(_) { sent + 1 } else { sent }, hash: move hash, reply_id: reply_id.clone() })
+    set_thread(c, session, .Ready { count: if reply is .Some(_) { sent + 1 } else { sent }, hash: move hash, reply_id: reply_id.clone() })
 }

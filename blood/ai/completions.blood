@@ -1,0 +1,599 @@
+/// The adapter for OpenAI Chat Completions and the servers that speak it (llama.cpp, vLLM, Ollama,
+/// Groq, Cerebras, OpenRouter, DeepSeek), through the compatibility settings of the model.
+namespace ai
+
+/// The settings of the server after the address decided what the model leaves open.
+priv struct ChatCompat {
+    developer_role: bool
+    reasoning_effort: bool
+    usage_in_streaming: bool
+    finish_reason: bool
+    reasoning_content_on_assistant: bool
+    thinking_format: str
+    thinking_token_budget_field: str
+    max_tokens_field: str
+    vllm_priority: Option<i64>
+    prompt_cache_key: bool
+    non_null_assistant_content: bool
+    tools_with_tool_history: bool
+}
+
+priv fn chat_compat(model: Model) -> ChatCompat {
+    let url = model.base_url.lower()
+    let is_openai = url.contains("api.openai.com")
+    let c = model.compat
+    let format = (c.thinking_format ?? "").clone()
+    let field = c.max_tokens_field ?? ""
+    ChatCompat {
+        // The developer role is OpenAI's. The chat templates of other hosts often refuse it, and
+        // every host accepts the system role.
+        developer_role: c.supports_developer_role ?? (is_openai || model.provider == "openai")
+        reasoning_effort: c.supports_reasoning_effort ?? (is_openai || url.contains("openrouter"))
+        usage_in_streaming: c.supports_usage_in_streaming ?? true
+        finish_reason: c.supports_finish_reason ?? true
+        reasoning_content_on_assistant: c.requires_reasoning_content_on_assistant_messages ?? false
+        // "ant-ling" is the old name of the DeepSeek switch that Ant Ling uses.
+        thinking_format: if format == "ant-ling" { "deepseek" } else { format }
+        thinking_token_budget_field: (c.thinking_token_budget_field ?? "").clone()
+        max_tokens_field: if field == "max_completion_tokens" || (is_openai && field != "max_tokens") { "max_completion_tokens" } else { "max_tokens" }
+        vllm_priority: c.vllm_priority
+        prompt_cache_key: match c.prompt_cache_key_mode {
+            .Some(.Enabled) => true
+            .Some(.Disabled) => false
+            _ => is_openai
+        }
+        non_null_assistant_content: c.requires_non_null_assistant_content ?? false
+        tools_with_tool_history: c.requires_tools_with_tool_history ?? false
+    }
+}
+
+/// Pi's thinking budgets for `thinkingTokenBudgetField`, capped so that 1024 tokens of
+/// `max_tokens` stay for the answer.
+priv fn thinking_token_budget(level: ThinkingLevel, max_tokens: u64) -> Option<u64> {
+    let wanted: u64 = match level {
+        .Off => return .None
+        .Minimal => 1024
+        .Low => 2048
+        .Medium => 8192
+        .High | .Xhigh | .Max => 16_384
+    }
+    let budget = std.num.min(wanted, less(max_tokens, 1024))
+    if budget > 0 { .Some(budget) } else { .None }
+}
+
+/// The base URL of an Azure model. The catalog has none, so it comes from the user's variables. A
+/// bare Azure host gets the path `/openai/v1`.
+priv fn azure_base_url(env: Environment, base: str) -> str fails { Error } {
+    let configured = if env.filled("AZURE_OPENAI_BASE_URL") is .Some(url) {
+        url.to_owned()
+    } else if env.filled("AZURE_OPENAI_RESOURCE_NAME") is .Some(resource) {
+        "https://$resource.openai.azure.com/openai/v1"
+    } else if !base.is_empty() {
+        base.clone()
+    } else {
+        fail Error { text: "Azure OpenAI has no endpoint. Set AZURE_OPENAI_BASE_URL (for example https://<resource>.openai.azure.com/openai/v1) or AZURE_OPENAI_RESOURCE_NAME, then retry" }
+    }
+    configured = without_end_slashes(configured.trim())
+    let url = std.url.parse(configured) ?? fail Error {
+        text: "Azure OpenAI base URL '$configured' is invalid. Use an https URL such as https://<resource>.openai.azure.com/openai/v1"
+    }
+    let azure = url.host.ends_with(".openai.azure.com") || url.host.ends_with(".cognitiveservices.azure.com") || url.host.ends_with(".ai.azure.com")
+    let path = without_end_slashes(url.path)
+    if azure && (path.is_empty() || path == "/openai") { return "${url.origin()}/openai/v1" }
+    without_end_slashes(url.href())
+}
+
+priv fn stream_completions(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
+    let b = Builder.new(model)
+    if options.fast_mode && model.supports_fast_mode() { b.set_service_tier("priority") }
+    let .Some(credential) = options.credential else { return b.fail("no API key for provider ${model.provider}", false, model, emit) }
+    let secret = credential.value().to_owned()
+    let compat = chat_compat(model)
+    let body = completions_request(model, context, options, compat)
+    let azure = model.provider == "azure"
+    let base_url = if azure {
+        try { azure_base_url(client.env, model.base_url)? } catch { e => return b.fail(e.full(), false, model, emit) }
+    } else {
+        provider_base_url(model, secret)
+    }
+    let headers = net.Headers.new()
+    headers.push("content-type", "application/json")
+    // Azure Foundry takes an API key in `api-key`. Entra ID tokens are bearer tokens.
+    if azure && !credential.is_bearer() { headers.push("api-key", secret) } else { headers.push("authorization", "Bearer $secret") }
+    for h in model.headers.entries { headers.push(h.0, h.1) }
+    apply_provider_headers(mut headers, model, context, options)
+
+    let x = try {
+        let reply = post_json(client, "${without_end_slashes(base_url)}/chat/completions", headers, body.dump())?
+        if reply.status < 200 || reply.status > 299 { fail http_refusal(client, move reply) }
+        reply
+    } catch { e => return b.fail(e.text, e.aborted, model, emit) }
+    b.start(emit)
+    let state = ChatState { openrouter: model.provider == "openrouter" || model.base_url.contains("openrouter.ai") }
+    let flow = read_completions(mut x, mut b, mut state, emit)
+    client.pool.finish(move x)
+    match flow {
+        .Failed(why) => b.fail(why, false, model, emit)
+        .Aborted => b.fail("Request aborted", true, model, emit)
+        _ => finish_completions(move b, mut state, model, compat.finish_reason, emit)
+    }
+}
+
+priv struct ChatState {
+    text: Option<u64> = .None
+    thinking: Option<u64> = .None
+    reasoning_details: Vec<core.Json> = []
+    /// GitHub Copilot's latest `reasoning_opaque`, which goes back with the text.
+    reasoning_opaque: Option<str> = .None
+    /// The member that carried the reasoning text.
+    reasoning_field: str = ""
+    /// The provider's index of each tool call, and our content index.
+    tools: Vec<(u64, u64)> = []
+    finish_reason: Option<str> = .None
+    /// OpenRouter reports its billed cost in `usage`.
+    openrouter: bool = false
+    /// OpenRouter's `native_finish_reason`: the reason of the provider behind it.
+    native_finish_reason: Option<str> = .None
+    /// The text of the last delta, kept to reuse its memory.
+    delta: str = ""
+}
+
+priv fn read_completions(mut x: net.Exchange, mut b: Builder, mut state: ChatState, emit: Event -> ()) -> Flow needs { Io } {
+    let parser = SseParser.new()
+    while true {
+        parser.make_room()
+        let open = try { x.read(mut parser.buffer)? } catch {
+            e => return if e.kind is .Cancelled { .Aborted } else { .Failed(stream_error("$e")) }
+        }
+        if !open { return .Done }
+        while parser.next() is .Some(event) {
+            let data = parser.data(event)
+            if data == b"[DONE]" { return .Done }
+            if chat_chunk(data, mut b, mut state, emit) is .Some(why) { return .Failed(why) }
+        }
+    }
+    .Done
+}
+
+priv const REASONING_FIELDS: [str; 3] = ["reasoning_content", "reasoning", "reasoning_text"]
+
+priv fn is_reasoning_field(field: str) -> bool { REASONING_FIELDS[0] == field || REASONING_FIELDS[1] == field || REASONING_FIELDS[2] == field }
+
+/// The string at `key`, when it is one with text in it.
+priv fn some_text(v: core.Json, key: str) -> Option<view str> {
+    let .Some(text) = v.get_str(key) else { return .None }
+    if text.is_empty() { .None } else { .Some(text) }
+}
+
+/// The start of a chunk that only brings text, read without a JSON tree. Answers `false` when the
+/// chunk has anything else, and then [[chat_chunk]] reads all of it.
+priv fn chat_text_chunk(data: [u8], mut b: Builder, mut state: ChatState, emit: Event -> ()) -> bool fails { std.json.Bad } {
+    // The first delta starts the block and ends the thinking, and OpenRouter sends more members.
+    let .Some(index) = state.text else { return false }
+    if state.thinking is .Some(_) || !is_one_document(data) { return false }
+    let c = std.json.Cursor.new(data)
+    if c.get_field("error")? is .Some(_) { return false }
+    if c.get_field("usage")? is .Some(usage) && !(usage.kind()? is .Null) { return false }
+    let .Some(choices) = c.get_field("choices")? else { return false }
+    if !(choices.kind()? is .Array) { return false }
+    let choice = choices.index(0)?
+    if !(choice.kind()? is .Object) { return false }
+    for key in ["finish_reason", "native_finish_reason"] {
+        if choice.get_field(key)? is .Some(v) && !(v.kind()? is .Null) { return false }
+    }
+    let .Some(delta) = choice.get_field("delta")? else { return false }
+    if !(delta.kind()? is .Object) { return false }
+    for key in ["reasoning_content", "reasoning", "reasoning_text", "reasoning_opaque", "reasoning_details", "tool_calls"] {
+        if delta.get_field(key)? is .Some(v) && !(v.kind()? is .Null) { return false }
+    }
+    // The ID and the model repeat in every chunk.
+    if !same_text(c.get_field("id")?, b.message.response_id ?? "") { return false }
+    if !same_text(c.get_field("model")?, b.message.response_model ?? b.message.model) { return false }
+    // OpenAI names the service tier in every chunk.
+    if json_text(c.get_field("service_tier")?, mut state.delta) { b.set_service_tier(state.delta) }
+    if !json_text(delta.get_field("content")?, mut state.delta) { return false }
+    if !state.delta.is_empty() { b.append_text(index, state.delta, emit) }
+    true
+}
+
+/// Whether `c` is absent, no string, or the string `known`.
+priv fn same_text(c: Option<std.json.Cursor>, known: str) -> bool {
+    let .Some(x) = c else { return true }
+    let raw = x.as_str_raw() ?? { return true }
+    let want: [u8] = known
+    raw == want
+}
+
+/// Reads one chunk. A value is the message of an error that the provider sent.
+priv fn chat_chunk(data: [u8], mut b: Builder, mut state: ChatState, emit: Event -> ()) -> Option<str> {
+    if chat_text_chunk(data, mut b, mut state, emit) ?? false { return .None }
+    let chunk = core.parse_json(std.text.from_utf8_lossy(data)) ?? { return .None }
+    if chunk.get("error") is .Some(error) { return .Some((error.get_str("message") ?? "provider error").to_owned()) }
+    if chunk.get_str("service_tier") is .Some(tier) { b.set_service_tier(tier) }
+    if chunk.get("usage") is .Some(usage) && !usage.is_null() { chat_usage(usage, mut b, state.openrouter) }
+    if chunk.get_str("id") is .Some(id) { b.message.response_id = .Some(id.to_owned()) }
+    if chunk.get_str("model") is .Some(m) && m != b.message.model { b.message.response_model = .Some(m.to_owned()) }
+    let .Some(choices) = chunk.get("choices") else { return .None }
+    let .Some(choice) = choices.at(0) else { return .None }
+    if choice.get_str("finish_reason") is .Some(reason) { state.finish_reason = .Some(reason.to_owned()) }
+    if state.openrouter && some_text(choice, "native_finish_reason") is .Some(native) { state.native_finish_reason = .Some(native.to_owned()) }
+    if choice.get("delta") is .Some(delta) { chat_delta(delta, mut b, mut state, emit) }
+    .None
+}
+
+priv fn chat_usage(usage: core.Json, mut b: Builder, openrouter: bool) {
+    let details = usage.get("prompt_tokens_details")
+    let cached = count_in(details, "cached_tokens") ?? 0
+    let cache_write = count_in(details, "cache_write_tokens") ?? 0
+    b.message.usage.input = less(less(usage.get_u64("prompt_tokens") ?? 0, cached), cache_write)
+    b.message.usage.cache_read = cached
+    b.message.usage.cache_write = cache_write
+    b.message.usage.cache_read_available = if details is .Some(d) { d.get("cached_tokens") is .Some(_) || d.get("cache_write_tokens") is .Some(_) } else { false }
+    b.message.usage.output = usage.get_u64("completion_tokens") ?? 0
+    if openrouter { apply_openrouter_cost(mut b.message.usage, usage) }
+    // Some servers report the reasoning tokens at the top level.
+    let detail = count_in(usage.get("completion_tokens_details"), "reasoning_tokens")
+    let reasoning: Option<u64> = if (detail ?? 0) > 0 { detail } else if usage.get_u64("reasoning_tokens") is .Some(n) { .Some(n) } else { detail }
+    if reasoning is .Some(_) { b.message.usage.reasoning = reasoning }
+}
+
+/// The open thinking block, which starts now when there is none.
+priv fn chat_thinking(mut b: Builder, mut state: ChatState, emit: Event -> ()) -> u64 {
+    if state.thinking is .Some(index) { return index }
+    let index = b.begin_thinking(emit)
+    state.thinking = .Some(index)
+    index
+}
+
+priv fn chat_delta(delta: core.Json, mut b: Builder, mut state: ChatState, emit: Event -> ()) {
+    for field in REASONING_FIELDS {
+        if some_text(delta, field) is .Some(reasoning) {
+            let index = chat_thinking(mut b, mut state, emit)
+            b.set_thinking_signature(index, field)
+            b.append_thinking(index, reasoning, emit)
+            state.reasoning_field = field.clone()
+            break
+        }
+    }
+    // Copilot sends one opaque value for each part of the reasoning. As in its editor client, the
+    // latest one goes back with the joined text.
+    if some_text(delta, "reasoning_opaque") is .Some(opaque) {
+        let _ = chat_thinking(mut b, mut state, emit)
+        state.reasoning_opaque = .Some(opaque.to_owned())
+    }
+    if delta.get("reasoning_details") is .Some(.Array(details)) {
+        for detail in details {
+            if streamed_reasoning_detail(detail) is .Some(entry) {
+                let _ = chat_thinking(mut b, mut state, emit)
+                append_reasoning_detail(mut state.reasoning_details, entry)
+            }
+        }
+    }
+    if some_text(delta, "content") is .Some(text) {
+        finish_thinking(mut b, mut state, emit)
+        let index = state.text ?? b.begin_text(emit)
+        state.text = .Some(index)
+        b.append_text(index, text, emit)
+    }
+    if delta.get("tool_calls") is .Some(.Array(calls)) {
+        finish_thinking(mut b, mut state, emit)
+        for call in calls {
+            let theirs = call.get_u64("index") ?? 0
+            let function = call.get("function")
+            let ours = for i in 0..state.tools.len() { if state.tools[i].0 == theirs { break state.tools[i].1 } } else {
+                let name = if function is .Some(f) { (f.get_str("name") ?? "").to_owned() } else { "" }
+                let index = b.begin_tool_call(call.get_str("id") ?? "", name, emit)
+                state.tools.push((theirs, index))
+                index
+            }
+            if function is .Some(f) && some_text(f, "arguments") is .Some(arguments) { b.append_tool_args(ours, arguments, emit) }
+        }
+    }
+}
+
+priv fn is_reasoning_detail(v: core.Json) -> bool {
+    match v.get_str("type") ?? "" {
+        "reasoning.text" => v.get_str("text") is .Some(_)
+        "reasoning.summary" => v.get_str("summary") is .Some(_)
+        "reasoning.encrypted" => v.get_str("data") is .Some(_)
+        _ => false
+    }
+}
+
+priv fn is_absent(v: core.Json, key: str) -> bool { given(v, key) is .None }
+
+/// A streamed entry of `reasoning_details`, or `.None` when it is not one. OpenRouter and Bifrost
+/// send Claude's final signature as a `reasoning.text` delta without `text`; it becomes an entry
+/// with an empty text.
+priv fn streamed_reasoning_detail(v: core.Json) -> Option<core.Json> {
+    if is_reasoning_detail(v) { return .Some(v.clone()) }
+    if (v.get_str("type") ?? "") != "reasoning.text" || !is_absent(v, "text") || some_text(v, "signature") is .None { return .None }
+    let entry = v.clone()
+    entry.set_str("text", "")
+    .Some(entry)
+}
+
+priv fn append_reasoning_detail(mut details: Vec<core.Json>, detail: core.Json) {
+    let kind = detail.get_str("type") ?? ""
+    let n = details.len()
+    // The deltas of one entry share its `index`. Entries with other indexes have signatures of
+    // their own and stay apart.
+    let joins = n > 0 && kind != "reasoning.encrypted" && (details[n - 1].get_str("type") ?? "") == kind && same_index(details[n - 1], detail)
+    if !joins {
+        details.push(detail.clone())
+        return
+    }
+    let last = std.mem.replace(mut details[n - 1], .Null)
+    let field = if kind == "reasoning.text" { "text" } else { "summary" }
+    last.set_str(field, "${last.get_str(field) ?? ""}${detail.get_str(field) ?? ""}")
+    if kind == "reasoning.text" && (last.get_str("signature") ?? "").is_empty() && is_open_signature(last) && some_text(detail, "signature") is .Some(signature) {
+        last.set_str("signature", signature)
+    }
+    for key in ["id", "format", "index"] {
+        let missing = is_absent(last, key) || (key == "format" && last.get(key) is .Some(.Str(text)) && text.is_empty())
+        if missing && detail.get(key) is .Some(value) { last.set(key, value.to_owned()) }
+    }
+    details[n - 1] = move last
+}
+
+/// Whether the entry waits for its signature: it has none, `null`, or an empty one.
+priv fn is_open_signature(v: core.Json) -> bool { is_absent(v, "signature") || v.get_str("signature") is .Some(_) }
+
+priv fn same_index(a: core.Json, b: core.Json) -> bool {
+    if a.get("index") is .Some(x) && b.get("index") is .Some(y) { x == y } else { true }
+}
+
+/// Ends the thinking block and keeps what the provider needs to see again.
+priv fn finish_thinking(mut b: Builder, mut state: ChatState, emit: Event -> ()) {
+    let .Some(index) = state.thinking else { return }
+    state.thinking = .None
+    if state.reasoning_details.len() > 0 {
+        b.set_thinking_signature(index, core.Json.Array(state.reasoning_details.clone()).dump())
+    } else if state.reasoning_opaque is .Some(opaque) {
+        let signature = core.Json.object()
+        signature.set("field", if state.reasoning_field.is_empty() { .Null } else { core.Json.str(state.reasoning_field) })
+        signature.set_str("reasoning_opaque", opaque)
+        state.reasoning_opaque = .None
+        b.set_thinking_signature(index, signature.dump())
+    }
+    b.end_thinking(index, emit)
+}
+
+priv fn finish_completions(move b: Builder, mut state: ChatState, model: Model, finish_reason_required: bool, emit: Event -> ()) -> AssistantMessage {
+    if state.text is .Some(index) { b.end_text(index, emit) }
+    finish_thinking(mut b, mut state, emit)
+    let open = [t.1 for t in state.tools]
+    open.sort()
+    for index in open { b.end_tool_call(index, .None, emit) }
+    let reason = state.finish_reason ?? ""
+    let native = state.native_finish_reason ?? ""
+    let differs = state.native_finish_reason is .Some(_) && state.finish_reason != state.native_finish_reason
+    b.message.raw_stop_reason = if state.finish_reason is .Some(_) && differs { .Some("$reason.$native") } else { state.finish_reason.clone() }
+    let note = if differs { " (native_finish_reason: $native)" } else { "" }
+    if finish_reason_required && state.finish_reason is .None {
+        return b.fail(stream_error("the response ended without a finish_reason"), false, model, emit)
+    }
+    let failure = match reason {
+        // Mistral reports a passing failure of its servers this way.
+        "error" => "error (server error)"
+        "network_error" => "network_error (network error)"
+        "content_filter" => "content_filter"
+        _ => ""
+    }
+    if !failure.is_empty() { return b.fail("Provider finish_reason: $failure$note", false, model, emit) }
+    // OpenRouter reports Gemini's temporary `MALFORMED_RESPONSE` as an empty `stop` when reasoning
+    // was streamed. Other empty stops stay stops, with the native reason in `raw_stop_reason`.
+    if reason == "stop" && native.eq_ignore_ascii_case("malformed_response") && !has_answer(b.message) {
+        return b.fail("OpenRouter returned an empty response (native_finish_reason: $native)", false, model, emit)
+    }
+    let stop: StopReason = match reason {
+        "length" => .Length
+        "tool_calls" => .ToolUse
+        // Some servers leave finish_reason out, so the content decides.
+        "" => if state.finish_reason is .None && open.len() > 0 { .ToolUse } else { .Stop }
+        _ => .Stop
+    }
+    b.finish(stop, model, emit)
+}
+
+priv fn has_answer(m: AssistantMessage) -> bool {
+    for block in m.content {
+        if block is .ToolCall(_) { return true }
+        if block is .Text(t) && !t.text.trim_view().is_empty() { return true }
+    }
+    false
+}
+
+priv fn completions_request(model: Model, context: Context, options: StreamOptions, compat: ChatCompat) -> core.Json {
+    let messages: Vec<core.Json> = Vec.with_capacity(context.messages.len() + 1)
+    if context.system_prompt is .Some(system) {
+        messages.push(chat_message(if compat.developer_role && model.reasoning { "developer" } else { "system" }, core.Json.str(system)))
+    }
+    for message in context.messages {
+        messages.push(match message {
+            .User(u) => match u.content {
+                .Text(t) => chat_message("user", core.Json.str(t))
+                .Blocks(blocks) => chat_message("user", .Array(chat_parts(blocks)))
+            }
+            .Assistant(a) => chat_assistant(a, compat)
+            .ToolResult(r) => chat_tool_result(r)
+        })
+    }
+    let max_tokens = request_max_tokens(model, context, options)
+    let body = core.Json.object()
+    body.set_str("model", model.id)
+    body.set("messages", .Array(move messages))
+    body.set("stream", .Bool(true))
+    if options.fast_mode && model.supports_fast_mode() { body.set_str("service_tier", "priority") }
+    if compat.usage_in_streaming { body.set("stream_options", member("include_usage", .Bool(true))) }
+    body.set(compat.max_tokens_field, core.Json.from_u64(max_tokens))
+    if compat.vllm_priority is .Some(priority) { body.set("priority", .Int(priority)) }
+    if options.temperature is .Some(t) { body.set("temperature", core.Json.from_f64(t)) }
+    if model.reasoning { set_chat_reasoning(mut body, model, options.reasoning, compat, max_tokens) }
+    if context.tools.len() > 0 {
+        let tools: Vec<core.Json> = Vec.with_capacity(context.tools.len())
+        for t in context.tools {
+            let function = member("name", core.Json.str(t.name))
+            function.set_str("description", t.description)
+            function.set("parameters", t.parameters.clone())
+            let tool = member("type", core.Json.str("function"))
+            tool.set("function", move function)
+            tools.push(move tool)
+        }
+        body.set("tools", .Array(move tools))
+    } else if compat.tools_with_tool_history && context.messages.any({ m => is_tool_message(m) }) {
+        body.set("tools", core.Json.array())
+    }
+    if options.tool_choice is .Some(choice) { body.set("tool_choice", choice.openai_chat_value()) }
+    if compat.prompt_cache_key && options.session_id is .Some(session) { body.set_str("prompt_cache_key", session) }
+    for p in model.sampling_params.entries { body.set(p.0, p.1.clone()) }
+    if model.sampling_params_by_thinking_level.get(options.reasoning.as_str()) is .Some(level) {
+        for p in level.entries { body.set(p.0, p.1.clone()) }
+    }
+    for p in options.sampling_params.entries { body.set(p.0, p.1.clone()) }
+    body
+}
+
+priv fn chat_message(role: str, move content: core.Json) -> core.Json {
+    let v = member("role", core.Json.str(role))
+    v.set("content", move content)
+    v
+}
+
+priv fn is_tool_message(m: Message) -> bool {
+    match m {
+        .ToolResult(_) => true
+        .Assistant(a) => a.has_tool_calls()
+        .User(_) => false
+    }
+}
+
+priv fn chat_parts(blocks: Vec<ContentBlock>) -> Vec<core.Json> {
+    let parts: Vec<core.Json> = []
+    for block in blocks {
+        match block {
+            .Text(t) => { if !t.text.is_empty() { parts.push(text_part(t.text)) } }
+            .Image(i) => {
+                let part = member("type", core.Json.str("image_url"))
+                part.set("image_url", member("url", core.Json.str("data:${i.mime_type};base64,${i.data}")))
+                parts.push(move part)
+            }
+            _ => {}
+        }
+    }
+    parts
+}
+
+priv fn chat_tool_result(r: ToolResultMessage) -> core.Json {
+    let text = ""
+    let first = true
+    for block in r.content {
+        let line: view str = match block {
+            .Text(t) => t.text
+            .Image(_) => "[image attached]"
+            _ => continue
+        }
+        if !first { text.push("\n") }
+        first = false
+        text.push(line)
+    }
+    let v = member("role", core.Json.str("tool"))
+    v.set_str("tool_call_id", r.tool_call_id)
+    // A blank output fails with HTTP 400.
+    v.set_str("content", if text.trim_view().is_empty() { "(no tool output)" } else { text })
+    v
+}
+
+/// The entries of `reasoning_details` that a signature holds.
+priv fn parse_reasoning_details(signature: Option<str>) -> Option<core.Json> {
+    let .Some(text) = signature else { return .None }
+    if !text.starts_with("[") && !text.trim_view().starts_with("[") { return .None }
+    let v = core.parse_json(text) ?? { return .None }
+    let .Array(items) = v else { return .None }
+    if items.len() == 0 || !items.all({ item => is_reasoning_detail(item) }) { return .None }
+    .Some(v.clone())
+}
+
+priv fn chat_assistant(a: AssistantMessage, compat: ChatCompat) -> core.Json {
+    let m = member("role", core.Json.str("assistant"))
+    let text = a.text()
+    m.set("content", if text.is_empty() && !compat.non_null_assistant_content { .Null } else { .Str(move text) })
+    let calls: Vec<core.Json> = []
+    let details: Option<core.Json> = .None
+    // Copilot's opaque reasoning, `{"field", "reasoning_opaque"}`: the last one counts.
+    let opaque: Option<core.Json> = .None
+    let plain_field = ""
+    let reasoning = ""
+    for block in a.content {
+        match block {
+            .ToolCall(call) => {
+                let function = member("name", core.Json.str(call.name))
+                function.set_str("arguments", call.arguments.dump())
+                let v = member("id", core.Json.str(call.id))
+                v.set_str("type", "function")
+                v.set("function", move function)
+                calls.push(move v)
+            }
+            .Thinking(t) => {
+                if !t.thinking.trim_view().is_empty() {
+                    if !reasoning.is_empty() { reasoning.push("\n") }
+                    reasoning.push(t.thinking)
+                }
+                if details is .None { details = parse_reasoning_details(t.signature) }
+                if t.signature is .Some(signature) {
+                    if plain_field.is_empty() && is_reasoning_field(signature) { plain_field = signature.clone() }
+                    if signature.starts_with("{") {
+                        let v = core.parse_json(signature) ?? .Null
+                        if some_text(v, "reasoning_opaque") is .Some(_) { opaque = .Some(v.clone()) }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if calls.len() > 0 { m.set("tool_calls", .Array(move calls)) }
+    let field = plain_field
+    if opaque is .Some(o) {
+        let named = o.get_str("field") ?? ""
+        field = if is_reasoning_field(named) { named.to_owned() } else { "" }
+    }
+    if details is .Some(d) {
+        m.set("reasoning_details", d.clone())
+    } else {
+        if !field.is_empty() && !reasoning.is_empty() { m.set_str(field, reasoning) }
+        if opaque is .Some(o) { m.set_str("reasoning_opaque", o.get_str("reasoning_opaque") ?? "") }
+    }
+    if compat.reasoning_content_on_assistant && m.get("reasoning_content") is .None { m.set_str("reasoning_content", "") }
+    m
+}
+
+priv fn set_chat_reasoning(mut body: core.Json, model: Model, level: ThinkingLevel, compat: ChatCompat, max_tokens: u64) {
+    let effort: Option<str> = if model.thinking_level_map.get(level.as_str()) is .Some(mapped) { mapped.to_owned() } else { reasoning_effort(level) }
+    let thinking = !(level is .Off)
+    let plain_effort = compat.reasoning_effort
+    match compat.thinking_format {
+        "openrouter" => {
+            if effort is .Some(e) { body.set("reasoning", member("effort", core.Json.str(e))) }
+            plain_effort = false
+        }
+        // Qwen's switch, with the effort where the model takes one.
+        "qwen" => {
+            body.set("enable_thinking", .Bool(thinking))
+            plain_effort = plain_effort && thinking
+        }
+        "deepseek" => {
+            let off_is_unsupported = if model.thinking_level_map.get("off") is .Some(mapped) { mapped is .None } else { false }
+            if thinking {
+                body.set("thinking", member("type", core.Json.str("enabled")))
+            } else if !off_is_unsupported {
+                body.set("thinking", member("type", core.Json.str("disabled")))
+            }
+        }
+        _ => {}
+    }
+    if plain_effort && effort is .Some(e) { body.set_str("reasoning_effort", e) }
+    // Reasoning and the answer share max_tokens, so reasoning without a cap can use all of it.
+    if !compat.thinking_token_budget_field.is_empty() && thinking_token_budget(level, max_tokens) is .Some(budget) {
+        body.set(compat.thinking_token_budget_field, core.Json.from_u64(budget))
+    }
+}

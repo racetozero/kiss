@@ -183,7 +183,7 @@ priv fn Builder.take(mut b: Builder, index: u64) -> ContentBlock {
     std.mem.replace(mut b.message.content[index], .Text(TextContent { text: "" }))
 }
 
-pub fn Builder.append_text(mut b: Builder, index: u64, delta: str, emit: Event -> ()) {
+pub fn Builder.append_text(mut b: Builder, index: u64, delta: view str, emit: Event -> ()) {
     match move b.take(index) {
         .Text(block) => {
             let t = move block
@@ -199,11 +199,11 @@ pub fn Builder.end_text(b: Builder, index: u64, emit: Event -> ()) {
     if b.message.content[index] is .Text(t) { emit(.TextEnd { index, content: t.text }) }
 }
 
-pub fn Builder.set_text_signature(mut b: Builder, index: u64, signature: str) {
+pub fn Builder.set_text_signature(mut b: Builder, index: u64, signature: view str) {
     match move b.take(index) {
         .Text(block) => {
             let t = move block
-            t.signature = .Some(signature.clone())
+            t.signature = .Some(signature.to_owned())
             b.message.content[index] = .Text(move t)
         }
         other => { b.message.content[index] = move other }
@@ -218,7 +218,7 @@ pub fn Builder.begin_thinking(mut b: Builder, emit: Event -> ()) -> u64 {
     index
 }
 
-pub fn Builder.append_thinking(mut b: Builder, index: u64, delta: str, emit: Event -> ()) {
+pub fn Builder.append_thinking(mut b: Builder, index: u64, delta: view str, emit: Event -> ()) {
     match move b.take(index) {
         .Thinking(block) => {
             let t = move block
@@ -230,11 +230,11 @@ pub fn Builder.append_thinking(mut b: Builder, index: u64, delta: str, emit: Eve
     emit(.ThinkingDelta { index, delta })
 }
 
-pub fn Builder.set_thinking_signature(mut b: Builder, index: u64, signature: str) {
+pub fn Builder.set_thinking_signature(mut b: Builder, index: u64, signature: view str) {
     match move b.take(index) {
         .Thinking(block) => {
             let t = move block
-            t.signature = .Some(signature.clone())
+            t.signature = .Some(signature.to_owned())
             b.message.content[index] = .Thinking(move t)
         }
         other => { b.message.content[index] = move other }
@@ -257,16 +257,16 @@ pub fn Builder.end_thinking(b: Builder, index: u64, emit: Event -> ()) {
     if b.message.content[index] is .Thinking(t) { emit(.ThinkingEnd { index, content: t.thinking }) }
 }
 
-pub fn Builder.begin_tool_call(mut b: Builder, id: str, name: str, emit: Event -> ()) -> u64 {
+pub fn Builder.begin_tool_call(mut b: Builder, id: view str, name: view str, emit: Event -> ()) -> u64 {
     b.start(emit)
-    b.message.content.push(.ToolCall(ToolCall { id: id.clone(), name: name.clone(), arguments: core.Json.object() }))
+    b.message.content.push(.ToolCall(ToolCall { id: id.to_owned(), name: name.to_owned(), arguments: core.Json.object() }))
     let index = b.message.content.len() - 1
     b.tool_args.push((index, ""))
     if b.message.content[index] is .ToolCall(call) { emit(.ToolCallStart { index, call }) }
     index
 }
 
-pub fn Builder.append_tool_args(mut b: Builder, index: u64, delta: str, emit: Event -> ()) {
+pub fn Builder.append_tool_args(mut b: Builder, index: u64, delta: view str, emit: Event -> ()) {
     for i in 0..b.tool_args.len() {
         if b.tool_args[i].0 == index {
             b.tool_args[i].1.push(delta)
@@ -306,11 +306,11 @@ priv fn Builder.finalize_tool_call(mut b: Builder, index: u64, move structured: 
     if b.message.content[index] is .ToolCall(call) { emit(.ToolCallEnd { index, call }) }
 }
 
-pub fn Builder.set_tool_thought_signature(mut b: Builder, index: u64, signature: str) {
+pub fn Builder.set_tool_thought_signature(mut b: Builder, index: u64, signature: view str) {
     match move b.take(index) {
         .ToolCall(block) => {
             let call = move block
-            call.thought_signature = .Some(signature.clone())
+            call.thought_signature = .Some(signature.to_owned())
             b.message.content[index] = .ToolCall(move call)
         }
         other => { b.message.content[index] = move other }
