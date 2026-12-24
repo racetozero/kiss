@@ -4,7 +4,7 @@ Package {
     name: "ai"
     deps: [
         Dep { name: "core" }
-        Dep { name: "net", caps: [.Clock, .Net, .Scheduler, .Env], allow_ffi: true }
+        Dep { name: "net", caps: [.Clock, .Random, .Net, .Scheduler, .Env], allow_ffi: true }
         Dep { name: "image", source: .Blood }
     ]
     caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]

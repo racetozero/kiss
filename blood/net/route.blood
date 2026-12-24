@@ -1,0 +1,126 @@
+/// Which proxy serves a URL, by the rules of hyper-util's `Matcher`, which reqwest uses.
+namespace net
+
+pub struct Route {
+    pub http: str = ""
+    pub https: str = ""
+    priv domains: Vec<str> = []
+    priv networks: Vec<Network> = []
+    /// Replaces the system's roots, as `SSL_CERT_FILE` and `SSL_CERT_DIR` ask for.
+    pub ca_file: str = ""
+    pub ca_dir: str = ""
+    /// A CGI program must not take a proxy from a request header, nor from anywhere else.
+    priv cgi: bool = false
+}
+
+@derive(Copy)
+priv struct Network { v6: bool, bits: [u8; 16], prefix: u32 }
+
+priv fn first(env: std.sys.EnvMap, names: [str]) -> str {
+    for name in names {
+        if env.get(name) is .Some(v) { return v }
+    }
+    ""
+}
+
+/// The proxy with its scheme, or `""` when it is empty or has a scheme that is not a proxy's.
+priv fn proxy_url(raw: str) -> str {
+    let text = raw.trim()
+    if text.len() == 0 { return "" }
+    if (try text.find("://")).ok() is .Some(at) {
+        return if text[..at] is "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h" { text } else { "" }
+    }
+    "http://$text"
+}
+
+pub fn Route.from_env(env: std.sys.EnvMap) -> Route {
+    let r = Route { ca_file: first(env, ["SSL_CERT_FILE"]), ca_dir: first(env, ["SSL_CERT_DIR"]) }
+    r.cgi = env.get("REQUEST_METHOD") is .Some(_)
+    if r.cgi { return r }
+    let all = proxy_url(first(env, ["ALL_PROXY", "all_proxy"]))
+    r.http = proxy_url(first(env, ["HTTP_PROXY", "http_proxy"]))
+    r.https = proxy_url(first(env, ["HTTPS_PROXY", "https_proxy"]))
+    if r.http.len() == 0 { r.http = all.clone() }
+    if r.https.len() == 0 { r.https = all.clone() }
+    for part in first(env, ["NO_PROXY", "no_proxy"]).split(",") {
+        let item = part.trim()
+        if item.len() == 0 { continue }
+        if parse_network(item) is .Some(n) { r.networks.push(n) } else { r.domains.push(item) }
+    }
+    r
+}
+
+/// Fills the proxies that the environment leaves open from the system's settings (macOS). Call it
+/// when the first request is near: it loads a system framework.
+pub fn Route.add_system(mut r: Route) needs { Kc } {
+    if r.cgi { return }
+    let text = [0u8; 272]
+    if r.http.len() == 0 {
+        let n = Kc.system_proxy(c"HTTP", mut text)
+        r.http = proxy_url(std.text.from_utf8_lossy(text[..n]))
+    }
+    if r.https.len() == 0 {
+        let n = Kc.system_proxy(c"HTTPS", mut text)
+        r.https = proxy_url(std.text.from_utf8_lossy(text[..n]))
+    }
+}
+
+priv fn parse_network(text: str) -> Option<Network> {
+    let slash = (try text.find("/")).ok()
+    let ip = std.sys.IpAddr.parse(text[..slash ?? text.len()]) ?? return .None
+    let n = network_of(ip)
+    if slash is .Some(at) {
+        let prefix = std.num.parse_u64(text[at + 1..]) ?? return .None
+        if prefix > n.prefix.to_u64() { return .None }
+        n.prefix = prefix.to_u32()
+    }
+    .Some(n)
+}
+
+priv fn network_of(ip: std.sys.IpAddr) -> Network {
+    let bits = [0u8; 16]
+    match ip {
+        .V4(v4) => {
+            let four = v4.octets()
+            for i in 0u64..4 { bits[i] = four[i] }
+            Network { v6: false, bits, prefix: 32 }
+        }
+        .V6(v6) => Network { v6: true, bits: v6.octets(), prefix: 128 }
+    }
+}
+
+priv fn Network.holds(n: Network, ip: Network) -> bool {
+    if n.v6 != ip.v6 { return false }
+    for i in 0..n.prefix {
+        let bit: u8 = 0x80 >> (i % 8).to_u8()
+        if n.bits[i / 8] & bit != ip.bits[i / 8] & bit { return false }
+    }
+    true
+}
+
+/// Whether `NO_PROXY` exempts `host`: by address, by name, by parent domain, or with `*`.
+priv fn Route.skips(r: Route, host: str) -> bool {
+    let bare: str = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    if (try std.sys.IpAddr.parse(bare)).ok() is .Some(ip) {
+        let one = network_of(ip)
+        return r.networks.any { n => n.holds(one) }
+    }
+    r.domains.any { d =>
+        if d == "*" || host.eq_ignore_ascii_case(d) { true }
+        else {
+            let suffix: str = if d.starts_with(".") { d[1..].clone() } else { d.clone() }
+            let low = host.lower()
+            let want = suffix.lower()
+            low == want || low.ends_with(".$want")
+        }
+    }
+}
+
+/// The proxy for `url`, or `""` to connect directly.
+pub fn Route.proxy_for(r: Route, url: str) -> str {
+    let secure = url.starts_with("https://") || url.starts_with("wss://")
+    let proxy = if secure { r.https.clone() } else { r.http.clone() }
+    if proxy.len() == 0 { return proxy }
+    let host = try { std.url.parse(url)?.host } catch { std.Malformed { .. } => return proxy }
+    if r.skips(host) { "" } else { proxy }
+}

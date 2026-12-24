@@ -13,17 +13,20 @@ pub bundle Io = {
 pub struct Environment {
     pub vars: Map<str, str>
     pub home: Option<str>
+    /// The proxies and root certificates that the variables name. The program root may add the
+    /// system's proxies with `route.add_system()` before it makes the client.
+    pub route: net.Route
 }
 
 pub fn Environment.read() -> Environment needs { std.sys.Env } {
     let vars = Map.new<str, str>()
     for pair in std.sys.Env.vars() { vars.insert(pair.0.clone(), pair.1.clone()) }
-    Environment { vars: move vars, home: std.sys.home_dir() }
+    Environment { vars: move vars, home: std.sys.home_dir(), route: net.Route.from_env(std.sys.Env.snapshot()) }
 }
 
 /// An environment without variables, for tests.
 pub fn Environment.empty(home: str) -> Environment {
-    Environment { vars: Map.new(), home: .Some(home.clone()) }
+    Environment { vars: Map.new(), home: .Some(home.clone()), route: net.Route.from_env(std.sys.EnvMap.empty()) }
 }
 
 /// The value of `name`, or `.None` when it is not set or empty.
@@ -55,8 +58,9 @@ pub struct Client {
 }
 
 pub fn Client.new(move env: Environment) -> Client {
+    let pool = net.Pool.with_route(env.route.clone())
     Client {
-        env: move env, pool: net.Pool.new(), auth_cache: Mutex.new(AuthCache {}), pool_cache: Mutex.new(PoolCache {}),
+        env: move env, pool: move pool, auth_cache: Mutex.new(AuthCache {}), pool_cache: Mutex.new(PoolCache {}),
         fitted: Mutex.new(Map.new()), threads: Mutex.new(ThreadSessions {}), adds: Mutex.new(Vec.new_linear<AddLock>()), refreshing: Mutex.new(Set.new()),
     }
 }

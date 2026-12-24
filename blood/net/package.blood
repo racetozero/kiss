@@ -6,8 +6,8 @@
 Package {
     name: "net"
     deps: [Dep { name: "core" }]
-    caps: [.Clock, .Net, .Scheduler, .Env]
-    test_caps: [.Clock, .Net, .Scheduler, .Env]
+    caps: [.Clock, .Random, .Net, .Scheduler, .Env]
+    test_caps: [.Clock, .Random, .Net, .Scheduler, .Env]
     ffi: Ffi {
         symbols: ["kc_*"]
         common: Link { c_sources: ["kc.c"], libs: ["curl"] }

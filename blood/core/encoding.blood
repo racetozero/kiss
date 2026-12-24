@@ -1,0 +1,13 @@
+namespace core
+
+pub fn base64(bytes: [u8], alphabet: std.enc.Base64) -> str {
+    let out = std.bytes.Bytes.zeroed(std.enc.base64_encoded_len(bytes.len(), alphabet))
+    let len = out.len()
+    let _ = std.enc.base64_encode_into(bytes, alphabet, mut out.slice_mut(0, len))
+    out.into_str() ?? ""
+}
+
+test "base64 pads only in the padded alphabets" {
+    assert base64(b"hi", .Standard) == "aGk="
+    assert base64(b"\xfb\xff", .UrlNoPad) == "-_8"
+}
