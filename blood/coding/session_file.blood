@@ -65,7 +65,7 @@ priv struct Opened {
 
 priv fn read_session(fd: std.os.Fd, path: str, dir: str, history: History) -> Opened needs { Io } fails { ai.Error } {
     let r = LineReader {}
-    let header: core.Json = .Null
+    let head: Option<SessionHeader> = .None
     let whole = true
     loop {
         let .Some(line) = next_line(mut r, fd)? else {
@@ -74,13 +74,15 @@ priv fn read_session(fd: std.os.Fd, path: str, dir: str, history: History) -> Op
         let bytes = line_with_break(r, line)
         if !bytes.is_valid_utf8() { fail not_utf8() }
         if is_blank_line(bytes) { continue }
-        header = core.parse_json_bytes(bytes) catch { e => fail ai.Error { text: "parse session header", cause: "$e" } }
+        head = .Some(read_header(bytes) catch { e => fail e.context("parse session header") })
         whole = line.whole
         break
     }
-    let head = SessionHeader.from_json(header) catch { e => fail e.context("parse session header") }
-    let m = SessionManager { work_dir: head.cwd.clone(), header: move head, file: .Some(path.clone()), started: true, dir: dir.clone() }
+    let .Some(header) = move head else { fail not_utf8() }
+    let m = SessionManager { work_dir: header.cwd.clone(), header: move header, file: .Some(path.clone()), started: true, dir: dir.clone() }
     let clean = true
+    // How many slots the compactions so far have settled.
+    let settled: u64 = 0
     while next_line(mut r, fd)? is .Some(line) {
         let bytes = line_with_break(r, line)
         if !bytes.is_valid_utf8() { fail not_utf8() }
@@ -88,25 +90,73 @@ priv fn read_session(fd: std.os.Fd, path: str, dir: str, history: History) -> Op
         if is_blank_line(bytes) { continue }
         let end = line.to
         while end > line.from && r.buf.byte(end - 1) == '\r' { end -= 1 }
-        let parsed: Result<SessionEntry, str> = try { .Ok(SessionEntry.from_json(core.parse_json_bytes(bytes)?)?) } catch {
-            core.JsonError { why, line: row, column } => .Err("${core.JsonError { why, line: row, column }}")
-            ai.Error { text, .. } => .Err(text)
-        }
+        let parsed = try read_entry_text(bytes)
         match move parsed {
             .Ok(e) => {
-                let compacted = e.body is .Compaction(_)
-                if compacted && history is .Page { m.leaf = .Some(e.id.clone()) }
+                let at = m.slots.len()
+                let pages = history is .Page && e.body is .Compaction(_)
+                let has_tail = e.body is .Compaction(c) && c.retained_tail is .Some(_)
+                if pages { m.leaf = .Some(e.id.clone()) }
                 session_push(mut m, move e, r.base + line.from, end - line.from)
-                if compacted && history is .Page { drop_history(mut m) }
+                if pages && has_tail {
+                    // Nothing before this entry is in its context.
+                    for i in settled..at {
+                        if !stays_in_memory(m.slots[i].kind) { m.slots[i].entry = [] }
+                    }
+                    settled = at
+                } else if pages {
+                    drop_history(mut m)
+                }
             }
             .Err(why) => {
                 clean = false
-                m.warnings.push("skipping malformed session line: $why")
+                m.warnings.push("skipping malformed session line: ${why.text}")
             }
         }
     }
     m.file_end = r.base + r.buf.len()
     Opened { session: move m, whole, clean }
+}
+
+/// Reads the header. serde reads from left to right: a value of a wrong type counts before a fault
+/// of the text behind it, and a missing member comes last.
+priv fn read_header(bytes: [u8]) -> SessionHeader fails { ai.Error } {
+    let parsed = try core.parse_json_bytes(bytes)
+    if parsed is .Ok(v) && (try SessionHeader.from_json(v)).is_ok() { return SessionHeader.from_json(v)? }
+    let members = leading_members(bytes)
+    if members is .Object(o) {
+        for i in 0..o.len() {
+            // A sound header with this one member.
+            let probe = core.parse_json("{\"type\":\"\",\"version\":0,\"id\":\"\",\"timestamp\":\"\",\"cwd\":\"\"}") ?? core.Json.Null
+            probe.set(o.key_at(i), o.value_at(i).to_owned())
+            let wrong = (try SessionHeader.from_json(probe)).err()
+            if wrong is .Some(e) && member_place(bytes, 0, o.key_at(i)) is .Some(place) {
+                fail ai.Error.new("${e.text}${position_text(bytes, wrong_value_at(bytes, place.0, place.1))}")
+            }
+        }
+    }
+    let v = core.parse_json_bytes(bytes) catch { e => fail ai.Error.new("$e") }
+    let end: u64 = 0
+    let _ = core.parse_json_prefix(bytes, mut end) ?? core.Json.Null
+    let at = if v.is_object() { end } else { wrong_value_at(bytes, skip_json_space(bytes, 0), end) }
+    SessionHeader.from_json(v) catch { e => fail ai.Error.new("${e.text}${position_text(bytes, at)}") }
+}
+
+priv fn read_entry_text(bytes: [u8]) -> SessionEntry fails { ai.Error } {
+    let parsed = try core.parse_json_bytes(bytes)
+    let v = match move parsed {
+        .Ok(found) => move found
+        .Err(e) => {
+            // A wrong tag counts before a fault of the text behind it.
+            let members = leading_members(bytes)
+            if members.get("type") is .None || is_entry_kind(members.get_str("type") ?? "") { fail ai.Error.new("$e") }
+            move members
+        }
+    }
+    SessionEntry.from_json(v) catch {
+        // Only a fault of the tag has a place: serde reads the rest from a copy without places.
+        e => fail if is_entry_kind(v.get_str("type") ?? "") { e } else { ai.Error.new("${e.text}${position_text(bytes, tag_fault_at(bytes, 0, "type"))}") }
+    }
 }
 
 /// Drops the saved history that the context does not use. A session that was opened with
@@ -274,10 +324,10 @@ priv fn scan_lines(path: str) -> Relocation needs { std.sys.Fs } fails { ai.Erro
 priv fn adopt_relocation(mut m: SessionManager) {
     let taken = std.mem.replace(mut m.relocation, .None)
     let .Some(moved) = move taken else { return }
-    for i in 0..m.slots.len() {
-        let (at, len) = moved.lines.lookup(m.slots[i].id) ?? (0, 0)
-        m.slots[i].at = at
-        m.slots[i].len = len
+    for slot in mut m.slots {
+        let (at, len) = moved.lines.lookup(slot.id) ?? (0, 0)
+        slot.at = at
+        slot.len = len
     }
     m.file_end = moved.len
     m.revision = moved.revision

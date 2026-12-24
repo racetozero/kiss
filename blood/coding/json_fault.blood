@@ -1,0 +1,72 @@
+/// Where serde_json says that a value of the wrong type is. Users see these places in the messages
+/// about broken session files and trust files, and the model sees them for its context file.
+namespace coding
+
+/// ` at line 1 column 7`, for the first `at` bytes of `b`.
+priv fn position_text(b: [u8], at: u64) -> str {
+    let line: u64 = 1
+    let column: u64 = 0
+    for i in 0..std.num.min(at, b.len()) {
+        column += 1
+        if b[i] == '\n' {
+            line += 1
+            column = 0
+        }
+    }
+    " at line $line column $column"
+}
+
+priv fn skip_json_space(b: [u8], from: u64) -> u64 {
+    let at = from
+    while at < b.len() && (b[at] == ' ' || b[at] == '\n' || b[at] == '\t' || b[at] == '\r') { at += 1 }
+    at
+}
+
+/// Where the value of the member `key` starts and ends, in the object that starts at `from`.
+priv fn member_place(b: [u8], from: u64, key: str) -> Option<(u64, u64)> {
+    let at = skip_json_space(b, from)
+    if at >= b.len() || b[at] != '{' { return .None }
+    at += 1
+    while true {
+        let name = core.parse_json_prefix(b, mut at) ?? return .None
+        at = skip_json_space(b, at) + 1
+        let start = skip_json_space(b, at)
+        let _ = core.parse_json_prefix(b, mut at) ?? return .None
+        if name.text() == key { return .Some((start, at)) }
+        at = skip_json_space(b, at)
+        if at >= b.len() || b[at] != ',' { return .None }
+        at += 1
+    }
+    .None
+}
+
+/// The members of the object in `b` up to the first fault of its text.
+priv fn leading_members(b: [u8]) -> core.Json {
+    let out = core.Json.object()
+    let at = skip_json_space(b, 0)
+    if at >= b.len() || b[at] != '{' { return out }
+    at += 1
+    while true {
+        let name = core.parse_json_prefix(b, mut at) ?? return out
+        at = skip_json_space(b, at) + 1
+        let value = core.parse_json_prefix(b, mut at) ?? return out
+        out.set(name.text().to_owned(), move value)
+        at = skip_json_space(b, at)
+        if at >= b.len() || b[at] != ',' { return out }
+        at += 1
+    }
+    out
+}
+
+/// Where serde_json points for a value that starts at `start` and ends at `end`: it does not read a
+/// list or an object of the wrong type.
+priv fn wrong_value_at(b: [u8], start: u64, end: u64) -> u64 { if b[start] == '{' || b[start] == '[' { start } else { end } }
+
+/// Where serde points when the tag `key` of the object at `from` is wrong: behind its value, or
+/// behind the whole object when it is not there.
+priv fn tag_fault_at(b: [u8], from: u64, key: str) -> u64 {
+    if member_place(b, from, key) is .Some(place) { return wrong_value_at(b, place.0, place.1) }
+    let at = from
+    let _ = core.parse_json_prefix(b, mut at) ?? core.Json.Null
+    at
+}

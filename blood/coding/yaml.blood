@@ -72,6 +72,8 @@ priv fn read_document(mut p: YamlParser) fails { YamlFault } {
         if !(peek_kind(mut p)? is .DocumentStart) { fail yaml_fault(at, EXPECTED_DOCUMENT) }
     }
     let _ = start_document(mut p)?
+    // The fault is at the content of the second document.
+    if !ends_document(peek_kind(mut p)?) { at = p.scan.tokens[0].at }
     fail yaml_fault(at, "multiple YAML documents detected; use from_str_multiple or from_str_multiple_with_options")
 }
 

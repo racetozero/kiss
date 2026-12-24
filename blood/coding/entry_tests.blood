@@ -6,7 +6,7 @@ test "entry wire shape" {
         let v = json(entry.dump())
         assert v.get_str("type") == .Some("message")
         assert v.get("parentId") == .Some(core.Json.Null)
-        let .Some(message) = v.get("message") else { return }
+        let .Some(message) = v.get("message") else { assert false; return }
         assert message.get_str("role") == .Some("user")
         assert SessionEntry.from_json(v)? == entry
     }

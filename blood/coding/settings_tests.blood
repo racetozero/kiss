@@ -172,7 +172,7 @@ test "webmcp settings use the reference wire shape" {
 
 test "status line uses the claude code wire shape" {
     let s = layers(r#"{"statusLine": {"type": "command", "command": "~/.claude/statusline.sh", "padding": 1}}"#, "")
-    let .Some(line) = s.status_line else { return }
+    let .Some(line) = s.status_line else { assert false; return }
     assert line.command() == .Some("~/.claude/statusline.sh")
     assert line.padding == .Some(1) && line.debounce() == 300 && line.timeout() == 5000
     assert wire(s, "statusLine.command") == "\"~/.claude/statusline.sh\""

@@ -163,13 +163,19 @@ priv fn push_member(mut out: std.bytes.Bytes, key: str, value: core.Json) {
     value.dump_into(mut out)
 }
 
+priv fn need_u32(v: core.Json, key: str) -> u32 fails { ai.Error } {
+    let x = ai.need(v, key)?
+    if x is .Int(_) | .UInt(_) {
+        return as_u32(x) ?? fail ai.Error.new("invalid value: integer `${x.dump()}`, expected u32")
+    }
+    fail ai.wrong_type(x, "u32")
+}
+
 pub fn SessionHeader.from_json(v: core.Json) -> SessionHeader fails { ai.Error } {
     if !v.is_object() { fail ai.wrong_type(v, "struct SessionHeader") }
-    let version = ai.need_count(v, "version")?
-    if version > 4_294_967_295 { fail ai.Error.new("invalid value: integer `$version`, expected u32") }
     SessionHeader {
         kind: ai.need_text(v, "type")?
-        version: version.to_u32()
+        version: need_u32(v, "version")?
         id: ai.need_text(v, "id")?
         timestamp: ai.need_text(v, "timestamp")?
         cwd: ai.need_text(v, "cwd")?
@@ -192,6 +198,8 @@ pub fn SessionHeader.write_json(h: SessionHeader, mut out: std.bytes.Bytes) {
 
 priv const KINDS: str = "expected one of `message`, `model_change`, `thinking_level_change`, `usage`, `compaction`, `branch_summary`, `custom`, `custom_message`, `label`, `session_info`"
 
+priv fn is_entry_kind(name: str) -> bool { KINDS.contains("`$name`") }
+
 priv fn opt_json(v: core.Json, key: str) -> Option<core.Json> {
     if ai.given(v, key) is .Some(x) { .Some(x.to_owned()) } else { .None }
 }
@@ -201,7 +209,9 @@ priv fn opt_usage(v: core.Json) -> Option<ai.Usage> fails { ai.Error } {
 }
 
 priv fn thinking_level(v: core.Json) -> ai.ThinkingLevel fails { ai.Error } {
-    let name = ai.need_text(v, "thinkingLevel")?
+    let x = ai.need(v, "thinkingLevel")?
+    if x.is_object() { fail ai.Error.new("invalid value: map, expected map with a single key") }
+    let .Str(name) = x else { fail ai.wrong_type(x, "string or map") }
     ai.ThinkingLevel.parse(name) ?? fail ai.Error.new("unknown variant `$name`, expected one of `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`")
 }
 

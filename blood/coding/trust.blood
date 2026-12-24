@@ -8,13 +8,25 @@ pub fn trust_file_path(env: ai.Environment) -> Option<str> { if env.agent_dir() 
 priv fn read_trust(path: str) -> ai.Dict<bool> needs { std.sys.Fs } fails { ai.Error } {
     let out: ai.Dict<bool> = ai.Dict.new()
     let .Some(v) = ai.read_json(path)? else { return out }
+    let text = read_text(path) ?? ""
     let invalid = "$path is not valid. Correct the JSON or move the file away, then try again. kiss does not overwrite a file it cannot parse."
-    let .Object(o) = v else { fail ai.Error { text: invalid, cause: ai.wrong_type(v, "struct TrustFile").text } }
+    let .Object(o) = v else { fail ai.Error { text: invalid, cause: "${ai.wrong_type(v, "struct TrustFile").text}${position_text(text, trust_fault_at(text, ""))}" } }
     for i in 0..o.len() {
-        let .Bool(b) = o.value_at(i) else { fail ai.Error { text: invalid, cause: ai.wrong_type(o.value_at(i), "a boolean").text } }
+        let .Bool(b) = o.value_at(i) else {
+            fail ai.Error { text: invalid, cause: "${ai.wrong_type(o.value_at(i), "a boolean").text}${position_text(text, trust_fault_at(text, o.key_at(i)))}" }
+        }
         out.set(o.key_at(i), b)
     }
     out
+}
+
+/// Where serde points in a trust file: at a file that is no object, and behind the object for a
+/// decision that is no flag.
+priv fn trust_fault_at(text: str, key: str) -> u64 {
+    let start = skip_json_space(text, 0)
+    let end = start
+    let _ = core.parse_json_prefix(text, mut end) ?? core.Json.Null
+    if key.is_empty() { wrong_value_at(text, start, end) } else { end }
 }
 
 /// The paths that load only in a trusted project: `.kiss`, `.mcp.json`, and `.agents/skills` in the

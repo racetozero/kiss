@@ -64,7 +64,7 @@ pub fn choose_model(client: ai.Client, request: ModelRequest, settings: Settings
 /// The model and the thinking level that a session starts with, from what [[choose_model]] gave. A
 /// resumed session keeps the model that it used last unless the request names a model or a
 /// provider, and keeps its level unless `thinking` or the pattern names one.
-pub fn model_for_session(client: ai.Client, request: ModelRequest, thinking: Option<ai.ThinkingLevel>, move chosen: ChosenModel, m: SessionManager, settings: Settings, registry: ai.Registry) -> (ai.Model, ai.ThinkingLevel) needs { std.sys.Fs, std.sys.Clock } {
+pub fn model_for_session(client: ai.Client, request: ModelRequest, thinking: Option<ai.ThinkingLevel>, move chosen: ChosenModel, m: SessionManager, settings: Settings, registry: ai.Registry) -> (ai.Model, ai.ThinkingLevel) needs { std.sys.Fs } {
     let (saved_model, saved_thinking) = m.session_settings()
     let model = chosen.model.clone()
     if request.pattern is .None && request.provider is .None && saved_model is .Some(saved) {

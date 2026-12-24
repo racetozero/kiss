@@ -31,6 +31,7 @@ priv fn observable(mut m: SessionManager) -> str needs { Io } fails { ai.Error }
     out.into_str() ?? ""
 }
 
+@derive(Copy)
 priv struct Dice { seed: u64 }
 
 @overflow(wrap)
@@ -347,7 +348,7 @@ test "branch summary can move to root" {
         assert [text_of(x) for x in m.branch_messages_after(second, .Some(first))?] == ["second"]
         let summary = m.branch_with_summary(.None, second, "old work", .None, .None)?
         assert m.leaf == .Some(summary.clone())
-        let .Some(e) = m.get_entry(summary)? else { return }
+        let .Some(e) = m.get_entry(summary)? else { assert false; return }
         assert e.parent_id is .None
         assert m.context_message_count() == 1
     }
@@ -386,7 +387,7 @@ test "matching openai model restores remote history and trailing turns" {
         let _ = m.append_compaction("portable summary", 2000, [user("local tail")], .None, .Some(remote_details()))
         let _ = m.append_message(user("after compaction"))
         let _ = m.append_message(assistant("openai", "gpt-test", "continued"))
-        let .Some(restored) = m.build_openai_compaction_context(openai_model()) else { return }
+        let .Some(restored) = m.build_openai_compaction_context(openai_model()) else { assert false; return }
         assert restored.replacement_history.len() == 2
         assert restored.replacement_history[1].get_str("type") == .Some("compaction")
         assert [text_of(x) for x in restored.messages] == ["after compaction", "continued"]
@@ -400,7 +401,7 @@ test "remote history drops other model turns but keeps current prompt" {
         let _ = m.append_message(user("question for Claude"))
         let _ = m.append_message(assistant("anthropic", "claude-test", "Claude answer"))
         let _ = m.append_message(user("back to OpenAI"))
-        let .Some(restored) = m.build_openai_compaction_context(openai_model()) else { return }
+        let .Some(restored) = m.build_openai_compaction_context(openai_model()) else { assert false; return }
         assert [text_of(x) for x in restored.messages] == ["back to OpenAI"]
         let other = openai_model()
         other.id = "gpt-other"
@@ -539,7 +540,7 @@ test "in memory session restores external entries" {
     provide { Io } {
         let original = memory_session()
         let id = original.append_message(user("restored"))
-        let .Some(e) = original.get_entry(id)? else { return }
+        let .Some(e) = original.get_entry(id)? else { assert false; return }
         let restored = SessionManager.in_memory_with_entries("/work", "/tmp", [move e])
         assert restored.context_messages() == original.context_messages()
         assert restored.leaf == original.leaf

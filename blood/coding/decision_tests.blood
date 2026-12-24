@@ -242,7 +242,7 @@ test "reasoning request is bounded and uses choice questions" {
         assert at(request, "state.target.name").text().char_count() == MAX_TARGET_CHARS + 1
         assert at(request, "questions.effort.type").text() == "choice" && at(request, "questions.generations.type").text() == "choice"
         let efforts = at(request, "questions.effort.criteria")
-        let .Object(criteria) = efforts else { return }
+        let .Object(criteria) = efforts else { assert false; return }
         assert [criteria.key_at(i).to_owned() for i in 0..criteria.len()] == ["high", "low", "max", "medium", "xhigh"]
         assert at(request, "questions.generations.criteria").count() == 4
         let task = at(request, "state.task").text().to_owned()
@@ -304,7 +304,7 @@ test "reasoning choices match the active model" {
         let supported = found.model.supported_thinking_levels()
         let request = build_reasoning_request([], found.model, supported, .Jev)
         let efforts = at(request, "questions.effort.criteria")
-        let .Object(criteria) = efforts else { return }
+        let .Object(criteria) = efforts else { assert false; return }
         let names = [criteria.key_at(i).to_owned() for i in 0..criteria.len()]
         assert names == ["high", "low", "medium", "off", "xhigh"]
         assert parse_reasoning_response(reasoning_answer("off", "2", names), supported)?.level == .Off

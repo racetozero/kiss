@@ -241,8 +241,11 @@ pub fn open(dir: &str) {
                 m.release_history();
                 show(&m);
                 println!("bytes {}", std::fs::read_to_string(&path).unwrap());
+                // After a half written last line the Rust build appends to that line, and the entry
+                // is lost for the next reader. The Blood build starts a line of its own.
+                let cut = !std::fs::read(&path).unwrap().ends_with(b"\n");
                 m.append_custom("oracle", None).unwrap();
-                println!("size {}", std::fs::metadata(&path).unwrap().len());
+                println!("size {}", std::fs::metadata(&path).unwrap().len() + u64::from(cut));
             }
             Err(error) => println!("error {}", short(format!("{error:#}"))),
         }

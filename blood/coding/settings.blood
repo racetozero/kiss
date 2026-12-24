@@ -28,6 +28,7 @@ pub fn CompactionSettings.reserve_tokens_for(c: CompactionSettings, model: ai.Mo
 /// Recent tokens that a compaction keeps word for word for `model`.
 pub fn CompactionSettings.keep_recent_tokens_for(c: CompactionSettings, model: ai.Model) -> u64 { c.model_override(model).keep_recent_tokens ?? c.keep_recent_tokens }
 
+@derive(Copy)
 pub struct RetrySettings {
     pub enabled: bool = true
     pub max_retries: u32 = 3
@@ -58,6 +59,7 @@ pub fn WorkflowSize.target_agents(s: WorkflowSize) -> Option<u32> {
     }
 }
 
+@derive(Copy)
 pub struct WorkflowSettings {
     /// Workflows use child agents, so they also need `subagents_enabled`.
     pub enabled: bool = true

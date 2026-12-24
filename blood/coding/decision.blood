@@ -68,7 +68,7 @@ pub fn next_decision_mode(mode: Option<DecisionModel>, available: DecisionModel 
 }
 
 /// Whether the user is signed in and the model has an address.
-pub fn DecisionModel.available(m: DecisionModel, client: ai.Client, registry: ai.Registry) -> bool needs { std.sys.Fs, std.sys.Clock } {
+pub fn DecisionModel.available(m: DecisionModel, client: ai.Client, registry: ai.Registry) -> bool needs { std.sys.Fs } {
     registry.signed_in(client, m.provider()) && (try m.endpoint(client)).is_ok()
 }
 
@@ -116,7 +116,7 @@ pub struct Interaction {
 pub enum Decision { Keep, Truncate, Drop }
 
 /// What a compaction by a decision model did, for the details of its entry.
-@derive(Eq)
+@derive(Eq, Copy)
 pub struct DecisionStats {
     pub eligible: u64 = 0
     pub kept: u64 = 0
@@ -618,7 +618,7 @@ priv fn text_chars(blocks: Vec<ai.ContentBlock>) -> u64 {
 /// The messages without what the decisions drop or cut.
 pub fn apply_decisions(messages: [agent.AgentMessage], interactions: Vec<Interaction>, decisions: Vec<Decision>, before: DecisionStats) -> DecisionCompaction {
     let by_id = Map.new<str, Decision>()
-    let stats = before.clone()
+    let stats = before
     stats.eligible = interactions.len()
     for i in 0..interactions.len() {
         by_id.insert(interactions[i].id.clone(), decisions[i])

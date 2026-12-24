@@ -42,7 +42,8 @@ pub fn LiveContext.sync(mut c: LiveContext, mut m: SessionManager) -> bool needs
     }
     let why = if done is .Err(e) { e.full() } else { "" }
     let error = "Context file update failed for ${c.path}: $why. Use a JSON array of KISS messages, at most $MAX_FILE_MIB MiB, with complete tool call/result groups and unique call IDs. Repair the file or write [] to discard the exported history. New messages stay in the live context."
-    if c.last_error is .Some(last) && last.0 == error && last.1 == hash { return false }
+    let is_known = c.last_error is .Some(last) && last.0 == error && last.1 == hash
+    if is_known { return false }
     c.last_error = .Some((error.clone(), hash))
     fail ai.Error.new(error)
 }
@@ -97,11 +98,42 @@ priv fn starts_with(messages: Vec<agent.AgentMessage>, start: Vec<agent.AgentMes
 }
 
 priv fn read_messages(bytes: [u8]) -> Vec<agent.AgentMessage> fails { ai.Error } {
-    let v = core.parse_json_bytes(bytes) catch { e => fail ai.Error.new("$e") }
-    let .Array(items) = v else { fail ai.wrong_type(v, "a sequence") }
-    let out: Vec<agent.AgentMessage> = Vec.with_capacity(items.len())
-    for item in items { out.push(agent.AgentMessage.from_json(item)?) }
+    let out: Vec<agent.AgentMessage> = []
+    let at = skip_json_space(bytes, 0)
+    // One message after the other, so that the first fault in the text is the one that counts.
+    if at < bytes.len() && bytes[at] == '[' {
+        at += 1
+        while true {
+            let from = skip_json_space(bytes, at)
+            if from >= bytes.len() || bytes[from] == ']' { break }
+            at = from
+            let v = core.parse_json_prefix(bytes, mut at) ?? break
+            let m = agent.AgentMessage.from_json(v) catch { e => fail ai.Error.new("${e.text}${position_text(bytes, message_fault_at(bytes, from, at, v))}") }
+            out.push(move m)
+            at = skip_json_space(bytes, at)
+            if at >= bytes.len() || bytes[at] != ',' { break }
+            at += 1
+        }
+    }
+    let start = skip_json_space(bytes, 0)
+    if start < bytes.len() && bytes[start] != '[' {
+        let end = start
+        // An object is refused before it is read.
+        let v = if bytes[start] == '{' { core.Json.object() } else { core.parse_json_prefix(bytes, mut end) catch { e => fail ai.Error.new("$e") } }
+        fail ai.Error.new("${ai.wrong_type(v, "a sequence").text}${position_text(bytes, end)}")
+    }
+    // The reader of the whole text finds the faults of JSON itself.
+    let _ = core.parse_json_bytes(bytes) catch { e => fail ai.Error.new("$e") }
     out
+}
+
+/// Where serde points for a wrong message between `from` and `end` in a list.
+priv fn message_fault_at(b: [u8], from: u64, end: u64, v: core.Json) -> u64 {
+    if !v.is_object() { return end }
+    if !has(["user", "assistant", "toolResult", "bashExecution", "custom", "branchSummary", "compactionSummary"], v.get_str("role") ?? "") { return tag_fault_at(b, from, "role") }
+    // A fault inside a message shows only after the reader has gone on to the next one.
+    let at = skip_json_space(b, end) + 1
+    if b[at - 1] == ',' { skip_json_space(b, at) } else { at }
 }
 
 priv fn pretty_messages(messages: Vec<agent.AgentMessage>) -> str {

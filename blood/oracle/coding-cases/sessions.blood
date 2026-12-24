@@ -156,7 +156,7 @@ fn files(dir: str, mut out: Vec<str>) needs { coding.Io } {
 }
 
 /// Opens every session file below `dir`, shows it, and appends one entry.
-fn open(dir: str) needs { coding.Io, std.sys.Stdio, std.sys.Env } fails { ai.Error } {
+fn open(dir: str) needs { coding.Io, std.sys.Stdio, std.sys.Env } {
     let env = ai.Environment.read()
     let paths: Vec<str> = []
     files(dir, mut paths)
@@ -188,7 +188,7 @@ fn listing_lines(rows: Vec<coding.SessionListing>, dir: str) -> str {
 }
 
 /// Lists the sessions of each folder below `dir`, and resolves some references.
-fn list(dir: str, references: str) needs { coding.Io, std.sys.Stdio, std.sys.Env } fails { ai.Error } {
+fn list(dir: str, references: str) needs { coding.Io, std.sys.Stdio, std.sys.Env } {
     let cache = coding.SessionList.new()
     let folders = [e.name.clone() for e in std.sys.Fs.list(dir) ?? []]
     for folder in folders {
@@ -228,7 +228,7 @@ fn median(run_once: () -> () fails E) -> f64 needs { std.sys.Clock } fails E {
 }
 
 /// Timings in milliseconds; `what` is `open`, `page`, `list`, `append` or `hold`.
-fn bench(what: str, path: str) needs { coding.Io, std.sys.Stdio, std.sys.Env } fails { ai.Error } {
+fn bench(what: str, path: str) needs { coding.Io, std.sys.Stdio } fails { ai.Error } {
     let ms = match what {
         "open" => median() { let _ = coding.SessionManager.open_in(path, "/tmp", .Hold)? }?
         "page" => median() { let _ = coding.SessionManager.open_in(path, "/tmp", .Page)? }?

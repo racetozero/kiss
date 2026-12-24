@@ -12,7 +12,7 @@ test "frontmatter split" {
 
 /// The name, the description and the flag of a header.
 priv fn header_line(text: str) -> str {
-    let f = parse_front_matter(text) catch { e => return "error" }
+    let f = parse_front_matter(text) catch { ai.Error { .. } => return "error" }
     "${f.name ?? "none"}|${f.description ?? "none"}|${f.disable_model_invocation}"
 }
 
@@ -75,7 +75,7 @@ test "expansion reads each skill once and keeps the request last" {
             put("$dir/review.md", "Review instructions")?
             put("$dir/tests.md", "Test instructions")?
             let skills: Vec<Skill> = [skill("review", "$dir/review.md"), skill("tests", "$dir/tests.md")]
-            let .Some(called) = parse_invocation("$$review /tests inspect it", skills) else { return }
+            let .Some(called) = parse_invocation("$$review /tests inspect it", skills) else { assert false; return }
             let text = expand_invocation(called, skills)?
             assert text.count("Review instructions") == 1 && text.count("Test instructions") == 1
             assert text.ends_with("<user_request>\ninspect it\n</user_request>")
@@ -86,7 +86,7 @@ test "expansion reads each skill once and keeps the request last" {
 test "expansion error names an unreadable skill" {
     provide { Io } {
         let skills: Vec<Skill> = [skill("missing", "/no/such/skill/SKILL.md")]
-        let .Some(called) = parse_invocation("$$missing run", skills) else { return }
+        let .Some(called) = parse_invocation("$$missing run", skills) else { assert false; return }
         let why = expand_invocation(called, skills) catch { e => e.full() }
         assert why == "could not read invoked skill `missing` at /no/such/skill/SKILL.md: No such file or directory (os error 2)"
     }
@@ -130,7 +130,7 @@ test "template parse uses first line fallback" {
         in_dir({ dir =>
             put("$dir/review.md", "\n  Review the staged changes carefully.\nMore text.")?
             let problems: Vec<str> = []
-            let .Some(t) = parse_template("$dir/review.md", mut problems) else { return }
+            let .Some(t) = parse_template("$dir/review.md", mut problems) else { assert false; return }
             assert t.name == "review" && t.description == "Review the staged changes carefully."
         })?
     }

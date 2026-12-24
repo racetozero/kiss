@@ -89,7 +89,7 @@ pub fn parse_timestamp(text: str) -> Option<i64> {
     }
     while is_at(b, at, '[') {
         let end = std.bytes.find_byte(b, at, b.len(), ']')
-        if end == b.len() || end == at + 1 { return .None }
+        if end == b.len() || !is_annotation(text[at + 1..end]) { return .None }
         at = end + 1
     }
     if at != b.len() { return .None }
@@ -98,6 +98,24 @@ pub fn parse_timestamp(text: str) -> Option<i64> {
     .Some(ns)
 }
 
+/// Whether the text between brackets is a name of a time zone, an offset, or `key=value`.
+priv fn is_annotation(text: view str) -> bool {
+    let t: view str = if text.starts_with("!") { text[1..] } else { text }
+    if t.starts_with("+") || t.starts_with("-") {
+        let at: u64 = 1
+        return read_clock(t, mut at, 25) is .Some(_) && at == t.len()
+    }
+    let starts_part = true
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if starts_part && !(std.text.is_ascii_alpha(c) || c == '_' || c == '.') { return false }
+        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '+' || c == '-' || c == '/' || c == '=') { return false }
+        starts_part = c == '/'
+    }
+    !starts_part
+}
+
+@derive(Copy)
 priv struct Clock {
     seconds: i64
     /// Nanoseconds, when there is a fraction.

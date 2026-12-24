@@ -890,7 +890,7 @@ priv fn fetch_plain(mut s: Scanner) fails { YamlFault } {
                 }
                 skip_line_break(mut s)
             } else if !s.at_line_start {
-                blanks.push_byte(byte_at(s, 0))
+                blanks.push(if byte_at(s, 0) == '\t' { "\t" } else { " " })
                 skip_char(mut s)
             } else if s.mark.col.to_i64() < indent && byte_at(s, 0) == '\t' {
                 let _ = skip_to_line_end(mut s, true)?

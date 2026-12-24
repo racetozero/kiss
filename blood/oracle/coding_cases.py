@@ -280,7 +280,9 @@ def foreign_file(r: random.Random) -> bytes:
         case 1:
             return data[: r.randint(0, len(data))]
         case 2:
-            return data + b"\n\xff\xfe\n" if r.random() < 0.3 else data + b"\n\n"
+            # Rust prints its warnings while it reads, also for a file that it then cannot open. The
+            # Blood build hands them over with the session, so a file has bad lines or bad bytes.
+            return data + b"\n\xff\xfe\n" if r.random() < 0.3 and not faults else data + b"\n\n"
         case _:
             return data + b"\n"
 

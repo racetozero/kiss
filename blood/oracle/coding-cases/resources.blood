@@ -2,7 +2,7 @@
 /// a tree of files with its own home directory.
 namespace oracle.coding
 
-fn resources(dir: str) needs { coding.Io, std.sys.Stdio, std.sys.Env } fails { ai.Error } {
+fn resources(dir: str) needs { coding.Io, std.sys.Stdio, std.sys.Env } {
     for e in std.sys.Fs.list(dir) ?? [] {
         let case = "$dir/${e.name}"
         say("case ${e.name}")
@@ -19,7 +19,7 @@ fn resources(dir: str) needs { coding.Io, std.sys.Stdio, std.sys.Env } fails { a
             } catch { f => say("trust error ${f.full()}") }
         }
         choice(env, cwd)
-        save(env, case, cwd)?
+        save(env, case, cwd)
     }
 }
 
@@ -76,7 +76,7 @@ fn choice(env: ai.Environment, cwd: str) needs { coding.Io, std.sys.Stdio } {
 }
 
 /// Changes some settings and saves them.
-fn save(env: ai.Environment, case: str, cwd: str) needs { coding.Io, std.sys.Stdio } fails { ai.Error } {
+fn save(env: ai.Environment, case: str, cwd: str) needs { coding.Io, std.sys.Stdio } {
     let changes = core.parse_json(read_file("$case/changes.json")) ?? core.Json.Null
     // Reading the changes as a settings file gives the typed values.
     let typed = coding.Settings.from_layers(changes.clone(), .None, "")
