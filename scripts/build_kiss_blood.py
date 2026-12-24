@@ -103,15 +103,17 @@ def compiler_for_musl(sysroot: Path, folder: Path) -> Path:
     """A Clang that adds the static libraries when it links. Blood has no setting for libraries of one
     C library only, and a program for glibc must not get them."""
     archives = [sysroot / 'kiss' / f'lib{name}.a' for name in MUSL_LIBRARIES]
-    missing = [str(path) for path in [sysroot / 'usr' / 'lib' / 'libc.a', *archives] if not path.is_file()]
+    missing = [str(path) for path in [sysroot / 'usr' / 'lib' / 'libc.a', sysroot / 'kiss' / 'libgcc.a', *archives] if not path.is_file()]
     if missing:
         raise RuntimeError(f'{missing[0]} is missing. Collect the libraries with blood/scripts/musl_sysroot.sh first')
     clang = os.environ.get('BLOOD_CC') or shutil.which('clang')
     if not clang:
         raise RuntimeError('clang is not in PATH. Install Clang 16 or newer, or name it in BLOOD_CC')
     wrapper = folder / 'clang-musl'
+    # The folder comes first, so the start files and libgcc are those of the sysroot too.
+    first = f"-B'{sysroot}/kiss' -L'{sysroot}/kiss'"
     libraries = ' '.join(f"'{path}'" for path in archives)
-    wrapper.write_text(f'#!/bin/sh\ncase " $* " in *" -static "*) exec \'{clang}\' "$@" {libraries} ;; esac\nexec \'{clang}\' "$@"\n')
+    wrapper.write_text(f'#!/bin/sh\ncase " $* " in *" -static "*) exec \'{clang}\' {first} "$@" {libraries} ;; esac\nexec \'{clang}\' "$@"\n')
     wrapper.chmod(0o755)
     return wrapper
 

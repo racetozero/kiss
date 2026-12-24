@@ -20,6 +20,10 @@ cp /lib/ld-musl-*.so.1 "$out/lib/"
 for name in crt1.o crti.o crtn.o rcrt1.o Scrt1.o libc.a libm.a libpthread.a libdl.a librt.a libresolv.a libutil.a; do
     cp "/usr/lib/$name" "$out/usr/lib/"
 done
+# With the runtime of its own compiler, the program takes nothing from the machine that links it.
+for name in crtbeginT.o crtend.o libgcc.a libgcc_eh.a; do
+    cp "$(gcc -print-file-name="$name")" "$out/kiss/"
+done
 
 # Alpine compiles some of these archives with the link-time code of GCC, which no other linker reads.
 # GCC turns each into one ordinary object here.
@@ -31,7 +35,7 @@ for name in curl ssl crypto nghttp2 cares psl idn2 unistring brotlidec brotlicom
         cp "/usr/lib/lib$name.a" "$out/kiss/"
     fi
 done
-apk info -v curl openssl nghttp2 libpsl 2>/dev/null | sort >"$out/versions.txt" || true
+apk info -v | grep -E '^(musl|curl|openssl|nghttp2|c-ares|libpsl|libidn2|libunistring|brotli|zstd|zlib)-(dev|static|libs-static)-[0-9]' | sort >"$out/versions.txt"
 # A build outside of the container must be able to read and remove everything.
 chmod -R a+rwX "$out"
 du -sh "$out"

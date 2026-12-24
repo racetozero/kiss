@@ -34,6 +34,10 @@ fn theme_for(mut d: Dice) -> tui.Theme { if d.one_in(2) { tui.Theme.dark() } els
 fn markdown_case(mut d: Dice, corpus: Vec<str>) {
     let source = d.markdown(corpus)
     let width = d.width()
+    // Each line of a wrapped cell repeats its styles and its link, so memory grows with the square of
+    // the text in a narrow window: 8 KB take 2 GB in one column, in Rust too.
+    let most: u64 = if width < 20 { 1500 } else { 12_000 }
+    if source.len() > most { source = source[..source.floor_char_boundary(most)].clone() }
     let r = tui.MarkdownRenderer.new(theme_for(mut d))
     if d.one_in(2) { r.max_links = d.below(80) }
     let _ = r.render(source, width)
@@ -247,8 +251,9 @@ const OPENERS: [(str, str, str); 62] = [
 fn deep_case(mut d: Dice) {
     let counts: [u64; 6] = [20, 130, 1000, 10_000, 40_000, 100_000]
     let opener = OPENERS[d.below(62)]
-    // The time for a diagram grows with the square of its links, in Rust too; kiss draws at most 60.
-    let n = if opener.0 == "diagram" { d.below(300) } else { counts[d.below(6)] + d.below(20) }
+    // The time for a diagram grows with the square of its links, and the time for Markdown with that
+    // of its open lists, in Rust too; kiss draws at most 60 links.
+    let n = if opener.0 == "diagram" { d.below(300) } else { counts[d.below(if opener.0 == "markdown" { 4 } else { 6 })] + d.below(20) }
     let close: str = match opener.1.byte(opener.1.len() - 1) { '(' | ':' if opener.0 == "pattern" => ")", '(' => ")", '[' => "]", '{' => "}", _ => "" }
     let text = "${opener.1.repeat(n)}${opener.2}${if d.one_in(2) { close.repeat(n) } else { "" }}"
     match opener.0 {
