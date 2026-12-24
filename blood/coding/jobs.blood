@@ -297,16 +297,24 @@ pub fn Jobs.snapshots(js: Jobs) -> Vec<JobSnapshot> {
     }
 }
 
-priv fn Jobs.count(js: Jobs, wanted: JobStatus -> bool) -> u64 {
+priv fn Jobs.statuses(js: Jobs) -> Vec<JobStatus> {
     js.list.with { mut l =>
-        let n: u64 = 0
-        for job in l.jobs.view_linear() { if wanted(job.with({ j => j.status() })) { n += 1 } }
-        n
+        let out: Vec<JobStatus> = []
+        for job in l.jobs.view_linear() { out.push(job.with { j => j.status() }) }
+        out
     }
 }
 
-pub fn Jobs.has_queued_or_running(js: Jobs) -> bool { js.count({ s => s is .Queued | .Running }) > 0 }
-pub fn Jobs.active_count(js: Jobs) -> u64 { js.count({ s => !s.is_finished() }) }
+pub fn Jobs.has_queued_or_running(js: Jobs) -> bool {
+    for status in js.statuses() { if status is .Queued | .Running { return true } }
+    false
+}
+
+pub fn Jobs.active_count(js: Jobs) -> u64 {
+    let n: u64 = 0
+    for status in js.statuses() { if !status.is_finished() { n += 1 } }
+    n
+}
 
 priv fn stop_jobs(js: Jobs) { js.list.with { mut l => for job in l.jobs.view_linear() { job.with { j => j.stop() } } } }
 
@@ -443,7 +451,8 @@ priv fn parse_interval(word: view str) -> Option<Interval> fails { ai.Error } {
         let number = parse_decimal(word[from..at])
         let rest: view str = word[at..]
         let scale: f64 = 0.0
-        for (unit, size) in [("ns", 0.000_000_001), ("us", 0.000_001), ("µs", 0.000_001), ("ms", 0.001), ("s", 1.0), ("m", 60.0), ("h", 3600.0), ("d", 86_400.0)] {
+        let units: [(str, f64); 8] = [("ns", 0.000_000_001), ("us", 0.000_001), ("µs", 0.000_001), ("ms", 0.001), ("s", 1.0), ("m", 60.0), ("h", 3600.0), ("d", 86_400.0)]
+        for (unit, size) in units {
             if scale == 0.0 && rest.starts_with(unit) {
                 scale = size
                 at += unit.len()

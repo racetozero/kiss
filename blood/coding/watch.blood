@@ -116,7 +116,8 @@ pub fn Permit.wait(p: Permit) -> bool { wait_for(p.waiter, .None) }
 /// Whether the permit is there already.
 pub fn Permit.is_granted(p: Permit) -> bool { p.waiter.flag.with { f => f.is_set() } }
 
-/// Forgets a permit whose [[Permits]] nobody uses any more.
+/// Ends the use of a permit that went back with [[Permits.put_back]], or whose [[Permits]] nobody
+/// uses any more.
 pub fn Permit.release(move p: Permit) {
     let Permit { waiter } = move p
     release_waiter(move waiter)
@@ -124,11 +125,15 @@ pub fn Permit.release(move p: Permit) {
 
 /// Gives a permit, or a request that has none yet, back.
 pub fn Permits.give_back(p: Permits, move permit: Permit) {
-    let Permit { waiter } = move permit
+    p.put_back(permit)
+    permit.release()
+}
+
+/// [[Permits.give_back]] for a caller that cannot move the permit. [[Permit.release]] follows.
+pub fn Permits.put_back(p: Permits, permit: Permit) {
     p.cell.with { mut c =>
-        if !waiters_forget(mut c.waiters, waiter.key) && !waiters_wake_one(mut c.waiters) { c.free += 1 }
+        if !waiters_forget(mut c.waiters, permit.waiter.key) && !waiters_wake_one(mut c.waiters) { c.free += 1 }
     }
-    release_waiter(move waiter)
 }
 
 /// Adds one permit.

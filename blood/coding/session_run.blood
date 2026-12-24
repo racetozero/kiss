@@ -49,7 +49,7 @@ priv struct ReasoningRun {
 
 /// Drops the lease when something changed that it was chosen for. Answers whether the model is
 /// another one, and the level that still holds.
-priv fn ReasoningRun.checkpoint(mut r: ReasoningRun, model: ai.Model, saved_effort: ai.ThinkingLevel, current_effort: ai.ThinkingLevel, decision_model: Option<DecisionModel>) -> (bool, Option<ai.ThinkingLevel>) {
+priv fn check_lease(mut r: ReasoningRun, model: ai.Model, saved_effort: ai.ThinkingLevel, current_effort: ai.ThinkingLevel, decision_model: Option<DecisionModel>) -> (bool, Option<ai.ThinkingLevel>) {
     let model_changed = r.provider != model.provider || r.model_id != model.id
     if model_changed || r.saved_effort != saved_effort || r.decision_model != decision_model || decision_model is .None { r.lease.clear() }
     r.decision_model = decision_model
@@ -75,6 +75,8 @@ priv fn run_turns(s: AgentSession, e: Engine, move first: Option<Vec<agent.Agent
     let kit = s.kit.with { mut k => k.share() }
     kit.with { k => attempts(s, e, k, run, std.mem.replace(mut first, .None), config, cancel) }
     Shared.release(move kit)
+    // Cursor keeps a run open while a tool works. An aborted run does not go on with it.
+    if is_over(cancel) { e.client.end_parked_run(config.session_id ?? "") }
     let RunState { info, cancel: own, .. } = move run
     let _ = Mutex.into_inner(move info)
     core.Cancel.release(move own)
@@ -93,7 +95,7 @@ priv fn attempts(s: AgentSession, e: Engine, kit: Toolkit, run: RunState, move p
 
         // The context was too large for the request, or it left too little room for the answer.
         // One compaction and one more attempt can cure that.
-        let pressure: Option<ContextPressure> = if last_answer(added, false) is .Some(at) && added[at] is .Assistant(a) { context_pressure(a, model) } else { .None }
+        let pressure: Option<ContextPressure> = if last_answer(added) is .Some(at) && added[at] is .Assistant(a) { context_pressure(a, model) } else { .None }
         if pressure is .Some(kind) && compacts && !has_recovered && !is_over(cancel) {
             has_recovered = true
             if !auto_compact(s, e, cancel) || is_over(cancel) { return }
@@ -107,14 +109,13 @@ priv fn attempts(s: AgentSession, e: Engine, kit: Toolkit, run: RunState, move p
 
         // An overflow that the compaction did not cure fails the same way again, also when its text
         // names a fault of a gateway.
-        if last_answer(added, true) is .Some(at) && added[at] is .Assistant(a) && retry.enabled && attempt < retry.max_retries && !is_over(cancel) {
-            let error = a.error_message ?? ""
+        if last_error(added) is .Some(error) && retry.enabled && attempt < retry.max_retries && !is_over(cancel) {
             if is_transient(error) && !is_context_overflow(error) {
                 attempt += 1
                 let delay = retry_delay(retry, attempt)
                 set_phase(s, .RetryWait)
                 Frontend.event(.Retry { attempt, max: retry.max_retries, delay_ms: delay, error })
-                cancel.run() { std.tasks.sleep(std.time.millis(std.num.min(delay, 1 << 40).to_i64())) ?? () }
+                let _ = cancel.wait_for(.Some(delay.saturating_mul(1_000_000)))
                 if is_over(cancel) { return }
                 set_phase(s, .Streaming)
                 use_latest(s, mut config)
@@ -135,12 +136,22 @@ priv fn retry_delay(retry: RetrySettings, attempt: u32) -> u64 {
     std.num.min(delay, retry.max_agent_delay_ms)
 }
 
-/// The position of the last answer, or of the last failed one.
-priv fn last_answer(added: Vec<agent.AgentMessage>, failed: bool) -> Option<u64> {
+/// The position of the last answer.
+priv fn last_answer(added: Vec<agent.AgentMessage>) -> Option<u64> {
     let i = added.len()
     while i > 0 {
         i -= 1
-        if added[i] is .Assistant(a) && (!failed || a.stop_reason is .Error) { return .Some(i) }
+        if added[i] is .Assistant(_) { return .Some(i) }
+    }
+    .None
+}
+
+/// The error of the last answer that failed.
+priv fn last_error(added: Vec<agent.AgentMessage>) -> Option<str> {
+    let i = added.len()
+    while i > 0 {
+        i -= 1
+        if added[i] is .Assistant(a) && a.stop_reason is .Error { return .Some(if a.error_message is .Some(why) { why.clone() } else { "" }) }
     }
     .None
 }
@@ -235,7 +246,7 @@ priv fn prepare_request(s: AgentSession, e: Engine, run: RunState, current_effor
     let compacted = compact_past_threshold(s, e, run.cancel)
     let (model, saved_effort, fast_mode) = s.state.with { mut st => (st.model.clone(), st.thinking, st.fast_mode) }
     let decision_model: Option<DecisionModel> = if model.reasoning { wanted } else { .None }
-    let (model_changed, leased) = run.info.with { mut i => i.reasoning.checkpoint(model, saved_effort, current_effort, decision_model) }
+    let (model_changed, leased) = run.info.with { mut i => check_lease(mut i.reasoning, model, saved_effort, current_effort, decision_model) }
     let update = agent.TurnUpdate { thinking_level: .Some(saved_effort), fast_mode: .Some(fast_mode) }
     if model_changed { update.model = .Some(model.clone()) }
     if model_changed || file_changed || compacted || uses_context_file { update.context = .Some(build_context(s, run)) }

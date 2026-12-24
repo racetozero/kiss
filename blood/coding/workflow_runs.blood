@@ -33,6 +33,14 @@ pub fn WorkflowPlan.agent_estimate(p: WorkflowPlan) -> str {
     if count == 1 { "1 agent" } else { "$count agents" }
 }
 
+/// Every saved workflow of the user, and of the project when it is trusted.
+pub fn saved_workflows(env: ai.Environment, cwd: str, project_trusted: bool) -> Vec<SavedWorkflow> needs { std.sys.Fs, std.os.Libc } { discover_workflows(env, cwd, project_trusted, { text => script_meta(text) }) }
+
+priv fn script_meta(text: str) -> Option<WorkflowMeta> {
+    let script = workflow.Script.parse(text) ?? return .None
+    .Some(WorkflowMeta { name: script.meta.name.clone(), description: script.meta.description.clone() })
+}
+
 /// The workflow runs of one session.
 pub struct WorkflowRuns { priv list: Mutex<RunList> }
 priv struct RunList { runs: Vec<Shared<RunRecord>>, last_id: u64 = 0 }
@@ -99,21 +107,21 @@ pub fn WorkflowRuns.summaries(w: WorkflowRuns) -> Vec<RunSummary> {
     }
 }
 
-pub fn WorkflowRuns.get(w: WorkflowRuns, id: u64) -> Option<Shared<RunRecord>> { w.find({ r => r.id == id }) }
+pub fn WorkflowRuns.get(w: WorkflowRuns, id: u64) -> Option<Shared<RunRecord>> { w.newest(.Some(id), false) }
 
 /// The newest run that still works.
-pub fn WorkflowRuns.active(w: WorkflowRuns) -> Option<Shared<RunRecord>> { w.find({ r => !r.is_finished() }) }
+pub fn WorkflowRuns.active(w: WorkflowRuns) -> Option<Shared<RunRecord>> { w.newest(.None, true) }
 
 /// The run that started last.
-pub fn WorkflowRuns.latest(w: WorkflowRuns) -> Option<Shared<RunRecord>> { w.find({ _ => true }) }
+pub fn WorkflowRuns.latest(w: WorkflowRuns) -> Option<Shared<RunRecord>> { w.newest(.None, false) }
 
-/// The newest run for which `wanted` holds.
-priv fn WorkflowRuns.find(w: WorkflowRuns, wanted: RunRecord -> bool) -> Option<Shared<RunRecord>> {
+/// The newest run, or the newest one with this id, or that still works.
+priv fn WorkflowRuns.newest(w: WorkflowRuns, id: Option<u64>, active: bool) -> Option<Shared<RunRecord>> {
     w.list.with { mut l =>
         let i = l.runs.len_linear()
         while i > 0 {
             i -= 1
-            if l.runs[i].with({ r => wanted(r) }) { return .Some(l.runs[i].share()) }
+            if l.runs[i].with({ r => (id is .None || id == .Some(r.id)) && !(active && r.is_finished()) }) { return .Some(l.runs[i].share()) }
         }
         .None
     }
@@ -163,7 +171,7 @@ pub fn AgentSession.run_workflow(s: AgentSession, e: Engine, record: RunRecord, 
         let viewer = fork { forward_changes(record) }
         let stopper = fork { stop_run(record, stop) }
         let agents = fork { serve_agents(s, e, runner) }
-        result = try { record.workflow.run(runner)? } catch { workflow.RunError { .. } => .Err("") }
+        result = run_script(record, runner)
         std.sync.Channel.close(runner.asks)
         agents.join_ok()
         viewer.join_ok()
@@ -177,6 +185,10 @@ pub fn AgentSession.run_workflow(s: AgentSession, e: Engine, record: RunRecord, 
         .Ok(value) => value
         .Err(why) => fail ai.Error.new(why)
     }
+}
+
+priv fn run_script(record: RunRecord, runner: SessionRunner) -> Result<core.Json, str> needs { std.tasks.Tasks } {
+    try { .Ok(record.workflow.run(runner)?) } catch { error => .Err("$error") }
 }
 
 /// Tells the frontend about every change of the run until it ends.

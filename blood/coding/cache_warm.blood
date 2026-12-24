@@ -67,7 +67,8 @@ priv fn is_worth_it(w: Warming, is_idle: bool) -> bool {
     let miss = if w.model.cost.cache_write > 0.0 { price(w.model, 0, 0, 0, w.prompt_tokens) } else { price(w.model, w.prompt_tokens, 0, 0, 0) }
     let warm = price(w.model, 0, 1, w.prompt_tokens, 0)
     let saved = if miss - hit > 0.0 { miss - hit } else { 0.0 }
-    (if is_idle { 0.15 } else { 1.0 }) * saved - warm >= 0.05
+    let chance: f64 = if is_idle { 0.15 } else { 1.0 }
+    chance * saved - warm >= 0.05
 }
 
 /// Refreshes the cache until something changes the start of the next request, or until it is not

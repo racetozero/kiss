@@ -69,24 +69,11 @@ priv fn compact_now(s: AgentSession, e: Engine, custom_instructions: Option<str>
     let previous: Option<str> = .None
     for m in messages { if m is .CompactionSummary(c) { previous = .Some(c.summary.clone()) } }
 
-    let local: Result<SummaryOutcome, ai.Error> = .Err(ai.Error.new("Request was aborted"))
-    let remote: Option<Result<ai.RemoteCompaction, ai.Error>> = .None
+    let asked = Answers { local: .Err(ai.Error.new("Request was aborted")) }
     provide { AccountEvents.ToFrontend, Provider.Failover(e.client, e.registry) } {
-        cancel.run() {
-            // Remote compaction asks OpenAI itself. The summary is made too, because every other
-            // provider needs it.
-            if Provider.compacts_remotely(model) {
-                scope {
-                    let task = fork { ask_remote(s, model, credential) }
-                    local = ask_summary(model, credential, text, previous, custom_instructions, plan.is_split_turn)
-                    remote = .Some(task.join_ok())
-                }
-            } else {
-                local = ask_summary(model, credential, text, previous, custom_instructions, plan.is_split_turn)
-            }
-        }
+        cancel.run() { asked = ask_for_compaction(s, model, credential, text, previous, custom_instructions, plan.is_split_turn) }
     }
-
+    let Answers { local, remote } = move asked
     let chosen = choose_compaction(model, move local, move remote) catch { error => {
         Frontend.event(.CompactionEnd { summary: "", tokens_before: plan.tokens_before, error: .Some(error.full()) })
         return
@@ -98,6 +85,25 @@ priv fn compact_now(s: AgentSession, e: Engine, custom_instructions: Option<str>
     report_save(s)
     if chosen.remote_usage is .Some(usage) { record_usage(s, id_of(s), "remote_compaction", model.provider, model.id, usage) }
     finish_compaction(s, chosen.summary, plan.tokens_before)
+}
+
+/// The summary, and what OpenAI made when it was asked too.
+priv struct Answers {
+    local: Result<SummaryOutcome, ai.Error>
+    remote: Option<Result<ai.RemoteCompaction, ai.Error>> = .None
+}
+
+/// Remote compaction asks OpenAI itself. The summary is made in any case, because every other
+/// provider needs it.
+priv fn ask_for_compaction(s: AgentSession, model: ai.Model, credential: Option<ai.Credential>, text: str, previous: Option<str>, custom_instructions: Option<str>, is_split_turn: bool) -> Answers needs { Io, Provider } {
+    if !Provider.compacts_remotely(model) { return Answers { local: ask_summary(model, credential, text, previous, custom_instructions, is_split_turn) } }
+    let out = Answers { local: .Err(ai.Error.new("Request was aborted")) }
+    scope {
+        let task = fork { ask_remote(s, model, credential) }
+        out.local = ask_summary(model, credential, text, previous, custom_instructions, is_split_turn)
+        out.remote = .Some(task.join_ok())
+    }
+    out
 }
 
 priv fn ask_summary(model: ai.Model, credential: Option<ai.Credential>, text: str, previous: Option<str>, custom_instructions: Option<str>, is_split_turn: bool) -> Result<SummaryOutcome, ai.Error> needs { Provider, std.sys.Clock } {

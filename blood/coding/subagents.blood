@@ -126,8 +126,7 @@ priv fn Subagents.find(a: Subagents, target: str) -> Shared<AgentRecord> fails {
 
 /// Makes a subagent and starts its first turn in the background.
 priv fn spawn_agent(s: AgentSession, e: Engine, task_name: str, prompt: str, fork_turns: ForkTurns, model: Option<str>, effort: Option<str>) -> AgentInfo needs { Io } fails { ai.Error } {
-    let a = s.subagents
-    let done = a.spawning.with { mut _lock => try spawn_locked(s, e, task_name, prompt, fork_turns, model, effort) }
+    let done = s.subagents.spawning.with { mut _lock => try spawn_locked(s, e, task_name, prompt, fork_turns, model, effort) }
     match done {
         .Ok(info) => info.clone()
         .Err(error) => fail error.clone()
@@ -137,8 +136,7 @@ priv fn spawn_agent(s: AgentSession, e: Engine, task_name: str, prompt: str, for
 priv fn spawn_locked(s: AgentSession, e: Engine, task_name: str, prompt: str, fork_turns: ForkTurns, model: Option<str>, effort: Option<str>) -> AgentInfo needs { Io } fails { ai.Error } {
     check_task_name(task_name)?
     if ai.trim(prompt).is_empty() { fail ai.Error.new("prompt must not be empty") }
-    let a = s.subagents
-    let known = a.list()
+    let known = s.subagents.list()
     if known.len() >= MAX_AGENT_RECORDS { fail ai.Error.new("the subagent limit of ${MAX_AGENT_RECORDS} has been reached") }
     for info in known {
         if info.task_name == task_name { fail ai.Error.new("task name '${task_name}' already exists. Use followup_task for that child") }
@@ -148,8 +146,8 @@ priv fn spawn_locked(s: AgentSession, e: Engine, task_name: str, prompt: str, fo
     let id = session.with { c => id_of(c) }
     let record = Shared.new(AgentRecord { id, task_name: task_name.clone(), path, session, state: Mutex.new(AgentState {}), gate: Permits.new(1) })
     let info = record.with { r => r.info() }
-    a.records.with { mut all => all.push_linear(record.share()) }
-    let _ = a.activity.signal()
+    s.subagents.records.with { mut all => all.push_linear(record.share()) }
+    let _ = s.subagents.activity.signal()
     post_turn(s, move record, 0, prompt)
     info
 }
@@ -157,19 +155,19 @@ priv fn spawn_locked(s: AgentSession, e: Engine, task_name: str, prompt: str, fo
 /// Runs one turn in a task of the crew.
 priv fn run_agent_turn(s: AgentSession, e: Engine, move t: ChildTurn) needs { Io, Provider, Frontend, agent.Tools } {
     let ChildTurn { record, turn, prompt, gate, permit } = move t
-    let a = s.subagents
     if gate.wait() {
         let mine = match move permit {
             .Some(p) => move p
-            .None => a.permits.request()
+            .None => s.subagents.permits.request()
         }
         if mine.wait() { record.with { r => run_current_turn(s, e, r, turn, prompt) } }
-        a.permits.give_back(move mine)
+        s.subagents.permits.give_back(move mine)
     } else if move permit is .Some(p) {
-        a.permits.give_back(move p)
+        s.subagents.permits.give_back(move p)
     }
-    record.with { r => r.gate.give_back(move gate) }
-    let _ = a.activity.signal()
+    record.with { r => r.gate.put_back(gate) }
+    gate.release()
+    let _ = s.subagents.activity.signal()
     release_record(move record)
 }
 

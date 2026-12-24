@@ -49,6 +49,10 @@ pub shareable service Frontend {
     /// for the call, and holds no lock.
     fn event(e: SessionEvent);
 
+    /// A line of the session file could not be read and was skipped. The command line prints it as
+    /// `warning: TEXT` on standard error.
+    fn warning(text: str);
+
     /// Whether a workflow may start. The setting `workflows.confirm` decides whether anybody is
     /// asked. A mode that nobody can answer starts every run.
     fn approve(plan: WorkflowPlan) -> ApprovalDecision { .Approve }
@@ -57,6 +61,7 @@ pub shareable service Frontend {
 /// Tells nobody. Child sessions run with it.
 pub layer Frontend.Silent: Frontend {
     fn event(e: SessionEvent) {}
+    fn warning(text: str) {}
 }
 
 /// Account changes as session events.

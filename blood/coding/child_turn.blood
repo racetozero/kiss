@@ -19,7 +19,7 @@ pub fn AgentStatus.name(s: AgentStatus) -> str {
     }
 }
 
-priv fn AgentStatus.is_terminal(s: AgentStatus) -> bool { !(s is .Queued | .Running) }
+pub fn AgentStatus.is_terminal(s: AgentStatus) -> bool { !(s is .Queued | .Running) }
 
 /// How a turn of a child ended.
 priv struct TurnOutcome {
@@ -61,8 +61,14 @@ priv fn create_child(s: AgentSession, e: Engine, task_name: str, path: str, fork
     Shared.release(move shared_kit)
     let setup = SessionSetup { manager, settings, system_prompt: move prompt, model, thinking, tools, kit, api_key: s.api_key.clone(), can_delegate: false }
     let child = Shared.new(make_session(move setup, .None, std.sync.Channel.unbounded(), s.crew.share()))
-    child.with { c => c.own_handle.with { mut h => h = .Some(child.share()) } }
+    child.with { c => set_own_handle(c, child) }
     child
+}
+
+/// A child has no handle yet when it gets this one.
+priv fn set_own_handle(s: AgentSession, own: Shared<AgentSession>) needs { Io } {
+    let old = s.own_handle.with { mut h => std.mem.replace(mut h, .Some(own.share())) }
+    if move old is .Some(h) { release_child(move h) }
 }
 
 /// The part of a conversation that a child may get: no tool calls and no tool results, because half
@@ -119,10 +125,10 @@ priv fn abort_child(child: AgentSession, stop: core.Cancel, timeout_ms: Option<u
 /// The last answer in the child's session, as the result of its turn.
 priv fn child_answer(child: AgentSession) -> TurnOutcome needs { std.sys.Clock } {
     let messages = child.manager.with { mut m => m.context_messages() }
-    let .Some(at) = last_answer(messages, false) else { return TurnOutcome { status: .Failed, error: .Some("the child returned no assistant message") } }
+    let .Some(at) = last_answer(messages) else { return TurnOutcome { status: .Failed, error: .Some("the child returned no assistant message") } }
     let .Assistant(a) = messages[at] else { return TurnOutcome { status: .Failed } }
     match a.stop_reason {
-        .Error => TurnOutcome { status: .Failed, error: .Some(a.error_message ?? "the child request failed") }
+        .Error => TurnOutcome { status: .Failed, error: .Some(if a.error_message is .Some(why) { why.clone() } else { "the child request failed" }) }
         .Aborted => TurnOutcome { status: .Interrupted, error: .Some("interrupted") }
         _ => {
             let text = a.text()

@@ -1,0 +1,200 @@
+/// A scripted model and a frontend that takes notes, for the tests of whole sessions.
+namespace coding
+
+/// One answer of the scripted model.
+priv struct FakeAnswer {
+    message: ai.AssistantMessage
+    /// The answer waits for [[Fake.release_answer]].
+    hold: bool = false
+    /// The answer waits for an abort, and then this many milliseconds more.
+    abort_after_ms: Option<u64> = .None
+}
+
+/// A request that the scripted model got.
+priv struct FakeRequest {
+    model: str
+    context: ai.Context
+    reasoning: ai.ThinkingLevel
+    max_tokens: Option<u64>
+}
+
+priv struct Fake {
+    /// The answers, the next one last. Later requests get `otherwise`.
+    answers: Mutex<Vec<FakeAnswer>>
+    otherwise: ai.AssistantMessage
+    /// The answers for child sessions, the next one last. Without any they come from `answers`.
+    for_children: Mutex<Vec<ai.AssistantMessage>>
+    requests: Mutex<Vec<FakeRequest>>
+    /// Signals each request.
+    asked: Watch
+    held: core.Cancel
+    events: Mutex<Vec<str>>
+    /// Signals each event.
+    noted: Watch
+    /// Whether a workflow may start.
+    approves: bool = true
+}
+
+priv fn fake(move answers: Vec<ai.AssistantMessage>) -> Fake { fake_with([FakeAnswer { message: m.clone() } for m in answers]) }
+
+priv fn fake_with(move answers: Vec<FakeAnswer>) -> Fake {
+    answers.reverse()
+    Fake {
+        answers: Mutex.new(move answers), otherwise: answer_with(.Stop, "", .None), for_children: Mutex.new([]), requests: Mutex.new([]), asked: Watch.new()
+        held: core.Cancel.new(), events: Mutex.new([]), noted: Watch.new()
+    }
+}
+
+/// Gives the answers for child sessions, in their order.
+priv fn answer_children(f: Fake, move answers: Vec<ai.AssistantMessage>) {
+    answers.reverse()
+    f.for_children.with { mut a => a = std.mem.take(mut answers) }
+}
+
+/// Ends the script and gives its requests and its events.
+priv fn end_fake(move f: Fake) -> (Vec<FakeRequest>, Vec<str>) {
+    let Fake { answers, for_children, requests, asked, held, events, noted, .. } = move f
+    let _ = Mutex.into_inner(move answers)
+    let _ = Mutex.into_inner(move for_children)
+    asked.release()
+    noted.release()
+    core.Cancel.release(move held)
+    (Mutex.into_inner(move requests), Mutex.into_inner(move events))
+}
+
+priv fn answer_with(stop: ai.StopReason, text: str, error: Option<str>) -> ai.AssistantMessage {
+    let m = ai.AssistantMessage { api: "openai-responses", provider: "openai", model: "gpt-test", stop_reason: stop, error_message: error.clone(), timestamp: 7 }
+    if !text.is_empty() {
+        m.content.push(ai.ContentBlock.text(text))
+        m.usage.output = 10
+    }
+    m
+}
+
+priv fn done_with(text: str) -> ai.AssistantMessage { answer_with(.Stop, text, .None) }
+priv fn failed_with(error: str) -> ai.AssistantMessage { answer_with(.Error, "", .Some(error.clone())) }
+
+priv fn calls_tool(id: str, name: str, args: str) -> ai.AssistantMessage {
+    let m = answer_with(.ToolUse, "", .None)
+    m.content.push(.ToolCall(ai.ToolCall { id: id.clone(), name: name.clone(), arguments: json(args) }))
+    m
+}
+
+priv layer FakeModel(f: Fake): Provider needs { std.tasks.Tasks } {
+    fn stream(model: ai.Model, context: ai.Context, options: ai.StreamOptions, emit: ai.Event -> ()) -> ai.AssistantMessage {
+        f.requests.with { mut r => r.push(FakeRequest { model: model.id.clone(), context: context.clone(), reasoning: options.reasoning, max_tokens: options.max_tokens }) }
+        let of_child: Option<ai.AssistantMessage> = if (context.system_prompt ?? "").contains("You are child agent") { f.for_children.with { mut a => a.try_pop() } } else { .None }
+        let next: FakeAnswer = if of_child is .Some(m) { FakeAnswer { message: m.clone() } } else { f.answers.with { mut a => a.try_pop() ?? FakeAnswer { message: f.otherwise.clone() } } }
+        let _ = f.asked.signal()
+        if next.hold { let _ = f.held.wait() }
+        if next.abort_after_ms is .Some(ms) {
+            let never = core.Cancel.new()
+            let _ = never.wait()
+            core.Cancel.release(move never)
+            // The scope is cancelled now, so only a wait outside it takes any time.
+            let from = std.sync.wait_clock_ns()
+            while std.sync.wait_clock_ns() - from < ms * 1_000_000 {}
+        }
+        let m = next.message.clone()
+        emit(.Start(m))
+        if m.stop_reason is .Error | .Aborted {
+            emit(.Error { reason: m.stop_reason, message: m })
+        } else {
+            emit(.Done { reason: m.stop_reason, message: m })
+        }
+        m
+    }
+}
+
+priv layer Notes(f: Fake): Frontend {
+    fn event(e: SessionEvent) {
+        let text = match e {
+            .Agent(.AgentEnd(_)) => "agent_end"
+            .Agent(.MessageEnd(m)) => if m is .Custom(c) { "message_end custom ${c.custom_type}" } else { "message_end ${m.role()}" }
+            .Agent(_) => return
+            .PromptEnd { cancelled } => "prompt_end $cancelled"
+            .QueueUpdate { steering, follow_up } => "queue ${steering.len()} ${follow_up.len()}"
+            .CompactionStart { auto } => "compaction_start $auto"
+            .CompactionEnd { summary, error, .. } => "compaction_end $summary|${if error is .Some(why) { why.to_owned() } else { "" }}"
+            .Retry { attempt, delay_ms, error, .. } => "retry $attempt ${delay_ms} $error"
+            .WorkflowOutcome { name, status, .. } => "workflow $name ${status.as_str()}"
+            .SaveFailed(why) => "save_failed $why"
+            .AccountSwitched(change) => "account ${change.from} -> ${change.to} ${change.retry_after_secs}"
+            _ => return
+        }
+        f.events.with { mut l => l.push(text.clone()) }
+        let _ = f.noted.signal()
+    }
+
+    fn warning(text: str) { f.events.with { mut l => l.push("warning $text") } }
+    fn approve(plan: WorkflowPlan) -> ApprovalDecision { if f.approves { .Approve } else { .Cancel } }
+}
+
+/// Waits until `count` requests have come. False after ten seconds.
+priv fn wait_for_requests(f: Fake, count: u64) -> bool {
+    loop {
+        let seen = f.asked.version()
+        if f.requests.with({ mut r => r.len() }) >= count { return true }
+        if f.asked.next(seen, .Some(10_000_000_000)) is .None { return false }
+    }
+}
+
+/// Waits until an event starts with `text`. False after ten seconds.
+priv fn wait_for_event(f: Fake, text: str) -> bool {
+    loop {
+        let seen = f.noted.version()
+        if f.events.with({ mut l => l.find_index({ e => e.starts_with(text) }) }) is .Some(_) { return true }
+        if f.noted.next(seen, .Some(10_000_000_000)) is .None { return false }
+    }
+}
+
+/// How many events start with `text`.
+priv fn count_events(events: Vec<str>, text: str) -> u64 { events.fold(0u64, { n, e => if e.starts_with(text) { n + 1 } else { n } }) }
+
+/// The client reads no file of the person who runs the tests: its home does not exist.
+priv fn test_engine() -> Engine needs { Io } {
+    let client = ai.Client.new(ai.Environment.empty("/nonexistent/kiss-tests"))
+    let registry = ai.Registry.from_builtin(client)
+    Engine.new(move client, move registry)
+}
+
+priv fn test_kit(cwd: str) -> Toolkit needs { Io } { Toolkit.new(ai.Environment.empty("/nonexistent/kiss-tests"), cwd, cwd, Settings {}) }
+
+/// A session for the model of the scripted answers.
+priv fn session_of(e: Engine, move m: SessionManager, move settings: Settings) -> AgentSession needs { Io } {
+    let kit = test_kit(m.cwd().to_owned())
+    AgentSession.new(e, SessionSetup { manager: move m, settings, system_prompt: "test", model: openai_model(), kit, api_key: .Some(("openai", "test-key")) })
+}
+
+priv fn session_with(e: Engine, move settings: Settings, move history: Vec<agent.AgentMessage>) -> AgentSession needs { Io } {
+    let m = memory_session()
+    m.append_messages(move history)
+    session_of(e, move m, move settings)
+}
+
+/// Gives a session and its engine back.
+priv fn close(move s: AgentSession, move e: Engine) needs { Io } {
+    s.release()
+    e.release()
+}
+
+priv fn say(f: Fake, s: AgentSession, e: Engine, text: str) needs { Io } {
+    provide { FakeModel(f), Notes(f), agent.Tools.None } { s.prompt(e, [user(text)]) }
+}
+
+priv fn compact_with(f: Fake, s: AgentSession, e: Engine) -> str needs { Io } {
+    provide { FakeModel(f), Notes(f), agent.Tools.None } {
+        try { s.compact(e, .None)?; "" } catch { error => error.full() }
+    }
+}
+
+priv fn context_of(s: AgentSession) -> Vec<agent.AgentMessage> needs { std.sys.Clock } { s.manager.with { mut m => m.context_messages() } }
+priv fn dump_messages(messages: Vec<ai.Message>) -> str { std.text.join([m.dump() for m in messages], "\n") }
+
+priv fn compaction_count(s: AgentSession) -> u64 {
+    s.manager.with { mut m =>
+        let n: u64 = 0
+        for i in 0..m.entry_count() { if m.info(i).kind is .Compaction { n += 1 } }
+        n
+    }
+}

@@ -216,9 +216,6 @@ pub fn AgentSession.thinking_level(s: AgentSession) -> ai.ThinkingLevel { s.stat
 pub fn AgentSession.fast_mode(s: AgentSession) -> bool { s.state.with { mut st => st.fast_mode } }
 pub fn AgentSession.settings(s: AgentSession) -> Settings { s.state.with { mut st => st.settings.clone() } }
 
-/// Calls `f` with the settings, without a copy.
-pub fn AgentSession.with_settings<R>(s: AgentSession, f: Settings -> R from { f }) -> R { s.state.with { mut st => f(st.settings) } }
-
 /// The usage of every request of this session, side requests and child agents included.
 pub fn AgentSession.totals(s: AgentSession) -> ai.Usage { s.manager.with { mut m => m.usage_totals() } }
 
@@ -270,6 +267,11 @@ pub fn AgentSession.set_thinking_level(s: AgentSession, level: ai.ThinkingLevel)
     report_save(s)
     s.state.with { mut st => st.thinking = known }
     prefix_changed(s)
+}
+
+/// Hands over the lines that the session skipped when it was opened.
+priv fn report_warnings(s: AgentSession) needs { Frontend } {
+    for text in s.manager.with({ mut m => std.mem.take(mut m.warnings) }) { Frontend.warning(text) }
 }
 
 /// Tells the frontend when the session file could not be written. The entries stay in the session,
@@ -375,19 +377,19 @@ priv fn stop_child_work(s: AgentSession) {
 priv fn busy_error(what: str) -> ai.Error { ai.Error.new("The session has an active prompt. Abort it or wait for it to finish before you $what.") }
 
 /// Starts a new session that is stored like this one.
-pub fn AgentSession.new_session(s: AgentSession, e: Engine) needs { Io } fails { ai.Error } {
+pub fn AgentSession.new_session(s: AgentSession, e: Engine) needs { Io, Frontend } fails { ai.Error } {
     s.replace_manager(e, { mut current => .Ok(current.create_sibling()) })?
 }
 
 /// Goes on with the session that `create` makes from the current one. `create` runs only when the
 /// session is idle, so a refused replacement writes no file.
-pub fn AgentSession.replace_manager(s: AgentSession, e: Engine, create: (mut SessionManager) -> Result<SessionManager, ai.Error>) needs { Io } fails { ai.Error } {
+pub fn AgentSession.replace_manager(s: AgentSession, e: Engine, create: (mut SessionManager) -> Result<SessionManager, ai.Error>) needs { Io, Frontend } fails { ai.Error } {
     // Both locks stay for the whole change, so no run can start on the old session.
     let why = s.manager.with { mut current =>
         s.state.with { mut st =>
-            if st.phase != .Idle { return .Some(busy_error("replace the session")) }
+            if st.phase != .Idle { return Option<ai.Error>.Some(busy_error("replace the session")) }
             match move create(mut current) {
-                .Err(error) => .Some(error)
+                .Err(error) => Option<ai.Error>.Some(error)
                 .Ok(next) => {
                     forget_agents(s.subagents)
                     stop_runs(s.workflows)
@@ -396,7 +398,7 @@ pub fn AgentSession.replace_manager(s: AgentSession, e: Engine, create: (mut Ses
                     if saved is .Some(pair) && e.registry.resolve(e.client, pair.1, .Some(pair.0.clone())) is .Some(found) { st.model = found.model.clone() }
                     st.thinking = level ?? st.thinking
                     current = move next
-                    .None
+                    Option<ai.Error>.None
                 }
             }
         }
@@ -404,6 +406,7 @@ pub fn AgentSession.replace_manager(s: AgentSession, e: Engine, create: (mut Ses
     if why is .Some(error) { fail error.clone() }
     if s.context_file.with({ mut f => std.mem.replace(mut f, .None) }) is .Some(old) { old.remove() }
     prefix_changed(s)
+    report_warnings(s)
 }
 
 /// Saves the result of a shell command that the user ran in the session `session_id`. During a run
@@ -437,14 +440,14 @@ priv fn flush_user_shell(s: AgentSession) needs { Io, Frontend } {
 
 /// Gives the model a message between two turns of the active run.
 pub fn AgentSession.queue_steering(s: AgentSession, move message: agent.AgentMessage) needs { Frontend } {
-    let one = [QueuedPrompt { message, mode: .Ordinary }]
+    let one: Vec<QueuedPrompt> = [QueuedPrompt { message, mode: .Ordinary }]
     s.state.with { mut st => st.steering.append_move(std.mem.take(mut one)) }
     emit_queues(s)
 }
 
 /// Gives the model a message when the active run would stop.
 pub fn AgentSession.queue_follow_up(s: AgentSession, move message: agent.AgentMessage) needs { Frontend } {
-    let one = [QueuedPrompt { message, mode: .Ordinary }]
+    let one: Vec<QueuedPrompt> = [QueuedPrompt { message, mode: .Ordinary }]
     s.state.with { mut st => st.follow_up.append_move(std.mem.take(mut one)) }
     emit_queues(s)
 }

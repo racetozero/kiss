@@ -42,6 +42,7 @@ priv fn post_work(s: AgentSession, move w: Work) needs { Io } {
 /// aborts the active run, stops child agents, workflows and jobs, and waits for all of them. The
 /// session then starts nothing any more, and can only be released.
 pub fn AgentSession.live(s: AgentSession, e: Engine, body: () -> ()) needs { Io, Provider, Frontend, agent.Tools } {
+    report_warnings(s)
     scope {
         let crew = fork { serve(s, e) }
         body()
@@ -67,22 +68,24 @@ priv fn serve(s: AgentSession, e: Engine) needs { Io, Provider, Frontend, agent.
     // A task cannot be given a value of its own, so it takes its work from here.
     let handed = std.sync.Channel.unbounded<Work>()
     s.closing.run() {
-        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        while (try s.work.recv()).ok() is .Some(w) {
-            if move handed.try_send(move w) is .Err(back) {
-                match move back {
-                    .Full { item } | .Closed { item } => release_work(move item)
+        scope {
+            let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+            while (try s.work.recv()).ok() is .Some(w) {
+                if move handed.try_send(move w) is .Err(back) {
+                    match move back {
+                        .Full { item } | .Closed { item } => release_work(move item)
+                    }
                 }
+                tasks.push_linear(fork { take_work(s, e, handed) })
             }
-            tasks.push_linear(fork { take_work(s, e, handed) })
+            tasks.drain_with { move t => t.join_ok() }
         }
-        tasks.drain_with { move t => t.join_ok() }
     }
     std.sync.Channel.close_drain(move handed) { move w => release_work(move w) }
 }
 
 priv fn take_work(s: AgentSession, e: Engine, handed: std.sync.Channel<Work>) needs { Io, Provider, Frontend, agent.Tools } {
-    let taken = (try handed.try_recv()).ok()
+    let taken = handed.try_recv().ok()
     let .Some(work) = move taken else { return }
     match move work {
         .Run(run) => run.run(s, e)

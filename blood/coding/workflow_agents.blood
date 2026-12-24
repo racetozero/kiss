@@ -68,7 +68,7 @@ priv fn serve_agents(s: AgentSession, e: Engine, runner: SessionRunner) needs { 
 }
 
 priv fn answer_ask(s: AgentSession, e: Engine, runner: SessionRunner, handed: std.sync.Channel<AgentAsk>) needs { Io, Provider, Frontend, agent.Tools } {
-    let taken = (try handed.try_recv()).ok()
+    let taken = handed.try_recv().ok()
     let .Some(ask) = move taken else { return }
     let outcome = run_workflow_agent(s, e, runner, ask.request, ask.cancel)
     let _ = ask.reply.try_send(move outcome)
@@ -136,9 +136,9 @@ priv fn schema_instruction(schema: core.Json) -> str {
 }
 
 /// Reads the answer of an agent as JSON and checks it against the schema.
-priv fn parse_structured(text: str, schema: core.Json) -> core.Json fails { ai.Error } {
+priv fn parse_structured(text: str, shape: core.Json) -> core.Json fails { ai.Error } {
     let value = core.parse_json(strip_code_fence(ai.trim(text))) catch { error => fail ai.Error.new("the agent's answer was not valid JSON: $error") }
-    let validator = schema.Validator.compile(schema) catch { error => fail ai.Error.new("the schema in this script is not valid: $error") }
+    let validator = schema.Validator.compile(shape) catch { schema.BrokenSchema {} => fail ai.Error.new("the schema in this script is not valid") }
     let failures = validator.failures(value, 1)
     if !failures.is_empty() { fail ai.Error.new("the agent's answer did not match the requested schema: ${failures[0].message}") }
     value
