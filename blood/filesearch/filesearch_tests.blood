@@ -1,0 +1,178 @@
+namespace filesearch
+
+priv fn query(root: str, prefix: str, text: str) -> FileSearchQuery {
+    FileSearchQuery { prefix: prefix.clone(), root: root.clone(), query: text.clone(), display_base: "", quoted: false }
+}
+
+priv fn paths(values: Vec<FileSearchMatch>) -> Vec<str> { [v.path.clone() for v in values] }
+
+test "a cancelled index scan releases waiters" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("scan")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let service = FileSearch.new(GitConfig {})
+        // Without a worker the request waits in its root; dropping the root must drop it too.
+        service.state.with_mutex { mut st =>
+            let _ = use_root(mut st, dir.path())
+            st.roots[0].waiting = [Request { id: 9, query: query(dir.path(), "@", "") }]
+        }
+        assert build_index(dir.path(), GitConfig {}, { => true }).is_none()
+        service.close()
+        scope { service.run() }
+        assert service.results.len() == 0
+        FileSearch.release(move service)
+    }
+}
+
+test "prefix resolution preserves home and parent spelling" {
+    let home = FileSearchQuery.from_prefix("/tmp/kiss-search/work/one/two", .Some("/tmp/kiss-search/home"), "@~/src/ma")
+    assert home is .Some(h) && h.root == "/tmp/kiss-search/home/src" && h.display_base == "~/src/" && h.query == "ma"
+    let parent = FileSearchQuery.from_prefix("/tmp/kiss-search/work/one/two", .Some("/tmp/kiss-search/home"), "@../../ancestor")
+    assert parent is .Some(p) && p.root == "/tmp/kiss-search/work" && p.display_base == "../../" && p.query == "ancestor"
+}
+
+test "index is recursive and respects gitignore" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("index")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.make_dir_all("${dir.path()}/src/nested")?
+        // Git's own files count only inside a repository, so this one is made to be one.
+        std.sys.Fs.make_dir_all("${dir.path()}/.git")?
+        std.sys.write_text("${dir.path()}/.gitignore", "ignored.rs\n")?
+        std.sys.write_text("${dir.path()}/ignored.rs", "ignored")?
+        std.sys.write_text("${dir.path()}/src/nested/main.rs", "fn main() {}\n")?
+        let x = build_index(dir.path(), GitConfig {}, { => false }) ?? FileIndex.from_paths([], false)
+        let found = paths(x.search_now(query(dir.path(), "@main", "main"), .None).0)
+        assert found.contains("src/nested/main.rs")
+        assert !found.contains("ignored.rs")
+        let all = x.search_now(query(dir.path(), "@", ""), .None).0
+        assert !paths(all).contains("ignored.rs")
+        assert all.any { v => v.is_directory && v.path.ends_with("/") }
+    }
+}
+
+test "reused prefix candidates match a full search" {
+    provide { std.tasks.PoolTasks } {
+        let entries: Vec<(str, bool)> = []
+        for i in 0..10_000u64 {
+            let path = "src/module_"
+            std.text.push_u64_pad_start(mut path, i / 100, 4, std.text.Char('0'))
+            path.push("/component_")
+            std.text.push_u64_pad_start(mut path, i, 5, std.text.Char('0'))
+            path.push(".rs")
+            entries.push((path, false))
+        }
+        let x = FileIndex.from_paths(entries, false)
+        let first = x.search_now(query("/synthetic", "@component9", "component9"), .None)
+        let longer = query("/synthetic", "@component99", "component99")
+        assert x.search_now(longer, .Some(first.1)).0 == x.search_now(longer, .None).0
+        assert first.0.len() == 100
+    }
+}
+
+test "empty reused search uses the default order" {
+    provide { std.tasks.PoolTasks } {
+        let x = FileIndex.from_paths([("src/long/path.rs", false), ("a.rs", false), ("src/", true)], false)
+        let (values, candidates) = x.search_now(query("/synthetic", "@", ""), .None)
+        assert paths(values) == ["src//", "a.rs", "src/long/path.rs"]
+        assert candidates.len() == 0
+    }
+}
+
+test "newer search cancels an old result" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("newer")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.write_text("${dir.path()}/alpha.rs", "alpha")?
+        std.sys.write_text("${dir.path()}/beta.rs", "beta")?
+        let answered = false
+        let extra = true
+        let s = FileSearch.new(GitConfig {})
+        scope {
+            let running = fork { s.run() }
+            let _ = s.search(query(dir.path(), "@alpha", "alpha"))
+            let second = s.search(query(dir.path(), "@beta", "beta"))
+            if s.results.recv_timeout(10_000_000_000) is .Ok(r) {
+                answered = r.request_id == second.request_id && r.prefix == "@beta" && paths(r.values).contains("beta.rs")
+            }
+            extra = s.results.recv_timeout(50_000_000).is_ok()
+            s.close()
+            running.join_ok()
+        }
+        FileSearch.release(move s)
+        assert answered
+        assert !extra
+    }
+}
+
+test "invalidation finds a new file" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("invalid")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.write_text("${dir.path()}/first.rs", "first")?
+        let indexing = false
+        let before = false
+        let written = false
+        let after = false
+        let s = FileSearch.new(GitConfig {})
+        scope {
+            let running = fork { s.run() }
+            let first_ticket = s.search(query(dir.path(), "@first", "first"))
+            indexing = first_ticket.indexing
+            before = s.results.recv_timeout(10_000_000_000) is .Ok(r) && paths(r.values).contains("first.rs")
+            written = (try std.sys.write_text("${dir.path()}/second.rs", "second")).is_ok()
+            s.cancel()
+            s.state.with_mutex { mut st =>
+                st.roots.clear()
+                st.previous.clear()
+            }
+            let _ = s.search(query(dir.path(), "@second", "second"))
+            after = s.results.recv_timeout(10_000_000_000) is .Ok(r) && paths(r.values).contains("second.rs")
+            s.close()
+            running.join_ok()
+        }
+        FileSearch.release(move s)
+        assert indexing
+        assert before && written
+        assert after
+    }
+}
+
+test "a refresh keeps the old index usable and then finds a new file" {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("refresh")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.write_text("${dir.path()}/first.rs", "first")?
+        let old_index_answered = false
+        let found = false
+        let s = FileSearch.new(GitConfig {})
+        scope {
+            let running = fork { s.run() }
+            let _ = s.search(query(dir.path(), "@first", "first"))
+            let _ = s.results.recv_timeout(10_000_000_000).is_ok()
+            let _ = (try std.sys.write_text("${dir.path()}/second.rs", "second")).is_ok()
+            s.refresh_all()
+            old_index_answered = !s.search(query(dir.path(), "@first", "first")).indexing
+            let _ = s.results.recv_timeout(10_000_000_000).is_ok()
+            for _ in 0..200 {
+                let _ = s.search(query(dir.path(), "@second", "second"))
+                if s.results.recv_timeout(10_000_000_000) is .Ok(r) && r.values.len() > 0 {
+                    found = true
+                    break
+                }
+            }
+            s.close()
+            running.join_ok()
+        }
+        FileSearch.release(move s)
+        assert old_index_answered
+        assert found
+    }
+}
+
+test "only two roots stay indexed" {
+    let st = State {}
+    for name in ["/a", "/b", "/a", "/c"] { let _ = use_root(mut st, name) }
+    let kept: Vec<str> = [r.path.clone() for r in st.roots]
+    assert kept == ["/a", "/c"]
+}

@@ -1,0 +1,278 @@
+/// The index of one root, and the ranking of its paths for a query.
+namespace filesearch
+
+pub const MAX_INDEX_ENTRIES: u64 = 500_000
+priv const MAX_RESULTS: u64 = 100
+/// From this many candidates on, ranking runs in parallel.
+priv const PARALLEL_FROM: u64 = 150_000
+priv const MAX_WORKERS: u64 = 4
+
+@derive(Eq)
+pub struct FileSearchMatch {
+    /// As the user wrote the directory part; a directory ends in `/`.
+    pub path: str
+    pub is_directory: bool
+    pub quoted: bool
+}
+
+/// What an `@` prefix in the editor asks for.
+@derive(Eq)
+pub struct FileSearchQuery {
+    pub prefix: str
+    /// The directory to search, normalized.
+    pub root: str
+    pub query: str
+    /// The directory part as the user wrote it, which results keep.
+    pub display_base: str
+    pub quoted: bool
+}
+
+/// Reads a prefix such as `@src/ma`, `@~/notes` or `@"my file`. `.None` when it needs a home
+/// directory and there is none.
+pub fn FileSearchQuery.from_prefix(cwd: str, home: Option<str>, prefix: str) -> Option<FileSearchQuery> {
+    let quoted = prefix.starts_with("@\"")
+    let from: u64 = if quoted { 2 } else if prefix.starts_with("@") { 1 } else { 0 }
+    let raw: str = prefix[from..].clone()
+    let text = raw.replace("\\", "/")
+    if text == "~" {
+        return .Some(FileSearchQuery { prefix: prefix.clone(), root: lexical_normalize(home?), query: "", display_base: "~/", quoted })
+    }
+    let split = text.len()
+    while split > 0 && text.byte(split - 1) != '/' { split -= 1 }
+    let base: str = text[..split].clone()
+    let root = "$cwd/$base"
+    if base.starts_with("/") { root = base.clone() }
+    if base.starts_with("~/") {
+        let h = home?
+        // An absolute path after `~/` replaces the home directory, as joining paths does.
+        root = if base.starts_with("~//") { base[2..].clone() } else { "$h/${base[2..]}" }
+    }
+    .Some(FileSearchQuery { prefix: prefix.clone(), root: lexical_normalize(root), query: text[split..].clone(), display_base: base, quoted })
+}
+
+/// `path` without `.`, `..`, doubled and final separators. It does not look at the file system.
+pub fn lexical_normalize(path: str) -> str {
+    let kept: Vec<str> = []
+    for part in path.split("/") {
+        if part == ".." { kept.truncate(if kept.len() > 0 { kept.len() - 1 } else { 0 }) } else if part.len() > 0 && part != "." { kept.push(part.clone()) }
+    }
+    let joined = std.text.join(kept, "/")
+    if path.starts_with("/") { "/$joined" } else { joined }
+}
+
+/// Set in an entry's mask for a directory, and for a path that is not all ASCII.
+priv const IS_DIRECTORY: u64 = 1u64 << 63u64
+priv const NOT_ASCII: u64 = 1u64 << 62u64
+
+/// Every path of a root, packed into one buffer in the order of the walk.
+pub struct FileIndex {
+    priv paths: std.bytes.Bytes
+    /// Where each path ends in `paths`.
+    priv ends: Vec<u32>
+    /// The letters and digits of each path, so that most candidates need no look at their text.
+    priv masks: Vec<u64>
+    /// The answer to an empty query.
+    priv default_order: Vec<Ranked>
+    /// The root has more entries than an index holds.
+    pub limited: bool
+}
+
+/// An entry with its score. The larger is the better one: `high` holds the score above the directory
+/// bit, `low` the inverted length and position.
+@derive(Copy)
+priv struct Ranked { high: u64, low: u64 }
+
+priv fn Ranked.new(score: i64, is_directory: bool, path_len: u64, index: u64) -> Ranked {
+    Ranked { high: ((score + 1_000_000_000).to_u64() << 1u64) | (if is_directory { 1u64 } else { 0u64 }), low: ~((path_len << 32u64) | index) }
+}
+
+@inline
+priv fn Ranked.beats(a: Ranked, b: Ranked) -> bool { a.high > b.high || (a.high == b.high && a.low > b.low) }
+priv fn Ranked.index(r: Ranked) -> u64 { ~r.low & 0xffff_ffff }
+
+priv fn FileIndex.empty() -> FileIndex {
+    FileIndex { paths: std.bytes.Bytes.new(), ends: [], masks: [], default_order: [], limited: false }
+}
+
+/// Adds one path. An invalid UTF-8 part shows as `U+FFFD`, and `\` as `/`.
+priv fn FileIndex.push(mut x: FileIndex, path: [u8], is_directory: bool) {
+    let from = x.paths.len()
+    let extra = if is_directory { IS_DIRECTORY } else { 0u64 }
+    let plain = true
+    let backslash = false
+    for b in path {
+        if b >= 0x80 { plain = false }
+        if b == '\\' { backslash = true }
+    }
+    if plain && !backslash { x.paths.push_bytes(path) } else { x.paths.push_str(std.text.from_utf8_lossy(path).replace("\\", "/")) }
+    x.ends.push(x.paths.len().to_u32())
+    x.masks.push(ascii_mask(x.paths.view_of()[from..]) | extra | (if plain { 0u64 } else { NOT_ASCII }))
+}
+
+/// Ranks for the empty query once all paths are in.
+priv fn FileIndex.finish(mut x: FileIndex) {
+    let top = Top.new()
+    for i in 0..x.ends.len() { top.offer(Ranked.new(1, x.masks[i] & IS_DIRECTORY != 0, x.path(i).len(), i)) }
+    x.default_order = x.sorted(top)
+}
+
+pub fn FileIndex.len(x: FileIndex) -> u64 { x.ends.len() }
+
+pub fn FileIndex.path(x: FileIndex, i: u64) -> [u8] {
+    x.paths.view_of()[(if i > 0 { x.ends[i - 1].to_u64() } else { 0 })..x.ends[i].to_u64()]
+}
+
+pub fn FileIndex.is_directory(x: FileIndex, i: u64) -> bool { x.masks[i] & IS_DIRECTORY != 0 }
+
+/// An index over a list of paths, for tests and benchmarks.
+pub fn FileIndex.from_paths(paths: [(str, bool)], limited: bool) -> FileIndex {
+    let x = FileIndex.empty()
+    for p in paths { x.push(p.0, p.1) }
+    x.limited = limited
+    x.finish()
+    x
+}
+
+/// Walks `root`. `cancelled` is asked now and then; its yes gives `.None`.
+pub fn build_index(root: str, git: GitConfig, cancelled: () -> bool) -> Option<FileIndex> needs { std.os.Libc, std.sys.Fs } {
+    if cancelled() { return .None }
+    let x = FileIndex.empty()
+    let stopped = false
+    walk(root, git) { path, is_directory =>
+        if (x.ends.len() + 1) % 256 == 0 && cancelled() {
+            stopped = true
+            false
+        } else if x.ends.len() == MAX_INDEX_ENTRIES {
+            x.limited = true
+            false
+        } else {
+            x.push(path, is_directory)
+            true
+        }
+    }
+    if stopped { return .None }
+    x.finish()
+    .Some(x)
+}
+
+/// The best [[MAX_RESULTS]] entries offered so far, as a heap with the worst on top.
+priv struct Top { heap: Vec<Ranked> }
+
+priv fn Top.new() -> Top { Top { heap: Vec.with_capacity(MAX_RESULTS) } }
+
+@inline
+priv fn Top.offer(mut t: Top, r: Ranked) {
+    if t.heap.len() < MAX_RESULTS || r.beats(t.heap[0]) { t.insert(r) }
+}
+
+priv fn Top.insert(mut t: Top, r: Ranked) {
+    if t.heap.len() < MAX_RESULTS {
+        let at = t.heap.len()
+        t.heap.push(r)
+        while at > 0 && t.heap[(at - 1) / 2].beats(r) {
+            t.heap[at] = t.heap[(at - 1) / 2]
+            at = (at - 1) / 2
+        }
+        t.heap[at] = r
+        return
+    }
+    let at: u64 = 0
+    while 2 * at + 1 < t.heap.len() {
+        let child = 2 * at + 1
+        if child + 1 < t.heap.len() && t.heap[child].beats(t.heap[child + 1]) { child += 1 }
+        if !r.beats(t.heap[child]) { break }
+        t.heap[at] = t.heap[child]
+        at = child
+    }
+    t.heap[at] = r
+}
+
+/// Best first; equal entries by their path.
+priv fn FileIndex.sorted(x: FileIndex, move top: Top) -> Vec<Ranked> {
+    let Top { heap } = move top
+    heap.sort_by { a, b =>
+        if a.high != b.high { b.high.cmp(a.high) }
+        else if a.low >> 32u64 != b.low >> 32u64 { (b.low >> 32u64).cmp(a.low >> 32u64) }
+        else { std.bytes.cmp(x.path(a.index()), x.path(b.index())) }
+    }
+    heap
+}
+
+/// Whether a search goes on: it is still the newest one.
+@derive(Copy)
+priv struct Ticket { live: view Shared<Atomic<u64>>, id: u64 }
+priv fn is_stale(t: Ticket) -> bool { t.live.with({ a => a.load(.Relaxed) }) != t.id }
+
+priv struct Chunk { top: Top, matched: Vec<u32>, stale: bool }
+
+/// Ranks the candidates from `from` to `to`: positions in `candidates`, or entries without it.
+priv fn FileIndex.rank_chunk(x: FileIndex, q: FuzzyQuery, candidates: Option<[u32]>, from: u64, to: u64, ticket: Ticket) -> Chunk {
+    let out = Chunk { top: Top.new(), matched: [], stale: false }
+    let need = if q.is_ascii { q.mask } else { 0 }
+    let paths = x.paths.view_of()
+    let ends = x.ends.view_of()
+    let masks = x.masks.view_of()
+    for at in from..to {
+        if at % 256 == 0 && is_stale(ticket) {
+            out.stale = true
+            return out
+        }
+        let i = if candidates is .Some(list) { list[at].to_u64() } else { at }
+        let mask = masks[i]
+        let plain = mask & NOT_ASCII == 0
+        if plain && mask & need != need { continue }
+        let begin = if i > 0 { ends[i - 1].to_u64() } else { 0 }
+        let path = paths[begin..ends[i].to_u64()]
+        let found: Option<i64> = if plain && q.is_ascii { score_ascii(q, path) } else { score_chars(q, lowered(std.text.from_utf8_lossy(path))) }
+        let Some(score) = found else { continue }
+        out.matched.push(i.to_u32())
+        out.top.offer(Ranked.new(score, mask & IS_DIRECTORY != 0, path.len(), i))
+    }
+    out
+}
+
+/// The best matches of `query` and every entry that matched, or `.None` when a newer search made
+/// this one stale. `candidates` are the matches of a shorter query that this one extends.
+priv fn search_index(x: FileIndex, query: FileSearchQuery, candidates: Option<[u32]>, ticket: Ticket) -> Option<(Vec<FileSearchMatch>, Vec<u32>)> needs { std.tasks.Tasks } {
+    if query.query.len() == 0 { return .Some((x.matches(query, x.default_order), [])) }
+    let q = FuzzyQuery.new(query.query)
+    let count = if candidates is .Some(list) { list.len() } else { x.len() }
+    let workers = std.num.min(std.tasks.Tasks.width(), MAX_WORKERS)
+    if count < PARALLEL_FROM || workers < 2 {
+        let Chunk { top, matched, stale } = x.rank_chunk(q, candidates, 0, count, ticket)
+        if stale { return .None }
+        return .Some((x.matches(query, x.sorted(move top)), matched))
+    }
+    let size = (count + workers - 1) / workers
+    let starts: Vec<u64> = [w * size for w in 0..workers if w * size < count]
+    let chunks = std.tasks.par_map(starts) { from => x.rank_chunk(q, candidates, from, std.num.min(from + size, count), ticket) }
+    let top = Top.new()
+    let total: u64 = 0
+    for c in chunks {
+        if c.stale { return .None }
+        for r in c.top.heap { top.offer(r) }
+        total += c.matched.len()
+    }
+    let matched: Vec<u32> = Vec.with_capacity(total)
+    for c in chunks { matched.append_copy(c.matched) }
+    .Some((x.matches(query, x.sorted(move top)), matched))
+}
+
+/// A search on its own, which nothing can make stale: the best matches and every entry that matched.
+pub fn FileIndex.search_now(x: FileIndex, query: FileSearchQuery, candidates: Option<Vec<u32>>) -> (Vec<FileSearchMatch>, Vec<u32>) needs { std.tasks.Tasks } {
+    let live = Shared.new_atomic<u64>(1)
+    let found = search_index(x, query, if candidates is .Some(list) { .Some(list.view_of()) } else { .None }, Ticket { live, id: 1 })
+    Shared.release_atomic(move live)
+    found ?? ([], [])
+}
+
+priv fn FileIndex.matches(x: FileIndex, query: FileSearchQuery, ranked: Vec<Ranked>) -> Vec<FileSearchMatch> {
+    let out: Vec<FileSearchMatch> = Vec.with_capacity(ranked.len())
+    for r in ranked {
+        let i = r.index()
+        let path = "${query.display_base}${std.text.from_utf8_lossy(x.path(i))}"
+        if x.is_directory(i) { path.push("/") }
+        out.push(FileSearchMatch { path, is_directory: x.is_directory(i), quoted: query.quoted })
+    }
+    out
+}

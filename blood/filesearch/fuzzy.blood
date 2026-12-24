@@ -1,0 +1,215 @@
+/// Subsequence fuzzy matcher. This is a private copy of `kiss-tui/src/fuzzy.rs`, which the `tui`
+/// layer owns: the merge keeps one of the two.
+namespace filesearch
+
+/// A query lowered and split once for many candidates.
+pub struct FuzzyQuery {
+    priv chars: Vec<u32>
+    priv bytes: Vec<u8>
+    priv is_ascii: bool
+    /// Length of the query's leading run of two or more ASCII letters or digits (`opus` in
+    /// `opus55`), else of the whole query.
+    priv anchor: u64
+    /// The letters and digits a candidate must have; see [[ascii_mask]].
+    priv mask: u64
+}
+
+pub fn FuzzyQuery.new(query: str) -> FuzzyQuery {
+    let chars = lowered(query)
+    end_sigmas(query, mut chars)
+    let letters: u64 = 0
+    while letters < chars.len() && chars[letters] >= 'a' && chars[letters] <= 'z' { letters += 1 }
+    let digits: u64 = 0
+    while digits < chars.len() && chars[digits] >= '0' && chars[digits] <= '9' { digits += 1 }
+    let anchor = if letters >= 2 { letters } else if digits >= 2 { digits } else { chars.len() }
+    let bytes = std.bytes.of_str(std.text.ascii_lower_str(query))
+    FuzzyQuery { chars, is_ascii: !bytes.any({ b => b >= 0x80 }), mask: ascii_mask(bytes), bytes, anchor }
+}
+
+/// The lower case characters of `s`. Only `İ` becomes two.
+priv fn lowered(s: str) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(s.len())
+    for c in s.chars() {
+        if c == 0x130 {
+            out.push('i')
+            out.push(0x307)
+        } else { out.push(std.text.lower_char(c) + 0) }
+    }
+    out
+}
+
+/// Turns each lowered capital sigma that ends a word into its final form, as Rust's
+/// `str::to_lowercase` does for a query. Candidates are lowered character by character, without it.
+priv fn end_sigmas(query: str, mut chars: Vec<u32>) {
+    if !query.contains("Σ") { return }
+    let from: Vec<u32> = [c + 0 for c in query.chars()]
+    if from.len() != chars.len() { return }
+    for i in 0..from.len() {
+        if from[i] != 0x3a3 { continue }
+        let before = i
+        while before > 0 && is_case_ignorable(from[before - 1]) { before -= 1 }
+        let after = i + 1
+        while after < from.len() && is_case_ignorable(from[after]) { after += 1 }
+        if before > 0 && is_cased(from[before - 1]) && !(after < from.len() && is_cased(from[after])) { chars[i] = 0x3c2 }
+    }
+}
+
+priv fn is_cased(c: u32) -> bool {
+    std.text.lower_char(std.text.Char(c)) != c || std.text.upper_char(std.text.Char(c)) != c
+}
+
+/// The marks that occur inside words, from Unicode's Case_Ignorable property.
+priv fn is_case_ignorable(c: u32) -> bool {
+    c == '\'' || c == '.' || c == ':' || c == '^' || c == '`' || c == 0xa8 || c == 0xad || c == 0xaf || c == 0xb4 || c == 0xb7 || c == 0xb8
+        || (c >= 0x2b0 && c <= 0x36f) || c == 0x2018 || c == 0x2019 || c == 0x2024 || c == 0x2027 || (c >= 0x200b && c <= 0x200f)
+}
+
+/// Scores one candidate. Higher is better; `.None` means no match.
+pub fn FuzzyQuery.score(q: FuzzyQuery, candidate: str) -> Option<i64> {
+    let bytes: [u8] = candidate
+    if q.is_ascii && !bytes.any({ b => b >= 0x80 }) { return score_ascii(q, bytes) }
+    score_chars(q, lowered(candidate))
+}
+
+/// A bit for each ASCII letter and digit in `bytes`, whatever the case.
+pub fn ascii_mask(bytes: [u8]) -> u64 {
+    let mask: u64 = 0
+    for b in bytes {
+        let low = b | 0x20
+        if low >= 'a' && low <= 'z' { mask = mask | (1u64 << (low - 'a')) }
+        else if b >= '0' && b <= '9' { mask = mask | (1u64 << (b - '0' + 26)) }
+    }
+    mask
+}
+
+priv fn is_boundary(c: u32) -> bool { c == '/' || c == '_' || c == '-' || c == '.' || c == ' ' }
+
+/// The best of the greedy alignments from the start and from each place where the anchor occurs. The
+/// first alone can scatter the query over an earlier, unrelated part of the candidate (`opus` in
+/// `openrouter/...`), and every contiguous occurrence of the query starts with the anchor.
+priv fn score_ascii(q: FuzzyQuery, candidate: [u8]) -> Option<i64> {
+    let query: [u8] = q.bytes
+    if query.len() == 0 { return .Some(0) }
+    // Without a match from the start there is none from a later place.
+    let best = align_ascii(query, candidate, 0)?
+    // From a later place the rest of the candidate is too short.
+    let last = candidate.len() - query.len()
+    let start: u64 = 1
+    while start <= last {
+        let same: u64 = 0
+        while same < q.anchor && fold(candidate[start + same]) == query[same] { same += 1 }
+        if same == q.anchor {
+            let Some(score) = align_ascii(query, candidate, start) else { break }
+            if score > best { best = score }
+        }
+        start += 1
+    }
+    // Prefer shorter candidates.
+    .Some(best - (candidate.len() / 8).to_i64())
+}
+
+@inline
+priv fn fold(b: u8) -> u8 { if b >= 'A' && b <= 'Z' { b | 0x20 } else { b } }
+
+priv fn align_ascii(query: [u8], candidate: [u8], start: u64) -> Option<i64> {
+    let score: i64 = 0
+    let from = start
+    let end: u64 = 0
+    for want in query {
+        let at = from
+        while at < candidate.len() && fold(candidate[at]) != want { at += 1 }
+        if at >= candidate.len() { return .None }
+        score += 1
+        if at == 0 { score += 8 } else if is_boundary(candidate[at - 1].to_u32()) { score += 6 }
+        if end == at && at > start { score += 4 }
+        end = at + 1
+        from = end
+    }
+    .Some(score)
+}
+
+/// [[score_ascii]] over characters that are lower case already.
+priv fn score_chars(q: FuzzyQuery, candidate: Vec<u32>) -> Option<i64> {
+    if q.chars.len() == 0 { return .Some(0) }
+    let best = align_chars(q.chars, candidate, 0)?
+    let start: u64 = 1
+    while start + q.anchor <= candidate.len() {
+        let same: u64 = 0
+        while same < q.anchor && candidate[start + same] == q.chars[same] { same += 1 }
+        if same == q.anchor && align_chars(q.chars, candidate, start) is .Some(score) && score > best { best = score }
+        start += 1
+    }
+    .Some(best - (candidate.len() / 8).to_i64())
+}
+
+priv fn align_chars(query: Vec<u32>, candidate: Vec<u32>, start: u64) -> Option<i64> {
+    let score: i64 = 0
+    let from = start
+    let end: u64 = 0
+    for want in query {
+        let at = from
+        while at < candidate.len() && candidate[at] != want { at += 1 }
+        if at >= candidate.len() { return .None }
+        score += 1
+        if at == 0 { score += 8 } else if is_boundary(candidate[at - 1]) { score += 6 }
+        if end == at && at > start { score += 4 }
+        end = at + 1
+        from = end
+    }
+    .Some(score)
+}
+
+/// Scores `candidate` against `query`.
+pub fn fuzzy_score(query: str, candidate: str) -> Option<i64> { FuzzyQuery.new(query).score(candidate) }
+
+/// The positions of the candidates that match `query`, best match first. Equal scores prefer the
+/// shorter candidate, then the earlier one.
+pub fn fuzzy_rank(query: str, candidates: [str]) -> Vec<u64> {
+    let q = FuzzyQuery.new(query)
+    let found: Vec<(u64, u64, i64)> = []
+    for i in 0..candidates.len() {
+        if q.score(candidates[i]) is .Some(score) { found.push((i, candidates[i].len(), score)) }
+    }
+    found.sort_by { a, b => if a.2 != b.2 { b.2.cmp(a.2) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    [f.0 for f in found]
+}
+
+test "ranks boundary matches higher" {
+    assert fuzzy_rank("sm", ["src/main.rs", "somefile.txt"])[0] == 0
+}
+
+test "contiguous matches beat letters scattered over an earlier part" {
+    let models = ["openrouter/openai/gpt-oss-120b", "github-copilot/claude-sonnet-4.5", "anthropic/claude-opus-4.1"]
+    assert fuzzy_rank("opus", models)[0] == 2
+    assert fuzzy_rank("astra", ["radius/gpt-6-sol", "openai/gpt-6-astra"])[0] == 1
+    assert fuzzy_rank("ÖL", ["öffentlich/datei-l", "src/öl.rs"])[0] == 1
+}
+
+test "model word followed by its version finds that model" {
+    let models = ["anthropic/claude-sonnet-5-5", "anthropic/claude-opus-5-5", "anthropic/claude-sonnet-5-6"]
+    assert fuzzy_rank("opus55", models)[0] == 1
+}
+
+test "equal candidates keep their own positions" {
+    assert fuzzy_rank("cont", ["continue", "continue"]) == [0, 1]
+}
+
+test "non match dropped" {
+    assert fuzzy_score("xyz", "abc").is_none()
+    assert fuzzy_score("ab", "acb").is_some()
+}
+
+test "prepared query is case insensitive without candidate allocation" {
+    let q = FuzzyQuery.new("ÄR")
+    assert q.score("src/ärger.rs").is_some()
+    assert q.score("src/main.rs").is_none()
+}
+
+test "ascii fast path matches unicode path scores" {
+    for query in ["sm", "MAIN", "42", "src.rs", ""] {
+        let q = FuzzyQuery.new(query)
+        for candidate in ["src/main.rs", "some_file-42.rs", "README.md", ""] {
+            assert q.score(candidate) == score_chars(q, lowered(candidate))
+        }
+    }
+}
