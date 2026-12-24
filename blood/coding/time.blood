@@ -87,9 +87,11 @@ pub fn parse_timestamp(text: str) -> Option<i64> {
     } else {
         return .None
     }
+    let first = true
     while is_at(b, at, '[') {
         let end = std.bytes.find_byte(b, at, b.len(), ']')
-        if end == b.len() || !is_annotation(text[at + 1..end]) { return .None }
+        if end == b.len() || !is_annotation(text[at + 1..end], first) { return .None }
+        first = false
         at = end + 1
     }
     if at != b.len() { return .None }
@@ -98,21 +100,43 @@ pub fn parse_timestamp(text: str) -> Option<i64> {
     .Some(ns)
 }
 
-/// Whether the text between brackets is a name of a time zone, an offset, or `key=value`.
-priv fn is_annotation(text: view str) -> bool {
+/// Whether the text between the brackets is right by RFC 9557: a name of a time zone or an offset in
+/// the first brackets, and `key=value` in all of them.
+priv fn is_annotation(text: view str, first: bool) -> bool {
+    if text.contains("=") { return is_key_value(text) }
+    if !first { return false }
     let t: view str = if text.starts_with("!") { text[1..] } else { text }
     if t.starts_with("+") || t.starts_with("-") {
+        // `+05:30` is the longest one: seconds are not allowed here.
         let at: u64 = 1
-        return read_clock(t, mut at, 25) is .Some(_) && at == t.len()
+        return t.len() <= 6 && read_clock(t, mut at, 25) is .Some(_) && at == t.len()
     }
     let starts_part = true
     for i in 0..t.len() {
         let c = t.byte(i)
-        if starts_part && !(std.text.is_ascii_alpha(c) || c == '_' || c == '.') { return false }
-        if !(std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '+' || c == '-' || c == '/' || c == '=') { return false }
+        let may_start = std.text.is_ascii_alpha(c) || c == '_' || c == '.'
+        let is_right = if starts_part { may_start } else { may_start || std.text.is_ascii_digit(c) || c == '+' || c == '-' || c == '/' }
+        if !is_right { return false }
         starts_part = c == '/'
     }
     !starts_part
+}
+
+/// `u-ca=gregory`. One that is marked as critical with `!` is refused, because nothing here knows it.
+priv fn is_key_value(t: view str) -> bool {
+    let equals = std.bytes.find_byte(t, 0, t.len(), '=')
+    for i in 0..equals {
+        let c = t.byte(i)
+        let may_start = std.text.is_ascii_lower(c) || c == '_'
+        if !(may_start || i > 0 && (std.text.is_ascii_digit(c) || c == '-')) { return false }
+    }
+    let starts_part = true
+    for i in equals + 1..t.len() {
+        let c = t.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '-' && !starts_part) { return false }
+        starts_part = c == '-'
+    }
+    equals > 0 && !starts_part
 }
 
 @derive(Copy)

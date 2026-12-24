@@ -47,10 +47,14 @@ def main() -> None:
         for path in folder.rglob("*"):
             if path.is_file():
                 texts.append((path.relative_to(folder).as_posix(), path.read_text(errors="surrogateescape")))
-        # The names of the files are random too: sort by what is in them.
-        shown = [(normal(name, names, str(source)), normal(text, names, str(source))) for name, text in sorted(texts, key=lambda item: normal(item[1], dict(names), str(source)))]
-        for name, text in shown:
-            out.append(f"--- {name}\n{text}\n")
+        # The names of the files are random too: sort by what is in them. A file comes after the one
+        # that it was forked from, so that forks with the same entries have an order too.
+        while texts:
+            own = {uuid for name, _ in texts for uuid in re.findall(UUID, name)}
+            waits = {name: any(uuid in own and uuid not in name for uuid in re.findall(UUID, text.split("\n", 1)[0])) for name, text in texts}
+            name, text = min(texts, key=lambda item: (waits[item[0]], normal(item[1], dict(names), str(source))))
+            texts.remove((name, text))
+            out.append(f"--- {normal(name, names, str(source))}\n{normal(text, names, str(source))}\n")
     target.write_text("".join(out), errors="surrogateescape")
 
 

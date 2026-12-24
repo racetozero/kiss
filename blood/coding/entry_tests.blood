@@ -46,3 +46,12 @@ test "time stamps print and read as in jiff" {
         assert parse_timestamp(bad) is .None
     }
 }
+
+test "a time zone counts only in the first brackets" {
+    for good in ["", "[UTC]", "[!Etc/GMT+5]", "[-01:30]", "[u-ca=gregory]", "[UTC][u-ca=a-b1][k=v]"] {
+        assert parse_timestamp("2026-01-01T00:00Z$good") == .Some(1_767_225_600_000)
+    }
+    for bad in ["[]", "[UTC][UTC]", "[k=v][UTC]", "[+01:30:15]", "[a//b]", "[Europe/2026]", "[!k=v]", "[K=v]", "[k=a--b]", "[k=]", "[UTC"] {
+        assert parse_timestamp("2026-01-01T00:00Z$bad") is .None
+    }
+}

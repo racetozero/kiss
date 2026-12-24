@@ -186,13 +186,17 @@ STAMPS = [
 ]
 
 
-def foreign_entry(r: random.Random, ids: list[str]) -> dict:
+def foreign_entry(r: random.Random, ids: list[str], kept: set[str]) -> dict:
     """An entry as another program may write it: with other orders, more members and old forms."""
     name = r.choice([f"{r.randrange(2**32):08x}", f"{r.randrange(2**32):08x}", f"s{len(ids)}", f"an-id-that-is-longer-than-usual-in-kiss-{len(ids)}"])
     above = r.choice(ids[-3:]) if ids and r.random() < 0.95 else r.choice([None, "missing"])
-    if ids and r.random() < 0.04:
-        # Without a parent: a repeated id can make a circle, and the Rust build then never ends.
-        name, above = r.choice(ids), None
+    repeats = bool(ids) and r.random() < 0.04
+    if repeats:
+        # Without a parent: a repeated id can make a circle, and the Rust build then never ends. The
+        # id must also not be the first kept one of a compaction, and not that of a compaction with a
+        # first kept one: when the kept entry is then behind its compaction, the Rust build stops with
+        # an index fault. The Blood build opens all of these files.
+        name, above = r.choice([i for i in ids if i not in kept] or ["again"]), None
     base = {"id": name, "parentId": above, "timestamp": r.choice(STAMPS)}
     kind = r.choice(["message"] * 8 + ["model_change", "thinking_level_change", "usage", "compaction", "compaction", "branch_summary", "custom", "custom_message", "label", "session_info"])
     match kind:
@@ -206,8 +210,9 @@ def foreign_entry(r: random.Random, ids: list[str]) -> dict:
             body = {"kind": "k", "provider": "p", "model": "m", "usage": usage(r), "note": some(r, lambda: text(r))}
         case "compaction":
             body = {"summary": text(r), "tokensBefore": r.randint(0, 9)}
-            if r.random() < 0.6:
+            if r.random() < 0.6 and not repeats:
                 body["firstKeptEntryId"] = r.choice(ids + ["missing"])
+                kept.add(body["firstKeptEntryId"])
             if r.random() < 0.5:
                 body["retainedTail"] = [message(r) for _ in range(r.randint(0, 2))]
             if r.random() < 0.5:
@@ -267,9 +272,10 @@ def foreign_file(r: random.Random) -> bytes:
     if r.random() < 0.1:
         lines.insert(0, r.choice(["", " \t", " "]))
     ids: list[str] = []
+    kept: set[str] = set()
     faults = r.choice([0, 0, 0.1])
     for _ in range(r.randint(0, 25)):
-        entry = foreign_entry(r, ids)
+        entry = foreign_entry(r, ids, kept)
         lines.append(damage(r, entry) if r.random() < faults else json.dumps(entry, ensure_ascii=r.random() < 0.5))
         if r.random() < 0.05:
             lines.append(r.choice(["", "   ", " "]))
@@ -309,10 +315,13 @@ def main() -> None:
     write("references.txt", ["foreign-1", "foreign-", "none", "foreign-12"])
 
     parts = ["2026", "-", "02", "29", "T", " ", "t", "10", ":", "59", "60", "23", "24", ".", ",", "5", "123456789", "0", "Z", "z", "+", "05", "[UTC]", "[]", "31", "12", "00"]
+    brackets = ["UTC", "Europe/Berlin", "Etc/GMT+5", "_a.b/c", "a//b", "a/", "/a", "Europe/2026", "+01", "+01:30", "-0130", "+01:30:15", "+013015", "+26", "+1", "u-ca=gregory", "u-ca=a-b1", "k=", "=v", "k=a--b", "k=a-", "K=v", "-k=v", "1k=v", "k/j=v", "a.b=v", "k=v=w", "k=v_w", "", " "]
     stamps = list(STAMPS)
     for _ in range(int(20000 * scale)):
         base = r.choice(STAMPS)
-        match r.randint(0, 3):
+        match r.randint(0, 4):
+            case 4:
+                stamps.append("2025-06-30T12:00+01:00" + "".join(f"[{r.choice(['', '', '!'])}{r.choice(brackets)}]" for _ in range(r.randint(1, 3))))
             case 0:
                 stamps.append("".join(r.choice(parts) for _ in range(r.randint(1, 12))))
             case 1:
