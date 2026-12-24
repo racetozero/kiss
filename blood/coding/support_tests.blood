@@ -1,0 +1,50 @@
+/// Helpers that the tests of this package share. No test reads the real home directory: every
+/// environment here has a temporary one.
+namespace coding
+
+priv fn json(text: str) -> core.Json { core.parse_json(text) ?? .Null }
+
+/// The file system without waiting for the disk, for tests with many appends.
+priv layer NoSync: std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {}
+    ..
+}
+
+/// Runs `body` with the path of a fresh directory, and removes it after that.
+priv fn in_dir(body: str -> () fails E) needs { std.sys.Env, std.sys.Fs } fails { ai.Error, E } {
+    let dir = std.r#test.TempDir.with_prefix("kiss-coding") catch { e => fail io_error(e) }
+    defer std.r#test.TempDir.close_quiet(move dir)
+    body(dir.path())?
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { ai.Error } {
+    create_dir_all(parent(path) ?? "") catch { e => fail io_error(e) }
+    write_file(path, text) catch { e => fail io_error(e) }
+}
+
+priv fn read_back(path: str) -> str needs { std.sys.Fs } { read_text(path) ?? "" }
+
+priv fn user(text: str) -> agent.AgentMessage { .User(ai.UserMessage { content: .Text(text.clone()), timestamp: 7 }) }
+
+priv fn reply(provider: str, model: str, text: str) -> ai.AssistantMessage {
+    ai.AssistantMessage { content: [ai.ContentBlock.text(text)], api: "openai-responses", provider: provider.clone(), model: model.clone(), stop_reason: .Stop, timestamp: 7 }
+}
+
+priv fn assistant(provider: str, model: str, text: str) -> agent.AgentMessage { .Assistant(reply(provider, model, text)) }
+
+/// The text of a user message, or its role.
+priv fn text_of(m: agent.AgentMessage) -> str {
+    match m {
+        .User(u) => u.content.as_text()
+        .Assistant(a) => a.text()
+        .CompactionSummary(c) => "summary:${c.summary}"
+        _ => m.role()
+    }
+}
+
+/// A session in memory for tests that need no file.
+priv fn memory_session() -> SessionManager needs { Io } { SessionManager.in_memory("/tmp/project", "/tmp/sessions") }
+
+priv fn openai_model() -> ai.Model {
+    ai.Model { id: "gpt-test", name: "GPT test", api: "openai-responses", provider: "openai", base_url: "https://api.openai.com/v1", reasoning: true, context_window: 100_000, max_tokens: 1000 }
+}

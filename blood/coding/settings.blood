@@ -1,0 +1,845 @@
+/// The settings of the user in `~/.kiss/agent/settings.json`, with the settings of a trusted project
+/// in `.kiss/settings.json` on top.
+namespace coding
+
+pub struct CompactionSettings {
+    pub enabled: bool = true
+    /// `.None` compacts with a summary, and a decision model removes old tool results instead.
+    pub mode: Option<DecisionModel> = .None
+    pub reserve_tokens: u64 = 16_384
+    pub keep_recent_tokens: u64 = 20_000
+    /// By `provider/model`.
+    pub model_overrides: ai.Dict<CompactionModelOverride> = ai.Dict { entries: [] }
+}
+
+@derive(Copy)
+pub struct CompactionModelOverride {
+    pub reserve_tokens: Option<u64> = .None
+    pub keep_recent_tokens: Option<u64> = .None
+}
+
+priv fn CompactionSettings.model_override(c: CompactionSettings, model: ai.Model) -> CompactionModelOverride {
+    if c.model_overrides.get("${model.provider}/${model.id}") is .Some(o) { o.to_owned() } else { CompactionModelOverride {} }
+}
+
+/// Tokens to keep free for the answer of `model`.
+pub fn CompactionSettings.reserve_tokens_for(c: CompactionSettings, model: ai.Model) -> u64 { c.model_override(model).reserve_tokens ?? c.reserve_tokens }
+
+/// Recent tokens that a compaction keeps word for word for `model`.
+pub fn CompactionSettings.keep_recent_tokens_for(c: CompactionSettings, model: ai.Model) -> u64 { c.model_override(model).keep_recent_tokens ?? c.keep_recent_tokens }
+
+@derive(Copy)
+pub struct RetrySettings {
+    pub enabled: bool = true
+    pub max_retries: u32 = 3
+    pub base_delay_ms: u64 = 2000
+    pub max_agent_delay_ms: u64 = 60_000
+}
+
+/// How many agents a workflow should aim for. This is advice for the model and no limit.
+@derive(Eq, Copy)
+pub enum WorkflowSize { Small, Medium, Large, Unrestricted }
+
+pub fn WorkflowSize.as_str(s: WorkflowSize) -> str {
+    match s {
+        .Small => "small"
+        .Medium => "medium"
+        .Large => "large"
+        .Unrestricted => "unrestricted"
+    }
+}
+
+/// The number of agents that the model is asked to stay under.
+pub fn WorkflowSize.target_agents(s: WorkflowSize) -> Option<u32> {
+    match s {
+        .Small => .Some(5)
+        .Medium => .Some(15)
+        .Large => .Some(50)
+        .Unrestricted => .None
+    }
+}
+
+@derive(Copy)
+pub struct WorkflowSettings {
+    /// Workflows use child agents, so they also need `subagents_enabled`.
+    pub enabled: bool = true
+    /// Ask before a run starts, because one run can start hundreds of child agents.
+    pub confirm: bool = true
+    /// Let a prompt start a workflow with the word `ultracode` or by asking for one.
+    pub keyword_trigger: bool = true
+    pub size: WorkflowSize = .Medium
+}
+
+@derive(Eq, Copy)
+pub enum QueueMode { All, OneAtATime }
+
+pub fn QueueMode.as_str(m: QueueMode) -> str { if m is .All { "all" } else { "one-at-a-time" } }
+
+@derive(Eq, Copy)
+pub enum ProjectTrustDefault { Ask, Always, Never }
+
+pub fn ProjectTrustDefault.as_str(t: ProjectTrustDefault) -> str {
+    match t {
+        .Ask => "ask"
+        .Always => "always"
+        .Never => "never"
+    }
+}
+
+@derive(Eq, Copy)
+pub enum CacheWarmingMode { Off, Streaming, Idle }
+
+pub fn CacheWarmingMode.as_str(m: CacheWarmingMode) -> str {
+    match m {
+        .Off => "off"
+        .Streaming => "streaming"
+        .Idle => "idle"
+    }
+}
+
+@derive(Eq, Copy)
+pub enum MermaidRendering { Off, Final, Streaming }
+
+pub fn MermaidRendering.as_str(m: MermaidRendering) -> str {
+    match m {
+        .Off => "off"
+        .Final => "final"
+        .Streaming => "streaming"
+    }
+}
+
+/// Where `/share` puts a session.
+@derive(Eq, Copy)
+pub enum SessionShareDestination {
+    /// Radius when the user is signed in there, or else a secret GitHub gist.
+    Auto
+    Gist
+    Radius
+}
+
+pub fn SessionShareDestination.as_str(d: SessionShareDestination) -> str {
+    match d {
+        .Auto => "auto"
+        .Gist => "gist"
+        .Radius => "radius"
+    }
+}
+
+pub struct MarkdownSettings {
+    pub code_block_indent: Option<str> = .None
+    pub mermaid: MermaidRendering = .Streaming
+}
+
+pub struct WebMcpSettings {
+    pub allowed_origins: Option<Vec<str>> = .None
+    pub disallowed_origins: Vec<str> = []
+    pub cdp: Option<core.Json> = .None
+}
+
+/// A status line in the form of Claude Code: a command that gets the state of the session as JSON
+/// and prints the footer.
+pub struct StatusLineSettings {
+    /// Only `command` is known. Other types have no effect.
+    pub kind: str = ""
+    pub text: str = ""
+    /// Spaces in front of every line of the output.
+    pub padding: Option<u64> = .None
+    /// The shortest time between two runs.
+    pub debounce_ms: Option<u64> = .None
+    /// The time after which a run is ended and its output dropped.
+    pub timeout_ms: Option<u64> = .None
+}
+
+/// The command to run, when these settings name one.
+pub fn StatusLineSettings.command(s: StatusLineSettings) -> Option<view str> {
+    if s.kind == "command" && !ai.trim(s.text).is_empty() { .Some(s.text) } else { .None }
+}
+
+pub fn StatusLineSettings.debounce(s: StatusLineSettings) -> u64 { s.debounce_ms ?? 300 }
+pub fn StatusLineSettings.timeout(s: StatusLineSettings) -> u64 { s.timeout_ms ?? 5000 }
+
+pub struct Settings {
+    pub default_provider: Option<str> = .None
+    pub default_model: Option<str> = .None
+    pub default_thinking_level: Option<str> = .None
+    pub transport: ai.Transport = .Auto
+    pub hide_thinking_block: bool = false
+    pub theme: Option<str> = .None
+    pub quiet_startup: bool = false
+    /// Desktop notifications when a prompt ends. Only the user's own file can turn them on.
+    pub desktop_notifications: bool = false
+    /// The command that `kiss update` runs in place of the installer. Only from the user's file.
+    pub self_update_command: Option<Vec<str>> = .None
+    pub default_project_trust: ProjectTrustDefault = .Ask
+    pub compaction: CompactionSettings = CompactionSettings {}
+    /// Lets the model edit its conversation through a private JSON file. Only from the user's file.
+    pub experimental_context_file: bool = false
+    /// The decision model that chooses the reasoning effort. `.None` keeps the chosen level.
+    pub reasoning_effort: Option<DecisionModel> = .None
+    pub retry: RetrySettings = RetrySettings {}
+    /// Only from the user's file, because it costs money.
+    pub cache_warming: CacheWarmingMode = .Idle
+    /// The tools for child agents. Only from the user's file.
+    pub subagents_enabled: bool = false
+    /// `provider/model[:thinking]` for the tool `advisor`. Only from the user's file.
+    pub advisor_model: Option<str> = .None
+    /// Calls of the advisor for one prompt. Only from the user's file.
+    pub advisor_max_uses: Option<u32> = .None
+    pub workflows: WorkflowSettings = WorkflowSettings {}
+    pub steering_mode: QueueMode = .OneAtATime
+    pub follow_up_mode: QueueMode = .OneAtATime
+    pub shell_path: Option<str> = .None
+    pub shell_command_prefix: Option<str> = .None
+    pub session_dir: Option<str> = .None
+    pub session_share_destination: SessionShareDestination = .Auto
+    pub enabled_models: Option<Vec<str>> = .None
+    pub default_tools: Option<Vec<str>> = .None
+    pub external_editor: Option<str> = .None
+    pub skills: Vec<str> = []
+    pub prompts: Vec<str> = []
+    pub themes: Vec<str> = []
+    pub enable_skill_commands: Option<bool> = .None
+    /// `.None` means on; see [[Settings.auto_recap_enabled]].
+    pub auto_recap: Option<bool> = .None
+    pub voice_language: Option<str> = .None
+    /// Only from the user's file: a project must not send the microphone to a cloud service.
+    pub voice_backend: Option<str> = .None
+    pub markdown: MarkdownSettings = MarkdownSettings {}
+    pub webmcp: WebMcpSettings = WebMcpSettings {}
+    /// The output of a command in place of the footer.
+    pub status_line: Option<StatusLineSettings> = .None
+    /// The keys that this build does not know. A save keeps them.
+    pub extra: core.JsonObject = core.JsonObject.new()
+    /// What [[Settings.load]] could not read and left out, for the caller to show.
+    pub problems: Vec<str> = []
+    /// These settings as they were loaded, so that a save writes only what changed. Values of the
+    /// project and of this run are in it too, so they never reach the user's file.
+    priv baseline: core.Json = .Null
+}
+
+pub fn Settings.auto_recap_enabled(s: Settings) -> bool { s.auto_recap ?? true }
+
+pub fn global_settings_path(env: ai.Environment) -> Option<str> { if env.agent_dir() is .Some(dir) { .Some(join(dir, "settings.json")) } else { .None } }
+pub fn project_settings_path(cwd: str) -> str { join(cwd, ".kiss/settings.json") }
+
+/// Reads the settings of the user, and on top of them those of the project when it is trusted.
+pub fn Settings.load(env: ai.Environment, cwd: str, project_trusted: bool) -> Settings needs { std.sys.Fs } {
+    let problems: Vec<str> = []
+    let path = global_settings_path(env)
+    let global = core.Json.object()
+    if path is .Some(p) && read_layer(p, mut problems) is .Some(found) { global = found.clone() }
+    let project: Option<core.Json> = if project_trusted { read_layer(project_settings_path(cwd), mut problems) } else { .None }
+    let s = Settings.from_layers(move global, move project, path ?? "settings.json")
+    problems.append_move(std.mem.take(mut s.problems))
+    s.problems = move problems
+    s
+}
+
+priv fn read_layer(path: str, mut problems: Vec<str>) -> Option<core.Json> needs { std.sys.Fs } {
+    let text = read_text(path)?
+    try { .Some(core.parse_json(text)?) } catch {
+        e => {
+            problems.push("$path is not valid JSON ($e), so kiss ignores all of it. Correct the file and restart kiss.")
+            .None
+        }
+    }
+}
+
+/// The settings that two files give; `path` is the user's file, for the text of a problem.
+pub fn Settings.from_layers(move global: core.Json, move project: Option<core.Json>, path: str) -> Settings {
+    let s = merged_settings(move global, move project, path)
+    s.baseline = s.to_json()
+    s
+}
+
+priv fn owned_text(v: core.Json, key: str) -> Option<str> { if v.get_str(key) is .Some(t) { .Some(t.to_owned()) } else { .None } }
+
+/// The flag `enabled` of the member `key`.
+priv fn is_enabled(v: core.Json, key: str, otherwise: bool) -> bool { if v.get(key) is .Some(x) { x.get_bool("enabled") ?? otherwise } else { otherwise } }
+
+priv fn merged_settings(move global: core.Json, move project: Option<core.Json>, path: str) -> Settings {
+    // What only the user may choose is read before the project is on top.
+    let user = Settings {
+        desktop_notifications: global.get_bool("desktopNotifications") ?? false
+        experimental_context_file: global.get_bool("experimentalContextFile") ?? false
+        advisor_model: owned_text(global, "advisorModel")
+        subagents_enabled: is_enabled(global, "subagents", false)
+        voice_backend: owned_text(global, "voiceBackend")
+    }
+    if global.get("selfUpdateCommand") is .Some(v) { user.self_update_command = as_texts(v) }
+    if global.get("cacheWarming") is .Some(v) { let _ = read_cache_warming(v, mut user.cache_warming) }
+    if global.get("advisorMaxUses") is .Some(v) { user.advisor_max_uses = as_u32(v) }
+    let workflows_enabled = is_enabled(global, "workflows", true)
+
+    if move project is .Some(over) {
+        let layer = move over
+        let _ = layer.remove("deviceId")
+        if only_modifiers(layer) && global.get("defaultTools") is .Some(.Array(base)) && layer.get("defaultTools") is .Some(.Array(more)) {
+            let both = base.clone()
+            both.append_cloned(more)
+            layer.set("defaultTools", .Array(move both))
+        }
+        ai.deep_merge(mut global, move layer)
+    }
+    let s = Settings {}
+    if global is .Object(members) {
+        // One bad value must not reset every other setting: only its own key is left out.
+        for i in 0..members.len() {
+            let key = members.key_at(i)
+            if !s.read_member(key, members.value_at(i)) {
+                s.problems.push("the setting `$key` has a value kiss cannot read, so kiss uses its default. Correct `$key` in $path or the project's .kiss/settings.json.")
+            }
+        }
+    }
+    s.subagents_enabled = user.subagents_enabled
+    s.advisor_model = user.advisor_model.clone()
+    s.advisor_max_uses = user.advisor_max_uses
+    s.experimental_context_file = user.experimental_context_file
+    s.workflows.enabled = workflows_enabled
+    s.cache_warming = user.cache_warming
+    s.voice_backend = user.voice_backend.clone()
+    s.desktop_notifications = user.desktop_notifications
+    s.self_update_command = user.self_update_command.clone()
+    s
+}
+
+/// Whether the `defaultTools` of a project only add or remove tools of the user's list.
+priv fn only_modifiers(project: core.Json) -> bool {
+    let .Some(.Array(tools)) = project.get("defaultTools") else { return false }
+    for t in tools {
+        if !(t.text().starts_with("+") || t.text().starts_with("-")) { return false }
+    }
+    true
+}
+
+// Reading. Each function answers whether the value has the right type, and then stores it.
+
+priv fn as_u32(v: core.Json) -> Option<u32> {
+    let n = v.as_u64()?
+    if n > 0xFFFF_FFFF { .None } else { .Some(n.to_u32()) }
+}
+
+priv fn as_texts(v: core.Json) -> Option<Vec<str>> {
+    let .Array(items) = v else { return .None }
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for item in items {
+        let .Str(t) = item else { return .None }
+        out.push(t.clone())
+    }
+    .Some(move out)
+}
+
+priv fn read_flag(v: core.Json, mut into: bool) -> bool {
+    let .Bool(b) = v else { return false }
+    into = b
+    true
+}
+
+priv fn read_opt_flag(v: core.Json, mut into: Option<bool>) -> bool {
+    into = v.as_bool()
+    v.is_null() || into is .Some(_)
+}
+
+priv fn read_opt_text(v: core.Json, mut into: Option<str>) -> bool {
+    match v {
+        .Str(t) => { into = .Some(t.clone()) }
+        .Null => { into = .None }
+        _ => return false
+    }
+    true
+}
+
+priv fn read_plain_text(v: core.Json, mut into: str) -> bool {
+    let .Str(t) = v else { return false }
+    into = t.clone()
+    true
+}
+
+priv fn read_number(v: core.Json, mut into: u64) -> bool {
+    let .Some(n) = v.as_u64() else { return false }
+    into = n
+    true
+}
+
+priv fn read_opt_number(v: core.Json, mut into: Option<u64>) -> bool {
+    into = v.as_u64()
+    v.is_null() || into is .Some(_)
+}
+
+priv fn read_opt_texts(v: core.Json, mut into: Option<Vec<str>>) -> bool {
+    into = as_texts(v)
+    v.is_null() || into is .Some(_)
+}
+
+priv fn read_texts(v: core.Json, mut into: Vec<str>) -> bool {
+    let .Some(found) = as_texts(v) else { return false }
+    into = move found
+    true
+}
+
+priv fn read_cache_warming(v: core.Json, mut into: CacheWarmingMode) -> bool {
+    into = match v.text() {
+        "off" => .Off
+        "streaming" => .Streaming
+        "idle" => .Idle
+        _ => return false
+    }
+    true
+}
+
+priv fn read_queue_mode(v: core.Json, mut into: QueueMode) -> bool {
+    into = match v.text() {
+        "all" => .All
+        "one-at-a-time" => .OneAtATime
+        _ => return false
+    }
+    true
+}
+
+/// Reads a decision model, or `off`, which is the name of the mode without one.
+priv fn read_decision_mode(v: core.Json, off: str, mut into: Option<DecisionModel>) -> bool {
+    if v.text() == off {
+        into = .None
+        return true
+    }
+    into = DecisionModel.parse(v.text())
+    into is .Some(_)
+}
+
+/// The members of a group of settings. serde also reads a list as the members in their order.
+priv fn group(v: core.Json, names: [str]) -> Option<core.JsonObject> {
+    match v {
+        .Object(o) => .Some(o.clone())
+        .Array(items) => {
+            if items.len() > names.len() { return .None }
+            let out = core.JsonObject.new()
+            for i in 0..items.len() { out.set(names[i], items[i].clone()) }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+priv fn read_compaction(v: core.Json, mut into: CompactionSettings) -> bool {
+    let .Some(o) = group(v, ["enabled", "mode", "reserveTokens", "keepRecentTokens", "modelOverrides"]) else { return false }
+    let good = true
+    for i in 0..o.len() {
+        let x = o.value_at(i)
+        good = good && match o.key_at(i) {
+            "enabled" => read_flag(x, mut into.enabled)
+            "mode" => read_decision_mode(x, "summary", mut into.mode)
+            "reserveTokens" => read_number(x, mut into.reserve_tokens)
+            "keepRecentTokens" => read_number(x, mut into.keep_recent_tokens)
+            "modelOverrides" => read_overrides(x, mut into.model_overrides)
+            _ => true
+        }
+    }
+    good
+}
+
+priv fn read_overrides(v: core.Json, mut into: ai.Dict<CompactionModelOverride>) -> bool {
+    let .Object(models) = v else { return false }
+    for i in 0..models.len() {
+        let .Some(o) = group(models.value_at(i), ["reserveTokens", "keepRecentTokens"]) else { return false }
+        let one = CompactionModelOverride {}
+        for n in 0..o.len() {
+            let good = match o.key_at(n) {
+                "reserveTokens" => read_opt_number(o.value_at(n), mut one.reserve_tokens)
+                "keepRecentTokens" => read_opt_number(o.value_at(n), mut one.keep_recent_tokens)
+                _ => true
+            }
+            if !good { return false }
+        }
+        into.set(models.key_at(i), one)
+    }
+    true
+}
+
+priv fn read_retry(v: core.Json, mut into: RetrySettings) -> bool {
+    let .Some(o) = group(v, ["enabled", "maxRetries", "baseDelayMs", "maxAgentDelayMs"]) else { return false }
+    let good = true
+    for i in 0..o.len() {
+        let x = o.value_at(i)
+        good = good && match o.key_at(i) {
+            "enabled" => read_flag(x, mut into.enabled)
+            "maxRetries" => {
+                let n = as_u32(x)
+                into.max_retries = n ?? 0
+                n is .Some(_)
+            }
+            "baseDelayMs" => read_number(x, mut into.base_delay_ms)
+            "maxAgentDelayMs" => read_number(x, mut into.max_agent_delay_ms)
+            _ => true
+        }
+    }
+    good
+}
+
+priv fn read_workflows(v: core.Json, mut into: WorkflowSettings) -> bool {
+    let .Some(o) = group(v, ["enabled", "confirm", "keywordTrigger", "size"]) else { return false }
+    let good = true
+    for i in 0..o.len() {
+        let x = o.value_at(i)
+        good = good && match o.key_at(i) {
+            "enabled" => read_flag(x, mut into.enabled)
+            "confirm" => read_flag(x, mut into.confirm)
+            "keywordTrigger" => read_flag(x, mut into.keyword_trigger)
+            "size" => {
+                for size in [WorkflowSize.Small, .Medium, .Large, .Unrestricted] {
+                    if size.as_str() == x.text() { into.size = size }
+                }
+                x.text() == into.size.as_str()
+            }
+            _ => true
+        }
+    }
+    good
+}
+
+priv fn read_markdown(v: core.Json, mut into: MarkdownSettings) -> bool {
+    let .Some(o) = group(v, ["codeBlockIndent", "mermaid"]) else { return false }
+    let good = true
+    for i in 0..o.len() {
+        let x = o.value_at(i)
+        good = good && match o.key_at(i) {
+            "codeBlockIndent" => read_opt_text(x, mut into.code_block_indent)
+            "mermaid" => {
+                for m in [MermaidRendering.Off, .Final, .Streaming] {
+                    if m.as_str() == x.text() { into.mermaid = m }
+                }
+                x.text() == into.mermaid.as_str()
+            }
+            _ => true
+        }
+    }
+    good
+}
+
+priv fn read_webmcp(v: core.Json, mut into: WebMcpSettings) -> bool {
+    let .Some(o) = group(v, ["allowedOrigins", "disallowedOrigins", "cdp"]) else { return false }
+    let good = true
+    for i in 0..o.len() {
+        let x = o.value_at(i)
+        good = good && match o.key_at(i) {
+            "allowedOrigins" => read_opt_texts(x, mut into.allowed_origins)
+            "disallowedOrigins" => read_texts(x, mut into.disallowed_origins)
+            "cdp" => {
+                into.cdp = if x.is_null() { .None } else { .Some(x.to_owned()) }
+                true
+            }
+            _ => true
+        }
+    }
+    good
+}
+
+priv fn read_status_line(v: core.Json, mut into: Option<StatusLineSettings>) -> bool {
+    into = .None
+    if v.is_null() { return true }
+    let .Some(o) = group(v, ["type", "command", "padding", "debounceMs", "timeoutMs"]) else { return false }
+    let out = StatusLineSettings {}
+    let good = true
+    for i in 0..o.len() {
+        let x = o.value_at(i)
+        good = good && match o.key_at(i) {
+            "type" => read_plain_text(x, mut out.kind)
+            "command" => read_plain_text(x, mut out.text)
+            "padding" => read_opt_number(x, mut out.padding)
+            "debounceMs" => read_opt_number(x, mut out.debounce_ms)
+            "timeoutMs" => read_opt_number(x, mut out.timeout_ms)
+            _ => true
+        }
+    }
+    if good { into = .Some(move out) }
+    good
+}
+
+/// Reads one key of a settings file. A value of the wrong type changes nothing and gives false.
+priv fn Settings.read_member(mut s: Settings, key: str, v: core.Json) -> bool {
+    match key {
+        "defaultProvider" => read_opt_text(v, mut s.default_provider)
+        "defaultModel" => read_opt_text(v, mut s.default_model)
+        "defaultThinkingLevel" => read_opt_text(v, mut s.default_thinking_level)
+        "transport" => {
+            let t = ai.Transport.parse(v.text())
+            s.transport = t ?? .Auto
+            t is .Some(_)
+        }
+        "hideThinkingBlock" => read_flag(v, mut s.hide_thinking_block)
+        "theme" => read_opt_text(v, mut s.theme)
+        "quietStartup" => read_flag(v, mut s.quiet_startup)
+        "desktopNotifications" => read_flag(v, mut s.desktop_notifications)
+        "selfUpdateCommand" => read_opt_texts(v, mut s.self_update_command)
+        "defaultProjectTrust" => {
+            for t in [ProjectTrustDefault.Ask, .Always, .Never] {
+                if t.as_str() == v.text() { s.default_project_trust = t }
+            }
+            v.text() == s.default_project_trust.as_str()
+        }
+        "compaction" => {
+            let c = CompactionSettings {}
+            let good = read_compaction(v, mut c)
+            if good { s.compaction = move c }
+            good
+        }
+        "experimentalContextFile" => read_flag(v, mut s.experimental_context_file)
+        "reasoningEffort" => {
+            let .Some(o) = group(v, ["mode"]) else { return false }
+            let .Some(mode) = o.get("mode") else { return true }
+            let good = read_decision_mode(mode, "fixed", mut s.reasoning_effort)
+            if !good { s.reasoning_effort = .None }
+            good
+        }
+        "retry" => {
+            let r = RetrySettings {}
+            let good = read_retry(v, mut r)
+            if good { s.retry = move r }
+            good
+        }
+        "cacheWarming" => read_cache_warming(v, mut s.cache_warming)
+        "subagents" => {
+            let .Some(o) = group(v, ["enabled"]) else { return false }
+            if o.get("enabled") is .Some(x) { read_flag(x, mut s.subagents_enabled) } else { true }
+        }
+        "advisorModel" => read_opt_text(v, mut s.advisor_model)
+        "advisorMaxUses" => {
+            s.advisor_max_uses = as_u32(v)
+            v.is_null() || s.advisor_max_uses is .Some(_)
+        }
+        "workflows" => {
+            let w = WorkflowSettings {}
+            let good = read_workflows(v, mut w)
+            if good { s.workflows = move w }
+            good
+        }
+        "steeringMode" => read_queue_mode(v, mut s.steering_mode)
+        "followUpMode" => read_queue_mode(v, mut s.follow_up_mode)
+        "shellPath" => read_opt_text(v, mut s.shell_path)
+        "shellCommandPrefix" => read_opt_text(v, mut s.shell_command_prefix)
+        "sessionDir" => read_opt_text(v, mut s.session_dir)
+        "sessionShareDestination" => {
+            for d in [SessionShareDestination.Auto, .Gist, .Radius] {
+                if d.as_str() == v.text() { s.session_share_destination = d }
+            }
+            v.text() == s.session_share_destination.as_str()
+        }
+        "enabledModels" => read_opt_texts(v, mut s.enabled_models)
+        "defaultTools" => read_opt_texts(v, mut s.default_tools)
+        "externalEditor" => read_opt_text(v, mut s.external_editor)
+        "skills" => read_texts(v, mut s.skills)
+        "prompts" => read_texts(v, mut s.prompts)
+        "themes" => read_texts(v, mut s.themes)
+        "enableSkillCommands" => read_opt_flag(v, mut s.enable_skill_commands)
+        "autoRecap" => read_opt_flag(v, mut s.auto_recap)
+        "voiceLanguage" => read_opt_text(v, mut s.voice_language)
+        "voiceBackend" => read_opt_text(v, mut s.voice_backend)
+        "markdown" => {
+            let m = MarkdownSettings {}
+            let good = read_markdown(v, mut m)
+            if good { s.markdown = move m }
+            good
+        }
+        "webmcp" => {
+            let w = WebMcpSettings {}
+            let good = read_webmcp(v, mut w)
+            if good { s.webmcp = move w }
+            good
+        }
+        "statusLine" => read_status_line(v, mut s.status_line)
+        _ => {
+            s.extra.set(key, v.clone())
+            true
+        }
+    }
+}
+
+// Writing.
+
+priv fn opt_text_json(v: Option<str>) -> core.Json { if v is .Some(t) { .Str(t.clone()) } else { .Null } }
+priv fn opt_flag_json(v: Option<bool>) -> core.Json { if v is .Some(b) { .Bool(b) } else { .Null } }
+priv fn opt_number_json(v: Option<u64>) -> core.Json { if v is .Some(n) { core.Json.from_u64(n) } else { .Null } }
+priv fn texts_json(v: Vec<str>) -> core.Json { .Array([core.Json.str(t) for t in v]) }
+priv fn opt_texts_json(v: Option<Vec<str>>) -> core.Json { if v is .Some(list) { texts_json(list) } else { .Null } }
+priv fn mode_json(v: Option<DecisionModel>, off: str) -> core.Json { core.Json.str(if v is .Some(m) { m.name() } else { off }) }
+
+/// Every setting, in the form and the order of the settings file.
+pub fn Settings.to_json(s: Settings) -> core.Json {
+    let o = core.JsonObject.new()
+    o.set("defaultProvider", opt_text_json(s.default_provider))
+    o.set("defaultModel", opt_text_json(s.default_model))
+    o.set("defaultThinkingLevel", opt_text_json(s.default_thinking_level))
+    o.set("transport", core.Json.str(s.transport.as_str()))
+    o.set("hideThinkingBlock", .Bool(s.hide_thinking_block))
+    o.set("theme", opt_text_json(s.theme))
+    o.set("quietStartup", .Bool(s.quiet_startup))
+    o.set("desktopNotifications", .Bool(s.desktop_notifications))
+    o.set("selfUpdateCommand", opt_texts_json(s.self_update_command))
+    o.set("defaultProjectTrust", core.Json.str(s.default_project_trust.as_str()))
+    let compaction = core.JsonObject.new()
+    compaction.set("enabled", .Bool(s.compaction.enabled))
+    compaction.set("mode", mode_json(s.compaction.mode, "summary"))
+    compaction.set("reserveTokens", core.Json.from_u64(s.compaction.reserve_tokens))
+    compaction.set("keepRecentTokens", core.Json.from_u64(s.compaction.keep_recent_tokens))
+    let overrides = core.JsonObject.new()
+    for pair in s.compaction.model_overrides.entries {
+        let one = core.Json.object()
+        one.set("reserveTokens", opt_number_json(pair.1.reserve_tokens))
+        one.set("keepRecentTokens", opt_number_json(pair.1.keep_recent_tokens))
+        overrides.set(pair.0, move one)
+    }
+    compaction.set("modelOverrides", .Object(move overrides))
+    o.set("compaction", .Object(move compaction))
+    o.set("experimentalContextFile", .Bool(s.experimental_context_file))
+    let effort = core.Json.object()
+    effort.set("mode", mode_json(s.reasoning_effort, "fixed"))
+    o.set("reasoningEffort", move effort)
+    let retry = core.Json.object()
+    retry.set("enabled", .Bool(s.retry.enabled))
+    retry.set("maxRetries", .Int(s.retry.max_retries.to_i64()))
+    retry.set("baseDelayMs", core.Json.from_u64(s.retry.base_delay_ms))
+    retry.set("maxAgentDelayMs", core.Json.from_u64(s.retry.max_agent_delay_ms))
+    o.set("retry", move retry)
+    o.set("cacheWarming", core.Json.str(s.cache_warming.as_str()))
+    let subagents = core.Json.object()
+    subagents.set("enabled", .Bool(s.subagents_enabled))
+    o.set("subagents", move subagents)
+    o.set("advisorModel", opt_text_json(s.advisor_model))
+    o.set("advisorMaxUses", if s.advisor_max_uses is .Some(n) { .Int(n.to_i64()) } else { .Null })
+    let workflows = core.Json.object()
+    workflows.set("enabled", .Bool(s.workflows.enabled))
+    workflows.set("confirm", .Bool(s.workflows.confirm))
+    workflows.set("keywordTrigger", .Bool(s.workflows.keyword_trigger))
+    workflows.set("size", core.Json.str(s.workflows.size.as_str()))
+    o.set("workflows", move workflows)
+    o.set("steeringMode", core.Json.str(s.steering_mode.as_str()))
+    o.set("followUpMode", core.Json.str(s.follow_up_mode.as_str()))
+    o.set("shellPath", opt_text_json(s.shell_path))
+    o.set("shellCommandPrefix", opt_text_json(s.shell_command_prefix))
+    o.set("sessionDir", opt_text_json(s.session_dir))
+    o.set("sessionShareDestination", core.Json.str(s.session_share_destination.as_str()))
+    o.set("enabledModels", opt_texts_json(s.enabled_models))
+    o.set("defaultTools", opt_texts_json(s.default_tools))
+    o.set("externalEditor", opt_text_json(s.external_editor))
+    o.set("skills", texts_json(s.skills))
+    o.set("prompts", texts_json(s.prompts))
+    o.set("themes", texts_json(s.themes))
+    o.set("enableSkillCommands", opt_flag_json(s.enable_skill_commands))
+    o.set("autoRecap", opt_flag_json(s.auto_recap))
+    o.set("voiceLanguage", opt_text_json(s.voice_language))
+    o.set("voiceBackend", opt_text_json(s.voice_backend))
+    let markdown = core.Json.object()
+    markdown.set("codeBlockIndent", opt_text_json(s.markdown.code_block_indent))
+    markdown.set("mermaid", core.Json.str(s.markdown.mermaid.as_str()))
+    o.set("markdown", move markdown)
+    let webmcp = core.Json.object()
+    webmcp.set("allowedOrigins", opt_texts_json(s.webmcp.allowed_origins))
+    webmcp.set("disallowedOrigins", texts_json(s.webmcp.disallowed_origins))
+    webmcp.set("cdp", if s.webmcp.cdp is .Some(v) { v.clone() } else { core.Json.Null })
+    o.set("webmcp", move webmcp)
+    let status: core.Json = .Null
+    if s.status_line is .Some(line) {
+        status.set("type", .Str(line.kind.clone()))
+        status.set("command", .Str(line.text.clone()))
+        status.set("padding", opt_number_json(line.padding))
+        status.set("debounceMs", opt_number_json(line.debounce_ms))
+        status.set("timeoutMs", opt_number_json(line.timeout_ms))
+    }
+    o.set("statusLine", move status)
+    for i in 0..s.extra.len() { o.set(s.extra.key_at(i), s.extra.value_at(i).to_owned()) }
+    .Object(move o)
+}
+
+/// Changes a setting for this run only, for example from a command-line flag. A save does not write
+/// it.
+pub fn Settings.override_for_run(mut s: Settings, change: (mut Settings) -> ()) {
+    change(mut s)
+    let before = Settings {}
+    if s.baseline is .Object(members) {
+        for i in 0..members.len() { let _ = before.read_member(members.key_at(i), members.value_at(i)) }
+    }
+    change(mut before)
+    s.baseline = before.to_json()
+}
+
+/// Writes the settings that changed since they were loaded or saved into the user's file. Every
+/// other key in that file stays as it is.
+pub fn Settings.save_global(mut s: Settings, env: ai.Environment) needs { std.sys.Fs } fails { ai.Error } {
+    let .Some(path) = global_settings_path(env) else {
+        fail ai.Error.new("Settings cannot be saved because the home directory is unknown. Set HOME, then try again.")
+    }
+    save_settings_to(mut s, path)?
+}
+
+priv fn save_settings_to(mut s: Settings, path: str) needs { std.sys.Fs } fails { ai.Error } {
+    let current = s.to_json()
+    ai.with_lock(path) {
+        let disk = ai.read_json(path)? ?? core.Json.Null
+        if disk.is_null() { disk = core.Json.object() }
+        if !disk.is_object() { fail ai.Error.new("$path must contain a JSON object. Correct the file, then try again.") }
+        apply_changes(mut disk, s.baseline, current)
+        ai.write_atomic(path, disk.dump_pretty())?
+    }?
+    s.baseline = move current
+}
+
+/// Writes into `target` every value that differs between `old` and `new`, and removes the keys that
+/// `new` has no more. What did not change keeps the value that `target` has.
+priv fn apply_changes(mut target: core.Json, old: core.Json, new: core.Json) {
+    let nothing = core.JsonObject.new()
+    let was: view core.JsonObject = if old is .Object(o) { o } else { nothing }
+    let .Object(now) = new else { return }
+    for i in 0..now.len() {
+        let key = now.key_at(i)
+        let value = now.value_at(i)
+        let before = was.get(key)
+        if before is .Some(b) {
+            if b == value { continue }
+            if b.is_object() && value.is_object() {
+                let inner = if target.get(key) is .Some(t) && t.is_object() { t.to_owned() } else { core.Json.object() }
+                apply_changes(mut inner, b, value)
+                target.set(key, move inner)
+                continue
+            }
+        }
+        target.set(key, value.to_owned())
+    }
+    for i in 0..was.len() {
+        if !now.contains(was.key_at(i)) { let _ = target.remove(was.key_at(i)) }
+    }
+}
+
+/// The identifier of this installation, which the login of ChatGPT needs. It is made once and kept
+/// in the user's settings.
+pub fn device_id(env: ai.Environment) -> str needs { Io } fails { ai.Error } {
+    let .Some(path) = global_settings_path(env) else {
+        fail ai.Error.new("ChatGPT login has no user settings path. A home directory is required. Set HOME and run login again.")
+    }
+    ai.with_lock(path) {
+        let settings = ai.read_json(path)? ?? core.Json.Null
+        if settings.is_null() { settings = core.Json.object() }
+        if !settings.is_object() {
+            fail ai.Error.new("ChatGPT login cannot update $path. Settings must contain a JSON object. Correct the JSON and run login again.")
+        }
+        let id = settings.get_str("deviceId") ?? ""
+        if is_uuid(id) {
+            id.to_owned()
+        } else {
+            let made = new_uuid()
+            settings.set_str("deviceId", made)
+            ai.write_atomic(path, settings.dump_pretty())?
+            made
+        }
+    }?
+}
+
+/// The forms that Rust's `Uuid::parse_str` reads: with or without dashes, in braces, or as a URN.
+priv fn is_uuid(text: view str) -> bool {
+    let s: view str = if text.starts_with("urn:uuid:") { text[9..] } else if text.starts_with("{") && text.ends_with("}") && text.len() == 38 { text[1..37] } else { text }
+    let dashed = s.len() == 36
+    if !dashed && s.len() != 32 { return false }
+    for i in 0..s.len() {
+        let is_dash = dashed && (i == 8 || i == 13 || i == 18 || i == 23)
+        if if is_dash { s.byte(i) != '-' } else { !std.text.is_ascii_hexdigit(s.byte(i)) } { return false }
+    }
+    true
+}

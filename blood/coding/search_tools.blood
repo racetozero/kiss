@@ -1,0 +1,53 @@
+/// The tools `grep`, `find` and `ls` over the engines of the package `search`.
+namespace coding
+
+/// The search tools of one session.
+pub struct SearchTools {
+    pub cwd: str
+    pub home: Option<str> = .None
+    /// The ignore rules of the user, which hold in every directory.
+    pub global: search.GlobalRules
+}
+
+/// `cwd` is the directory of the session, and `process_dir` the one of the process, which decides
+/// what the user's global rules are relative to.
+pub fn SearchTools.new(env: ai.Environment, cwd: str, process_dir: str) -> SearchTools needs { std.sys.Fs } {
+    let git = search.GitEnv {
+        cwd: process_dir.clone(), home: env.home.clone(), xdg_config_home: env.vars.lookup("XDG_CONFIG_HOME")
+        git_config_global: env.vars.lookup("GIT_CONFIG_GLOBAL"), git_config_system: env.vars.lookup("GIT_CONFIG_SYSTEM")
+    }
+    SearchTools { cwd: cwd.clone(), home: env.home.clone(), global: search.GlobalRules.load(git) }
+}
+
+priv const GREP_SCHEMA: str = r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Search pattern (regex or literal string)"},"path":{"type":"string","description":"Directory or file to search (default: current directory)"},"glob":{"type":"string","description":"Filter files by glob pattern relative to path, e.g. 'src/**/*.rs'. Without '/', e.g. '*.rs', it matches file names at any depth"},"ignoreCase":{"type":"boolean","description":"Case-insensitive search (default: false)"},"literal":{"type":"boolean","description":"Treat pattern as literal string instead of regex (default: false)"},"context":{"type":"number","description":"Number of lines to show before and after each match (default: 0)"},"limit":{"type":"number","description":"Maximum number of matches to return (default: 100)"}},"required":["pattern"]}"#
+
+priv const FIND_SCHEMA: str = r#"{"type":"object","properties":{"pattern":{"type":"string","description":"Glob pattern relative to the search directory, e.g. 'src/**/*.rs'. Without '/', e.g. '*.rs', it matches file names at any depth"},"path":{"type":"string","description":"Directory to search in (default: current directory)"},"limit":{"type":"number","description":"Maximum number of results (default: 1000)"}},"required":["pattern"]}"#
+
+priv const LS_SCHEMA: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"Directory to list (default: current directory)"},"limit":{"type":"number","description":"Maximum number of entries to return (default: 500)"}}}"#
+
+/// What the model reads about the search tool `name`, or `.None` when there is no such tool.
+pub fn search_tool_spec(name: str) -> Option<agent.ToolSpec> {
+    match name {
+        "grep" => .Some(agent.ToolSpec.new("grep", "Search file contents for a pattern (regex or literal string). Respects .gitignore. Returns matching lines with file paths and line numbers.", GREP_SCHEMA))
+        "find" => .Some(agent.ToolSpec.new("find", "Find files by glob pattern. Respects .gitignore. Returns paths relative to the search directory.", FIND_SCHEMA))
+        "ls" => .Some(agent.ToolSpec.new("ls", "List directory contents. Directories are listed first with a trailing slash.", LS_SCHEMA))
+        _ => .None
+    }
+}
+
+/// Runs the search tools, and passes every other name to the layer outside.
+pub layer SearchTools.Layer(t: SearchTools): agent.Tools needs { agent.Tools, std.sys.Fs, std.os.Libc, std.tasks.Tasks } {
+    fn execute(call: agent.Call, update: agent.ToolResult -> ()) -> agent.ToolResult fails { ai.Error } {
+        let answer = match call.name {
+            "grep" => try search.grep(search.GrepRequest.from_args(call.args, t.cwd, t.home), t.global, call.cancel)
+            "find" => try search.find(search.FindRequest.from_args(call.args, t.cwd, t.home), t.global, call.cancel)
+            "ls" => try search.ls(search.LsRequest.from_args(call.args, t.cwd, t.home))
+            _ => return agent.Tools.execute(call, update)?
+        }
+        match answer {
+            .Ok(a) => agent.ToolResult { content: [ai.ContentBlock.text(a.text)], details: a.details.clone() }
+            .Err(e) => fail ai.Error.new(e.message)
+        }
+    }
+    ..
+}

@@ -1,0 +1,16 @@
+/// Everything that makes the agent loop a coding agent, below the session facade: session files,
+/// settings, skills, prompt templates, project instructions, the system prompt, trust, the choice
+/// of the model, compaction, export, and the requests to decision models.
+Package {
+    name: "coding"
+    deps: [
+        Dep { name: "core" }
+        Dep { name: "net", caps: [.Clock, .Random, .Net, .Scheduler, .Env], allow_ffi: true }
+        Dep { name: "ai", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "agent", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process], allow_ffi: true }
+        Dep { name: "search", caps: [.Fs, .Env, .Scheduler], allow_ffi: true }
+    ]
+    caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]
+    test_caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]
+    ffi: Ffi { symbols: ["lseek"] }
+}

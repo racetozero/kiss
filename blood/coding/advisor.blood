@@ -1,0 +1,58 @@
+/// The texts of the advisor: a second model, often of another provider, that the agent asks through
+/// a tool when it needs stronger judgment. The session facade has the tool itself.
+namespace coding
+
+pub const ADVISOR_TOOL_NAME: str = "advisor"
+
+/// Calls for one prompt of the user when the setting `advisorMaxUses` is not there.
+pub const DEFAULT_ADVISOR_MAX_USES: u32 = 3
+
+/// The room for the answer without its thinking. The advice itself should have at most 700 words.
+pub const ADVICE_TOKENS: u64 = 2048
+
+/// What the working model reads while an advisor is set.
+pub fn advisor_system_prompt(max_uses: u32) -> str {
+    "$ADVISOR_SYSTEM_PROMPT\n- You can call it at most $max_uses times for each user request. Save the calls for the moments that need them.\n- The advice starts with PLAN, CORRECTION, or STOP. After STOP, stop working and ask the user what the advice says to ask."
+}
+
+priv const ADVISOR_SYSTEM_PROMPT: str = "Advisor:\n- The advisor tool sends your whole conversation to a stronger reviewer model and returns its guidance. It takes no arguments.\n- Call it alone, not in the same turn as other tool calls: it sees only the results of earlier turns.\n- On a task with more than a few steps, call it after orientation (reading files, seeing what is there) and before you commit to an approach.\n- Call it when you are stuck: errors recur, an approach does not converge, or results do not fit.\n- Call it when you believe a long task is complete, after you saved the result.\n- Give the advice serious weight. If your evidence contradicts it, say so in one more call instead of switching silently.\n- Do not call it for short tasks whose next step is clear."
+
+pub const ADVISOR_DESCRIPTION: str = "Ask a stronger advisor model for guidance on a hard decision, an ambiguous failure, or a problem you are not solving. Your whole conversation is sent automatically, so this tool takes no arguments."
+
+/// The instructions of the advisor model.
+pub const ADVISOR_INSTRUCTIONS: str = "You advise a coding agent. You receive the agent's instructions and a transcript of its session. The transcript ends where the agent asked for your advice. You cannot run tools, and the user does not see your answer; the agent acts on it.\n\nStart your answer with exactly one of these words on its own line:\nPLAN - the agent is on track or has not started. Give the steps to take, what to check first, and the risks.\nCORRECTION - the agent made a mistake or is going the wrong way. Say what is wrong, why, and what to do instead.\nSTOP - the agent must stop and ask the user, because the task is unclear, unsafe, or not possible as stated. Say why and what to ask.\n\nThen give the guidance in at most 700 words. Name files, functions, and commands. Say plainly when the agent is wrong. Do not repeat the transcript."
+
+/// The advisor sees more of each tool result than a summary does, because it needs evidence.
+priv const ADVISOR_RESULT_CAP: u64 = 8000
+
+priv const OMITTED: str = "\n[... earlier transcript omitted ...]\n"
+
+/// The prompt of the advisor: the agent's instructions and its conversation as labeled text. A
+/// transcript over `max_bytes` keeps the first message of the user and the most recent part.
+pub fn advisor_prompt(system_prompt: str, messages: [agent.AgentMessage], max_bytes: u64) -> str {
+    let instructions = first_bytes(system_prompt, max_bytes / 4)
+    let budget = max_bytes - instructions.len()
+    let converted = agent.convert_to_llm(messages)
+    let transcript = serialize_capped(converted, ADVISOR_RESULT_CAP)
+    if transcript.len() > budget {
+        let first = ""
+        for i in 0..converted.len() {
+            if converted[i] is .User(_) {
+                first = serialize_capped(converted[i..i + 1], ADVISOR_RESULT_CAP)
+                break
+            }
+        }
+        let head = first_bytes(first, budget / 4)
+        let used = head.len() + OMITTED.len()
+        let tail = if budget > used { budget - used } else { 0 }
+        let start = transcript.len() - std.num.min(tail, transcript.len())
+        while !transcript.is_char_boundary(start) { start += 1 }
+        // The tail starts with a whole line.
+        if (try transcript.find_from("\n", start)).ok() is .Some(at) { start = at + 1 }
+        transcript = "$head$OMITTED${transcript[start..]}"
+    }
+    "<agent_instructions>\n$instructions\n</agent_instructions>\n\n<transcript>\n$transcript</transcript>\n\nThe agent called the advisor at the end of this transcript. Give your advice."
+}
+
+/// The first `max` bytes of `text`, without half a character at the end.
+priv fn first_bytes(text: view str, max: u64) -> view str { if text.len() <= max { text } else { text[..text.floor_char_boundary(max)] } }

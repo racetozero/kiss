@@ -1,0 +1,166 @@
+/// The experimental context file: the conversation as a JSON file that the model can edit with its
+/// file tools. An edit becomes a compaction of the session.
+namespace coding
+
+priv const MAX_FILE_MIB: u64 = 16
+priv const MAX_FILE_BYTES: u64 = MAX_FILE_MIB * 1024 * 1024
+
+pub struct LiveContext {
+    /// The file that the model edits.
+    pub path: str
+    priv dir: str
+    /// The messages that the file shows, after the first export.
+    priv exported: Option<Vec<agent.AgentMessage>> = .None
+    /// The content of the file as this session wrote it.
+    priv bytes: str = ""
+    /// The last failure and the hash of the content that caused it, so that it is reported once.
+    priv last_error: Option<(str, u64)> = .None
+}
+
+/// Makes the private directory of the file below `temp`. End it with [[LiveContext.remove]].
+pub fn LiveContext.new(temp: str) -> LiveContext needs { Io } fails { ai.Error } {
+    let dir = join(temp, "kiss-context-${random_id()}${random_id()}")
+    std.sys.Fs.create_dir_mode(dir, 0o700) catch { e => fail io_error(e) }
+    LiveContext { path: join(dir, "context.json"), dir: move dir }
+}
+
+pub fn LiveContext.remove(move c: LiveContext) needs { std.sys.Fs } { std.sys.Fs.remove_tree(c.dir) ?? () }
+
+/// What the model must know to edit the file, for the system prompt.
+pub fn LiveContext.instructions(c: LiveContext, context_window: u64) -> str {
+    "\n\nExperimental context file: ${c.path}\nThis JSON array contains your live KISS conversation, without system instructions. Use your normal file tools to edit it. Changes apply after the tool batch and before the next model request. New user messages, your current answer, and tool results are added automatically. Keep important task instructions, exact facts, progress, and next steps. Replace stale output with useful notes. Keep complete assistant tool-call/result groups, or replace the whole group with a user note. A user note has the form {\"role\":\"user\",\"content\":\"Notes here\",\"timestamp\":0}. Preserve fields of messages you keep, including image and reasoning data. The file must be a valid JSON array at most $MAX_FILE_MIB MiB. Invalid edits leave the live conversation unchanged; repair the file after an error. Read only the parts you need, because the conversation is already in your context. Your model context window is $context_window tokens. Manage the file before it fills; automatic compaction remains an emergency fallback. Batch edits: changing early text can require the provider to process all later text again. The full session record remains separate from this editable file."
+}
+
+/// Takes the edits of the model into the session and writes the file again. The answer is whether
+/// the session changed. An error is for the model, and comes once for each bad content.
+pub fn LiveContext.sync(mut c: LiveContext, mut m: SessionManager) -> bool needs { Io } fails { ai.Error } {
+    let hash: u64 = 0
+    let done = try synchronize(mut c, mut m, mut hash)
+    if done is .Ok(changed) {
+        c.last_error = .None
+        return changed
+    }
+    let why = if done is .Err(e) { e.full() } else { "" }
+    let error = "Context file update failed for ${c.path}: $why. Use a JSON array of KISS messages, at most $MAX_FILE_MIB MiB, with complete tool call/result groups and unique call IDs. Repair the file or write [] to discard the exported history. New messages stay in the live context."
+    let is_known = c.last_error is .Some(last) && last.0 == error && last.1 == hash
+    if is_known { return false }
+    c.last_error = .Some((error.clone(), hash))
+    fail ai.Error.new(error)
+}
+
+priv fn synchronize(mut c: LiveContext, mut m: SessionManager, mut hash: u64) -> bool needs { Io } fails { ai.Error } {
+    let messages = m.context_messages()
+    let changed = false
+    let file_changed = false
+    // After a branch or a compaction the file belongs to an old context, and its edits do not count.
+    if c.exported is .Some(before) && starts_with(messages, before) {
+        let known = before.len()
+        let edited = std.bytes.Bytes.new()
+        read_block(c.path, 0, MAX_FILE_BYTES + 1, mut edited)?
+        let own: [u8] = c.bytes
+        if !edited.view_of().eq(own) {
+            hash = std.hash.wyhash(edited, 0)
+            if edited.len() > MAX_FILE_BYTES { fail ai.Error.new("the edited file exceeds $MAX_FILE_MIB MiB") }
+            file_changed = true
+            let next = read_messages(edited) catch { e => fail e.context("the edited file is not a valid message array") }
+            validate_messages(next)?
+            for i in known..messages.len() { next.push(messages[i].clone()) }
+            validate_messages(next)?
+            if next != messages {
+                let tokens: u64 = 0
+                for x in messages { tokens += estimate_message_tokens(x) }
+                let details = core.Json.object()
+                let version = core.Json.object()
+                version.set("version", .Int(1))
+                details.set("contextFile", move version)
+                let _ = m.append_compaction("", tokens, next.clone(), .None, .Some(move details))
+                messages = move next
+                changed = true
+            }
+        }
+    }
+    let same = if c.exported is .Some(before) { before == messages } else { false }
+    let text = pretty_messages(messages)
+    if !same || file_changed {
+        std.sys.Fs.write_atomic(c.path, text) catch { e => fail io_error(e) }
+    }
+    c.exported = .Some(move messages)
+    c.bytes = move text
+    changed
+}
+
+priv fn starts_with(messages: Vec<agent.AgentMessage>, start: Vec<agent.AgentMessage>) -> bool {
+    if messages.len() < start.len() { return false }
+    for i in 0..start.len() {
+        if messages[i] != start[i] { return false }
+    }
+    true
+}
+
+priv fn read_messages(bytes: [u8]) -> Vec<agent.AgentMessage> fails { ai.Error } {
+    let out: Vec<agent.AgentMessage> = []
+    let at = skip_json_space(bytes, 0)
+    // One message after the other, so that the first fault in the text is the one that counts.
+    if at < bytes.len() && bytes[at] == '[' {
+        at += 1
+        while true {
+            let from = skip_json_space(bytes, at)
+            if from >= bytes.len() || bytes[from] == ']' { break }
+            at = from
+            let v = core.parse_json_prefix(bytes, mut at) ?? break
+            let m = agent.AgentMessage.from_json(v) catch { e => fail ai.Error.new("${e.text}${position_text(bytes, message_fault_at(bytes, from, at, v))}") }
+            out.push(move m)
+            at = skip_json_space(bytes, at)
+            if at >= bytes.len() || bytes[at] != ',' { break }
+            at += 1
+        }
+    }
+    let start = skip_json_space(bytes, 0)
+    if start < bytes.len() && bytes[start] != '[' {
+        let end = start
+        // An object is refused before it is read.
+        let v = if bytes[start] == '{' { core.Json.object() } else { core.parse_json_prefix(bytes, mut end) catch { e => fail ai.Error.new("$e") } }
+        fail ai.Error.new("${ai.wrong_type(v, "a sequence").text}${position_text(bytes, end)}")
+    }
+    // The reader of the whole text finds the faults of JSON itself.
+    let _ = core.parse_json_bytes(bytes) catch { e => fail ai.Error.new("$e") }
+    out
+}
+
+/// Where serde points for a wrong message between `from` and `end` in a list.
+priv fn message_fault_at(b: [u8], from: u64, end: u64, v: core.Json) -> u64 {
+    if !v.is_object() { return end }
+    if !has(["user", "assistant", "toolResult", "bashExecution", "custom", "branchSummary", "compactionSummary"], v.get_str("role") ?? "") { return tag_fault_at(b, from, "role") }
+    // A fault inside a message shows only after the reader has gone on to the next one.
+    let at = skip_json_space(b, end) + 1
+    if b[at - 1] == ',' { skip_json_space(b, at) } else { at }
+}
+
+priv fn pretty_messages(messages: Vec<agent.AgentMessage>) -> str {
+    let out = std.bytes.Bytes.new()
+    write_messages(messages, mut out)
+    (core.parse_json_bytes(out) ?? core.Json.Null).dump_pretty()
+}
+
+/// Checks that every tool call has its result right behind it. This runs before the conversion for
+/// a provider, which would hide a missing result.
+priv fn validate_messages(messages: Vec<agent.AgentMessage>) fails { ai.Error } {
+    let pending = Map.new<str, str>()
+    let used = Set.new<str>()
+    for m in messages {
+        if m is .ToolResult(r) {
+            if pending.remove(r.tool_call_id) != .Some(r.tool_name.clone()) {
+                fail ai.Error.new("tool result '${r.tool_call_id}' has no matching call and tool name")
+            }
+            continue
+        }
+        if pending.len() > 0 { fail ai.Error.new("a tool call group is missing its results") }
+        let .Assistant(a) = m else { continue }
+        for b in a.content {
+            let .ToolCall(call) = b else { continue }
+            if call.id.is_empty() || !used.insert(call.id.clone()) { fail ai.Error.new("tool call IDs must be nonempty and unique") }
+            pending.insert(call.id.clone(), call.name.clone())
+        }
+    }
+    if pending.len() > 0 { fail ai.Error.new("the last tool call group is missing its results") }
+}

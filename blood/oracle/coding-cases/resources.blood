@@ -1,0 +1,130 @@
+/// Settings, skills, prompt templates, project files, trust and the choice of the model, each case in
+/// a tree of files with its own home directory.
+namespace oracle.coding
+
+fn resources(dir: str) needs { coding.Io, std.sys.Stdio, std.sys.Env } {
+    for e in std.sys.Fs.list(dir) ?? [] {
+        let case = "$dir/${e.name}"
+        say("case ${e.name}")
+        let env = ai.Environment.read()
+        env.home = .Some("$case/home")
+        let cwd = "$case/project/sub"
+        for trusted in [true, false] { show_resources(env, case, cwd, trusted) }
+        let saved = coding.saved_decision(env, cwd)
+        say("trust ${coding.has_project_resources(env, cwd)} ${if saved is .Some(b) { "Some($b)" } else { "None" }} ${coding.is_trusted(env, cwd, .None)} ${coding.is_trusted(env, cwd, .Some(false))}")
+        for row in [(cwd.clone(), true), (case.clone(), false)] {
+            try {
+                coding.save_decision(env, row.0, row.1)?
+                say(read_file("$case/home/.kiss/agent/trust.json"))
+            } catch { f => say("trust error ${f.full()}") }
+        }
+        choice(env, cwd)
+        save(env, case, cwd)
+    }
+}
+
+fn show_resources(env: ai.Environment, case: str, cwd: str, trusted: bool) needs { coding.Io, std.sys.Stdio } {
+    let extra: Vec<str> = ["$case/extra", "$case/extra/one.md", "$case/none"]
+    let settings = coding.Settings.load(env, cwd, trusted)
+    say("settings ${settings.to_json().dump()}")
+    say("problems ${text_list(settings.problems)}")
+    let skills = coding.discover_skills(env, cwd, trusted, extra)
+    for s in skills { say("skill ${quoted(s.name)} ${quoted(s.description)} ${s.file_path} ${s.disable_model_invocation}") }
+    let (templates, problems) = coding.discover_prompts(env, cwd, trusted, extra)
+    for t in templates { say("prompt ${quoted(t.name)} ${quoted(t.description)} ${quoted_opt(t.argument_hint)} ${quoted(t.body)} ${t.path}") }
+    for p in problems { say("problem $p") }
+    let system = coding.system_prompt_files(env, cwd, trusted)
+    let sets: Vec<Vec<str>> = [["read", "bash", "edit", "write"], ["bash", "grep"], ["other"], []]
+    for tools in sets {
+        let extra_text: Option<str> = if tools.len() > 0 { .Some(tools[0].clone()) } else { .None }
+        say("system ${coding.build_system_prompt(coding.SystemPromptOptions {
+            custom_prompt: system.replace.clone(), append: system.append_after(extra_text), selected_tools: tools.clone(), cwd: "/work\\x"
+            context_files: coding.discover_context_files(env, cwd), skills: skills.clone()
+        })}")
+    }
+}
+
+fn choice(env: ai.Environment, cwd: str) needs { coding.Io, std.sys.Stdio } {
+    let client = ai.Client.new(env.clone())
+    defer client.release()
+    let settings = coding.Settings.load(env, cwd, false)
+    let registry = ai.Registry.load(client, .None)
+    let m = coding.SessionManager.in_memory(cwd, "/none")
+    let _ = m.append_model_change("anthropic", "claude-opus-4-5")
+    for request in [
+        coding.ModelRequest {}
+        coding.ModelRequest { api_key_given: true }
+        coding.ModelRequest { provider: .Some("groq") }
+        coding.ModelRequest { pattern: .Some("gpt-5") }
+        coding.ModelRequest { pattern: .Some("openai/gpt-5.4:high") }
+        coding.ModelRequest { pattern: .Some("zzz-none") }
+    ] {
+        let found = coding.choose_model(client, request, settings, registry) catch {
+            e => {
+                say("choice error ${e.full()}")
+                continue
+            }
+        }
+        if move found is .Some(chosen) {
+            let first = "chosen ${chosen.model.provider}/${chosen.model.id}"
+            let (model, level) = coding.model_for_session(client, request, .None, move chosen, m, settings, registry)
+            say("$first session ${model.provider}/${model.id} ${level.as_str()}")
+        } else {
+            say("no model")
+        }
+    }
+}
+
+/// Changes some settings and saves them.
+fn save(env: ai.Environment, case: str, cwd: str) needs { coding.Io, std.sys.Stdio } {
+    let changes = core.parse_json(read_file("$case/changes.json")) ?? core.Json.Null
+    // Reading the changes as a settings file gives the typed values.
+    let typed = coding.Settings.from_layers(changes.clone(), .None, "")
+    let s = coding.Settings.load(env, cwd, true)
+    s.override_for_run { mut x => x.shell_path = .Some("/run/only") }
+    s.quiet_startup = changes.get_bool("quiet") ?? false
+    s.theme = owned(changes.get_str("theme"))
+    s.compaction.reserve_tokens = changes.get_u64("reserve") ?? 0
+    s.compaction.mode = coding.DecisionModel.parse(text(changes, "mode"))
+    s.enabled_models = typed.enabled_models.clone()
+    s.status_line = typed.status_line.clone()
+    let _ = s.extra.remove("custom")
+    s.extra.set("added", core.parse_json(r#"[1,{"a":null}]"#) ?? core.Json.Null)
+    for _ in 0u64..2 {
+        try {
+            s.save_global(env)?
+            say(read_file("$case/home/.kiss/agent/settings.json"))
+        } catch { e => say("save error ${e.full()}") }
+        s.hide_thinking_block = !s.hide_thinking_block
+    }
+}
+
+/// Each line of `path` is what a user types, with arguments.
+fn inputs(path: str) needs { coding.Io, std.sys.Stdio } {
+    let list = [coding.Skill { name: name.clone(), description: "", file_path: "/none" } for name in ["review", "a-b", "skill:x", "é"]]
+    for line in read_file(path).lines() {
+        let case = core.parse_json(line) ?? core.Json.Null
+        let input = case.text().to_owned()
+        let args = coding.parse_args(input)
+        say("args ${text_list(args)}")
+        say("expand ${quoted(coding.expand_prompt(input, args))}")
+        let (header, body) = coding.split_front_matter(input)
+        say("split ${quoted_opt(owned(header))} ${quoted(body)}")
+        if coding.parse_invocation(input, list) is .Some(call) {
+            say("call ${text_list(call.skill_names)} ${quoted(call.request)}")
+        } else {
+            say("no call")
+        }
+    }
+}
+
+/// Each line of `path` is a YAML header as a JSON string.
+fn headers(path: str) needs { coding.Io, std.sys.Stdio } {
+    for line in read_file(path).lines() {
+        let header = core.parse_json(line) ?? core.Json.Null
+        try {
+            let keys = coding.parse_front_matter(header.text())?
+            say("${quoted_opt(keys.name)} ${quoted_opt(keys.description)} ${quoted_opt(keys.argument_hint)} ${keys.disable_model_invocation}")
+        } catch { e => say("error ${e.text}") }
+    }
+}
