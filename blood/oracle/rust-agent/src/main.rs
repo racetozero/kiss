@@ -43,6 +43,9 @@ fn messages_of(value: &Value) -> Vec<AgentMessage> {
         .collect()
 }
 
+/// The schema of the tool `typed`, whose calls need coercion and validation.
+const TYPED: &str = r#"{"type":"object","properties":{"value":{"type":"string"},"count":{"type":"integer"},"paths":{"type":"array","items":{"type":"string"}},"force":{"type":"boolean"},"mode":{"enum":["a","b",1]}},"required":["value"]}"#;
+
 /// The tools of the scripted conversations. Each one is described by its name.
 struct ScriptTool(&'static str);
 
@@ -55,6 +58,9 @@ impl AgentTool for ScriptTool {
         format!("the tool {}", self.0)
     }
     fn parameters(&self) -> Value {
+        if self.0 == "typed" {
+            return serde_json::from_str(TYPED).unwrap();
+        }
         json!({"type": "object"})
     }
     fn execution_mode(&self) -> ExecutionMode {
@@ -99,6 +105,7 @@ impl AgentTool for ScriptTool {
                 ..ToolResult::text(value)
             }),
             "empty" => Ok(ToolResult::default()),
+            "typed" => Ok(ToolResult::text(args.to_string())),
             _ => Ok(ToolResult {
                 content: serde_json::from_value(args["content"].clone()).unwrap(),
                 details: args["details"].clone(),
@@ -112,7 +119,7 @@ impl AgentTool for ScriptTool {
 
 fn script_tool(name: &str) -> DynTool {
     let known = [
-        "echo", "alone", "wait", "chatty", "fail", "finish", "empty", "rich",
+        "echo", "alone", "wait", "chatty", "fail", "finish", "empty", "typed", "rich",
     ];
     Arc::new(ScriptTool(
         known.into_iter().find(|known| *known == name).unwrap(),

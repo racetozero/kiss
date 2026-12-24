@@ -13,6 +13,7 @@ from pathlib import Path
 
 import ai_cases as base
 
+ENGINES = "--engines" in sys.argv
 MODEL = {"api": "fake", "provider": "fake", "id": "m1"}
 
 
@@ -60,8 +61,23 @@ def tool_call(r: random.Random, index: int, name: str, args: dict) -> dict:
     return out
 
 
+def typed_args(r: random.Random, index: int) -> dict:
+    """Arguments as models write them: right, nearly right and wrong."""
+    args: dict = {"value": r.choice([f"v{index}", f"v{index}", 7, 2.5, True, None, {"text": 42}, ["x"]])}
+    base.maybe(r, args, "count", lambda: r.choice([3, "3", "3.7", "many", 3.0, 3.5, None, True, " 4 "]))
+    base.maybe(r, args, "paths", lambda: r.choice([["a"], "a", [1, None], None, {}, []]))
+    base.maybe(r, args, "force", lambda: r.choice([True, "true", "yes", 1, 0, 2, None]))
+    base.maybe(r, args, "mode", lambda: r.choice(["a", "c", 1, "1", None]))
+    base.maybe(r, args, "other", lambda: base.value(r), 0.2)
+    if r.random() < 0.1:
+        del args["value"]
+    return args
+
+
 def quick_call(r: random.Random, index: int) -> dict:
     """A call that ends at once."""
+    if ENGINES and r.random() < 0.4:
+        return tool_call(r, index, "typed", typed_args(r, index))
     name = r.choice(["echo", "echo", "chatty", "fail", "finish", "empty", "rich", "missing", "alone"])
     args = {"value": f"v{index}"}
     if name == "echo" and r.random() < 0.2:
@@ -97,7 +113,7 @@ def conversation(r: random.Random) -> dict:
         "system": base.text(r), "level": r.choice(["off", "low", "high", "max"]), "sequential": r.random() < 0.3,
         "history": [agent_message(r) for _ in range(r.randint(0, 4))],
         "prompts": None if r.random() < 0.15 else [agent_message(r) for _ in range(r.randint(0, 2))],
-        "tools": ["echo", "alone", "wait", "chatty", "fail", "finish", "empty", "rich"],
+        "tools": ["echo", "alone", "wait", "chatty", "fail", "finish", "empty", "rich", "typed"],
     }
     if r.random() < 0.1:
         case["tools"] = ["echo"]
@@ -227,7 +243,7 @@ def awkward_bytes(r: random.Random) -> list[int]:
     return list(b"".join(r.choice(parts) for _ in range(r.randint(0, 60))))
 
 
-def tool_rows(r: random.Random, engines: bool) -> list[dict]:
+def tool_rows(r: random.Random) -> list[dict]:
     rows = [
         {"name": "output", "files": {"sub/f.txt": "in sub"}, "calls": [
             bash("echo out"), bash("echo err 1>&2"), bash("echo out; sleep 0.1; echo err 1>&2; sleep 0.1; echo out"), bash("true"),
@@ -290,7 +306,7 @@ def tool_rows(r: random.Random, engines: bool) -> list[dict]:
         # Long outputs of awkward bytes, with the cut at any place.
         files = {"part": {"text": shaped_text(r, 200) + "z", "times": r.randint(80, 900)}, "tail": awkward_bytes(r)}
         rows.append({"name": f"cut-{i}", "files": files, "calls": [bash("cat part tail"), bash("cat part; sleep 0.02; cat tail part"), {"tool": "read", "args": {"path": "part"}}]})
-    if engines:
+    if ENGINES:
         rows += edit_rows(r)
     return rows
 
@@ -324,7 +340,7 @@ def main() -> None:
     dump(directory / "messages.jsonl", messages + [damaged(r, m) for m in messages])
     dump(directory / "convert.jsonl", histories(r, texts // 4))
     dump(directory / "texts.jsonl", text_rows(r, texts))
-    dump(directory / "tools.jsonl", tool_rows(r, "--engines" in sys.argv))
+    dump(directory / "tools.jsonl", tool_rows(r))
 
 
 if __name__ == "__main__":

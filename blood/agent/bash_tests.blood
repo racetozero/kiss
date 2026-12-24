@@ -176,3 +176,26 @@ test "numbers print without an exponent" {
     assert number_text(1.5e-7) == "0.00000015"
     assert number_text(1.25e18) == "1250000000000000000"
 }
+
+priv fn run_bash(s: Script, t: BasicTools, specs: Vec<ToolSpec>) -> Vec<AgentMessage> needs { Io } {
+    provide { ScriptHost(s), Tools.None, Tools.Basic(t) } { run([AgentMessage.user("go")], Context { tools: specs.clone() }, fake_config(), s.cancel) }
+}
+
+test "a full batch of commands runs at the same time" {
+    provide { Io } {
+        let m = ai.AssistantMessage.empty("fake", "fake", "fake-model")
+        m.stop_reason = .ToolUse
+        for i in 0u64..32 {
+            m.content.push(.ToolCall(ai.ToolCall { id: "call_$i", name: "bash", arguments: json("{\"command\":\"sleep 0.5; echo $i\"}") }))
+        }
+        let s = script([move m, answer("done", .Stop)], Settings {})
+        let t = tools_in("/")
+        let started = std.perf.now_ns()
+        let results = results_of(run_bash(s, t, [bash_spec(t.shell)]))
+        let elapsed = std.perf.now_ns() - started
+        let _ = close_script(move s)
+        assert [ai.join_text(r.content, "") for r in results] == ["$i\n" for i in 0u64..32]
+        // One after the other they need 16 seconds.
+        assert elapsed < 8_000_000_000
+    }
+}

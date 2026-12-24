@@ -51,11 +51,14 @@ fn level_name(l: ai.ThinkingLevel) -> str {
     "${std.text.ascii_upper_str(first)}${text[1..]}"
 }
 
+/// The schema of the tool `typed`, whose calls need coercion and validation.
+const TYPED: str = r#"{"type":"object","properties":{"value":{"type":"string"},"count":{"type":"integer"},"paths":{"type":"array","items":{"type":"string"}},"force":{"type":"boolean"},"mode":{"enum":["a","b",1]}},"required":["value"]}"#
+
 /// The tools of the scripted conversations.
 fn script_specs(names: core.Json) -> Vec<agent.ToolSpec> {
     let specs: Vec<agent.ToolSpec> = []
     for name in names.as_array() ?? [] {
-        let spec = agent.ToolSpec.new(name.text(), "the tool ${name.text()}", "{\"type\":\"object\"}")
+        let spec = agent.ToolSpec.new(name.text(), "the tool ${name.text()}", if name.text() == "typed" { TYPED } else { "{\"type\":\"object\"}" })
         spec.sequential = name.text() == "alone"
         specs.push(move spec)
     }
@@ -89,6 +92,7 @@ pub layer ScriptTools: agent.Tools needs { agent.Tools, std.tasks.Tasks } {
             "fail" => fail ai.Error { text: "outer", cause: "inner $value" }
             "finish" => agent.ToolResult { terminate: true, ..agent.ToolResult.text(value) }
             "empty" => agent.ToolResult {}
+            "typed" => agent.ToolResult.text(call.args.dump())
             "rich" => agent.ToolResult {
                 content: ai.blocks_from_json(pick(call.args, "content"))?
                 details: pick(call.args, "details")
