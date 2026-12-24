@@ -42,6 +42,11 @@ priv fn draw_kind(source: str, width: u64, complete: bool, today: Option<i64>) -
         "erdiagram" => draw_er_diagram(source, width)?
         "requirementdiagram" => draw_requirements(source, width)?
         "architecture-beta" | "architecture" => draw_architecture(source, width)?
+        "quadrantchart" => draw_quadrants(source, width)?
+        "sankey-beta" | "sankey" => draw_sankey(source, width)?
+        "xychart-beta" | "xychart" => draw_xy_chart(source, width)?
+        "block-beta" | "block" => draw_blocks_diagram(source, width)?
+        "packet-beta" | "packet" => draw_packet(source, width)?
         "classdiagram" => draw_class_diagram(source)?
         "pie" => draw_pie(source, width)?
         "journey" => draw_journey(source)?

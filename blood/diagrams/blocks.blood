@@ -1,0 +1,397 @@
+/// The kinds that are rows of cells: `block` and `packet`. From the modules of those names in
+/// `mermaid-text` 0.58.0.
+namespace diagrams
+
+priv struct Tile {
+    id: str
+    text: str
+    span: u64
+}
+
+priv struct TileLink {
+    from: str
+    to: str
+    label: Option<str>
+}
+
+/// Where a tile stands: the columns `start..end` of a row.
+@derive(Copy)
+priv struct TilePlace {
+    row: u64
+    start: u64
+    end: u64
+}
+
+@derive(Copy, Eq)
+priv enum Neighbor {
+    After
+    Before
+    Below
+    Above
+    Apart
+}
+
+/// Columns that a drawing can have. The crate would allocate one entry for each.
+priv const MAX_COLUMNS: u64 = 1_000_000
+
+priv fn draw_blocks_diagram(source: str, budget: u64) -> str fails { Refusal } {
+    let rows = statement_lines(source)
+    if rows.is_empty() { fail .Broken("missing `block-beta` or `block` header line") }
+    let word = first_word(rows[0])
+    if !word.eq_ignore_ascii_case("block-beta") && !word.eq_ignore_ascii_case("block") {
+        fail .Broken("expected `block-beta` or `block` header, got ${debug_text(rows[0])}")
+    }
+    let columns: u64 = 1
+    let tiles: Vec<Tile> = []
+    let links: Vec<TileLink> = []
+    // Nested blocks are not drawn.
+    let depth: u64 = 0
+    for i in 1..rows.len() {
+        let line: view str = rows[i]
+        if line.starts_with("accTitle") || line.starts_with("accDescr") { continue }
+        if line.eq_ignore_ascii_case("end") {
+            depth = less(depth, 1)
+        } else if line.starts_with("columns ") || line.starts_with("columns\t") {
+            if depth > 0 { continue }
+            let text = trim(cut(line, 8, line.len()))
+            let .Some(n) = parse_uint(text, NONE) else { fail .Broken("invalid `columns` value ${debug_text(text)}: must be a positive integer") }
+            if n == 0 { fail .Broken("`columns 0` is invalid — column count must be ≥ 1") }
+            columns = n
+        } else if first_word(line).eq_ignore_ascii_case("block") {
+            depth += 1
+        } else if depth == 0 {
+            if line.contains("-->") { links.push(parse_tile_link(line)?) } else { read_tiles(line, mut tiles) }
+        }
+    }
+    let out = ""
+    if tiles.is_empty() {
+        push_links(mut out, links)
+        return out
+    }
+
+    let places: Vec<TilePlace> = []
+    let named: Map<str, TilePlace> = Map.new()
+    let (row, col, used) = (0u64, 0u64, 0u64)
+    for t in tiles {
+        let span = std.num.min(t.span, columns)
+        if span > MAX_COLUMNS { fail .Broken(TOO_LARGE) }
+        if col > 0 && col + span > columns {
+            row += 1
+            col = 0
+        }
+        let place = TilePlace { row, start: col, end: col + span }
+        places.push(place)
+        named.insert(t.id.clone(), place)
+        col += span
+        used = std.num.max(used, col)
+        if used > MAX_COLUMNS { fail .Broken(TOO_LARGE) }
+        if col >= columns {
+            row += 1
+            col = 0
+        }
+    }
+    let widths = tile_widths(tiles, places, columns, used, budget)
+    let last_row = places[places.len() - 1].row
+    for at in 0..=last_row {
+        let (top, middle, bottom) = ("", "", "")
+        // Column ends and the cell after each tile, and the middle cell of each tile.
+        let gaps: Map<u64, u64> = Map.new()
+        let centers: Map<u64, u64> = Map.new()
+        let x: u64 = 0
+        for i in 0..tiles.len() {
+            let p = places[i]
+            if p.row != at { continue }
+            let inner = 3 * (p.end - p.start - 1)
+            for k in p.start..p.end { inner += widths[k] }
+            let line = std.text.repeat("─", inner + 2)
+            let label = shortened_tile(if tiles[i].text.is_empty() { tiles[i].id } else { tiles[i].text }, inner)
+            let free = less(inner, str_width(label))
+            if !top.is_empty() {
+                top.push(" ")
+                middle.push(" ")
+                bottom.push(" ")
+            }
+            top.push("┌$line┐")
+            bottom.push("└$line┘")
+            middle.push("│ ")
+            push_spaces(mut middle, free / 2)
+            middle.push(label)
+            push_spaces(mut middle, free - free / 2)
+            middle.push(" │")
+            centers.insert(p.start, x + 2 + inner / 2)
+            x += inner + 4
+            gaps.insert(p.end, x)
+            x += 1
+        }
+        out.push("$top\n")
+        push_tile_row(mut out, middle, links, named, gaps, at)
+        out.push("\n$bottom\n")
+        if at < last_row {
+            push_arrows_below(mut out, links, named, centers, at)
+            out.push("\n")
+        }
+    }
+    let apart: Vec<TileLink> = []
+    for l in links { if tile_neighbor(named, l) == .Apart { apart.push(l.clone()) } }
+    if !apart.is_empty() { out.push("\n") }
+    push_links(mut out, apart)
+    out
+}
+
+/// How the second tile of a link stands to the first.
+priv fn tile_neighbor(named: Map<str, TilePlace>, l: TileLink) -> Neighbor {
+    let .Some(a) = named.lookup(l.from) else { return .Apart }
+    let .Some(b) = named.lookup(l.to) else { return .Apart }
+    if a.row == b.row {
+        if a.end == b.start { return .After }
+        if b.end == a.start { return .Before }
+    }
+    if a.start < b.end && b.start < a.end {
+        if a.row + 1 == b.row { return .Below }
+        if b.row + 1 == a.row { return .Above }
+    }
+    .Apart
+}
+
+/// The inner width of each used column. While the row is too wide, the widest column shrinks.
+priv fn tile_widths(tiles: Vec<Tile>, places: Vec<TilePlace>, columns: u64, used: u64, budget: u64) -> Vec<u64> {
+    let widths: Vec<u64> = Vec.filled(used, 1)
+    for i in 0..tiles.len() {
+        let span = places[i].end - places[i].start
+        let label = str_width(if tiles[i].text.is_empty() { tiles[i].id } else { tiles[i].text })
+        let each = (less(label, 3 * (span - 1)) + span - 1) / span
+        for k in places[i].start..places[i].end { widths[k] = std.num.max(widths[k], each) }
+    }
+    let shown = std.num.min(columns, 1 << 60)
+    let total = 3 * shown - 1 + (shown - std.num.min(used, shown))
+    for w in widths { total += w }
+    for _ in 0..100 {
+        if total <= budget { break }
+        let widest: u64 = 0
+        for k in 1..widths.len() { if widths[k] > widths[widest] { widest = k } }
+        if widths[widest] <= 1 { break }
+        widths[widest] -= 1
+        total -= 1
+    }
+    widths
+}
+
+/// A label in `width` cells, with `…` at its end if it was longer.
+priv fn shortened_tile(label: view str, width: u64) -> str {
+    if width == 0 { "" } else { shortened(label, width) }
+}
+
+/// Appends the row with the labels, with arrow heads between tiles that a link connects.
+priv fn push_tile_row(mut out: str, middle: str, links: Vec<TileLink>, named: Map<str, TilePlace>, gaps: Map<u64, u64>, row: u64) {
+    // By character, not by cell: with wide characters the crate misses the gap.
+    let glyphs: Vec<u32> = []
+    for c in middle.chars() {
+        let code: u32 = c
+        glyphs.push(code)
+    }
+    let count = glyphs.len()
+    glyphs.push(' ')
+    for l in links {
+        let place = named.lookup(l.from) ?? TilePlace { row: NONE, start: 0, end: 0 }
+        if place.row != row { continue }
+        let kind = tile_neighbor(named, l)
+        if kind != .After && kind != .Before { continue }
+        let gap = gaps.lookup(if kind == .After { place.end } else { place.start }) ?? NONE
+        if gap <= count { glyphs[gap] = if kind == .After { 0x25BA } else { 0x25C4 } }
+    }
+    let end = glyphs.len()
+    while end > 0 && glyphs[end - 1] == ' ' { end -= 1 }
+    for i in 0..end { out.push_scalar(glyphs[i]) }
+}
+
+priv fn push_arrows_below(mut out: str, links: Vec<TileLink>, named: Map<str, TilePlace>, centers: Map<u64, u64>, row: u64) {
+    let glyphs: Vec<u32> = []
+    for l in links {
+        let kind = tile_neighbor(named, l)
+        if kind != .Below && kind != .Above { continue }
+        let upper = named.lookup(if kind == .Below { l.from } else { l.to }) ?? TilePlace { row: NONE, start: 0, end: 0 }
+        if upper.row != row { continue }
+        let at = centers.lookup(upper.start) ?? 0
+        while glyphs.len() <= at { glyphs.push(' ') }
+        glyphs[at] = if kind == .Below { 0x25BC } else { 0x25B2 }
+    }
+    for g in glyphs { out.push_scalar(g) }
+}
+
+priv fn push_links(mut out: str, links: Vec<TileLink>) {
+    if links.is_empty() { return }
+    out.push("Edges:\n")
+    for l in links {
+        out.push("  ${l.from} ──► ${l.to}")
+        if l.label is .Some(label) { out.push(" [$label]") }
+        out.push("\n")
+    }
+}
+
+/// `a --> b` or `a -->|label| b`.
+priv fn parse_tile_link(line: view str) -> TileLink fails { Refusal } {
+    let at = line.find("-->") ?? 0
+    let from = trim(cut(line, 0, at))
+    if from.is_empty() { fail .Broken("edge has empty source in ${debug_text(line)}") }
+    let to = trim(cut(line, at + 3, line.len()))
+    let label: Option<str> = .None
+    let close = if to.starts_with("|") { to.rfind("|") ?? 0 } else { 0 }
+    if close > 0 {
+        label = .Some(trim(cut(to, 1, close)).to_owned())
+        to = trim(cut(to, close + 1, to.len()))
+    }
+    if to.is_empty() { fail .Broken("edge has empty target in ${debug_text(line)}") }
+    TileLink { from: from.to_owned(), to: to.to_owned(), label }
+}
+
+/// Reads `id`, `id[text]`, `id["text"]` and `id:2`, separated by white space.
+priv fn read_tiles(line: view str, mut tiles: Vec<Tile>) {
+    let b: [u8] = line
+    let at: u64 = 0
+    while at < b.len() {
+        let rest = trim_start(cut(line, at, line.len()))
+        at = line.len() - rest.len()
+        let start = at
+        let space = find_space(line, at)
+        while at < space && b[at] != '[' && b[at] != ':' { at += 1 }
+        if at == start { return }
+        let id = cut(line, start, at).to_owned()
+        let text = ""
+        if at < b.len() && b[at] == '[' {
+            at += 1
+            let quoted = at < b.len() && b[at] == '"'
+            if quoted { at += 1 }
+            let from = at
+            let close: u8 = if quoted { '"' } else { ']' }
+            while at < b.len() && b[at] != close { at += 1 }
+            text = cut(line, from, at).to_owned()
+            if at < b.len() { at += 1 }
+            if quoted && at < b.len() && b[at] == ']' { at += 1 }
+        }
+        let span: u64 = 1
+        if at < b.len() && b[at] == ':' {
+            let from = at + 1
+            at = skip_digits(b, from)
+            span = std.num.max(parse_uint(cut(line, from, at), NONE) ?? 1, 1)
+        }
+        tiles.push(Tile { id, text, span })
+    }
+}
+
+priv struct Field {
+    label: str
+    start: u64
+    end: u64
+}
+
+/// Bits in one row of a packet, and more bits than any packet header has.
+priv const ROW_BITS: u64 = 32
+priv const MAX_BITS: u64 = 4_000_000
+
+priv fn draw_packet(source: str, budget: u64) -> str fails { Refusal } {
+    let rows = statement_lines(source)
+    if rows.is_empty() { fail .Broken("missing `packet-beta` or `packet` header line") }
+    let word = first_word(rows[0])
+    if !word.eq_ignore_ascii_case("packet-beta") && !word.eq_ignore_ascii_case("packet") {
+        fail .Broken("expected `packet-beta` or `packet` header, got ${debug_text(rows[0])}")
+    }
+    let title: Option<str> = .None
+    let fields: Vec<Field> = []
+    let bits: u64 = 1
+    for i in 1..rows.len() {
+        let line: view str = rows[i]
+        if line.starts_with("accTitle") || line.starts_with("accDescr") { continue }
+        if line.starts_with("title ") || line.starts_with("title\t") {
+            title = .Some(trim(cut(line, 6, line.len())).to_owned())
+            continue
+        }
+        // Other lines are left out.
+        if !std.text.is_ascii_digit(line.byte(0)) || !line.contains(":") { continue }
+        let f = parse_field(line)?
+        for known in fields {
+            if known.start <= f.end && f.start <= known.end {
+                fail .Broken("field ${debug_text(f.label)} (bits ${f.start}-${f.end}) overlaps with existing field ${debug_text(known.label)} (bits ${known.start}-${known.end})")
+            }
+        }
+        bits = std.num.max(bits, f.end + 1)
+        fields.push(f)
+    }
+    if fields.is_empty() { return "(empty packet diagram)" }
+    if bits > MAX_BITS { fail .Broken(TOO_LARGE) }
+    let count = (bits + ROW_BITS - 1) / ROW_BITS
+    let field_of: Vec<u64> = Vec.filled(count * ROW_BITS, NONE)
+    for i in 0..fields.len() { for bit in fields[i].start..=fields[i].end { field_of[bit] = i } }
+    let cell = std.num.max(less(less(budget, 1) / ROW_BITS, 1), 1)
+
+    let out = if title is .Some(text) { "$text\n\n" } else { "" }
+    for row in 0..count {
+        push_ruler(mut out, row * ROW_BITS, cell)
+        let (border, middle, bottom) = (if row == 0 { "┌" } else { "├" }, "│", "└")
+        let bit = row * ROW_BITS
+        let last = bit + ROW_BITS - 1
+        while bit <= last {
+            let end = bit
+            while end < last && field_of[end + 1] == field_of[bit] { end += 1 }
+            let width = (end - bit + 1) * (cell + 1) - 1
+            // Only the first part of a field has its label.
+            let first = field_of[bit] != NONE && fields[field_of[bit]].start == bit
+            let label = if first { shortened(fields[field_of[bit]].label, width) } else { "" }
+            let free = less(width, str_width(label))
+            push_spaces(mut middle, free / 2)
+            middle.push(label)
+            push_spaces(mut middle, free - free / 2)
+            middle.push("│")
+            let line = std.text.repeat("─", width)
+            border.push(line)
+            bottom.push(line)
+            if end < last {
+                border.push(if row == 0 { "┬" } else { "┼" })
+                bottom.push("┴")
+            }
+            bit = end + 1
+        }
+        border.push(if row == 0 { "┐" } else { "┤" })
+        out.push("$border\n$middle\n")
+        if row + 1 == count { out.push("$bottom┘\n") }
+    }
+    out
+}
+
+/// The numbers of the first, the middle and the last bit of a row.
+priv fn push_ruler(mut out: str, first: u64, cell: u64) {
+    let cells: Vec<u8> = Vec.filled(ROW_BITS * (cell + 1) + 1, ' ')
+    let last = "${first + ROW_BITS - 1}"
+    let marks: Vec<(u64, str)> = [(1, "$first")]
+    if cell >= 2 { marks.push((1 + ROW_BITS / 2 * (cell + 1), "${first + ROW_BITS / 2}")) }
+    marks.push((1 + (ROW_BITS - 1) * (cell + 1) + cell - std.num.min(last.len(), cell), last))
+    for (at, text) in marks { for i in 0..text.len() { if at + i < cells.len() { cells[at + i] = text.byte(i) } } }
+    out.push(trim_end(cells.to_str() ?? ""))
+    out.push("\n")
+}
+
+/// `0-15: "label"` or `3: label`.
+priv fn parse_field(line: view str) -> Field fails { Refusal } {
+    let most: u64 = 4_294_967_295
+    let colon = line.find(":") ?? 0
+    let range = trim(cut(line, 0, colon))
+    let dash = range.find("-") ?? NONE
+    let (start, end) = if dash == NONE {
+        let bit = parse_uint(range, most) ?? fail .Broken("invalid bit index ${debug_text(range)}")
+        (bit, bit)
+    } else {
+        let (a, b) = (trim(cut(range, 0, dash)), trim(cut(range, dash + 1, range.len())))
+        let first = parse_uint(a, most) ?? fail .Broken("invalid bit range start ${debug_text(a)} in ${debug_text(range)}")
+        let last = parse_uint(b, most) ?? fail .Broken("invalid bit range end ${debug_text(b)} in ${debug_text(range)}")
+        (first, last)
+    }
+    let label = trim(cut(line, colon + 1, line.len()))
+    for (quote, kind) in [("\"", "double"), ("'", "single")] {
+        if !label.starts_with(quote) { continue }
+        let close = label.find_from(quote, 1) ?? 0
+        if close == 0 { fail .Broken("unclosed $kind-quoted label in ${debug_text(line)}") }
+        label = cut(label, 1, close)
+        break
+    }
+    if end < start { fail .Broken("end bit $end is less than start bit $start in field ${debug_text(label)}") }
+    Field { label: label.to_owned(), start, end }
+}
