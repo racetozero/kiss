@@ -92,14 +92,21 @@ priv fn fork_messages(messages: Vec<agent.AgentMessage>, fork_turns: ForkTurns) 
 }
 
 /// Runs one prompt in the child, counts its usage for the parent, and reads its answer.
-priv fn run_child(parent: AgentSession, e: Engine, child: AgentSession, prompt: str) -> TurnOutcome needs { Io, Provider, Frontend, agent.Tools } {
+///
+/// `aborts` is the [[abort_count]] from when the turn was still wanted. An abort since then found no
+/// run that it could end, so it counts for this one.
+priv fn run_child(parent: AgentSession, e: Engine, child: AgentSession, prompt: str, aborts: u64) -> TurnOutcome needs { Io, Provider, Frontend, agent.Tools } {
     let parent_id = id_of(parent)
     let before = child.totals()
-    provide { Frontend.Silent } { child.prompt(e, [agent.AgentMessage.user(prompt)]) }
+    provide { Frontend.Silent } {
+        let started = child.start_or_queue([agent.AgentMessage.user(prompt)], .Ordinary, .Steering)
+        if abort_count(child) != aborts { child.abort() }
+        if move started is .Some(run) { run.run(child, e) }
+    }
     let usage = child.totals().saturating_sub(before)
     let tokens = usage.total_tokens
     let model = child.model()
-    record_usage(parent, parent_id, "subagent", model.provider, model.id, usage)
+    record_usage(parent, parent_id, UsageEntry { kind: "subagent", provider: model.provider.clone(), model: model.id.clone(), usage })
     TurnOutcome { tokens, ..child_answer(child) }
 }
 
@@ -107,9 +114,10 @@ priv fn run_child(parent: AgentSession, e: Engine, child: AgentSession, prompt: 
 /// the child, so that its session stays whole.
 priv fn run_child_until(parent: AgentSession, e: Engine, child: AgentSession, prompt: str, stop: core.Cancel, timeout_ms: Option<u64>) -> TurnOutcome needs { Io, Provider, Frontend, agent.Tools } {
     let outcome = TurnOutcome { status: .Interrupted }
+    let aborts = abort_count(child)
     scope {
         let watcher = fork { abort_child(child, stop, timeout_ms) }
-        outcome = run_child(parent, e, child, prompt)
+        outcome = run_child(parent, e, child, prompt, aborts)
         std.tasks.scope_token().cancel()
         watcher.join_ok()
     }

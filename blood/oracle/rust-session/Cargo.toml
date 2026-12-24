@@ -1,0 +1,20 @@
+[package]
+name = "session-oracle"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+kiss-coding = { path = "../../../crates/kiss-coding" }
+kiss-agent = { path = "../../../crates/kiss-agent" }
+kiss-ai = { package = "kiss-agent-ai", path = "../../../crates/kiss-ai" }
+kiss-sdk = { package = "kiss-agent-sdk", path = "../../../crates/kiss-sdk" }
+serde_json = { version = "1", features = ["preserve_order"] }
+serde = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+anyhow = "1"
+
+[profile.release]
+debug = false
+
+[workspace]

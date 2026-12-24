@@ -521,7 +521,7 @@ test "a message added while idle costs no extra model request" {
 priv fn add_only(f: Fake, s: AgentSession, text: str) needs { Io } { provide { Notes(f) } { s.add_for_next_turn(user(text)) } }
 
 priv fn replace_with_new(f: Fake, s: AgentSession, e: Engine) -> bool needs { Io } {
-    provide { Notes(f) } { (try s.replace_manager(e, { mut current => .Ok(SessionManager.in_memory("/other", "/none")) })).is_ok() }
+    provide { Notes(f) } { (try s.replace_manager(e, { mut _current => .Ok(SessionManager.in_memory("/other", "/none")) })).is_ok() }
 }
 
 test "session replacement refuses active work" {
@@ -637,7 +637,13 @@ priv fn edit_command(content: str, path: str) -> str {
 }
 
 priv fn reopened(path: str, dir: str) -> Vec<agent.AgentMessage> needs { Io } {
-    try { SessionManager.open_in(path, dir, .Page)?.context_messages() } catch { _ => [] }
+    match (try SessionManager.open_in(path, dir, .Page)) {
+        .Ok(m) => m.context_messages()
+        .Err(error) => {
+            assert error.full() == ""
+            []
+        }
+    }
 }
 
 priv fn say_editing(f: Fake, s: AgentSession, e: Engine) needs { Io } {

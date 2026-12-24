@@ -221,10 +221,10 @@ pub fn AgentSession.start_job(s: AgentSession, e: Engine, kind: JobKind, request
         let active: u64 = 0
         let researching = false
         for job in l.jobs.view_linear() {
-            let (finished, kind) = job.with { j => (j.status().is_finished(), j.kind) }
+            let (finished, of) = job.with { j => (j.status().is_finished(), j.kind) }
             if finished { continue }
             active += 1
-            if kind is .Autoresearch { researching = true }
+            if of is .Autoresearch { researching = true }
         }
         (active, researching)
     }
@@ -316,7 +316,14 @@ pub fn Jobs.active_count(js: Jobs) -> u64 {
     n
 }
 
-priv fn stop_jobs(js: Jobs) { js.list.with { mut l => for job in l.jobs.view_linear() { job.with { j => j.stop() } } } }
+/// Stops every job. All are cancelled before the first one is aborted, because its permit would let
+/// a queued one start.
+priv fn stop_jobs(js: Jobs) {
+    js.list.with { mut l =>
+        for job in l.jobs.view_linear() { job.with { j => if !j.status().is_finished() { j.cancel.cancel() } } }
+        for job in l.jobs.view_linear() { job.with { j => j.stop() } }
+    }
+}
 
 /// Runs a job to its end in a task of the crew.
 priv fn run_job(s: AgentSession, e: Engine, j: JobRecord) needs { Io, Provider, Frontend, agent.Tools } {

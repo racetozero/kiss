@@ -892,7 +892,7 @@ priv fn commit_code(cwd: str, message: str) -> bool needs { Io } fails { ai.Erro
 priv fn revert_code(cwd: str) needs { Io } fails { ai.Error } {
     // First out of the index, so that `checkout` takes staged changes back too. This fails without
     // harm in a repository without a commit.
-    let _ = try git(cwd, ["reset", "-q", "HEAD", "--", ".", EXCLUDE_AUTO])
+    let _ = git_ok(cwd, ["reset", "-q", "HEAD", "--", ".", EXCLUDE_AUTO]) ?? ""
     let _ = git_ok(cwd, ["checkout", "--", ".", EXCLUDE_AUTO])?
     let _ = git_ok(cwd, ["clean", "-fdq", "-e", AUTO_DIR, "--", "."])?
 }
