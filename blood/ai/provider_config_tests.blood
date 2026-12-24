@@ -1,0 +1,74 @@
+namespace ai
+
+priv fn codex_lb() -> AddProvider {
+    AddProvider {
+        id: "codex-lb", name: .Some("CodexLB"), base_url: "http://127.0.0.1:2455/backend-api/codex", api: .Codex,
+        model_id: "gpt-5.6-sol", reasoning: true,
+    }
+}
+
+test "add preserves unknown data and loads codex lb" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = in_temp_dir { dir =>
+            let path = "$dir/models.json"
+            std.sys.write_text(path, "{\"future\":true,\"providers\":{\"keep\":{\"baseUrl\":\"http://localhost\",\"api\":\"openai-responses\",\"models\":[],\"custom\":1}}}") ?? ()
+            let c = Client.new(Environment.empty(dir))
+            let out = try {
+                add_provider_at(path, codex_lb())?
+                let root = read_provider_catalog(path)?
+                let r = Registry.load(c, .Some(path.clone()))
+                let m = model_of(r, c, "codex-lb/gpt-5.6-sol")
+                "${pick(root, "future").dump()} ${pick(root, "providers.keep.custom").dump()} ${m.api} ${m.base_url} ${r.credential_provider("codex-lb")}"
+            } catch { e => e.full() }
+            c.release()
+            out
+        }
+        assert got == "true 1 openai-codex-responses http://127.0.0.1:2455/backend-api/codex openai-codex"
+    }
+}
+
+test "codex proxy without auth resolves a placeholder credential" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = in_temp_dir { dir =>
+            let path = "$dir/models.json"
+            let request = codex_lb()
+            request.id = "kiss-no-auth-proxy-test"
+            request.no_auth = true
+            let c = Client.new(Environment.empty(dir))
+            let out = try {
+                add_provider_at(path, request)?
+                let r = Registry.load(c, .Some(path.clone()))
+                if c.resolve_credential_local(r.credential_provider(request.id), r.declared_keys) is .Some(found) { found.value().to_owned() } else { "none" }
+            } catch { e => e.full() }
+            c.release()
+            request.api_key_env = .Some("PROXY_KEY")
+            out.push(" ${(try add_provider_at(path, request)).is_err()}")
+            request.api_key_env = .None
+            request.auth_provider = .Some("openai-codex")
+            out.push(" ${(try add_provider_at(path, request)).is_err()}")
+            out
+        }
+        assert got == "not-needed true true"
+    }
+}
+
+test "environment key is stored as a reference" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = in_temp_dir { dir =>
+            let request = codex_lb()
+            request.api_key_env = .Some("CODEX_LB_API_KEY")
+            let env = Environment.empty(dir)
+            env.vars.insert("KISS_MODELS_FILE", "$dir/models.json")
+            let c = Client.new(move env)
+            let out = try {
+                let path = c.add_provider(request)?
+                let key = pick_str(read_provider_catalog(path)?, "providers.codex-lb.apiKey")
+                let listed = c.list_providers()?
+                "$key ${listed[0].api_key_env ?? "none"} ${listed[0].models.len()} ${c.remove_provider("codex-lb")?} ${c.remove_provider("codex-lb")?}"
+            } catch { e => e.full() }
+            c.release()
+            out
+        }
+        assert got == "$$CODEX_LB_API_KEY CODEX_LB_API_KEY 1 true false"
+    }
+}

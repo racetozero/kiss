@@ -1,0 +1,234 @@
+/// Reads and changes `models.json`, the catalog of custom OpenAI-compatible providers.
+namespace ai
+
+@derive(Eq, Copy)
+pub enum ProviderApi { ChatCompletions, Responses, Codex }
+
+pub fn ProviderApi.catalog_name(a: ProviderApi) -> str {
+    match a {
+        .ChatCompletions => "openai-completions"
+        .Responses => "openai-responses"
+        .Codex => "openai-codex-responses"
+    }
+}
+
+pub fn ProviderApi.as_str(a: ProviderApi) -> str {
+    match a {
+        .ChatCompletions => "chat-completions"
+        .Responses => "responses"
+        .Codex => "codex"
+    }
+}
+
+pub fn ProviderApi.parse(s: str) -> ProviderApi fails { Error } {
+    match s {
+        "chat-completions" | "completions" | "openai-completions" => .ChatCompletions
+        "responses" | "openai-responses" => .Responses
+        "codex" | "openai-codex-responses" => .Codex
+        _ => fail Error { text: "unknown provider API '$s' (use chat-completions, responses, or codex)" }
+    }
+}
+
+/// A provider with one model, for [[Client.add_provider]].
+pub struct AddProvider {
+    pub id: str
+    pub name: Option<str> = .None
+    pub base_url: str
+    pub api: ProviderApi
+    pub model_id: str
+    pub model_name: Option<str> = .None
+    pub api_key_env: Option<str> = .None
+    pub auth_provider: Option<str> = .None
+    pub no_auth: bool = false
+    pub headers: Dict<str> = Dict { entries: [] }
+    pub reasoning: bool = false
+    pub context_window: u64 = 128_000
+    pub max_tokens: u64 = 16_384
+}
+
+@derive(Eq)
+pub struct ProviderSummary {
+    pub id: str
+    pub name: Option<str>
+    pub base_url: str
+    pub api: str
+    pub models: Vec<str>
+    pub api_key_env: Option<str>
+    pub auth_provider: Option<str>
+}
+
+pub fn ProviderSummary.to_json(p: ProviderSummary) -> core.Json {
+    let models = core.Json.array()
+    for m in p.models { models.push(core.Json.str(m)) }
+    let v = core.Json.object()
+    v.set_str("id", p.id)
+    v.set("name", text_or_null(p.name))
+    v.set_str("baseUrl", p.base_url)
+    v.set_str("api", p.api)
+    v.set("models", move models)
+    v.set("apiKeyEnv", text_or_null(p.api_key_env))
+    v.set("authProvider", text_or_null(p.auth_provider))
+    v
+}
+
+priv fn text_or_null(s: Option<str>) -> core.Json { if s is .Some(text) { core.Json.str(text) } else { .Null } }
+
+/// `models.json` under the agent directory, or the file that `KISS_MODELS_FILE` names. `.None`
+/// when the home directory is unknown.
+pub fn Client.provider_catalog_path(c: Client) -> Option<str> {
+    if c.env.vars.get_view("KISS_MODELS_FILE") is .Some(path) { return .Some(path.to_owned()) }
+    if c.env.agent_dir() is .Some(dir) { .Some("$dir/models.json") } else { .None }
+}
+
+priv fn Client.need_catalog_path(c: Client) -> str fails { Error } {
+    c.provider_catalog_path() ?? fail Error { text: "no home directory. Set KISS_MODELS_FILE" }
+}
+
+/// Adds a provider, or replaces the one with the same ID. Answers the path of the file.
+pub fn Client.add_provider(c: Client, request: AddProvider) -> str needs { std.sys.Fs } fails { Error } {
+    let path = c.need_catalog_path()?
+    add_provider_at(path, request)?
+    path
+}
+
+priv fn add_provider_at(path: str, request: AddProvider) needs { std.sys.Fs } fails { Error } {
+    validate_provider(request)?
+    let provider = core.Json.object()
+    provider.set_str("baseUrl", request.base_url)
+    provider.set_str("api", request.api.catalog_name())
+    if request.name is .Some(name) { provider.set_str("name", name) }
+    if request.api_key_env is .Some(variable) {
+        provider.set_str("apiKey", "$$$variable")
+    } else if request.auth_provider is .Some(other) {
+        provider.set_str("authProvider", other)
+    } else if request.api is .Codex && !request.no_auth {
+        provider.set_str("authProvider", "openai-codex")
+    } else {
+        // The adapters need a credential. A local server can ignore this one, and a saved
+        // credential still comes first.
+        provider.set_str("apiKey", "not-needed")
+    }
+    if request.headers.len() > 0 {
+        let headers = core.Json.object()
+        for h in request.headers.entries { headers.set_str(h.0, h.1) }
+        provider.set("headers", move headers)
+    }
+    let model = core.Json.object()
+    model.set_str("id", request.model_id)
+    if request.model_name is .Some(name) { model.set_str("name", name) }
+    model.set("reasoning", .Bool(request.reasoning))
+    model.set("contextWindow", core.Json.from_u64(request.context_window))
+    model.set("maxTokens", core.Json.from_u64(request.max_tokens))
+    let models = core.Json.array()
+    models.push(move model)
+    provider.set("models", move models)
+    with_lock(path) {
+        let root = read_provider_catalog(path)?
+        let providers = providers_of(root)?
+        providers.set(request.id, provider.clone())
+        root.set("providers", move providers)
+        write_private_json(path, root)?
+    }?
+}
+
+pub fn Client.list_providers(c: Client) -> Vec<ProviderSummary> needs { std.sys.Fs } fails { Error } {
+    let root = read_provider_catalog(c.need_catalog_path()?)?
+    let out: Vec<ProviderSummary> = []
+    let .Some(.Object(providers)) = root.get("providers") else { return out }
+    for i in 0..providers.len() {
+        let p = providers.value_at(i)
+        if !p.is_object() { continue }
+        let models: Vec<str> = []
+        if p.get("models") is .Some(.Array(items)) {
+            for m in items {
+                if m.get_str("id") is .Some(id) { models.push(id.to_owned()) }
+            }
+        }
+        let key = p.get_str("apiKey") ?? ""
+        out.push(ProviderSummary {
+            id: providers.key_at(i).to_owned()
+            name: owned_member(p, "name")
+            base_url: owned_member(p, "baseUrl") ?? ""
+            api: owned_member(p, "api") ?? ""
+            models: move models
+            api_key_env: if key.starts_with("$$") { .Some(key[1..].clone()) } else { .None }
+            auth_provider: owned_member(p, "authProvider")
+        })
+    }
+    out
+}
+
+priv fn owned_member(v: core.Json, key: str) -> Option<str> {
+    if v.get_str(key) is .Some(text) { .Some(text.to_owned()) } else { .None }
+}
+
+/// Removes a provider and answers whether there was one.
+pub fn Client.remove_provider(c: Client, id: str) -> bool needs { std.sys.Fs } fails { Error } {
+    validate_id("provider", id)?
+    let path = c.need_catalog_path()?
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    with_lock(path) {
+        let root = read_provider_catalog(path)?
+        let providers = providers_of(root)?
+        let gone = providers.remove(id) is .Some(_)
+        root.set("providers", move providers)
+        write_private_json(path, root)?
+        gone
+    }?
+}
+
+priv fn validate_provider(request: AddProvider) fails { Error } {
+    validate_id("provider", request.id)?
+    validate_id("model", request.model_id)?
+    let url = std.url.parse(request.base_url) ?? fail Error { text: "invalid provider base URL" }
+    if url.scheme != "http" && url.scheme != "https" || url.host.is_empty() {
+        fail Error { text: "provider base URL must be an HTTP or HTTPS URL with a host" }
+    }
+    if request.context_window == 0 || request.max_tokens == 0 {
+        fail Error { text: "context window and max tokens must be greater than zero" }
+    }
+    if request.api_key_env is .Some(variable) {
+        let ok = !variable.is_empty() && !std.text.is_ascii_digit(variable.byte(0))
+        for b in std.bytes.of_str(variable) { if !(std.text.is_ascii_alnum(b) || b == '_') { ok = false } }
+        if !ok { fail Error { text: "API key environment variable has an invalid name" } }
+    }
+    if request.auth_provider is .Some(other) { validate_id("authentication provider", other)? }
+    if request.api_key_env is .Some(_) && request.auth_provider is .Some(_) {
+        fail Error { text: "use either an API key environment variable or an authentication provider" }
+    }
+    if request.no_auth && (request.api_key_env is .Some(_) || request.auth_provider is .Some(_)) {
+        fail Error { text: "you selected no authentication and a credential source. Use no authentication, an API key environment variable, or an authentication provider; select only one" }
+    }
+    for h in request.headers.entries {
+        if h.0.trim_view().is_empty() || h.1.contains("\r") || h.1.contains("\n") { fail Error { text: "invalid HTTP header" } }
+    }
+}
+
+priv fn validate_id(kind: str, value: str) fails { Error } {
+    let ok = !value.is_empty()
+    for b in std.bytes.of_str(value) {
+        if !(std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b == '.' || b == ':') { ok = false }
+    }
+    if !ok { fail Error { text: "$kind ID must contain only letters, numbers, '.', '-', '_', or ':'" } }
+}
+
+/// A copy of the `providers` object of the catalog.
+priv fn providers_of(root: core.Json) -> core.Json fails { Error } {
+    if !root.is_object() { fail Error { text: "custom model catalog root must be a JSON object" } }
+    let .Some(providers) = root.get("providers") else { return core.Json.object() }
+    if !providers.is_object() { fail Error { text: "custom model catalog 'providers' must be a JSON object" } }
+    providers.to_owned()
+}
+
+priv fn read_provider_catalog(path: str) -> core.Json needs { std.sys.Fs } fails { Error } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            let empty = core.Json.object()
+            empty.set("providers", core.Json.object())
+            return empty
+        }
+        std.sys.IoError { path: at, kind } => fail Error { text: "read $path", cause: io_text(std.sys.IoError { path: at, kind }) }
+        std.Malformed { .. } => fail Error { text: "read $path", cause: "stream did not contain valid UTF-8" }
+    }
+    try { core.parse_json(text)? } catch { e => fail Error { text: "parse custom model catalog $path", cause: "$e" } }
+}

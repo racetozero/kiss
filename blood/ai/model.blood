@@ -186,8 +186,10 @@ pub fn Model.map_thinking_level(m: Model, level: ThinkingLevel) -> ThinkingLevel
     let .Some(entry) = m.thinking_level_map.get(allowed.as_str()) else { return allowed }
     let .Some(mapped) = entry else { return .Off }
     if mapped.eq_ignore_ascii_case("none") { return .Off }
-    let low = std.text.ascii_lower_str(mapped.clone())
-    ThinkingLevel.parse(low) ?? allowed
+    for known in THINKING_LEVELS {
+        if mapped.eq_ignore_ascii_case(known.as_str()) { return known }
+    }
+    allowed
 }
 
 pub fn Model.write_json(m: Model, mut out: std.bytes.Bytes) {

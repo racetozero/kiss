@@ -5,7 +5,7 @@ namespace ai
 /// What the package needs from its caller.
 pub bundle Io = {
     net.Kc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live,
-    std.tasks.PoolTasks,
+    std.sys.SystemProcess, std.tasks.PoolTasks,
 }
 
 /// The environment variables and the home directory as they were at the start. The process
@@ -39,14 +39,29 @@ pub fn Environment.filled(e: Environment, name: str) -> Option<view str> {
 }
 
 /// Release it with [[Client.release]] when the last task that uses it has ended.
-pub linear struct Client {
+pub struct Client {
     pub env: Environment
     pub pool: net.Pool
+    priv auth_cache: Mutex<AuthCache>
+    priv pool_cache: Mutex<PoolCache>
+    /// The account logins that this process has begun.
+    priv adds: Mutex<Vec<AddLock>>
+    /// The providers whose OAuth token a request refreshes now.
+    priv refreshing: Mutex<Set<str>>
 }
 
-pub fn Client.new(move env: Environment) -> Client { Client { env: move env, pool: net.Pool.new() } }
+pub fn Client.new(move env: Environment) -> Client {
+    Client {
+        env: move env, pool: net.Pool.new(), auth_cache: Mutex.new(AuthCache {}), pool_cache: Mutex.new(PoolCache {}),
+        adds: Mutex.new(Vec.new_linear<AddLock>()), refreshing: Mutex.new(Set.new()),
+    }
+}
 
 pub fn Client.release(move c: Client) needs { Io } {
-    let Client { pool, .. } = move c
+    let Client { pool, auth_cache, pool_cache, adds, refreshing, .. } = move c
     pool.release()
+    let _ = Mutex.into_inner(move auth_cache)
+    let _ = Mutex.into_inner(move pool_cache)
+    let _ = Mutex.into_inner(move refreshing)
+    Vec.drain_with(Mutex.into_inner(move adds)) { move lock => close_add_lock(move lock) }
 }
