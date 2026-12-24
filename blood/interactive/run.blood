@@ -73,14 +73,14 @@ priv fn Console.release(move c: Console) needs { tui.TerminalIo, std.sys.Poll } 
 }
 
 /// Whether the user typed something that nobody has read.
-priv fn Console.has_input(mut c: Console) -> bool needs { std.sys.Poll } {
+pub fn Console.has_input(mut c: Console) -> bool needs { std.sys.Poll } {
     if c.keys_ended { return false }
     (std.sync.wait_any(mut c.slot, [c.keys], .Some(0)) ?? .None) is .Some(_)
 }
 
 /// Reads what the terminal sent and turns it into events. The end of an escape key alone also comes
 /// from here, when its time is over.
-priv fn Console.read_events(mut c: Console) -> Vec<tui.InputEvent> needs { std.sys.Stdio } {
+pub fn Console.read_events(mut c: Console) -> Vec<tui.InputEvent> needs { std.sys.Stdio } {
     let events: Vec<tui.InputEvent> = []
     let bytes = std.bytes.Bytes.new()
     if (std.sys.Stdio.read_in(mut bytes) ?? 0) == 0 {
@@ -92,14 +92,14 @@ priv fn Console.read_events(mut c: Console) -> Vec<tui.InputEvent> needs { std.s
 }
 
 /// The Escape key when no more bytes made a sequence out of it.
-priv fn Console.late_escape(mut c: Console, now: u64) -> Vec<tui.InputEvent> {
+pub fn Console.late_escape(mut c: Console, now: u64) -> Vec<tui.InputEvent> {
     let events: Vec<tui.InputEvent> = []
     if c.decoder.escape_deadline() is .Some(at) && now >= at { c.decoder.flush_escape(mut events) }
     events
 }
 
 /// Looks after a changed window. Answers whether the frame must be drawn again.
-priv fn Console.check_window(mut c: Console, changed: bool, now: u64) -> bool needs { tui.TerminalIo, Winch } {
+pub fn Console.check_window(mut c: Console, changed: bool, now: u64) -> bool needs { tui.TerminalIo, Winch } {
     if changed {
         Winch.clear()
         c.resize.observe(window_size(), now)
@@ -163,7 +163,7 @@ priv fn run_console(mut c: Console, args: cmdline.Args, env: ai.Environment, cwd
             let files = filesearch.FileSearch.new(git_env(env, cwd))
             let first = FirstState { settings, skills, templates: prompt_templates, context_files: context_file_paths, models: enabled_models, message: initial_message, needs_login, warnings, submits }
             let x = Ctx { session, engine, desk, files, args, cwd }
-            let ended = with_session(mut c, x, move first, move editor, move notifications, hosts)
+            let ended = with_session(mut c, engine, desk, x, move first, move editor, move notifications, hosts)
             files.release()
             session.release()
             desk.release()
@@ -221,7 +221,7 @@ priv fn type_ahead(mut c: Console, mut editor: tui.Editor, mut notifications: pa
         let deadline = earlier(c.resize.deadline(), c.decoder.escape_deadline())
         if dirty && !c.resize.is_pending() { deadline = earlier(deadline, .Some(render_at)) }
         let sources = [ready.source(), c.window, c.keys]
-        let woken = std.sync.wait_any(mut c.slot, sources.view_of()[..if c.keys_ended { 2u64 } else { 3 }], deadline) ?? break
+        let woken = std.sync.wait_any(mut c.slot, sources[..if c.keys_ended { 2 } else { 3 }], deadline) ?? break
         now = std.sync.wait_clock_ns()
         if c.slot.chan_recv(ready) is .Ok(startup) {
             result = match move startup {
@@ -272,10 +272,11 @@ priv struct FirstState {
     submits: bool
 }
 
-/// Runs the loop with the background work of the session and of the screen around it.
-priv fn with_session(mut c: Console, x: Ctx, move first: FirstState, move editor: tui.Editor, move notifications: parts.Notifications, hosts: parts.TerminalHosts) -> Result<(), ai.Error> needs { RunIo } {
+/// Runs the loop with the background work of the session and of the screen around it. `engine` and
+/// `desk` are those of `x`, because a layer borrows from a parameter only.
+priv fn with_session(mut c: Console, engine: coding.Engine, desk: Desk, x: Ctx, move first: FirstState, move editor: tui.Editor, move notifications: parts.Notifications, hosts: parts.TerminalHosts) -> Result<(), ai.Error> needs { RunIo } {
     let result: Result<(), ai.Error> = .Ok(())
-    provide { coding.Provider.Live(x.engine.client), agent.Tools.None, SessionServers(x.desk.mcp.session, x.engine.client), Screen(x.desk) } {
+    provide { coding.Provider.Live(engine.client), agent.Tools.None, SessionServers(desk.mcp.session, engine.client), Screen(desk) } {
         x.session.live(x.engine) {
             scope {
                 // Closes idle WebSockets, and keeps the runs of Cursor alive that wait for a tool.

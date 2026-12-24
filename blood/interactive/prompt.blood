@@ -235,8 +235,8 @@ pub fn App.voice_input(mut app: App, x: Ctx, event: tui.InputEvent) -> bool need
     if !pressed { return true }
     // `/voice off` and other commands are typed as always.
     if app.editor.text().starts_with("/") { return false }
-    let backend = parts.VoiceBackend.of(app.settings)
-    if (try parts.check_voice(x.engine.client.env, backend)) is .Err(error) {
+    let backend = parts.VoiceBackend.from_settings(app.settings)
+    if (try parts.check_voice_setup(x.engine.client.env, backend)) is .Err(error) {
         app.error("could not record voice: ${error.full()}")
         return true
     }

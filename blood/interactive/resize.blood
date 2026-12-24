@@ -40,7 +40,7 @@ pub fn Resize.recheck(mut r: Resize, size: Size, now: u64) {
     r.observe(size, now)
 }
 
-pub fn Resize.deadline(r: Resize) -> Option<u64> { r.settle_at ?? r.recheck_at ?? return .None }
+pub fn Resize.deadline(r: Resize) -> Option<u64> { if r.settle_at is .Some(_) { r.settle_at } else { r.recheck_at } }
 
 /// Whether the size still changes, so that a frame would be drawn in vain.
 pub fn Resize.is_pending(r: Resize) -> bool { r.settle_at is .Some(_) }

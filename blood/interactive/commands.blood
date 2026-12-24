@@ -151,7 +151,7 @@ pub fn App.recap_command(mut app: App, x: Ctx, rest: str) needs { std.sys.Fs } {
 pub fn App.voice_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
     let env: view ai.Environment = x.engine.client.env
     if parts.VoiceBackend.parse(rest) is .Some(backend) {
-        if (try parts.check_voice(env, backend)) is .Err(error) { return app.error("voice unavailable: ${error.full()}") }
+        if (try parts.check_voice_setup(env, backend)) is .Err(error) { return app.error("voice unavailable: ${error.full()}") }
         app.reset_voice(x)
         app.settings.voice_backend = .Some(backend.name())
         app.save_settings(x)
@@ -164,8 +164,8 @@ pub fn App.voice_command(mut app: App, x: Ctx, rest: str) needs { Ui } {
         "off" => .Off
         _ => return app.error("usage: /voice [hold|tap|off|local|deepgram|elevenlabs]")
     }
-    let backend = parts.VoiceBackend.of(app.settings)
-    if mode is .Off { app.reset_voice(x) } else if (try parts.check_voice(env, backend)) is .Err(error) { return app.error("voice unavailable: ${error.full()}") }
+    let backend = parts.VoiceBackend.from_settings(app.settings)
+    if mode is .Off { app.reset_voice(x) } else if (try parts.check_voice_setup(env, backend)) is .Err(error) { return app.error("voice unavailable: ${error.full()}") }
     app.voice_mode = mode
     let notice = match mode {
         .Hold => "Voice mode enabled (hold). Hold space to record; release to transcribe. Requires a terminal with Kitty key-release support; use /voice tap otherwise."

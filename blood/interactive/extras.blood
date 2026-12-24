@@ -133,9 +133,33 @@ priv fn request_json(c: ai.Client, url: str, token: Option<str>, body: Option<(s
 
 // ----- voice -----------------------------------------------------------------
 
-/// Records until `finish`, and reports the text as it comes.
-priv fn record_voice(d: Desk, _c: ai.Client, capture: u64, _backend: parts.VoiceBackend, _language: str, _cancel: core.Cancel, _finish: core.Cancel) needs { Work } {
-    d.post(.VoiceFinished { capture, result: .Err("this build of kiss has no voice input yet") })
+/// Records until `finish`, and reports the text as it comes. A cancelled recording reports nothing
+/// that counts, because the screen has moved on to the next capture.
+priv fn record_voice(d: Desk, c: ai.Client, capture: u64, backend: parts.VoiceBackend, language: str, cancel: core.Cancel, finish: core.Cancel) needs { Work } {
+    let recording = parts.Recording.new()
+    cancel.run() {
+        scope {
+            let worker = fork { recording.run(c.env, backend, language) }
+            let stopper = fork { if finish.wait() { recording.stop() } }
+            while (try recording.events.recv()).ok() is .Some(event) {
+                match event {
+                    .Preview(text) => d.post(.VoicePreview { capture, text: text.clone() })
+                    .Finished(text) => {
+                        d.post(.VoiceFinished { capture, result: .Ok(text.clone()) })
+                        break
+                    }
+                    .Failed(error) => {
+                        d.post(.VoiceFinished { capture, result: .Err(error.clone()) })
+                        break
+                    }
+                }
+            }
+            std.tasks.scope_token().cancel()
+            worker.join_ok()
+            stopper.join_ok()
+        }
+    }
+    recording.release()
 }
 
 // ----- custom providers ------------------------------------------------------

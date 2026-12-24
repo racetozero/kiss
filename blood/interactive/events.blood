@@ -130,8 +130,12 @@ pub fn App.receive_session_event(mut app: App, x: Ctx, move event: Event) needs 
     match move event {
         .PromptEnd { cancelled } => {
             // A message can arrive between Esc and the end of the run.
-            if cancelled { app.restore_queued(x) }
-            app.notifications.prompt_finished(cancelled, app.settings.desktop_notifications, std.sync.wait_clock_ns())
+            if cancelled {
+                app.restore_queued(x)
+                app.notifications.prompt_cancelled()
+            } else {
+                app.notifications.prompt_finished(app.settings.desktop_notifications, std.sync.wait_clock_ns())
+            }
         }
         .AgentStart => app.notifications.started()
         .AgentEnd => {
