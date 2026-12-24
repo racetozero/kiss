@@ -1,0 +1,40 @@
+namespace ai
+
+/// `name|data` for each event.
+priv fn collect_events(chunks: Vec<str>) -> Vec<str> {
+    let p = SseParser.new()
+    let out: Vec<str> = []
+    for i in 0..chunks.len() + 1 {
+        if i < chunks.len() {
+            p.make_room()
+            p.buffer.push_str(chunks[i])
+        } else {
+            p.finish()
+        }
+        while p.next() is .Some(e) {
+            out.push("${if e.has_name { std.text.from_utf8_lossy(p.name(e)) } else { "-" }}|${std.text.from_utf8_lossy(p.data(e))}")
+        }
+    }
+    out
+}
+
+test "basic events" {
+    assert collect_events(["event: ping\ndata: {}\n\ndata: hello\n\n"]) == ["ping|{}", "-|hello"]
+}
+
+test "split across chunks and crlf" {
+    assert collect_events(["data: par", "tial\r\n\r\n", "data: a\ndata: b\n\n"]) == ["-|partial", "-|a\nb"]
+}
+
+test "comments ignored" { assert collect_events([": keep-alive\n\ndata: x\n\n"]) == ["-|x"] }
+test "trailing event flushed" { assert collect_events(["data: tail"]) == ["-|tail"] }
+
+test "a name between two data lines and an event without data are kept" {
+    assert collect_events(["data: a\nevent: longer-name-than-one-line\ndata: b\ndata:\ndata:c\n\nevent: e\n\ndata:\n\nid: 1\n\n"])
+        == ["longer-name-than-one-line|a\nb\n\nc", "e|"]
+}
+
+test "an event survives making room in the middle of it" {
+    let filler = std.text.repeat("x", 70_000)
+    assert collect_events(["data: $filler\n\nevent: n\ndata: a\nda", "ta: b\n", "\n"]) == ["-|$filler", "n|a\nb"]
+}

@@ -1,0 +1,52 @@
+/// The state that every request shares. The program root makes one [[Client]] and lends it to
+/// every task; it stands for the process-wide statics of the Rust build.
+namespace ai
+
+/// What the package needs from its caller.
+pub bundle Io = {
+    net.Kc, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.SystemFs, std.sys.Random.Live,
+    std.tasks.PoolTasks,
+}
+
+/// The environment variables and the home directory as they were at the start. The process
+/// environment itself cannot be shared between tasks.
+pub struct Environment {
+    pub vars: Map<str, str>
+    pub home: Option<str>
+}
+
+pub fn Environment.read() -> Environment needs { std.sys.Env } {
+    let vars = Map.new<str, str>()
+    for pair in std.sys.Env.vars() { vars.insert(pair.0.clone(), pair.1.clone()) }
+    Environment { vars: move vars, home: std.sys.home_dir() }
+}
+
+/// An environment without variables, for tests.
+pub fn Environment.empty(home: str) -> Environment {
+    Environment { vars: Map.new(), home: .Some(home.clone()) }
+}
+
+/// The value of `name`, or `.None` when it is not set or empty.
+pub fn Environment.var(e: Environment, name: str) -> Option<view str> {
+    let .Some(value) = e.vars.get_view(name) else { return .None }
+    if value.is_empty() { .None } else { .Some(value) }
+}
+
+/// The value of `name`, or `.None` when it is not set or blank.
+pub fn Environment.filled(e: Environment, name: str) -> Option<view str> {
+    let .Some(value) = e.vars.get_view(name) else { return .None }
+    if value.trim_view().is_empty() { .None } else { .Some(value) }
+}
+
+/// Release it with [[Client.release]] when the last task that uses it has ended.
+pub linear struct Client {
+    pub env: Environment
+    pub pool: net.Pool
+}
+
+pub fn Client.new(move env: Environment) -> Client { Client { env: move env, pool: net.Pool.new() } }
+
+pub fn Client.release(move c: Client) needs { Io } {
+    let Client { pool, .. } = move c
+    pool.release()
+}

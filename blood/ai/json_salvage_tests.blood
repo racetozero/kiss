@@ -1,0 +1,37 @@
+namespace ai
+
+/// The salvaged value as text, or `none`.
+priv fn salvaged(input: str) -> str {
+    if parse_salvage(input) is .Some(v) { v.dump() } else { "none" }
+}
+
+priv fn parsed_arguments(input: str) -> str {
+    try { parse_tool_arguments(input)?.dump() } catch { e => "error: ${e.text}" }
+}
+
+test "complete json passes through" { assert salvaged("{\"a\": 1}") == "{\"a\":1}" }
+
+test "invalid unicode escapes are kept as text" {
+    let raw = r#"{"path": "a.tex", "content": "\usepackage{x}\n\u00e9"}"#
+    let want = r#"{"path":"a.tex","content":"\\usepackage{x}\né"}"#
+    assert parsed_arguments(raw) == want
+    assert salvaged(raw) == want
+}
+
+test "malformed final arguments are errors with the raw text" {
+    let why = parsed_arguments("{\"path\": \"a\", \"content\": ")
+    assert why.starts_with("error: EOF while parsing a value at line 1 column 24")
+    assert why.ends_with("Received arguments:\n{\"path\": \"a\", \"content\": ")
+    assert parsed_arguments("[1]").starts_with("error: Tool arguments must be a JSON object")
+    assert parsed_arguments(" ") == "{}"
+}
+
+test "empty is empty object" { assert salvaged("  ") == "{}" }
+test "truncated string closed" { assert salvaged("{\"path\": \"/tmp/fo") == "{\"path\":\"/tmp/fo\"}" }
+test "truncated after key colon" { assert salvaged("{\"path\":") == "{}" }
+
+test "nested truncation" {
+    assert salvaged("{\"edits\": [{\"oldText\": \"a\", \"newText\": \"b") == "{\"edits\":[{\"oldText\":\"a\",\"newText\":\"b\"}]}"
+}
+
+test "a wrong bracket cannot be salvaged" { assert salvaged("{\"a\": [1}") == "none" }

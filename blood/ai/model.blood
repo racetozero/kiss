@@ -1,0 +1,485 @@
+/// Model descriptors.
+namespace ai
+
+/// USD per million tokens.
+@derive(Eq)
+pub struct ModelCost {
+    pub input: f64 = 0.0
+    pub output: f64 = 0.0
+    pub cache_read: f64 = 0.0
+    pub cache_write: f64 = 0.0
+    pub tiers: Vec<ModelCostTier> = []
+}
+
+/// Prices for requests with more than `input_tokens_above` input tokens.
+@derive(Eq, Copy)
+pub struct ModelCostTier {
+    pub input_tokens_above: u64
+    pub input: f64
+    pub output: f64
+    pub cache_read: f64 = 0.0
+    pub cache_write: f64 = 0.0
+}
+
+/// How long the provider keeps a prompt in its cache, in seconds.
+@derive(Eq, Copy)
+pub struct PromptCache {
+    pub short: Option<u64> = .None
+    pub long: Option<u64> = .None
+}
+
+@derive(Eq, Copy)
+pub enum PromptCacheKeyMode { Auto, Enabled, Disabled }
+
+/// How a server differs from the API that it speaks. `.None` means the adapter decides.
+@derive(Eq)
+pub struct Compat {
+    pub supports_developer_role: Option<bool> = .None
+    pub supports_reasoning_effort: Option<bool> = .None
+    pub supports_usage_in_streaming: Option<bool> = .None
+    pub supports_finish_reason: Option<bool> = .None
+    pub requires_reasoning_content_on_assistant_messages: Option<bool> = .None
+    pub thinking_format: Option<str> = .None
+    /// A top-level request field, such as `thinking_budget`, that caps the thinking tokens of an
+    /// OpenAI Chat Completions request.
+    pub thinking_token_budget_field: Option<str> = .None
+    pub max_tokens_field: Option<str> = .None
+    pub vllm_priority: Option<i64> = .None
+    pub supports_max_output_tokens: Option<bool> = .None
+    pub force_adaptive_thinking: Option<bool> = .None
+    pub supports_temperature: Option<bool> = .None
+    pub supports_mid_convo_effort: Option<bool> = .None
+    pub allow_empty_signature: Option<bool> = .None
+    pub send_session_affinity_headers: Option<bool> = .None
+    pub session_affinity_format: Option<str> = .None
+    /// `prompt_cache_key` on OpenAI Chat Completions and Responses: `Auto` (each API's default),
+    /// `Enabled` (always while caching) or `Disabled` (never).
+    pub prompt_cache_key_mode: Option<PromptCacheKeyMode> = .None
+    /// Send `""` instead of `null` as the content of an assistant message that has only tool calls.
+    pub requires_non_null_assistant_content: Option<bool> = .None
+    /// Send `"tools": []` when a request has no tools but the history has tool calls, as some
+    /// proxies in front of Anthropic require.
+    pub requires_tools_with_tool_history: Option<bool> = .None
+    /// Use Anthropic message threads. The default is on for a base URL on `api.anthropic.com`.
+    pub supports_message_threads: Option<bool> = .None
+    /// Send reasoning from earlier assistant messages back (Amazon Bedrock). The default is true;
+    /// Kimi K3 fails on Converse when it is sent.
+    pub supports_reasoning_replay: Option<bool> = .None
+    /// How a Google model takes its thinking setting: `level` sends `thinkingLevel`, `budget` sends
+    /// `thinkingBudget`. Without it the model ID decides.
+    pub thinking_config: Option<str> = .None
+}
+
+priv fn over<T: std.Clone>(top: Option<T>, base: Option<T>) -> Option<T> {
+    if top is .Some(_) { top.clone() } else { base.clone() }
+}
+
+/// `base` with every setting that `top` has.
+pub fn Compat.overlay(base: Compat, top: Compat) -> Compat {
+    Compat {
+        supports_developer_role: over(top.supports_developer_role, base.supports_developer_role)
+        supports_reasoning_effort: over(top.supports_reasoning_effort, base.supports_reasoning_effort)
+        supports_usage_in_streaming: over(top.supports_usage_in_streaming, base.supports_usage_in_streaming)
+        supports_finish_reason: over(top.supports_finish_reason, base.supports_finish_reason)
+        requires_reasoning_content_on_assistant_messages: over(top.requires_reasoning_content_on_assistant_messages, base.requires_reasoning_content_on_assistant_messages)
+        thinking_format: over(top.thinking_format, base.thinking_format)
+        thinking_token_budget_field: over(top.thinking_token_budget_field, base.thinking_token_budget_field)
+        max_tokens_field: over(top.max_tokens_field, base.max_tokens_field)
+        vllm_priority: over(top.vllm_priority, base.vllm_priority)
+        supports_max_output_tokens: over(top.supports_max_output_tokens, base.supports_max_output_tokens)
+        force_adaptive_thinking: over(top.force_adaptive_thinking, base.force_adaptive_thinking)
+        supports_temperature: over(top.supports_temperature, base.supports_temperature)
+        supports_mid_convo_effort: over(top.supports_mid_convo_effort, base.supports_mid_convo_effort)
+        allow_empty_signature: over(top.allow_empty_signature, base.allow_empty_signature)
+        send_session_affinity_headers: over(top.send_session_affinity_headers, base.send_session_affinity_headers)
+        session_affinity_format: over(top.session_affinity_format, base.session_affinity_format)
+        prompt_cache_key_mode: over(top.prompt_cache_key_mode, base.prompt_cache_key_mode)
+        requires_non_null_assistant_content: over(top.requires_non_null_assistant_content, base.requires_non_null_assistant_content)
+        requires_tools_with_tool_history: over(top.requires_tools_with_tool_history, base.requires_tools_with_tool_history)
+        supports_message_threads: over(top.supports_message_threads, base.supports_message_threads)
+        supports_reasoning_replay: over(top.supports_reasoning_replay, base.supports_reasoning_replay)
+        thinking_config: over(top.thinking_config, base.thinking_config)
+    }
+}
+
+pub struct Model {
+    pub id: str
+    pub name: str = ""
+    /// The API dialect, such as `anthropic-messages`; [[Api.parse]] names them all.
+    pub api: str
+    pub provider: str
+    pub base_url: str
+    pub reasoning: bool = false
+    pub input: Vec<str> = ["text"]
+    pub cost: ModelCost = ModelCost {}
+    pub prompt_cache: Option<PromptCache> = .None
+    pub context_window: u64 = 128_000
+    pub max_tokens: u64 = 16_384
+    pub compat: Compat = Compat {}
+    /// False when the catalog has no `compat` entry; only the JSON form shows the difference.
+    pub has_compat: bool = false
+    /// From harness thinking levels to provider levels. `.None` marks a level as unsupported.
+    pub thinking_level_map: Dict<Option<str>> = Dict { entries: [] }
+    /// Extra headers of every request for this model.
+    pub headers: Dict<str> = Dict { entries: [] }
+    /// Request defaults. Values of one request take precedence.
+    pub sampling_params: Dict<core.Json> = Dict { entries: [] }
+    /// Sampling values for one thinking level. They override `sampling_params`.
+    pub sampling_params_by_thinking_level: Dict<Dict<core.Json>> = Dict { entries: [] }
+}
+
+pub fn Model.supports_images(m: Model) -> bool {
+    for kind in m.input {
+        if kind == "image" { return true }
+    }
+    false
+}
+
+pub fn Model.display_name(m: Model) -> view str { if m.name.is_empty() { m.id } else { m.name } }
+
+/// Whether KISS has a provider-native low-latency request for this model.
+pub fn Model.supports_fast_mode(m: Model) -> bool {
+    match m.provider {
+        "anthropic" => m.api == "anthropic-messages"
+            && (m.id.starts_with("claude-opus-4-6") || m.id.starts_with("claude-opus-4-7")
+                || m.id.starts_with("claude-opus-4-8") || m.id.starts_with("claude-opus-5"))
+        "openai" | "openai-codex" | "openrouter" | "xai" =>
+            m.api == "openai-completions" || m.api == "openai-responses" || m.api == "openai-codex-responses"
+        "amazon-bedrock" => m.api == "bedrock-converse-stream"
+        "google-vertex" => m.api == "google-vertex"
+        _ => false
+    }
+}
+
+pub fn Model.supported_thinking_levels(m: Model) -> Vec<ThinkingLevel> {
+    if !m.reasoning { return [.Off] }
+    let levels: Vec<ThinkingLevel> = []
+    for level in THINKING_LEVELS {
+        let ok = match m.thinking_level_map.get(level.as_str()) {
+            .Some(mapped) => mapped is .Some(_)
+            .None => !(level is .Xhigh | .Max)
+        }
+        if ok { levels.push(level) }
+    }
+    levels
+}
+
+/// The supported level after `current`, wrapping to the first.
+pub fn Model.next_thinking_level(m: Model, current: ThinkingLevel) -> ThinkingLevel {
+    let levels = m.supported_thinking_levels()
+    let at = for i in 0..levels.len() { if levels[i] == current { break i } } else { 0u64 }
+    levels[(at + 1) % levels.len()]
+}
+
+/// `level` when the model supports it, otherwise the nearest one above, otherwise below.
+pub fn Model.clamp_thinking_level(m: Model, level: ThinkingLevel) -> ThinkingLevel {
+    let below: ThinkingLevel = .Off
+    for candidate in m.supported_thinking_levels() {
+        if candidate >= level { return candidate }
+        below = candidate
+    }
+    below
+}
+
+pub fn Model.map_thinking_level(m: Model, level: ThinkingLevel) -> ThinkingLevel {
+    let allowed = m.clamp_thinking_level(level)
+    let .Some(entry) = m.thinking_level_map.get(allowed.as_str()) else { return allowed }
+    let .Some(mapped) = entry else { return .Off }
+    if mapped.eq_ignore_ascii_case("none") { return .Off }
+    let low = std.text.ascii_lower_str(mapped.clone())
+    ThinkingLevel.parse(low) ?? allowed
+}
+
+pub fn Model.write_json(m: Model, mut out: std.bytes.Bytes) {
+    push_text(mut out, "{", "id", m.id)
+    push_text(mut out, ",", "name", m.name)
+    push_text(mut out, ",", "api", m.api)
+    push_text(mut out, ",", "provider", m.provider)
+    push_text(mut out, ",", "baseUrl", m.base_url)
+    out.push_str(if m.reasoning { ",\"reasoning\":true,\"input\":[" } else { ",\"reasoning\":false,\"input\":[" })
+    for i in 0..m.input.len() {
+        if i > 0 { out.push_byte(',') }
+        core.push_json_str(mut out, m.input[i])
+    }
+    out.push_str("],\"cost\":")
+    m.cost.write_json(mut out)
+    if m.prompt_cache is .Some(cache) {
+        out.push_str(",\"promptCache\":{")
+        if cache.short is .Some(n) { push_count(mut out, "\"short\":", n) }
+        if cache.long is .Some(n) { push_count(mut out, if cache.short is .Some(_) { ",\"long\":" } else { "\"long\":" }, n) }
+        out.push_byte('}')
+    }
+    push_count(mut out, ",\"contextWindow\":", m.context_window)
+    push_count(mut out, ",\"maxTokens\":", m.max_tokens)
+    if m.has_compat {
+        out.push_str(",\"compat\":")
+        m.compat.write_json(mut out)
+    }
+    if m.thinking_level_map.len() > 0 {
+        let lead = ",\"thinkingLevelMap\":{"
+        for e in m.thinking_level_map.entries {
+            push_key(mut out, lead, e.0)
+            if e.1 is .Some(text) { core.push_json_str(mut out, text) } else { out.push_str("null") }
+            lead = ","
+        }
+        out.push_byte('}')
+    }
+    if m.headers.len() > 0 {
+        let lead = ",\"headers\":{"
+        for e in m.headers.entries {
+            push_key(mut out, lead, e.0)
+            core.push_json_str(mut out, e.1)
+            lead = ","
+        }
+        out.push_byte('}')
+    }
+    if m.sampling_params.len() > 0 { push_params(mut out, ",\"samplingParams\":{", m.sampling_params) }
+    if m.sampling_params_by_thinking_level.len() > 0 {
+        let lead = ",\"samplingParamsByThinkingLevel\":{"
+        for e in m.sampling_params_by_thinking_level.entries {
+            push_key(mut out, lead, e.0)
+            push_params(mut out, "{", e.1)
+            lead = ","
+        }
+        out.push_byte('}')
+    }
+    out.push_byte('}')
+}
+
+/// `"key":` behind `lead`, for a key that comes from the user.
+priv fn push_key(mut out: std.bytes.Bytes, lead: str, key: str) {
+    out.push_str(lead)
+    core.push_json_str(mut out, key)
+    out.push_byte(':')
+}
+
+priv fn push_params(mut out: std.bytes.Bytes, open: str, params: Dict<core.Json>) {
+    out.push_str(open)
+    for i in 0..params.entries.len() {
+        push_key(mut out, if i > 0 { "," } else { "" }, params.entries[i].0)
+        params.entries[i].1.dump_into(mut out)
+    }
+    out.push_byte('}')
+}
+
+pub fn ModelCost.write_json(c: ModelCost, mut out: std.bytes.Bytes) {
+    push_rates(mut out, "{\"input\":", c.input, c.output, c.cache_read, c.cache_write)
+    for i in 0..c.tiers.len() {
+        let t = c.tiers[i]
+        push_count(mut out, if i == 0 { ",\"tiers\":[{\"inputTokensAbove\":" } else { ",{\"inputTokensAbove\":" }, t.input_tokens_above)
+        push_rates(mut out, ",\"input\":", t.input, t.output, t.cache_read, t.cache_write)
+        out.push_byte('}')
+    }
+    if c.tiers.len() > 0 { out.push_byte(']') }
+    out.push_byte('}')
+}
+
+priv fn push_rates(mut out: std.bytes.Bytes, lead: str, input: f64, output: f64, cache_read: f64, cache_write: f64) {
+    out.push_str(lead)
+    core.push_f64(mut out, input)
+    out.push_str(",\"output\":")
+    core.push_f64(mut out, output)
+    out.push_str(",\"cacheRead\":")
+    core.push_f64(mut out, cache_read)
+    out.push_str(",\"cacheWrite\":")
+    core.push_f64(mut out, cache_write)
+}
+
+/// Unlike the other types, `compat` shows a setting that has no value as `null`.
+pub fn Compat.write_json(c: Compat, mut out: std.bytes.Bytes) {
+    push_flag(mut out, "{", "supportsDeveloperRole", c.supports_developer_role)
+    push_flag(mut out, ",", "supportsReasoningEffort", c.supports_reasoning_effort)
+    push_flag(mut out, ",", "supportsUsageInStreaming", c.supports_usage_in_streaming)
+    push_flag(mut out, ",", "supportsFinishReason", c.supports_finish_reason)
+    push_flag(mut out, ",", "requiresReasoningContentOnAssistantMessages", c.requires_reasoning_content_on_assistant_messages)
+    push_name(mut out, "thinkingFormat", c.thinking_format)
+    push_name(mut out, "thinkingTokenBudgetField", c.thinking_token_budget_field)
+    push_name(mut out, "maxTokensField", c.max_tokens_field)
+    out.push_str(",\"vllmPriority\":")
+    if c.vllm_priority is .Some(n) { out.push_i64(n) } else { out.push_str("null") }
+    push_flag(mut out, ",", "supportsMaxOutputTokens", c.supports_max_output_tokens)
+    push_flag(mut out, ",", "forceAdaptiveThinking", c.force_adaptive_thinking)
+    push_flag(mut out, ",", "supportsTemperature", c.supports_temperature)
+    push_flag(mut out, ",", "supportsMidConvoEffort", c.supports_mid_convo_effort)
+    push_flag(mut out, ",", "allowEmptySignature", c.allow_empty_signature)
+    push_flag(mut out, ",", "sendSessionAffinityHeaders", c.send_session_affinity_headers)
+    push_name(mut out, "sessionAffinityFormat", c.session_affinity_format)
+    push_name(mut out, "promptCacheKeyMode", if c.prompt_cache_key_mode is .Some(mode) {
+        .Some(match mode {
+            .Auto => "auto"
+            .Enabled => "enabled"
+            .Disabled => "disabled"
+        })
+    } else { .None })
+    push_flag(mut out, ",", "requiresNonNullAssistantContent", c.requires_non_null_assistant_content)
+    push_flag(mut out, ",", "requiresToolsWithToolHistory", c.requires_tools_with_tool_history)
+    push_flag(mut out, ",", "supportsMessageThreads", c.supports_message_threads)
+    push_flag(mut out, ",", "supportsReasoningReplay", c.supports_reasoning_replay)
+    push_name(mut out, "thinkingConfig", c.thinking_config)
+    out.push_byte('}')
+}
+
+priv fn push_flag(mut out: std.bytes.Bytes, lead: str, key: str, value: Option<bool>) {
+    push_key(mut out, lead, key)
+    out.push_str(match value {
+        .Some(true) => "true"
+        .Some(false) => "false"
+        .None => "null"
+    })
+}
+
+priv fn push_name(mut out: std.bytes.Bytes, key: str, value: Option<str>) {
+    push_key(mut out, ",", key)
+    if value is .Some(text) { core.push_json_str(mut out, text) } else { out.push_str("null") }
+}
+
+/// Reads a model as the catalog, `models.json` and provider discovery write it.
+pub fn Model.from_json(v: core.Json) -> Model fails { Error } {
+    Model {
+        id: need_text(v, "id")?
+        name: if v.get("name") is .Some(x) { as_text(x)? } else { "" }
+        api: need_text(v, "api")?
+        provider: need_text(v, "provider")?
+        base_url: need_text(v, "baseUrl")?
+        reasoning: flag(v, "reasoning")?
+        input: if v.get("input") is .Some(x) { texts(x)? } else { ["text"] }
+        cost: if v.get("cost") is .Some(x) { ModelCost.from_json(x)? } else { ModelCost {} }
+        prompt_cache: if given(v, "promptCache") is .Some(x) { .Some(PromptCache.from_json(x)?) } else { .None }
+        context_window: if v.get("contextWindow") is .Some(x) { as_count(x)? } else { 128_000 }
+        max_tokens: if v.get("maxTokens") is .Some(x) { as_count(x)? } else { 16_384 }
+        compat: if given(v, "compat") is .Some(x) { Compat.from_json(x)? } else { Compat {} }
+        has_compat: given(v, "compat") is .Some(_)
+        thinking_level_map: level_map(v)?
+        headers: text_dict(v, "headers")?
+        sampling_params: params(v)?
+        sampling_params_by_thinking_level: params_by_level(v)?
+    }
+}
+
+priv fn texts(v: core.Json) -> Vec<str> fails { Error } {
+    let .Array(items) = v else { fail wrong_type(v, "a sequence") }
+    let out: Vec<str> = []
+    for item in items { out.push(as_text(item)?) }
+    out
+}
+
+priv fn as_members(v: core.Json) -> view core.JsonObject fails { Error } {
+    let .Object(o) = v else { fail wrong_type(v, "a map") }
+    o
+}
+
+priv fn text_dict(v: core.Json, key: str) -> Dict<str> fails { Error } {
+    let out = Dict.new<str>()
+    let .Some(x) = v.get(key) else { return out }
+    let o = as_members(x)?
+    for i in 0..o.len() {
+        let text = as_text(o.value_at(i))?
+        out.set(o.key_at(i), move text)
+    }
+    out
+}
+
+priv fn level_map(v: core.Json) -> Dict<Option<str>> fails { Error } {
+    let out = Dict.new<Option<str>>()
+    let .Some(x) = v.get("thinkingLevelMap") else { return out }
+    let o = as_members(x)?
+    for i in 0..o.len() {
+        let mapped = o.value_at(i)
+        out.set(o.key_at(i), if mapped.is_null() { .None } else { .Some(as_text(mapped)?) })
+    }
+    out
+}
+
+priv fn json_dict(x: core.Json) -> Dict<core.Json> fails { Error } {
+    let out = Dict.new<core.Json>()
+    let o = as_members(x)?
+    for i in 0..o.len() {
+        let k = o.key_at(i).to_owned()
+        out.set(k, o.value_at(i).to_owned())
+    }
+    out
+}
+
+priv fn params(v: core.Json) -> Dict<core.Json> fails { Error } {
+    if v.get("samplingParams") is .Some(x) { json_dict(x)? } else { Dict.new() }
+}
+
+priv fn params_by_level(v: core.Json) -> Dict<Dict<core.Json>> fails { Error } {
+    let out = Dict.new<Dict<core.Json>>()
+    let .Some(x) = v.get("samplingParamsByThinkingLevel") else { return out }
+    let o = as_members(x)?
+    for i in 0..o.len() { out.set(o.key_at(i), json_dict(o.value_at(i))?) }
+    out
+}
+
+pub fn ModelCost.from_json(v: core.Json) -> ModelCost fails { Error } {
+    let tiers: Vec<ModelCostTier> = []
+    if v.get("tiers") is .Some(x) {
+        let .Array(items) = x else { fail wrong_type(x, "a sequence") }
+        for t in items {
+            tiers.push(ModelCostTier {
+                input_tokens_above: need_count(t, "inputTokensAbove")?
+                input: need_number(t, "input")?
+                output: need_number(t, "output")?
+                cache_read: if t.get("cacheRead") is .Some(n) { as_number(n)? } else { 0.0 }
+                cache_write: if t.get("cacheWrite") is .Some(n) { as_number(n)? } else { 0.0 }
+            })
+        }
+    }
+    ModelCost {
+        input: need_number(v, "input")?
+        output: need_number(v, "output")?
+        cache_read: if v.get("cacheRead") is .Some(n) { as_number(n)? } else { 0.0 }
+        cache_write: if v.get("cacheWrite") is .Some(n) { as_number(n)? } else { 0.0 }
+        tiers: move tiers
+    }
+}
+
+pub fn PromptCache.from_json(v: core.Json) -> PromptCache fails { Error } {
+    PromptCache {
+        short: if given(v, "short") is .Some(n) { .Some(as_count(n)?) } else { .None }
+        long: if given(v, "long") is .Some(n) { .Some(as_count(n)?) } else { .None }
+    }
+}
+
+priv fn opt_flag(v: core.Json, key: str) -> Option<bool> fails { Error } {
+    if given(v, key) is .Some(x) { .Some(as_flag(x)?) } else { .None }
+}
+
+pub fn Compat.from_json(v: core.Json) -> Compat fails { Error } {
+    let mode: Option<PromptCacheKeyMode> = .None
+    if opt_text(v, "promptCacheKeyMode")? is .Some(text) {
+        mode = .Some(match text {
+            "auto" => .Auto
+            "enabled" => .Enabled
+            "disabled" => .Disabled
+            _ => fail Error { text: "unknown variant `$text`, expected one of `auto`, `enabled`, `disabled`" }
+        })
+    }
+    let priority: Option<i64> = .None
+    if given(v, "vllmPriority") is .Some(x) { priority = .Some(x.as_i64() ?? fail wrong_type(x, "i64")) }
+    Compat {
+        supports_developer_role: opt_flag(v, "supportsDeveloperRole")?
+        supports_reasoning_effort: opt_flag(v, "supportsReasoningEffort")?
+        supports_usage_in_streaming: opt_flag(v, "supportsUsageInStreaming")?
+        supports_finish_reason: opt_flag(v, "supportsFinishReason")?
+        requires_reasoning_content_on_assistant_messages: opt_flag(v, "requiresReasoningContentOnAssistantMessages")?
+        thinking_format: opt_text(v, "thinkingFormat")?
+        thinking_token_budget_field: opt_text(v, "thinkingTokenBudgetField")?
+        max_tokens_field: opt_text(v, "maxTokensField")?
+        vllm_priority: priority
+        supports_max_output_tokens: opt_flag(v, "supportsMaxOutputTokens")?
+        force_adaptive_thinking: opt_flag(v, "forceAdaptiveThinking")?
+        supports_temperature: opt_flag(v, "supportsTemperature")?
+        supports_mid_convo_effort: opt_flag(v, "supportsMidConvoEffort")?
+        allow_empty_signature: opt_flag(v, "allowEmptySignature")?
+        send_session_affinity_headers: opt_flag(v, "sendSessionAffinityHeaders")?
+        session_affinity_format: opt_text(v, "sessionAffinityFormat")?
+        prompt_cache_key_mode: mode
+        requires_non_null_assistant_content: opt_flag(v, "requiresNonNullAssistantContent")?
+        requires_tools_with_tool_history: opt_flag(v, "requiresToolsWithToolHistory")?
+        supports_message_threads: opt_flag(v, "supportsMessageThreads")?
+        supports_reasoning_replay: opt_flag(v, "supportsReasoningReplay")?
+        thinking_config: opt_text(v, "thinkingConfig")?
+    }
+}

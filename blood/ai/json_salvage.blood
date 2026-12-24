@@ -1,0 +1,157 @@
+/// Best-effort repair of the JSON text of streamed tool-call arguments.
+///
+/// A cut-off stream leaves an incomplete document. The repair closes open strings, arrays and
+/// objects, so that the user still sees a structured value. The agent loop never runs a tool call
+/// from a cut-off message.
+namespace ai
+
+/// Parses `input` as JSON and repairs a cut-off end if that is needed. Blank input is an empty
+/// object. `.None` means that the text cannot be salvaged.
+pub fn parse_salvage(input: str) -> Option<core.Json> {
+    let trimmed: view str = input.trim_view()
+    if trimmed.is_empty() { return .Some(core.Json.object()) }
+    if move (try core.parse_json(trimmed)).ok() is .Some(v) { return .Some(move v) }
+    let .Some(closed) = close_open(repair_strings(trimmed)) else { return .None }
+    (try core.parse_json(closed)).ok()
+}
+
+/// Parses the complete arguments of a finished tool call. Unlike [[parse_salvage]] it never keeps
+/// a cut-off prefix: text that is not a JSON object fails with the text that the model sent.
+pub fn parse_tool_arguments(input: str) -> core.Json fails { Error } {
+    let trimmed: view str = input.trim_view()
+    if trimmed.is_empty() { return core.Json.object() }
+    let v = try { core.parse_json(trimmed)? } catch { e => {
+        let repaired = repair_strings(trimmed)
+        if repaired == trimmed { fail Error { text: "$e\n\nReceived arguments:\n$input" } }
+        try { core.parse_json(repaired)? } catch { again => fail Error { text: "$again\n\nReceived arguments:\n$input" } }
+    } }
+    if !v.is_object() { fail Error { text: "Tool arguments must be a JSON object\n\nReceived arguments:\n$input" } }
+    v
+}
+
+/// Repairs string literals: escapes raw control characters, and doubles a backslash that does not
+/// start a valid escape, as in `\usepackage`.
+priv fn repair_strings(input: str) -> str {
+    let b: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    let in_string = false
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        i += 1
+        if !in_string {
+            in_string = c == '"'
+            out.push_byte(c)
+            continue
+        }
+        if c == '"' {
+            in_string = false
+            out.push_byte(c)
+        } else if c == '\\' {
+            let next: u8 = if i < b.len() { b[i] } else { 0 }
+            if next == 'u' {
+                let hex = i + 5 <= b.len()
+                if hex {
+                    for k in i + 1..i + 5 { if !std.text.is_ascii_hexdigit(b[k]) { hex = false } }
+                }
+                if hex {
+                    out.push_byte('\\')
+                    out.push_bytes(b[i..i + 5])
+                    i += 5
+                } else {
+                    out.push_str("\\\\")
+                }
+            } else if next == '"' || next == '\\' || next == '/' || next == 'b' || next == 'f' || next == 'n' || next == 'r' || next == 't' {
+                out.push_byte('\\')
+                out.push_byte(next)
+                i += 1
+            } else {
+                out.push_str("\\\\")
+            }
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < ' ' {
+            out.push_str("\\u00")
+            out.push_byte(std.enc.hex_digit_lower((c >> 4).to_u64()))
+            out.push_byte(std.enc.hex_digit_lower((c & 15).to_u64()))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.into_str() ?? ""
+}
+
+/// Closes what the text leaves open, or answers `.None` when a bracket closes the wrong thing.
+priv fn close_open(input: str) -> Option<str> {
+    let b: [u8] = input
+    let out = std.bytes.Bytes.with_capacity(b.len() + 8)
+    out.push_bytes(b)
+    let closers: Vec<u8> = []
+    let in_string = false
+    let escaped = false
+    for c in b {
+        if in_string {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+            } else if c == '"' {
+                in_string = false
+            }
+            continue
+        }
+        match c {
+            '"' => { in_string = true }
+            '{' => closers.push('}')
+            '[' => closers.push(']')
+            '}' | ']' => {
+                if closers.len() == 0 || closers[closers.len() - 1] != c { return .None }
+                closers.truncate(closers.len() - 1)
+            }
+            _ => {}
+        }
+    }
+    if in_string {
+        if escaped { out.truncate(out.len() - 1) }
+        out.push_byte('"')
+    }
+    let text = out.into_str() ?? ""
+    // Drop what waits for a value: a last comma, or a key whose value never arrived.
+    while true {
+        let t: view str = text.trim_end_view()
+        let keep = t.len()
+        if t.ends_with(",") {
+            keep -= 1
+        } else if t.ends_with(":") {
+            let head: view str = t[..t.len() - 1]
+            keep = trailing_string(head.trim_end_view()) ?? t.len() - 1
+        } else {
+            break
+        }
+        text = text[..keep].clone()
+    }
+    while (try closers.pop()).ok() is .Some(close) { text.push(if close == '}' { "}" } else { "]" }) }
+    .Some(text)
+}
+
+/// Where the text before a string literal at the end of `s` ends, or `.None` without one.
+priv fn trailing_string(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() < 2 || b[b.len() - 1] != '"' { return .None }
+    let i = b.len() - 1
+    while i > 0 {
+        i -= 1
+        if b[i] != '"' { continue }
+        let backslashes: u64 = 0
+        while i > backslashes && b[i - 1 - backslashes] == '\\' { backslashes += 1 }
+        if backslashes % 2 == 0 {
+            let head: view str = s[..i]
+            return .Some(head.trim_end_view().len())
+        }
+    }
+    .None
+}

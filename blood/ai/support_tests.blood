@@ -1,0 +1,47 @@
+/// Helpers that the tests of this package share.
+namespace ai
+
+priv fn json(text: str) -> core.Json { core.parse_json(text) ?? .Null }
+
+/// The value at a dotted path such as `messages.0.role`, or `null`.
+priv fn pick(v: core.Json, path: str) -> core.Json {
+    let at = v.clone()
+    for part in path.split(".") {
+        let next: core.Json = if at.is_array() {
+            if at.at(std.num.parse_u64(part) ?? 0) is .Some(x) { x.to_owned() } else { .Null }
+        } else {
+            if at.get(part) is .Some(x) { x.to_owned() } else { .Null }
+        }
+        at = move next
+    }
+    at
+}
+
+priv fn pick_str(v: core.Json, path: str) -> str { pick(v, path).text().to_owned() }
+
+priv fn test_model(api: str, provider: str) -> Model {
+    Model { id: "model", name: "Model", api: api.clone(), provider: provider.clone(), base_url: "https://example.invalid" }
+}
+
+/// A finished message without content, stamped at zero.
+priv fn reply_from(model: Model) -> AssistantMessage {
+    AssistantMessage { api: model.api.clone(), provider: model.provider.clone(), model: model.id.clone(), timestamp: 0 }
+}
+
+/// One line for each event, for comparing sequences.
+priv fn event_line(e: Event) -> str {
+    match e {
+        .Start(_) => "start"
+        .TextStart(i) => "text+ $i"
+        .TextDelta { index, delta } => "text $index $delta"
+        .TextEnd { index, content } => "text- $index $content"
+        .ThinkingStart(i) => "think+ $i"
+        .ThinkingDelta { index, delta } => "think $index $delta"
+        .ThinkingEnd { index, content } => "think- $index $content"
+        .ToolCallStart { index, call } => "call+ $index ${call.name}"
+        .ToolCallDelta { index, delta } => "call $index $delta"
+        .ToolCallEnd { index, call } => "call- $index ${call.arguments.dump()}"
+        .Done { reason, .. } => "done ${reason.as_str()}"
+        .Error { reason, message } => "error ${reason.as_str()} ${message.error_message ?? ""}"
+    }
+}

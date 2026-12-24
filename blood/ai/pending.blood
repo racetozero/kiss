@@ -1,0 +1,41 @@
+/// The parts of the layer that are not ported yet. Each function has its final signature, so its
+/// author replaces the body and changes no caller.
+namespace ai
+
+priv fn not_ported(model: Model, emit: Event -> ()) -> AssistantMessage needs { Io } {
+    Builder.new(model).fail("the ${model.api} API is not ported to this build yet. Choose a model with another API, or use the Rust build of kiss", false, model, emit)
+}
+
+priv fn stream_bedrock(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
+    not_ported(model, emit)
+}
+
+priv fn stream_cursor(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
+    not_ported(model, emit)
+}
+
+/// OpenAI Responses, for OpenAI, Azure OpenAI and ChatGPT Codex.
+priv fn stream_responses(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
+    not_ported(model, emit)
+}
+
+/// Google Generative AI and Vertex AI.
+priv fn stream_google(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
+    not_ported(model, emit)
+}
+
+priv fn stream_google_interactions(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
+    not_ported(model, emit)
+}
+
+priv fn stream_pi_messages(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
+    not_ported(model, emit)
+}
+
+priv fn stream_anthropic(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
+    not_ported(model, emit)
+}
+
+priv fn stream_completions(client: Client, model: Model, context: Context, options: StreamOptions, emit: Event -> ()) -> AssistantMessage needs { Io } {
+    not_ported(model, emit)
+}
