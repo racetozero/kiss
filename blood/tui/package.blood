@@ -1,0 +1,9 @@
+/// The terminal UI library: components render to styled lines, and a differential renderer paints
+/// only the rows that changed. The counterpart of the Rust crate `kiss-tui`.
+Package {
+    name: "tui"
+    deps: [Dep { name: "core" }]
+    caps: [.Fs, .Stdio, .Env]
+    test_caps: [.Fs, .Stdio, .Env]
+    ffi: Ffi { symbols: ["tcgetattr", "tcsetattr", "cfmakeraw", "getpid"] }
+}

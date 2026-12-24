@@ -1,0 +1,145 @@
+/// Subsequence matcher for `@file` and `/command` completion.
+namespace tui
+
+/// A query that is lowercased and split once, to score many candidates.
+pub struct PreparedFuzzyQuery {
+    priv chars: Vec<u32>
+    priv ascii: bool
+    /// Length of the query's leading run of two or more ASCII letters or digits (`opus` in
+    /// `opus55`), else of the whole query.
+    priv anchor: u64
+}
+
+pub fn PreparedFuzzyQuery.new(query: str) -> PreparedFuzzyQuery {
+    let lower = lower_text(query)
+    let b: [u8] = lower
+    let chars: Vec<u32> = Vec.with_capacity(b.len())
+    let at: u64 = 0
+    while at < b.len() {
+        chars.push(decode(b, at))
+        at += utf8_size(b[at])
+    }
+    let letters: u64 = 0
+    while letters < chars.len() && chars[letters] >= 'a' && chars[letters] <= 'z' { letters += 1 }
+    let digits: u64 = 0
+    while digits < chars.len() && chars[digits] >= '0' && chars[digits] <= '9' { digits += 1 }
+    let anchor = if letters >= 2 { letters } else if digits >= 2 { digits } else { chars.len() }
+    PreparedFuzzyQuery { chars: move chars, ascii: std.bytes.is_ascii(query), anchor }
+}
+
+/// Scores one candidate: higher is better, `.None` is no match. Two ASCII texts allocate nothing.
+pub fn PreparedFuzzyQuery.score(q: PreparedFuzzyQuery, candidate: str) -> Option<i64> {
+    let b: [u8] = candidate
+    if q.ascii && std.bytes.is_ascii(b) { return best_alignment(q.chars, b, q.anchor) }
+    let folded: Vec<u32> = Vec.with_capacity(b.len())
+    let at: u64 = 0
+    while at < b.len() {
+        push_lower(decode(b, at), mut folded)
+        at += utf8_size(b[at])
+    }
+    best_alignment(q.chars, folded.view_of(), q.anchor)
+}
+
+/// The letters and digits of an ASCII query, to skip candidates that miss one.
+pub fn PreparedFuzzyQuery.required_ascii_mask(q: PreparedFuzzyQuery) -> Option<u64> {
+    if !q.ascii { return .None }
+    let mask: u64 = 0
+    for c in q.chars {
+        if c >= 'a' && c <= 'z' { mask |= 1 << (c - 'a').to_u64() }
+        if c >= '0' && c <= '9' { mask |= 1 << (26 + c - '0').to_u64() }
+    }
+    .Some(mask)
+}
+
+/// One element of a candidate: a byte of ASCII text or a lowercase character.
+priv trait Letter { fn lower(x: Self) -> u32 }
+priv impl Letter for u8 {
+    @inline
+    fn lower(x: Self) -> u32 { std.text.ascii_lower(x).to_u32() }
+}
+priv impl Letter for u32 {
+    @inline
+    fn lower(x: Self) -> u32 { x }
+}
+
+/// The greedy alignment can scatter the query over an earlier, unrelated part of the candidate
+/// (`opus` in `openrouter/...`, or `opus55` that takes `o` and `p` from `anthropic`), so this also
+/// aligns from each occurrence of the anchor and keeps the best alignment. Every contiguous
+/// occurrence of the query starts with the anchor.
+priv fn best_alignment<T: Letter + Copy>(query: [u32], candidate: [T], anchor: u64) -> Option<i64> {
+    if query.len() == 0 { return .Some(0) }
+    let best = greedy_from(query, candidate, 0)
+    let start: u64 = 1
+    while start + anchor <= candidate.len() {
+        let same: u64 = 0
+        while same < anchor && candidate[start + same].lower() == query[same] { same += 1 }
+        if same == anchor {
+            if greedy_from(query, candidate, start) is .Some(score) {
+                if !(best is .Some(b) && b >= score) { best = .Some(score) }
+            }
+        }
+        start += 1
+    }
+    let .Some(score) = best else { return .None }
+    // Prefer shorter candidates.
+    .Some(score - candidate.len().to_i64() / 8)
+}
+
+priv fn greedy_from<T: Letter + Copy>(query: [u32], candidate: [T], start: u64) -> Option<i64> {
+    let score: i64 = 0
+    let next: u64 = 0
+    // Outside the text, no character is a word boundary and none is consecutive.
+    let previous: u32 = if start > 0 { candidate[start - 1].lower() } else { 'x' }
+    let last_match = std.u64.MAX - 1
+    for i in start..candidate.len() {
+        let item = candidate[i].lower()
+        if next < query.len() && item == query[next] {
+            score += 1
+            if i == 0 {
+                score += 8
+            } else if previous == '/' || previous == '_' || previous == '-' || previous == '.' || previous == ' ' {
+                score += 6
+            }
+            if i == last_match + 1 { score += 4 }
+            last_match = i
+            next += 1
+        }
+        previous = item
+    }
+    if next == query.len() { .Some(score) } else { .None }
+}
+
+/// Scores `candidate` against `query`, with bonuses for prefix, word-boundary and consecutive
+/// matches. Higher is better; `.None` is no match.
+pub fn fuzzy_score(query: str, candidate: str) -> Option<i64> { PreparedFuzzyQuery.new(query).score(candidate) }
+
+@derive(Copy)
+priv struct Ranked { index: u64, len: u64, score: i64 }
+
+/// The positions of the candidates that match `query`, best match first. Equal scores prefer the
+/// shorter candidate, then the earlier one.
+pub fn fuzzy_rank(query: str, candidates: [str]) -> Vec<u64> {
+    let r = Ranking.new(query)
+    for c in candidates { r.add(c) }
+    r.finish()
+}
+
+/// [[fuzzy_rank]] for candidates that are not in one list.
+pub struct Ranking {
+    priv query: PreparedFuzzyQuery
+    priv seen: u64 = 0
+    priv found: Vec<Ranked>
+}
+
+pub fn Ranking.new(query: str) -> Ranking { Ranking { query: PreparedFuzzyQuery.new(query), found: [] } }
+
+pub fn Ranking.add(mut r: Ranking, candidate: str) {
+    if r.query.score(candidate) is .Some(score) { r.found.push(Ranked { index: r.seen, len: candidate.len(), score }) }
+    r.seen += 1
+}
+
+pub fn Ranking.finish(move r: Ranking) -> Vec<u64> {
+    let found = move r.found
+    found.sort_by { a, b => if a.score != b.score { b.score.cmp(a.score) } else { a.len.cmp(b.len) } }
+    [x.index for x in found]
+}

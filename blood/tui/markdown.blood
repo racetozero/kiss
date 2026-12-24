@@ -1,0 +1,834 @@
+/// Terminal Markdown renderer: text in, lines out, so a partial document renders at any time. The
+/// streaming cache keeps the finished blocks of a growing document.
+namespace tui
+
+priv const MAX_HIGHLIGHT_BYTES: u64 = 524_288
+priv const MAX_HIGHLIGHT_LINES: u64 = 10_000
+priv const MAX_HIGHLIGHT_LINE_BYTES: u64 = 4_096
+priv const MIN_COLUMN: u64 = 3
+/// A grid row taller than this reads worse than a `Header: value` record.
+priv const MAX_ROW_LINES: u64 = 4
+
+@derive(Copy, Eq, Show)
+pub enum MermaidMode {
+    Off
+    Final
+    Streaming
+}
+
+/// The escape codes of the theme colors that Markdown uses.
+priv struct Codes {
+    accent: str
+    border: str
+    code: str
+    dim: str
+    heading: str
+    link: str
+    quote: str
+    warning: str
+}
+
+pub struct MarkdownRenderer {
+    priv codes: Codes
+    priv light: bool
+    priv highlighter: highlight.Engine
+    pub code_indent: str = "  "
+    /// The local date in days from 1970-01-01, where a Gantt chart without a start date starts.
+    pub today: Option<i64> = .None
+}
+
+pub fn MarkdownRenderer.new(theme: Theme) -> MarkdownRenderer {
+    let codes = Codes {
+        accent: theme.color("accent").fg_code(),
+        border: theme.color("border").fg_code(),
+        code: theme.color("mdCode").fg_code(),
+        dim: theme.color("dim").fg_code(),
+        heading: theme.color("mdHeading").fg_code(),
+        link: theme.color("mdLink").fg_code(),
+        quote: theme.color("mdQuote").fg_code(),
+        warning: theme.color("warning").fg_code(),
+    }
+    MarkdownRenderer { codes: move codes, highlighter: highlight.Engine.new(), light: std.text.lower(theme.name) == "light" }
+}
+
+priv const DEFAULT_FG: str = "\u{1b}[39m"
+priv const BOLD: str = "\u{1b}[1m"
+priv const BOLD_OFF: str = "\u{1b}[22m"
+
+/// Text in a color, and the terminal's own color after it.
+priv fn colored(code: str, text: str) -> str {
+    let out: str = std.text.with_capacity(code.len() + text.len() + 5)
+    out.push(code)
+    out.push(text)
+    out.push(DEFAULT_FG)
+    out
+}
+
+/// The state of one render.
+priv struct Page {
+    out: Vec<str>
+    /// The text of the open block, with its styles.
+    line: str = ""
+    /// Whether `line` has an `http://` or `https://` outside a link.
+    has_url: bool = false
+    /// The codes of the open styles, outermost first.
+    styles: Vec<str>
+    /// For each open link, whether the terminal knows it.
+    links: Vec<bool>
+    /// For each open list, the next number, or `NOWHERE` for bullets.
+    lists: Vec<u64>
+    quotes: u64 = 0
+    heading: bool = false
+    width: u64
+}
+
+/// Renders a complete document.
+pub fn MarkdownRenderer.render(mut r: MarkdownRenderer, markdown: str, width: u64) -> Vec<str> {
+    r.render_with_state(markdown, width, false, .Streaming)
+}
+
+pub fn MarkdownRenderer.render_with_state(mut r: MarkdownRenderer, markdown: str, width: u64, streaming: bool, mermaid: MermaidMode) -> Vec<str> {
+    if markdown.contains("$") { r.render_blocks(escape_currency(markdown), width, streaming, mermaid) } else { r.render_blocks(markdown, width, streaming, mermaid) }
+}
+
+/// Escapes the opening `$` of inline math whose closing `$` is before a digit, as in
+/// `a **$10 cap**, but only **$1**`. Pandoc reads such dollars as currency; the parser pairs them as
+/// math and mangles the text between. Each escape frees the closing `$` to pair again, so this
+/// parses until none is left.
+priv fn escape_currency(markdown: str) -> str {
+    let s = markdown.clone()
+    while true {
+        let opener = NOWHERE
+        let p = Cmark.new(s)
+        let b: [u8] = s
+        while p.next(s) is .Some(event) {
+            let node = event.node
+            if node.kind is .Math && !node.a && node.end < b.len() && is_digit(b[node.end]) {
+                opener = node.start
+                break
+            }
+        }
+        if opener == NOWHERE { break }
+        s = "${s[0..opener]}\\${s[opener..]}"
+    }
+    s
+}
+
+priv fn MarkdownRenderer.render_blocks(mut r: MarkdownRenderer, s: str, width: u64, streaming: bool, mermaid: MermaidMode) -> Vec<str> {
+    let p = Cmark.new(s)
+    let page = Page { out: [], styles: [], links: [], lists: [], width }
+    // The open code block and the open table.
+    let in_code = false
+    let code: str = ""
+    let language: str = ""
+    let in_table = false
+    let row: Vec<str> = []
+    let rows: Vec<Vec<str>> = []
+    let columns: Vec<Alignment> = []
+
+    while p.next(s) is .Some(event) {
+        let node = event.node
+        if event.step is .Start {
+            match node.kind {
+                .Heading => {
+                    r.flush(mut page)
+                    page.gap()
+                    page.heading = true
+                }
+                .Paragraph => if !in_table { page.gap() }
+                .Strong => page.open_style(BOLD)
+                .Emphasis => page.open_style("\u{1b}[3m")
+                .Strikethrough => page.open_style("\u{1b}[9m")
+                .FencedCode | .IndentedCode => {
+                    r.flush(mut page)
+                    page.gap()
+                    in_code = true
+                    code.clear()
+                    language.clear()
+                    if node.kind is .FencedCode {
+                        let info = p.texts[node.n]
+                        let at: u64 = 0
+                        let word = next_word(info, mut at)
+                        language = std.text.ascii_lower_str(info[word.0..word.1].clone())
+                    }
+                }
+                .List => {
+                    if page.lists.is_empty() { page.gap() }
+                    page.lists.push(if node.c == '.' || node.c == ')' { node.n } else { NOWHERE })
+                }
+                .Item => {
+                    r.flush(mut page)
+                    let depth = page.lists.len()
+                    push_spaces(mut page.line, 2 * (depth - 1))
+                    page.line.push(r.codes.accent)
+                    let number = page.lists[depth - 1]
+                    if number == NOWHERE {
+                        page.line.push("• ")
+                    } else {
+                        page.line.push("$number. ")
+                        page.lists[depth - 1] = number + 1
+                    }
+                    page.line.push(DEFAULT_FG)
+                }
+                .Quote => {
+                    r.flush(mut page)
+                    page.quotes += 1
+                }
+                .Link => {
+                    let target = p.links[node.n].url
+                    let known = is_web_link(target)
+                    if known {
+                        page.line.push("\u{1b}]8;;")
+                        page.line.push(target)
+                        page.line.push("\u{1b}\\")
+                    }
+                    page.line.push(r.codes.link)
+                    page.open_style("\u{1b}[4m")
+                    page.links.push(known)
+                }
+                .Table => {
+                    r.flush(mut page)
+                    page.gap()
+                    in_table = true
+                    rows.clear()
+                    columns = p.columns[node.n].clone()
+                }
+                .TableRow | .TableHead => row.clear()
+                .TableCell => {
+                    page.line.clear()
+                    page.has_url = false
+                }
+                _ => {}
+            }
+        } else if event.step is .End {
+            match node.kind {
+                .Heading => {
+                    let text = r.linked(page, true)
+                    page.out.push("${r.codes.heading}$BOLD${"######"[0..node.n]} $text$BOLD_OFF$DEFAULT_FG")
+                    page.line.clear()
+                    page.has_url = false
+                    page.heading = false
+                }
+                .Strong | .Emphasis | .Strikethrough => {
+                    let _ = page.styles.try_pop()
+                    page.line.push("\u{1b}[22m\u{1b}[23m\u{1b}[29m")
+                    page.reopen_styles()
+                }
+                .FencedCode | .IndentedCode => {
+                    in_code = false
+                    r.code_block(mut page.out, code, language, width, streaming, mermaid, true)
+                }
+                .List => {
+                    r.flush(mut page)
+                    let _ = page.lists.try_pop()
+                }
+                .Quote => {
+                    r.flush(mut page)
+                    page.quotes -= 1
+                }
+                .Link => {
+                    let _ = page.styles.try_pop()
+                    page.line.push("\u{1b}[24m\u{1b}[39m")
+                    if page.links.try_pop() ?? false { page.line.push("\u{1b}]8;;\u{1b}\\") }
+                    if page.heading { page.line.push(r.codes.heading) }
+                }
+                .TableCell => {
+                    row.push(r.linked(page, false))
+                    page.line.clear()
+                    page.has_url = false
+                }
+                .TableRow | .TableHead => rows.push(std.mem.replace(mut row, []))
+                .Table => {
+                    in_table = false
+                    r.table(mut page.out, rows, columns, width)
+                    rows.clear()
+                }
+                .Paragraph | .Item => r.flush(mut page)
+                _ => {}
+            }
+        } else {
+            match node.kind {
+                .Text => if in_code { code.push(s[node.start..node.end]) } else { page.text(s[node.start..node.end]) }
+                // Spaces that are left of a tab in an HTML block show, as in the Rust renderer.
+                .Spaces => if in_code { push_spaces(mut code, node.n) } else { push_spaces(mut page.line, node.n) }
+                .Entity => page.text(p.texts[node.n])
+                .Backslash => page.line.push("\\")
+                .Code => {
+                    page.line.push(r.codes.code)
+                    page.line.push("`")
+                    page.line.push(p.texts[node.n])
+                    page.line.push("`")
+                    page.line.push(DEFAULT_FG)
+                    page.reopen_styles()
+                }
+                .Math => {
+                    let source = p.texts[node.n]
+                    if !node.a {
+                        if diagrams.latex(source, false) is .Some(text) { page.line.push(colored(r.codes.code, text)) } else { page.line.push("$$$source$$") }
+                        continue
+                    }
+                    r.flush(mut page)
+                    if diagrams.latex(source, true) is .Some(text) {
+                        let lines = text.split("\n")
+                        let widest: u64 = 0
+                        for line in lines { widest = std.num.max(widest, display_width(line)) }
+                        if widest <= width {
+                            for line in lines { page.out.push(colored(r.codes.code, line)) }
+                            continue
+                        }
+                    }
+                    page.out.push(colored(r.codes.code, "$$$$$source$$$$"))
+                }
+                .SoftBreak => page.line.push(" ")
+                .HardBreak => r.flush(mut page)
+                .Rule => {
+                    r.flush(mut page)
+                    page.out.push(colored(r.codes.dim, "─".repeat(std.num.min(width, 40))))
+                }
+                _ => {}
+            }
+        }
+    }
+    r.flush(mut page)
+    if in_code && !code.is_empty() { r.code_block(mut page.out, code, language, width, streaming, mermaid, false) }
+    let blank: u64 = 0
+    while blank < page.out.len() && page.out[blank].is_empty() { blank += 1 }
+    page.out.drop_front(blank)
+    move page.out
+}
+
+/// A blank line before the next block.
+priv fn Page.gap(mut page: Page) { if !page.out.is_empty() { page.out.push("") } }
+
+priv fn Page.open_style(mut page: Page, code: str) {
+    page.line.push(code)
+    page.styles.push(code.clone())
+}
+
+priv fn Page.reopen_styles(mut page: Page) { for style in page.styles { page.line.push(style) } }
+
+priv fn Page.text(mut page: Page, text: str) {
+    if page.links.is_empty() && !page.has_url && has_web_prefix(text) { page.has_url = true }
+    page.line.push(text)
+}
+
+/// The open text, with its bare URLs as links.
+priv fn MarkdownRenderer.linked(r: MarkdownRenderer, page: Page, heading: bool) -> str {
+    if page.has_url { r.link_bare_urls(page.line, heading) } else { page.line.clone() }
+}
+
+/// Wraps the open text into lines.
+priv fn MarkdownRenderer.flush(r: MarkdownRenderer, mut page: Page) {
+    if page.line.is_empty() { return }
+    let text = if page.has_url { r.link_bare_urls(page.line, false) } else { std.mem.replace(mut page.line, "") }
+    page.line.clear()
+    page.has_url = false
+    let indent = 2 * page.quotes
+    let width = std.num.max(if page.width > indent { page.width - indent } else { 0 }, 10)
+    let first = page.out.len()
+    wrap_text_into(text, width, mut page.out)
+    if page.quotes == 0 { return }
+    let prefix = colored(r.codes.quote, "│ ".repeat(page.quotes))
+    for i in first..page.out.len() { page.out[i] = "$prefix${page.out[i]}" }
+}
+
+// Code.
+
+priv fn MarkdownRenderer.code_block(mut r: MarkdownRenderer, mut out: Vec<str>, source: str, language: str, width: u64, streaming: bool, mermaid: MermaidMode, complete: bool) {
+    let end = source.len()
+    while end > 0 && source.byte(end - 1) == '\n' { end -= 1 }
+    let drawn = language == "mermaid" && !(mermaid is .Off) && (!streaming || mermaid is .Streaming)
+    if !drawn {
+        if complete && !language.is_empty() && can_highlight(source) {
+            let theme: highlight.ThemeName = if r.light { .CatppuccinLatte } else { .CatppuccinMocha }
+            if r.highlighter.highlight_block(source[0..end], language, theme) is .Some(lines) {
+                for line in lines { out.push("${r.code_indent}$line") }
+                return
+            }
+        }
+        r.plain_code(mut out, source[0..end])
+        return
+    }
+
+    let indent = r.code_indent.len()
+    let inner = std.num.max(if width > indent { width - indent } else { 0 }, 10)
+    let notice: str = ""
+    match diagrams.draw_mermaid(source, inner, complete, r.today) {
+        .Drawn(text) => if !text.is_empty() {
+            r.plain_code(mut out, text)
+            return
+        }
+        .TooWide(needed) => notice.push("Mermaid diagram needs $needed columns, but only $inner are available. Widen the terminal to see the diagram.")
+        .Failed(why) => notice.push("Mermaid diagram not rendered: $why. The source is shown above. Fix the diagram syntax, or set Mermaid rendering to \"off\" in /settings to show Mermaid blocks as code.")
+    }
+    r.plain_code(mut out, source[0..end])
+    // An unfinished diagram is often invalid, so it keeps its source without a notice.
+    if notice.is_empty() || streaming || !complete { return }
+    for line in wrap_text(notice, inner) { out.push("${r.code_indent}${colored(r.codes.warning, line)}") }
+}
+
+/// Every line of `text` in the code color.
+priv fn MarkdownRenderer.plain_code(r: MarkdownRenderer, mut out: Vec<str>, text: str) {
+    let b: [u8] = text
+    let from: u64 = 0
+    while true {
+        let end = b.find_byte(from, b.len(), '\n')
+        let line: str = std.text.with_capacity(r.code_indent.len() + r.codes.code.len() + end - from + 5)
+        line.push(r.code_indent)
+        line.push(r.codes.code)
+        line.push(text[from..end])
+        line.push(DEFAULT_FG)
+        out.push(move line)
+        if end == b.len() { return }
+        from = end + 1
+    }
+}
+
+/// Whether `source` is small enough to highlight on every render.
+priv fn can_highlight(source: str) -> bool {
+    let b: [u8] = source
+    if b.len() > MAX_HIGHLIGHT_BYTES { return false }
+    let lines: u64 = 0
+    let from: u64 = 0
+    while from < b.len() {
+        let end = b.find_byte(from, b.len(), '\n')
+        if end - from > MAX_HIGHLIGHT_LINE_BYTES { return false }
+        lines += 1
+        from = end + 1
+    }
+    lines <= MAX_HIGHLIGHT_LINES
+}
+
+// Tables.
+
+/// Draws a boxed grid in the style of Claude Code: bold centered headers, the column alignment of
+/// the delimiter row, and a rule between body rows. A grid that cannot fit, or whose rows wrap
+/// taller than [[MAX_ROW_LINES]], becomes one `Header: value` record for each row.
+priv fn MarkdownRenderer.table(r: MarkdownRenderer, mut out: Vec<str>, rows: Vec<Vec<str>>, alignments: Vec<Alignment>, width: u64) {
+    let cols: u64 = 0
+    for row in rows { cols = std.num.max(cols, row.len()) }
+    if cols == 0 { return }
+    let widths = column_widths(rows, cols, width)
+    if widths.is_empty() {
+        r.table_records(mut out, rows, cols, width)
+        return
+    }
+    let wrapped: Vec<Vec<Vec<str>>> = []
+    for row in rows {
+        let cells: Vec<Vec<str>> = []
+        for column in 0..cols {
+            let lines = if column < row.len() { wrap_text(row[column], widths[column]) } else { wrap_text("", 1) }
+            if lines.len() > MAX_ROW_LINES {
+                r.table_records(mut out, rows, cols, width)
+                return
+            }
+            cells.push(move lines)
+        }
+        wrapped.push(move cells)
+    }
+
+    let side = colored(r.codes.border, "│")
+    let middle = r.table_rule(widths, "├", "┼", "┤")
+    out.push(r.table_rule(widths, "┌", "┬", "┐"))
+    for index in 0..wrapped.len() {
+        if index > 0 { out.push(middle.clone()) }
+        let height: u64 = 1
+        for cell in wrapped[index] { height = std.num.max(height, cell.len()) }
+        for at in 0..height {
+            let line = side.clone()
+            for column in 0..cols {
+                let cell = wrapped[index][column]
+                let offset = (height - cell.len()) / 2
+                let inside = at >= offset && at - offset < cell.len()
+                let text: view str = if inside { cell[at - offset] } else { "" }
+                let used = display_width(text)
+                let pad = if widths[column] > used { widths[column] - used } else { 0 }
+                let alignment: Alignment = if index == 0 { .Center } else if column < alignments.len() { alignments[column] } else { .None }
+                let left = match alignment { .Center => pad / 2, .Right => pad, _ => 0 }
+                push_spaces(mut line, left + 1)
+                if index == 0 && !text.is_empty() {
+                    line.push(BOLD)
+                    line.push(text)
+                    line.push(BOLD_OFF)
+                } else {
+                    line.push(text)
+                }
+                // Wrapped rows keep their styles open; close them before the border.
+                if text.contains("\u{1b}") { line.push("\u{1b}[0m") }
+                push_spaces(mut line, pad - left + 1)
+                line.push(side)
+            }
+            out.push(move line)
+        }
+    }
+    out.push(r.table_rule(widths, "└", "┴", "┘"))
+}
+
+priv fn MarkdownRenderer.table_rule(r: MarkdownRenderer, widths: Vec<u64>, left: str, cross: str, right: str) -> str {
+    let line = r.codes.border.clone()
+    line.push(left)
+    for column in 0..widths.len() {
+        for _ in 0..widths[column] + 2 { line.push("─") }
+        line.push(if column + 1 < widths.len() { cross } else { right })
+    }
+    line.push(DEFAULT_FG)
+    line
+}
+
+/// The width of each column, or `[]` when no readable grid fits.
+priv fn column_widths(rows: Vec<Vec<str>>, cols: u64, width: u64) -> Vec<u64> {
+    let minimum = Vec.filled(cols, MIN_COLUMN)
+    let ideal = Vec.filled(cols, MIN_COLUMN)
+    for row in rows {
+        for column in 0..row.len() {
+            let plain = strip_ansi(row[column])
+            ideal[column] = std.num.max(ideal[column], display_width(plain))
+            let at: u64 = 0
+            while at < plain.len() {
+                let word = next_word(plain, mut at)
+                minimum[column] = std.num.max(minimum[column], text_width(plain[word.0..word.1]))
+            }
+        }
+    }
+    // `│ a │ b │` costs one border plus a space, a border and a space for each column.
+    let frame = 1 + 3 * cols
+    let available = if width > frame { width - frame } else { 0 }
+    let total_minimum: u64 = 0
+    let total_ideal: u64 = 0
+    for column in 0..cols {
+        total_minimum += minimum[column]
+        total_ideal += ideal[column]
+    }
+    if total_ideal <= available { return ideal }
+    if total_minimum > available {
+        // Words must break. Scale the minimums down; rows that become too tall make records.
+        let total: u64 = 0
+        for column in 0..cols {
+            minimum[column] = std.num.max(minimum[column] * available / total_minimum, MIN_COLUMN)
+            total += minimum[column]
+        }
+        return if total > available { [] } else { minimum }
+    }
+    // Every column gets its longest word. The rest of the space follows what each column lacks, so
+    // prose columns grow before short ones.
+    let extra = available - total_minimum
+    let lacking = total_ideal - total_minimum
+    let left = available
+    let widths: Vec<u64> = []
+    for column in 0..cols {
+        let w = minimum[column] + (ideal[column] - minimum[column]) * extra / lacking
+        widths.push(w)
+        left -= w
+    }
+    let order: Vec<u64> = [column for column in 0..cols]
+    order.sort_by { a, b => (ideal[b] - widths[b]).cmp(ideal[a] - widths[a]) }
+    for column in order {
+        if left == 0 { break }
+        if widths[column] < ideal[column] {
+            widths[column] += 1
+            left -= 1
+        }
+    }
+    widths
+}
+
+/// Shows each body row as `Header: value` lines, for a terminal too narrow for a readable grid.
+priv fn MarkdownRenderer.table_records(r: MarkdownRenderer, mut out: Vec<str>, rows: Vec<Vec<str>>, cols: u64, full_width: u64) {
+    let width = std.num.max(full_width, 1)
+    let labels: Vec<str> = []
+    for column in 0..cols {
+        let label = if column < rows[0].len() { strip_ansi(rows[0][column]) } else { "" }
+        let at: u64 = 0
+        let start = next_word(label, mut at).0
+        let end = trimmed_end(label, start, label.len())
+        labels.push(if start == end { "Column ${column + 1}" } else { label[start..end].clone() })
+    }
+    if rows.len() == 1 {
+        for label in labels { wrap_text_into("$BOLD$label$BOLD_OFF", width, mut out) }
+        return
+    }
+    let indent: str = if width > 2 { "  " } else { "" }
+    for index in 1..rows.len() {
+        if index > 1 { out.push(colored(r.codes.border, "─".repeat(std.num.min(width, 40)))) }
+        for column in 0..cols {
+            let value: view str = if column < rows[index].len() { rows[index][column] } else { "" }
+            let lines = wrap_text("$BOLD${labels[column]}:$BOLD_OFF $value", width)
+            out.push(lines[0].clone())
+            // The other lines wrap again, inside an indent.
+            let rest: str = ""
+            for i in 1..lines.len() {
+                if i > 1 { rest.push(" ") }
+                rest.push(lines[i])
+            }
+            if rest.is_empty() { continue }
+            for line in wrap_text(rest, width - indent.len()) { out.push("$indent$line") }
+        }
+    }
+}
+
+// Bare URLs.
+
+priv fn has_web_prefix(text: [u8]) -> bool {
+    let at = text.find_byte(0, text.len(), ':')
+    while at < text.len() {
+        if at + 2 < text.len() && text[at + 1] == '/' && text[at + 2] == '/' {
+            if (at >= 4 && starts_with_tag(text, at - 4, "http")) || (at >= 5 && starts_with_tag(text, at - 5, "https")) { return true }
+        }
+        at = text.find_byte(at + 1, text.len(), ':')
+    }
+    false
+}
+
+/// `styled` with a terminal link around each bare URL that is not in a link yet.
+priv fn MarkdownRenderer.link_bare_urls(r: MarkdownRenderer, styled: str, heading: bool) -> str {
+    let b: [u8] = styled
+    // The text without its escape sequences, and for each byte its offset in `styled`.
+    let plain: str = std.text.with_capacity(b.len())
+    let offsets: Vec<u64> = Vec.with_capacity(b.len() + 1)
+    let linked: Vec<bool> = Vec.with_capacity(b.len())
+    let in_link = false
+    let after: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        if b[at] == ESC {
+            let end = ansi_sequence_end(b, at)
+            if osc8_target(styled[at..end]) is .Some(target) { in_link = !target.is_empty() }
+            at = end
+            continue
+        }
+        let end = b.find_byte(at, b.len(), ESC)
+        plain.push(styled[at..end])
+        for i in at..end {
+            offsets.push(i)
+            linked.push(in_link)
+        }
+        at = end
+        after = end
+    }
+    offsets.push(after)
+
+    let out: str = ""
+    let copied: u64 = 0
+    for range in bare_urls(plain) {
+        let inside = false
+        for i in range.0..range.1 { if linked[i] { inside = true } }
+        if inside { continue }
+        out.push(styled[copied..offsets[range.0]])
+        out.push("\u{1b}]8;;")
+        out.push(plain[range.0..range.1])
+        out.push("\u{1b}\\")
+        out.push(r.codes.link)
+        out.push("\u{1b}[4m")
+        out.push(styled[offsets[range.0]..offsets[range.1]])
+        out.push("\u{1b}[24m\u{1b}[39m\u{1b}]8;;\u{1b}\\")
+        if heading { out.push(r.codes.heading) }
+        copied = offsets[range.1]
+    }
+    out.push(styled[copied..])
+    out
+}
+
+/// The byte ranges of the URLs in `text`.
+priv fn bare_urls(text: str) -> Vec<(u64, u64)> {
+    let b: [u8] = text
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let c = decode(b, at)
+        if is_whitespace(c) {
+            at += utf8_size(b[at])
+            continue
+        }
+        // One word. A URL in it ends at CJK punctuation, so in `https://a.dev。然后` the text after
+        // it stays text. Explicit links do not come here.
+        let from = at
+        let leading = true
+        let end = NOWHERE
+        while at < b.len() {
+            let c = decode(b, at)
+            if is_whitespace(c) { break }
+            if leading && is_link_punctuation(c) { from = at + 1 } else { leading = false }
+            if !leading && end == NOWHERE && is_cjk_stop(c) { end = at }
+            at += utf8_size(b[at])
+        }
+        if leading { continue }
+        let stop = url_end(b, from, if end == NOWHERE { at } else { end })
+        if from < stop && is_web_link(text[from..stop]) { out.push((from, stop)) }
+    }
+    out
+}
+
+priv fn is_link_punctuation(c: u32) -> bool {
+    match c {
+        '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | '.' | ';' | '!' | '\'' | '"' => true
+        _ => false
+    }
+}
+
+priv fn is_cjk_stop(c: u32) -> bool {
+    if c < 0x2014 { return false }
+    match c {
+        // ・ ， ． ： ； ！ ？ （ ） ［ ］ ｛ ｝
+        0x30FB | 0xFF0C | 0xFF0E | 0xFF1A | 0xFF1B | 0xFF01 | 0xFF1F | 0xFF08 | 0xFF09 | 0xFF3B | 0xFF3D | 0xFF5B | 0xFF5D => true
+        // “ ” ‘ ’ … —
+        0x201C | 0x201D | 0x2018 | 0x2019 | 0x2026 | 0x2014 => true
+        _ => (c >= 0x3001 && c <= 0x303F) || (c >= 0xFF61 && c <= 0xFF65)
+    }
+}
+
+/// `to` without the punctuation that ends a sentence and the brackets that open before the URL.
+priv fn url_end(b: [u8], from: u64, to: u64) -> u64 {
+    // Opening minus closing brackets, for ( [ { <.
+    let open: [i64; 4] = [0, 0, 0, 0]
+    for c in b[from..to] {
+        let kind = bracket_kind(c)
+        if kind < 4 { open[kind] += 1 } else if kind < 8 { open[kind - 4] -= 1 }
+    }
+    let end = to
+    while end > from {
+        let c = b[end - 1]
+        let kind = bracket_kind(c)
+        if kind >= 4 && kind < 8 {
+            open[kind - 4] += 1
+            if open[kind - 4] > 0 { break }
+        } else if !(c == ',' || c == '.' || c == ';' || c == '!' || c == '\'' || c == '"') {
+            break
+        }
+        end -= 1
+    }
+    end
+}
+
+/// 0 to 3 for an opening bracket, 4 to 7 for its closing one, else 8.
+priv fn bracket_kind(c: u8) -> u64 {
+    match c {
+        '(' => 0
+        '[' => 1
+        '{' => 2
+        '<' => 3
+        ')' => 4
+        ']' => 5
+        '}' => 6
+        '>' => 7
+        _ => 8
+    }
+}
+
+// Streaming.
+
+/// The lines of a growing document. Complete top-level blocks render once.
+pub struct StreamingMarkdownCache {
+    /// The start of the document whose lines are final.
+    priv stable: str = ""
+    /// The lines of `stable`, then those of the rest.
+    priv lines: Vec<str>
+    priv stable_lines: u64 = 0
+    /// Where top-level blocks before `boundary` end. No text from `boundary` on changes them.
+    priv ends: Vec<u64>
+    priv boundary: u64 = 0
+    priv width: u64 = 0
+    priv mermaid: MermaidMode = .Streaming
+}
+
+pub fn StreamingMarkdownCache.new() -> StreamingMarkdownCache { StreamingMarkdownCache { lines: [], ends: [] } }
+
+pub fn StreamingMarkdownCache.clear(mut c: StreamingMarkdownCache) { c = StreamingMarkdownCache.new() }
+
+/// Renders a growing document and reuses its complete top-level blocks. The lines stay valid until
+/// the next call.
+pub fn StreamingMarkdownCache.render(mut c: StreamingMarkdownCache, mut r: MarkdownRenderer, markdown: str, width: u64, mermaid: MermaidMode) -> [str] {
+    let grows = markdown.starts_with(c.stable)
+    if !grows {
+        c.boundary = 0
+        c.ends.clear()
+    }
+    if has_link_definition(if grows { markdown[c.stable.len()..] } else { markdown }) {
+        // A definition can change every block, so nothing is final.
+        c.clear()
+        c.lines = r.render_with_state(markdown, width, true, mermaid)
+        return c.lines.view_of()
+    }
+    let stable_end = c.stable_prefix(markdown)
+    c.lines.truncate(c.stable_lines)
+    if !grows || c.width != width || c.mermaid != mermaid || stable_end < c.stable.len() {
+        c.stable.clear()
+        c.lines.clear()
+    }
+    let from = c.stable.len()
+    if stable_end > from {
+        c.append(r.render_with_state(markdown[from..stable_end], width, true, mermaid))
+        c.stable.push(markdown[from..stable_end])
+    }
+    c.stable_lines = c.lines.len()
+    c.width = width
+    c.mermaid = mermaid
+    c.append(r.render_with_state(markdown[stable_end..], width, true, mermaid))
+    c.lines.view_of()
+}
+
+/// Adds the lines of a block after a blank line.
+priv fn StreamingMarkdownCache.append(mut c: StreamingMarkdownCache, move block: Vec<str>) {
+    if block.is_empty() { return }
+    if !c.lines.is_empty() { c.lines.push("") }
+    c.lines.append_move(move block)
+}
+
+/// The end of the last top-level block that a blank line follows, with the white space after it.
+///
+/// Only the blocks after `boundary` are read again. `markdown` starts with the text of the last call
+/// up to `boundary`.
+priv fn StreamingMarkdownCache.stable_prefix(mut c: StreamingMarkdownCache, markdown: str) -> u64 {
+    let base = c.boundary
+    let p = Cmark.new(markdown[base..])
+    let next_boundary = p.boundary
+    let indented_before = false
+    let i: u64 = if p.nodes.len() > 1 { 1 } else { 0 }
+    while i != 0 {
+        let node = p.nodes[i]
+        // Indented code goes on over blank lines, so text after it can still change it.
+        if node.start < next_boundary { indented_before = node.kind is .IndentedCode }
+        if !(node.kind is .Rule) { c.ends.push(base + node.end) }
+        i = node.next
+    }
+    let b: [u8] = markdown
+    let stable: u64 = 0
+    let at = c.ends.len()
+    while at > 0 {
+        at -= 1
+        let end = c.ends[at]
+        let lines: u64 = 0
+        let start = end
+        while start > 0 && b[start - 1] == '\n' {
+            start -= 1
+            lines += 1
+        }
+        while end < b.len() && (b[end] == ' ' || b[end] == '\t' || b[end] == '\r' || b[end] == '\n') {
+            if b[end] == '\n' { lines += 1 }
+            end += 1
+        }
+        if lines >= 2 {
+            stable = end
+            break
+        }
+    }
+    if next_boundary > 0 && !indented_before && base + next_boundary <= stable { c.boundary = base + next_boundary }
+    let safe = c.boundary
+    c.ends.retain { end => end <= safe }
+    stable
+}
+
+/// Whether a line of `markdown` looks like the definition of a link reference.
+priv fn has_link_definition(markdown: str) -> bool {
+    let b: [u8] = markdown
+    let from: u64 = 0
+    while from < b.len() {
+        let end = b.find_byte(from, b.len(), '\n')
+        let at = run_end(b, from, ' ')
+        if at <= from + 3 && at < end && b[at] == '[' {
+            let close = std.bytes.find(b, at + 1, end, "]:")
+            if close < end && close > at + 1 { return true }
+        }
+        from = end + 1
+    }
+    false
+}

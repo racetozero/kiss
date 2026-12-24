@@ -1,0 +1,368 @@
+/// Styled text helpers: width, wrapping and truncation that know escape sequences.
+namespace tui
+
+/// Zero-width APC sequence that a focused component inserts at its cursor.
+pub const CURSOR_MARKER: str = "\u{1b}_pi:c\u{7}"
+
+priv const ESC: u8 = 0x1B
+
+/// The cells `s` takes on the terminal; escape sequences take none.
+pub fn display_width(s: str) -> u64 { display_width_bytes(s) }
+
+priv fn display_width_bytes(b: [u8]) -> u64 {
+    let n = b.len()
+    let width: u64 = 0
+    let from: u64 = 0
+    while from < n {
+        let at = printable_end(b, from)
+        width += at - from
+        if at == n { break }
+        if b[at] == ESC {
+            from = ansi_sequence_end(b, at)
+            continue
+        }
+        // Take the last printable character too: what follows can join it.
+        let start = if at > from { at - 1 } else { at }
+        let esc = b.find_byte(at, n, ESC)
+        width = width - (at - start) + text_width(b[start..esc])
+        from = esc
+    }
+    width
+}
+
+/// The end of the run of printable ASCII that starts at `from`.
+@overflow(wrap)
+priv fn printable_end(b: [u8], from: u64) -> u64 {
+    let n = b.len()
+    let at = from
+    while at + 8 <= n {
+        let w = std.bytes.load_u64_le(b, at)
+        if (w | (w + 0x0101_0101_0101_0101) | (w - 0x2020_2020_2020_2020)) & 0x8080_8080_8080_8080 != 0 { break }
+        at += 8
+    }
+    while at < n && b[at] >= 0x20 && b[at] < 0x7F { at += 1 }
+    at
+}
+
+pub fn strip_ansi(s: str) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let out: str = std.text.with_capacity(n)
+    let from: u64 = 0
+    loop {
+        let esc = b.find_byte(from, n, ESC)
+        out.push(s[from..esc])
+        if esc == n { return out }
+        from = ansi_sequence_end(b, esc)
+    }
+}
+
+/// The end of the escape sequence that starts at `start`.
+priv fn ansi_sequence_end(b: [u8], start: u64) -> u64 {
+    let n = b.len()
+    let at = start + 1
+    if at >= n { return n }
+    let kind = b[at]
+    if kind == '[' {
+        at += 1
+        while at < n {
+            let c = b[at]
+            at += 1
+            if c >= 0x40 && c <= 0x7E { break }
+        }
+        return at
+    }
+    if kind == ']' || kind == '_' {
+        at += 1
+        while at < n {
+            if b[at] == 0x07 { return at + 1 }
+            if b[at] == ESC && at + 1 < n && b[at + 1] == '\\' { return at + 2 }
+            at += 1
+        }
+        return at
+    }
+    // Any other escape covers the one character after ESC.
+    at + utf8_size(kind)
+}
+
+/// The length of the UTF-8 sequence that `lead` starts.
+priv fn utf8_size(lead: u8) -> u64 {
+    if lead < 0x80 { 1 } else if lead < 0xE0 { 2 } else if lead < 0xF0 { 3 } else { 4 }
+}
+
+/// The target of an OSC 8 hyperlink sequence, `""` when it closes a link.
+priv fn osc8_target(sequence: str) -> Option<view str> {
+    if !sequence.starts_with("\u{1b}]8;;") { return .None }
+    if sequence.ends_with("\u{7}") { return .Some(sequence[5..sequence.len() - 1]) }
+    if sequence.len() >= 7 && sequence.ends_with("\u{1b}\\") { return .Some(sequence[5..sequence.len() - 2]) }
+    .None
+}
+
+/// The SGR styles and the open hyperlink at a point in styled text, so a wrapped line can close
+/// them at its end and reopen them on the next.
+priv struct StyleState { sgr: str = "", link: str = "" }
+
+priv fn StyleState.track(mut st: StyleState, sequence: str) {
+    let b: [u8] = sequence
+    if b.len() > 2 && b[1] == '[' && b[b.len() - 1] == 'm' {
+        if sequence == "\u{1b}[m" || sequence == "\u{1b}[0m" { st.sgr.clear() } else { st.sgr.push(sequence) }
+    } else if osc8_target(sequence) is .Some(target) {
+        st.link.clear()
+        if !target.is_empty() { st.link.push(sequence) }
+    }
+}
+
+/// Tracks every sequence in `s[from..to]`.
+priv fn StyleState.track_range(mut st: StyleState, s: str, from: u64, to: u64) {
+    let b: [u8] = s
+    let at = b.find_byte(from, to, ESC)
+    while at < to {
+        let end = ansi_sequence_end(b, at)
+        st.track(s[at..end])
+        at = b.find_byte(end, to, ESC)
+    }
+}
+
+priv fn StyleState.reopen(st: StyleState, mut line: str) {
+    line.push(st.sgr)
+    line.push(st.link)
+}
+
+/// Closes an open link with the terminator that opened it.
+priv fn StyleState.close(st: StyleState, mut line: str) {
+    if st.link.is_empty() { return }
+    line.push(if st.link.ends_with("\u{7}") { "\u{1b}]8;;\u{7}" } else { "\u{1b}]8;;\u{1b}\\" })
+}
+
+/// Wraps text to `width` columns on grapheme boundaries and prefers word breaks. Escape sequences
+/// take no width, and an open link closes at each line end and opens again on the next line.
+/// Returns at least one line, which can be empty.
+pub fn wrap_text(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    wrap_text_into(text, width, mut out)
+    out
+}
+
+/// [[wrap_text]] that appends to `out`.
+priv fn wrap_text_into(text: str, width: u64, mut out: Vec<str>) {
+    let b: [u8] = text
+    let n = b.len()
+    let styled = b.find_byte(0, n, ESC) < n
+    if width == 0 {
+        out.push("")
+        return
+    }
+    let style = StyleState {}
+    let line_start: u64 = 0
+    while line_start <= n {
+        // The current output line is `text[from..to]`, `used` cells wide. `sealed` is the end of its
+        // last escape sequence, which trimming must not enter.
+        let from = line_start
+        let to = line_start
+        let used: u64 = 0
+        let sealed = line_start
+        let at = line_start
+        let ended = false
+        while !ended {
+            // One word: everything up to and including the next space.
+            let word = at
+            let word_width: u64 = 0
+            let run = at
+            let plain = true
+            let space = false
+            let word_sealed = sealed
+            while true {
+                if at >= n || b[at] == '\n' {
+                    ended = true
+                    break
+                }
+                let c = b[at]
+                if c == ' ' {
+                    space = true
+                    break
+                }
+                if c == ESC {
+                    word_width += text_width(b[run..at])
+                    at = ansi_sequence_end(b, at)
+                    word_sealed = at
+                    run = at
+                    continue
+                }
+                if c < 0x20 || c >= 0x7F { plain = false }
+                at += 1
+            }
+            if ended && at == word { break }
+            word_width += if plain { at - run } else { text_width(b[run..at]) }
+            let word_end = if space { at + 1 } else { at }
+            let gap: u64 = if space { 1 } else { 0 }
+            at = word_end
+            // A separator at the end of the line takes no visible cell once the line is emitted.
+            if used + word_width <= width {
+                to = word_end
+                used += word_width + gap
+                sealed = word_sealed
+                continue
+            }
+            if to > from { emit_line(text, from, trimmed_end(b, sealed, to), styled, mut style, mut out) }
+            // Break a word that is longer than the width.
+            from = word
+            to = word_end
+            used = 0
+            if plain && word_width + gap <= width {
+                used = word_width + gap
+            } else {
+                let g = word
+                while g < word_end {
+                    // A sequence after a grapheme wider than the line starts the next line, too.
+                    let sequence = b[g] == ESC
+                    let end = if sequence { ansi_sequence_end(b, g) } else { grapheme_end(b[0..word_end], g) }
+                    let cells = if sequence { 0 } else { grapheme_width(b, g, end) }
+                    if used + cells > width {
+                        emit_line(text, from, g, styled, mut style, mut out)
+                        from = g
+                        used = 0
+                    }
+                    used += cells
+                    g = end
+                }
+            }
+            sealed = if word_sealed > from { word_sealed } else { from }
+        }
+        emit_line(text, from, trimmed_end(b, sealed, to), styled, mut style, mut out)
+        line_start = at + 1
+    }
+}
+
+@inline
+priv fn grapheme_width(b: [u8], from: u64, to: u64) -> u64 {
+    if to == from + 1 { 1 } else { text_width(b[from..to]) }
+}
+
+/// `to` moved left over white space, but not past `floor`.
+priv fn trimmed_end(b: [u8], floor: u64, to: u64) -> u64 {
+    let at = to
+    while at > floor {
+        let c = b[at - 1]
+        if c < 0x80 {
+            if !(c == ' ' || (c >= 0x09 && c <= 0x0D)) { return at }
+            at -= 1
+            continue
+        }
+        let start = at - 1
+        while start > floor && b[start] & 0xC0 == 0x80 { start -= 1 }
+        if !is_whitespace(decode(b, start)) { return at }
+        at = start
+    }
+    at
+}
+
+priv fn emit_line(text: str, from: u64, to: u64, styled: bool, mut style: StyleState, mut out: Vec<str>) {
+    if !styled {
+        out.push(text[from..to].clone())
+        return
+    }
+    let line: str = std.text.with_capacity(to - from + style.sgr.len() + 2 * style.link.len())
+    style.reopen(mut line)
+    line.push(text[from..to])
+    style.track_range(text, from, to)
+    style.close(mut line)
+    out.push(move line)
+}
+
+/// Hard-wraps terminal text and leaves spaces, styles, links and the cursor marker as they are.
+pub fn wrap_terminal_text(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    wrap_terminal_text_into(text, width, mut out)
+    out
+}
+
+priv fn wrap_terminal_text_into(text: str, width: u64, mut out: Vec<str>) {
+    if width == 0 {
+        out.push("")
+        return
+    }
+    let b: [u8] = text
+    let n = b.len()
+    let marker: [u8] = CURSOR_MARKER
+    let style = StyleState {}
+    let line: str = ""
+    // `text[from..at]` belongs to `line` but is not copied yet.
+    let from: u64 = 0
+    let at: u64 = 0
+    let used: u64 = 0
+    while at < n {
+        let end = at
+        let cells: u64 = 0
+        let full = false
+        if b[at] == ESC {
+            if b[at..].starts_with(marker) {
+                end = at + marker.len()
+                full = used == width
+            } else {
+                end = ansi_sequence_end(b, at)
+                style.track(text[at..end])
+            }
+        } else {
+            end = grapheme_end(b, at)
+            cells = grapheme_width(b, at, end)
+            full = used > 0 && used + cells > width
+        }
+        if full {
+            line.push(text[from..at])
+            style.close(mut line)
+            out.push(std.mem.replace(mut line, ""))
+            style.reopen(mut line)
+            from = at
+            used = 0
+        }
+        used += cells
+        at = end
+    }
+    line.push(text[from..n])
+    out.push(move line)
+}
+
+/// Cuts text to `width` columns, with an ellipsis when it was longer.
+pub fn truncate_to_width(text: str, width: u64) -> str {
+    if display_width(text) <= width { return text.clone() }
+    let b: [u8] = text
+    if b.find_byte(0, b.len(), ESC) < b.len() { return cut(strip_ansi(text), width) }
+    cut(text, width)
+}
+
+/// The start of `text` with an ellipsis, together at most `width` cells wide.
+priv fn cut(text: str, width: u64) -> str {
+    let b: [u8] = text
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        let end = grapheme_end(b, at)
+        let cells = grapheme_width(b, at, end)
+        if used + cells + 1 > width { break }
+        used += cells
+        at = end
+    }
+    let out: str = text[0..at].clone()
+    out.push("…")
+    out
+}
+
+/// Pads or cuts to exactly `width` columns.
+pub fn fit_to_width(text: str, width: u64) -> str {
+    let w = display_width(text)
+    if w > width { return truncate_to_width(strip_ansi(text), width) }
+    let out = text.clone()
+    push_spaces(mut out, width - w)
+    out
+}
+
+priv const SPACES: str = "                                                                "
+
+priv fn push_spaces(mut out: str, count: u64) {
+    let left = count
+    while left > 64 {
+        out.push(SPACES)
+        left -= 64
+    }
+    out.push(SPACES[0..left])
+}

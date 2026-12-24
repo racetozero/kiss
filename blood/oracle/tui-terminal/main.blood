@@ -1,0 +1,33 @@
+namespace oracle.terminal
+
+/// Opens the terminal, draws one frame, echoes the first key and then ends as the argument says:
+/// `exit` returns, `trap` divides by zero and `wait` waits for a signal.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let how = std.os.args()[0].clone()
+    let failed = provide { tui.TerminalIo } {
+        try {
+            let raw = tui.RawMode.enter()?
+            defer { let _ = raw.leave() }
+            let size = tui.terminal_size()
+            let r = tui.DiffRenderer.new()
+            let rows: Vec<str> = ["size ${size.0} ${size.1}", "prompt ${tui.CURSOR_MARKER}"]
+            tui.write_terminal(r.render_frame(rows, size.0, size.1))?
+            let decoder = tui.InputDecoder.new()
+            let events: Vec<tui.InputEvent> = []
+            let input = std.bytes.Bytes.new()
+            while events.is_empty() {
+                input.clear()
+                if (std.sys.Stdio.read_in(mut input) ?? 0) == 0 { break }
+                decoder.feed(input, mut events)
+            }
+            for event in events { if event is .Key(key) { rows[1] = "key $key" } }
+            tui.write_terminal(r.render_frame(rows, size.0, size.1))?
+            if how == "trap" { tui.write_terminal("${1 / (size.0 - 80)}")? }
+            if how == "wait" { std.time.sleep(std.time.seconds(20)) }
+            ""
+        } catch { e => e.message }
+    }
+    if failed.is_empty() { return 0 }
+    std.sys.Stdio.eprintln(failed)
+    1
+}
