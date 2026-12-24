@@ -398,7 +398,7 @@ pub fn Client.is_signed_in_local(c: Client, provider: str, declared: Dict<str>) 
 /// Resolves a local credential, and then tries one automatic import from another tool.
 pub fn Client.resolve_api_key(c: Client, provider: str, declared: Dict<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if c.resolve_credential_local(provider, declared) is .Some(found) { return .Some(found.value().to_owned()) }
-    if (c.auto_import(provider, c.external_logins()) ?? .None) is .None { return .None }
+    if (c.auto_import(provider, logins_for(c, provider)) ?? .None) is .None { return .None }
     if c.resolve_credential_local(provider, declared) is .Some(found) { .Some(found.value().to_owned()) } else { .None }
 }
 
@@ -421,7 +421,7 @@ pub fn Client.resolve_credential(c: Client, provider: str, declared: Dict<str>) 
         }
     }
     let local = c.resolve_credential_local(provider, declared)
-    if local is .None && provider != "azure" && c.auto_import(provider, c.external_logins())? is .Some(_) { local = c.resolve_credential_local(provider, declared) }
+    if local is .None && provider != "azure" && c.auto_import(provider, logins_for(c, provider))? is .Some(_) { local = c.resolve_credential_local(provider, declared) }
     let .Some(found) = local else { return .None }
     if provider == "azure" { return .Some(found) }
     // Only the markers that stand for a token of request time are replaced here, so a provider
