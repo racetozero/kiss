@@ -1,0 +1,47 @@
+namespace tui
+
+priv fn action_of(k: Keybindings, spec: str) -> Option<Action> {
+    let .Some(key) = KeyEvent.parse(spec) else { return .None }
+    k.action_for(key)
+}
+
+test "an invalid file warns and keeps the defaults" {
+    provide { std.sys.MemFs } {
+        let path = "/keybindings.json"
+        let kb = Keybindings.new()
+        // A missing file is fine.
+        assert kb.load_overrides(path) is .None
+        std.sys.write_text(path, r#"{"cycleModel": "ctrl+m",}"#)?
+        let warning = kb.load_overrides(path) ?? ""
+        assert warning.starts_with("invalid keybindings file /keybindings.json: trailing comma at line 1 column 25. It must be")
+        assert action_of(kb, "ctrl+p") == .Some(Action.CycleModel)
+        std.sys.write_text(path, "\u{feff}{\"cycleModel\": \"ctrl+m\"}")?
+        assert kb.load_overrides(path) is .None
+        assert action_of(kb, "ctrl+m") == .Some(Action.CycleModel)
+        assert action_of(kb, "ctrl+p") is .None
+    }
+}
+
+test "a value of the wrong type is named with its position" {
+    let kb = Keybindings.new()
+    let warning = kb.apply_overrides("{\"submit\": 5, x}", "k.json") ?? ""
+    assert warning.contains("k.json: invalid type: integer `5`, expected a string at line 1 column 12.")
+    let warning = kb.apply_overrides("[]", "k.json") ?? ""
+    assert warning.contains("invalid type: sequence, expected a map at line 1 column 0.")
+}
+
+test "defaults resolve" {
+    let kb = Keybindings.new()
+    assert action_of(kb, "enter") == .Some(Action.Submit)
+    assert action_of(kb, "ctrl+p") == .Some(Action.CycleModel)
+    assert action_of(kb, "shift+ctrl+p") == .Some(Action.CycleModelBackward)
+    assert action_of(kb, "shift+tab") == .Some(Action.CycleThinking)
+    assert action_of(kb, "ctrl+s") == .Some(Action.SaveDefault)
+    assert action_of(kb, "ctrl+d") == .Some(Action.Quit)
+    assert action_of(kb, "shift+enter") == .Some(Action.Newline)
+    assert action_of(kb, "ctrl+enter") == .Some(Action.QueueFollowUp)
+    assert action_of(kb, "alt+enter") is .None
+    assert action_of(kb, "ctrl+r") == .Some(Action.ExpandTools)
+    let shown = if kb.key_for(.SaveDefault) is .Some(key) { "$key" } else { "" }
+    assert shown == "ctrl+s"
+}

@@ -1,0 +1,7 @@
+/// Prints what `tui` makes of each case on standard input, in the same form as `oracle/rust-tui`.
+Package {
+    name: "oracle.tui"
+    entry: "oracle.tui.main"
+    caps: [.Stdio, .Env, .Fs]
+    deps: [Dep { name: "tui", caps: [.Stdio, .Env, .Fs], allow_ffi: true }]
+}

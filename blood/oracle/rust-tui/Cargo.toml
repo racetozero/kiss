@@ -1,0 +1,12 @@
+[package]
+name = "tui-oracle"
+version = "0.0.0"
+edition = "2024"
+[dependencies]
+kiss-tui = { path = "../../../crates/kiss-tui" }
+pulldown-cmark = { version = "=0.13.6", default-features = false }
+unicase = "=2.10.0"
+unicode-segmentation = "=1.13.3"
+unicode-width = "=0.2.3"
+url = "=2.5.9"
+[workspace]

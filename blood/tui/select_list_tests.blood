@@ -1,0 +1,90 @@
+namespace tui
+
+priv fn three_items() -> SelectList {
+    let items: Vec<SelectItem> = [SelectItem { label: "item-$i", value: i } for i in 0u64..3]
+    SelectList.new("Pick", move items, Theme.dark())
+}
+
+priv fn one_item(title: str, label: str, detail: str) -> SelectList {
+    SelectList.new(title, [SelectItem { label: label.clone(), detail: .Some(detail.clone()), value: 0 }], Theme.dark())
+}
+
+priv fn plain(lines: Vec<str>) -> Vec<str> { [strip_ansi(line) for line in lines] }
+
+priv fn current_value(mut l: SelectList) -> u64 { if l.current() is .Some(item) { item.value } else { 9999 } }
+
+test "selection wraps" {
+    let l = three_items()
+    l.move_selection(-1)
+    assert l.selected == 2
+    l.move_selection(1)
+    assert l.selected == 0
+}
+
+test "filter narrows" {
+    let l = three_items()
+    l.set_filter("item-2")
+    assert l.filtered_indices() == [2]
+    assert current_value(mut l) == 2
+}
+
+test "selection can be restored by value with a filter" {
+    let l = SelectList.new("Settings", [
+        SelectItem { label: "Auto compaction", detail: .Some("on"), value: 6 },
+        SelectItem { label: "Automatic retry", detail: .Some("off"), value: 7 },
+        SelectItem { label: "Automatic recap", detail: .Some("on"), value: 12 },
+    ], Theme.dark())
+    l.set_filter("automatic")
+    assert l.select_value(12)
+    assert l.selected == 1
+    assert current_value(mut l) == 12
+    assert !l.select_value(6)
+    assert current_value(mut l) == 12
+}
+
+test "renders within width" {
+    let l = three_items()
+    for line in l.render(20) { assert display_width(line) <= 20 }
+}
+
+test "compact render has no title or filter row" {
+    let l = three_items()
+    l.set_filter("item")
+    let rows = plain(l.render_compact(60, ""))
+    assert rows[0].contains("item-0")
+    for row in rows { assert !row.contains("Pick") && !row.contains("filter:") }
+}
+
+test "compact render keeps a file name when the row has room" {
+    let name = "a_complete_file_name_that_is_longer_than_32.rs"
+    let l = one_item("Files", name, "src/generated/$name")
+    assert plain(l.render_compact(80, ""))[0].contains(name)
+}
+
+test "compact rows turn control characters into spaces" {
+    let l = one_item("Skills", "handoff", "Compact the conversation.\nKeep\tdecisions.\n")
+    assert plain(l.render_compact(80, ""))[0].trim_end().ends_with("Compact the conversation. Keep decisions.")
+}
+
+test "regular rows wrap without ellipsis" {
+    let l = one_item("A long picker title", "a long session name", "12 entries")
+    let rows = plain(l.render(12))
+    assert rows.len() > 3
+    let arrows: u64 = 0
+    let indented = false
+    for row in rows {
+        assert !row.contains("…")
+        if row.starts_with("→") { arrows += 1 }
+        if row.starts_with("  ") { indented = true }
+    }
+    assert arrows == 1 && indented
+}
+
+test "detail below makes a compact two line item" {
+    let l = one_item("Sessions", "Fix the renderer", "Codex · 12 entries · ~/dev/kiss")
+    l.detail_below = true
+    let rows = plain(l.render(80))
+    assert rows.len() == 3
+    assert rows[1].starts_with("→ Fix the renderer")
+    assert rows[2].starts_with("    Codex · 12 entries")
+}

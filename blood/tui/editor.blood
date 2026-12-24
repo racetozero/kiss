@@ -1,0 +1,740 @@
+/// Multi-line input editor with cursor movement, word navigation, kill ring, undo and history.
+namespace tui
+
+/// A longer paste, or one with a newline, becomes a placeholder.
+priv const LARGE_PASTE_CHARS: u64 = 1000
+priv const MAX_UNDO: u64 = 200
+priv const MAX_HISTORY: u64 = 100
+
+/// An image attached to the draft, shown as an `[Image #N]` placeholder.
+@derive(Eq)
+pub struct EditorImage {
+    /// Base64 image bytes.
+    pub data: str
+    pub mime_type: str
+}
+
+@derive(Eq)
+priv enum PasteBody {
+    /// Pasted text that replaces the placeholder on submit.
+    Text(str)
+    /// The index in [[Editor]]'s image store. Undo and history copy the draft, so a draft holds no
+    /// image bytes. The placeholder stays in the text and the image is submitted next to it.
+    Image(u64)
+}
+
+@derive(Eq)
+priv struct PendingPaste { placeholder: str, body: PasteBody }
+
+/// A cursor position: the line and the number of graphemes before the cursor.
+@derive(Copy, Eq, Show)
+pub struct Cursor { pub row: u64, pub col: u64 }
+
+@derive(Eq)
+priv struct EditorState {
+    lines: Vec<str>
+    cursor: Cursor
+    pastes: Vec<PendingPaste>
+    next_paste: u64
+    next_image: u64
+}
+
+@derive(Eq)
+pub struct EditorSubmission {
+    pub display_text: str
+    pub text: str
+    /// Images whose placeholders are still in the text, in text order.
+    pub images: Vec<EditorImage>
+}
+
+pub struct Editor {
+    priv state: EditorState
+    priv undo_stack: Vec<EditorState>
+    priv kill_ring: Vec<str>
+    /// Submitted drafts, oldest first.
+    priv history: Vec<EditorState>
+    priv history_pos: Option<u64> = .None
+    priv history_draft: Option<EditorState> = .None
+    priv images: Vec<EditorImage>
+    pub border_color_token: str = "border"
+    priv theme: Theme
+    pub placeholder: str = ""
+    /// Text width of the last render, used to find visual rows.
+    priv wrap_width: u64 = std.u64.MAX
+}
+
+priv fn empty_state() -> EditorState {
+    EditorState { lines: [""], cursor: Cursor { row: 0, col: 0 }, pastes: [], next_paste: 1, next_image: 1 }
+}
+
+pub fn Editor.new(move theme: Theme) -> Editor {
+    Editor { state: empty_state(), undo_stack: [], kill_ring: [], history: [], images: [], theme: move theme }
+}
+
+pub fn Editor.text(e: Editor) -> str { std.text.join(e.state.lines, "\n") }
+
+/// The visible text of each submitted draft, oldest first.
+pub fn Editor.history_texts(e: Editor) -> Vec<str> { [std.text.join(s.lines, "\n") for s in e.history] }
+
+pub fn Editor.is_empty(e: Editor) -> bool { e.state.lines.len() == 1 && e.state.lines[0].is_empty() }
+
+pub fn Editor.set_text(mut e: Editor, text: str) {
+    e.leave_history()
+    e.push_undo()
+    e.state.pastes.clear()
+    e.state.next_paste = 1
+    e.state.next_image = 1
+    e.state.lines = text.split("\n")
+    let row = e.state.lines.len() - 1
+    e.state.cursor = Cursor { row, col: grapheme_count(e.state.lines[row]) }
+}
+
+pub fn Editor.clear(mut e: Editor) {
+    e.leave_history()
+    e.clear_state()
+}
+
+priv fn Editor.clear_state(mut e: Editor) {
+    e.push_undo()
+    e.state = empty_state()
+}
+
+pub fn Editor.set_theme(mut e: Editor, move theme: Theme) { e.theme = move theme }
+
+/// Takes the visible and the expanded text and resets the editor.
+pub fn Editor.take_submission(mut e: Editor) -> EditorSubmission {
+    let display_text = e.text()
+    let text = display_text.clone()
+    let found: Vec<(u64, u64)> = []
+    for paste in e.state.pastes {
+        match paste.body {
+            .Text(pasted) => {
+                if find_in(text, paste.placeholder) is .Some(at) {
+                    text = "${text[0..at]}$pasted${text[at + paste.placeholder.len()..]}"
+                }
+            }
+            .Image(i) => if find_in(display_text, paste.placeholder) is .Some(at) { found.push((at, i)) }
+        }
+    }
+    found.sort_by { a, b => a.0.cmp(b.0) }
+    let images: Vec<EditorImage> = [e.images[f.1].clone() for f in found]
+    let n = e.history.len()
+    let repeated = n > 0 && e.history[n - 1].lines == e.state.lines && e.history[n - 1].pastes == e.state.pastes
+    let state = std.mem.replace(mut e.state, empty_state())
+    if !repeated && !is_blank(display_text) {
+        e.history.push(move state)
+        if e.history.len() > MAX_HISTORY { e.history.drop_front(1) }
+    }
+    e.history_pos = .None
+    e.history_draft = .None
+    e.undo_stack.clear()
+    e.drop_unused_images()
+    EditorSubmission { display_text: move display_text, text: move text, images: move images }
+}
+
+/// Frees the bytes of images that no draft in the history names. Called with no other drafts.
+priv fn Editor.drop_unused_images(mut e: Editor) {
+    if e.images.is_empty() { return }
+    let used = [false for _ in 0..e.images.len()]
+    for state in e.history {
+        for paste in state.pastes { if paste.body is .Image(i) { used[i] = true } }
+    }
+    for i in 0..used.len() { if !used[i] { e.images[i].data = "" } }
+}
+
+/// Takes only the expanded text and resets the editor.
+pub fn Editor.take(mut e: Editor) -> str {
+    let done = e.take_submission()
+    move done.text
+}
+
+priv fn Editor.push_undo(mut e: Editor) {
+    e.undo_stack.push(e.state.clone())
+    if e.undo_stack.len() > MAX_UNDO { e.undo_stack.drop_front(1) }
+}
+
+pub fn Editor.undo(mut e: Editor) {
+    if e.undo_stack.try_pop() is .Some(previous) { e.state = move previous }
+}
+
+/// Replaces bytes `from..to` of the active line and returns what was there.
+priv fn Editor.splice(mut e: Editor, from: u64, to: u64, text: str) -> str {
+    let row = e.state.cursor.row
+    let line = std.mem.replace(mut e.state.lines[row], "")
+    let gone = line[from..to].clone()
+    e.state.lines[row] = "${line[0..from]}$text${line[to..]}"
+    gone
+}
+
+pub fn Editor.insert(mut e: Editor, text: str) {
+    e.leave_history()
+    e.push_undo()
+    let from: u64 = 0
+    let b: [u8] = text
+    while true {
+        let end = b.find_byte(from, b.len(), '\n')
+        let segment: str = text[from..end].clone()
+        if b.find_byte(from, end, '\r') < end { segment = segment.replace("\r", "") }
+        let at = grapheme_offset(e.state.lines[e.state.cursor.row], e.state.cursor.col)
+        let _ = e.splice(at, at, segment)
+        // Count graphemes, not characters: an emoji with a skin tone or a letter with a combining
+        // mark is one cursor step.
+        let line = e.state.lines[e.state.cursor.row]
+        let col = grapheme_count(line[0..at + segment.len()])
+        e.state.cursor.col = col
+        if end == b.len() { return }
+        e.split_line()
+        from = end + 1
+    }
+}
+
+pub fn Editor.paste(mut e: Editor, text: str) {
+    let normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    let chars: u64 = 0
+    for c in std.bytes.of_str(normalized) { if c & 0xC0 != 0x80 { chars += 1 } }
+    if chars <= LARGE_PASTE_CHARS && !normalized.contains("\n") {
+        e.insert(normalized)
+        return
+    }
+    let placeholder = "[Pasted text #${e.state.next_paste} $chars chars]"
+    e.insert(placeholder)
+    e.state.next_paste += 1
+    e.state.pastes.push(PendingPaste { placeholder: move placeholder, body: .Text(move normalized) })
+}
+
+/// Inserts an `[Image #N]` placeholder at the cursor and attaches the image to it. Deleting the
+/// placeholder detaches the image.
+pub fn Editor.insert_image(mut e: Editor, move image: EditorImage) {
+    let placeholder = "[Image #${e.state.next_image}]"
+    e.insert(placeholder)
+    e.state.next_image += 1
+    // The same image again keeps its index, so equal drafts compare equal.
+    let index = e.images.find_index { have => have == image } ?? e.images.len()
+    e.state.pastes.push(PendingPaste { placeholder: move placeholder, body: .Image(index) })
+    if index == e.images.len() { e.images.push(move image) }
+}
+
+priv fn Editor.split_line(mut e: Editor) {
+    let row = e.state.cursor.row
+    let at = grapheme_offset(e.state.lines[row], e.state.cursor.col)
+    let rest = e.splice(at, e.state.lines[row].len(), "")
+    e.insert_line(row + 1, move rest)
+    e.state.cursor = Cursor { row: row + 1, col: 0 }
+}
+
+/// `row` is at most the number of lines.
+priv fn Editor.insert_line(mut e: Editor, row: u64, move line: str) {
+    try { e.state.lines.insert(row, move line)? } catch { NotFound { .. } => () }
+}
+
+/// `row` is less than the number of lines.
+priv fn Editor.remove_line(mut e: Editor, row: u64) -> str { e.state.lines.try_remove(row) ?? "" }
+
+pub fn Editor.newline(mut e: Editor) {
+    e.leave_history()
+    e.push_undo()
+    e.split_line()
+}
+
+pub fn Editor.backspace(mut e: Editor) {
+    e.leave_history()
+    let at = e.state.cursor
+    if at.col > 0 {
+        e.push_undo()
+        let _ = e.cut(at.col - 1, at.col)
+        e.state.cursor.col = at.col - 1
+    } else if at.row > 0 {
+        e.push_undo()
+        let removed = e.remove_line(at.row)
+        let col = grapheme_count(e.state.lines[at.row - 1])
+        e.state.lines[at.row - 1].push(removed)
+        e.state.cursor = Cursor { row: at.row - 1, col }
+    }
+}
+
+/// Removes the graphemes `from..to` of the active line and returns them.
+priv fn Editor.cut(mut e: Editor, from: u64, to: u64) -> str {
+    let line = e.state.lines[e.state.cursor.row]
+    let start = grapheme_offset(line, from)
+    let end = grapheme_offset(line, to)
+    e.splice(start, end, "")
+}
+
+pub fn Editor.delete_forward(mut e: Editor) {
+    e.leave_history()
+    let at = e.state.cursor
+    if at.col < grapheme_count(e.state.lines[at.row]) {
+        e.push_undo()
+        let _ = e.cut(at.col, at.col + 1)
+    } else if at.row + 1 < e.state.lines.len() {
+        e.push_undo()
+        let next = e.remove_line(at.row + 1)
+        e.state.lines[at.row].push(next)
+    }
+}
+
+pub fn Editor.move_cursor(mut e: Editor, key: KeyEvent) {
+    let at = e.state.cursor
+    let word = key.ctrl || key.alt
+    match key.key {
+        .Left => if word {
+            e.state.cursor.col = word_left(e.state.lines[at.row], at.col)
+        } else if at.col > 0 {
+            e.state.cursor.col = at.col - 1
+        } else if at.row > 0 {
+            e.state.cursor = Cursor { row: at.row - 1, col: grapheme_count(e.state.lines[at.row - 1]) }
+        }
+        .Right => if word {
+            e.state.cursor.col = word_right(e.state.lines[at.row], at.col)
+        } else if at.col < grapheme_count(e.state.lines[at.row]) {
+            e.state.cursor.col = at.col + 1
+        } else if at.row + 1 < e.state.lines.len() {
+            e.state.cursor = Cursor { row: at.row + 1, col: 0 }
+        }
+        .Up => if at.row > 0 { e.go_to_row(at.row - 1) }
+        .Down => if at.row + 1 < e.state.lines.len() { e.go_to_row(at.row + 1) }
+        .Home => e.state.cursor.col = 0
+        .End => e.state.cursor.col = grapheme_count(e.state.lines[at.row])
+        _ => {}
+    }
+}
+
+priv fn Editor.go_to_row(mut e: Editor, row: u64) {
+    e.state.cursor = Cursor { row, col: std.num.min(e.state.cursor.col, grapheme_count(e.state.lines[row])) }
+}
+
+/// Kills to the end of the line (Ctrl+K).
+pub fn Editor.kill_to_end(mut e: Editor) {
+    e.leave_history()
+    e.push_undo()
+    let killed = e.cut(e.state.cursor.col, std.u64.MAX)
+    if !killed.is_empty() { e.kill_ring.push(move killed) }
+}
+
+/// Kills to the start of the visual row (Ctrl+U or Command+Backspace), as in Claude Code. At a row
+/// start it kills the row above; at a line start it removes the newline, so repeated presses keep
+/// deleting.
+pub fn Editor.kill_to_start(mut e: Editor) {
+    e.leave_history()
+    let at = e.state.cursor
+    if at.col == 0 {
+        if at.row > 0 {
+            e.backspace()
+            e.kill_ring.push("\n")
+        }
+        return
+    }
+    e.push_undo()
+    let line = e.state.lines[at.row]
+    let start: u64 = 0
+    for row in visual_rows(line, grapheme_ends(line), e.wrap_width, true, at.col) {
+        if row.from < at.col { start = row.from }
+    }
+    e.kill(start, at.col)
+    e.state.cursor.col = start
+}
+
+priv fn Editor.kill(mut e: Editor, from: u64, to: u64) {
+    let killed = e.cut(from, to)
+    e.kill_ring.push(move killed)
+}
+
+/// Inserts the last kill (Ctrl+Y).
+pub fn Editor.yank(mut e: Editor) {
+    if e.kill_ring.is_empty() { return }
+    let text = e.kill_ring[e.kill_ring.len() - 1].clone()
+    e.insert(text)
+}
+
+/// Deletes the word after the cursor (Alt+D, Alt+Delete or Ctrl+Delete).
+pub fn Editor.delete_word_forward(mut e: Editor) {
+    e.leave_history()
+    let at = e.state.cursor
+    let target = word_right(e.state.lines[at.row], at.col)
+    if target == at.col {
+        e.delete_forward()
+        return
+    }
+    e.push_undo()
+    e.kill(at.col, target)
+}
+
+/// Deletes the word before the cursor (Ctrl+W, Alt+Backspace or Ctrl+Backspace).
+pub fn Editor.delete_word_back(mut e: Editor) {
+    e.leave_history()
+    let at = e.state.cursor
+    if at.col == 0 {
+        e.backspace()
+        return
+    }
+    e.push_undo()
+    let target = word_left(e.state.lines[at.row], at.col)
+    e.kill(target, at.col)
+    e.state.cursor.col = target
+}
+
+pub fn Editor.history_prev(mut e: Editor) {
+    if e.history.is_empty() { return }
+    let pos = match e.history_pos {
+        .None => {
+            e.history_draft = .Some(e.state.clone())
+            e.history.len() - 1
+        }
+        .Some(p) => if p == 0 { 0 } else { p - 1 }
+    }
+    e.history_pos = .Some(pos)
+    e.push_undo()
+    e.state = e.history[pos].clone()
+}
+
+pub fn Editor.history_next(mut e: Editor) {
+    let .Some(pos) = e.history_pos else { return }
+    if pos + 1 < e.history.len() {
+        e.history_pos = .Some(pos + 1)
+        e.push_undo()
+        e.state = e.history[pos + 1].clone()
+        return
+    }
+    e.history_pos = .None
+    let draft = std.mem.replace(mut e.history_draft, .None)
+    if move draft is .Some(state) {
+        e.push_undo()
+        e.state = move state
+    } else {
+        e.clear_state()
+    }
+}
+
+priv fn Editor.leave_history(mut e: Editor) {
+    if e.history_pos is .Some(_) {
+        e.history_pos = .None
+        e.history_draft = .None
+    }
+}
+
+priv fn Editor.up(mut e: Editor, key: KeyEvent) {
+    let at = e.state.cursor
+    if at.row > 0 {
+        e.move_cursor(key)
+    } else if e.history_pos is .Some(_) || at.col == 0 || e.is_empty() {
+        e.history_prev()
+    } else {
+        e.state.cursor.col = 0
+    }
+}
+
+priv fn Editor.down(mut e: Editor, key: KeyEvent) {
+    let at = e.state.cursor
+    if at.row + 1 < e.state.lines.len() {
+        e.move_cursor(key)
+    } else if e.history_pos is .Some(_) {
+        e.history_next()
+    } else {
+        e.state.cursor.col = grapheme_count(e.state.lines[at.row])
+    }
+}
+
+/// Handles an input event. Returns the text when it submits.
+pub fn Editor.handle_event(mut e: Editor, event: InputEvent) -> Option<EditorSubmission> {
+    match event {
+        .Paste(text) => {
+            e.paste(text)
+            .None
+        }
+        .Key(key) => e.handle_key(key)
+        .KeyRepeat(key) => e.handle_key(key)
+        .KeyRelease(_) => .None
+        .Focus(_) => .None
+    }
+}
+
+priv fn Editor.handle_key(mut e: Editor, key: KeyEvent) -> Option<EditorSubmission> {
+    let ctrl = key.ctrl
+    let alt = key.alt
+    match key.key {
+        .Enter => {
+            if !ctrl && !alt && !key.shift { return .Some(e.take_submission()) }
+            e.newline()
+        }
+        .Backspace => if ctrl || alt { e.delete_word_back() } else { e.backspace() }
+        .Delete => if ctrl || alt { e.delete_word_forward() } else { e.delete_forward() }
+        .Up => e.up(key)
+        .Down => e.down(key)
+        .Left | .Right | .Home | .End => e.move_cursor(key)
+        .Char(c) => if ctrl {
+            e.control_key(c)
+        } else if alt {
+            let at = e.state.cursor
+            // Terminal.app, iTerm2's Natural Text Editing preset and Ghostty send Option+Left and
+            // Option+Right as the readline word motions ESC b and ESC f.
+            if c == 'b' {
+                e.state.cursor.col = word_left(e.state.lines[at.row], at.col)
+            } else if c == 'f' {
+                e.state.cursor.col = word_right(e.state.lines[at.row], at.col)
+            } else if c == 'd' {
+                e.delete_word_forward()
+            }
+        } else {
+            e.insert(std.text.from_scalar(c))
+        }
+        _ => {}
+    }
+    .None
+}
+
+priv fn Editor.control_key(mut e: Editor, c: u32) {
+    let row = e.state.cursor.row
+    if c == 'w' {
+        e.delete_word_back()
+    } else if c == 'a' {
+        e.state.cursor.col = 0
+    } else if c == 'e' {
+        e.state.cursor.col = grapheme_count(e.state.lines[row])
+    } else if c == 'k' {
+        e.kill_to_end()
+    } else if c == 'u' {
+        e.kill_to_start()
+    } else if c == 'y' {
+        e.yank()
+    } else if c == 'z' {
+        e.undo()
+    }
+}
+
+pub fn Editor.cursor(e: Editor) -> Cursor { e.state.cursor }
+
+/// The text of the active line before the cursor.
+pub fn Editor.line_before_cursor(e: Editor) -> view str {
+    let line = e.state.lines[e.state.cursor.row]
+    line[0..grapheme_offset(line, e.state.cursor.col)]
+}
+
+/// Replaces `count` graphemes immediately before the cursor.
+pub fn Editor.replace_before_cursor(mut e: Editor, count: u64, replacement: str) {
+    let at = e.state.cursor
+    let from = if count > at.col { 0 } else { at.col - count }
+    e.push_undo()
+    let line = e.state.lines[at.row]
+    let start = grapheme_offset(line, from)
+    let end = grapheme_offset(line, at.col)
+    let _ = e.splice(start, end, replacement)
+    e.state.cursor.col = from + grapheme_count(replacement)
+}
+
+/// Replaces an exact text prefix immediately before the cursor. Returns whether it was there.
+pub fn Editor.replace_prefix_before_cursor(mut e: Editor, prefix: str, replacement: str) -> bool {
+    if !e.line_before_cursor().ends_with(prefix) { return false }
+    e.replace_before_cursor(grapheme_count(prefix), replacement)
+    true
+}
+
+/// The editor box as lines that are `width` cells wide.
+pub fn Editor.render(mut e: Editor, width: u64) -> Vec<str> {
+    let inner = if width > 4 { width - 4 } else { 1 }
+    e.wrap_width = inner
+    let rule = "─".repeat(if width > 2 { width - 2 } else { 0 })
+    let side = e.theme.fg(e.border_color_token, "│")
+    let accent = e.theme.color("accent").fg_code()
+    let out: Vec<str> = [e.theme.fg(e.border_color_token, "╭$rule╮")]
+    if e.is_empty() && !e.placeholder.is_empty() {
+        push_editor_row(mut out, side, "$CURSOR_MARKER${e.theme.dim(truncate_to_width(e.placeholder, inner))}", inner)
+    } else {
+        for row in 0..e.state.lines.len() {
+            let line = e.state.lines[row]
+            let ends = grapheme_ends(line)
+            let here = row == e.state.cursor.row
+            let col = e.state.cursor.col
+            let pasted = pasted_ranges(line, e.state.pastes)
+            let rows = visual_rows(line, ends, inner, here, col)
+            for i in 0..rows.len() {
+                let r = rows[i]
+                let holds_cursor = here && col >= r.from && (col < r.to || (col == r.to && i + 1 == rows.len()))
+                push_editor_row(mut out, side, editor_segment(line, ends, r, pasted, accent, holds_cursor, col), inner)
+            }
+        }
+    }
+    out.push(e.theme.fg(e.border_color_token, "╰$rule╯"))
+    out
+}
+
+/// The byte ranges of the placeholders in `line`, first occurrence of each.
+priv fn pasted_ranges(line: str, pastes: Vec<PendingPaste>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for paste in pastes {
+        if find_in(line, paste.placeholder) is .Some(at) { out.push((at, at + paste.placeholder.len())) }
+    }
+    out
+}
+
+priv fn push_editor_row(mut out: Vec<str>, side: str, shown: str, inner: u64) {
+    let row: str = std.text.with_capacity(shown.len() + 2 * side.len() + inner)
+    row.push(side)
+    row.push(" ")
+    let w = display_width(shown)
+    if w > inner {
+        let fitted = truncate_to_width(strip_ansi(shown), inner)
+        w = display_width(fitted)
+        if shown.contains(CURSOR_MARKER) { row.push(CURSOR_MARKER) }
+        row.push(fitted)
+    } else {
+        row.push(shown)
+    }
+    if w < inner { push_spaces(mut row, inner - w) }
+    row.push(" ")
+    row.push(side)
+    out.push(move row)
+}
+
+/// Graphemes `from..to` of a line, which the terminal shows as one row.
+@derive(Copy)
+priv struct VisualRow { from: u64, to: u64 }
+
+/// Where each grapheme of `line` ends.
+priv fn grapheme_ends(line: str) -> Vec<u64> {
+    let b: [u8] = line
+    let out: Vec<u64> = Vec.with_capacity(b.len())
+    let at: u64 = 0
+    while at < b.len() {
+        at = grapheme_end(b, at)
+        out.push(at)
+    }
+    out
+}
+
+priv fn visual_rows(line: str, ends: Vec<u64>, width: u64, has_cursor: bool, cursor: u64) -> Vec<VisualRow> {
+    let count = ends.len()
+    if count == 0 { return [VisualRow { from: 0, to: 0 }] }
+    let b: [u8] = line
+    let out: Vec<VisualRow> = []
+    let from: u64 = 0
+    let used: u64 = 0
+    let at: u64 = 0
+    for i in 0..count {
+        let cells = grapheme_width(b, at, ends[i])
+        if i > from && used + cells > width {
+            out.push(VisualRow { from, to: i })
+            from = i
+            used = 0
+        }
+        used += cells
+        at = ends[i]
+    }
+    out.push(VisualRow { from, to: count })
+    // A cursor after a full row needs a row of its own.
+    if has_cursor && cursor == count && used >= width { out.push(VisualRow { from: count, to: count }) }
+    out
+}
+
+priv fn editor_segment(line: str, ends: Vec<u64>, r: VisualRow, pasted: Vec<(u64, u64)>, accent: str, holds_cursor: bool, cursor: u64) -> str {
+    let start = if r.from == 0 { 0 } else { ends[r.from - 1] }
+    let shown: str = std.text.with_capacity(ends.len() + 32)
+    let colored = false
+    let at = start
+    for i in r.from..r.to {
+        if holds_cursor && cursor == i { shown.push(CURSOR_MARKER) }
+        let inside = false
+        for p in pasted { if at >= p.0 && at < p.1 { inside = true } }
+        if inside != colored {
+            shown.push(if inside { accent } else { "\u{1b}[39m" })
+            colored = inside
+        }
+        shown.push(line[at..ends[i]])
+        at = ends[i]
+    }
+    if colored { shown.push("\u{1b}[39m") }
+    if holds_cursor && cursor == r.to {
+        shown.push(CURSOR_MARKER)
+        shown.push(" ")
+    }
+    shown
+}
+
+priv fn grapheme_count(s: str) -> u64 {
+    let b: [u8] = s
+    let count: u64 = 0
+    let at: u64 = 0
+    while at < b.len() {
+        at = grapheme_end(b, at)
+        count += 1
+    }
+    count
+}
+
+/// The byte offset of grapheme `col`, or the end of `s` when there are fewer.
+priv fn grapheme_offset(s: str, col: u64) -> u64 {
+    let b: [u8] = s
+    let at: u64 = 0
+    let left = col
+    while at < b.len() && left > 0 {
+        at = grapheme_end(b, at)
+        left -= 1
+    }
+    at
+}
+
+/// Applies a key to a one-line text field whose cursor stays at the end, such as a picker filter
+/// or a secret prompt. The deletion keys match the editor's. Returns whether the key changed or
+/// belongs to the text.
+pub fn edit_single_line(mut text: str, key: KeyEvent) -> bool {
+    let keep = text.len()
+    match key.key {
+        .Backspace => {
+            let count = grapheme_count(text)
+            if key.ctrl || key.alt {
+                keep = grapheme_offset(text, word_left(text, count))
+            } else if count > 0 {
+                keep = grapheme_offset(text, count - 1)
+            }
+        }
+        .Char(c) => if !key.ctrl && !key.alt {
+            text.push_scalar(c)
+            return true
+        } else if c == 'w' && key.ctrl && !key.alt {
+            keep = grapheme_offset(text, word_left(text, grapheme_count(text)))
+        } else if c == 'u' && key.ctrl && !key.alt {
+            keep = 0
+        } else {
+            return false
+        }
+        _ => return false
+    }
+    text = text[0..keep].clone()
+    true
+}
+
+/// Whether each grapheme of `line` starts with a word character.
+priv fn word_flags(line: str) -> Vec<bool> {
+    let b: [u8] = line
+    let out: Vec<bool> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let c = decode(b, at)
+        out.push(c == '_' || std.text.is_alphanumeric(std.text.Char(c)))
+        at = grapheme_end(b, at)
+    }
+    out
+}
+
+priv fn word_left(line: str, col: u64) -> u64 {
+    let word = word_flags(line)
+    let i = col
+    while i > 0 && !word[i - 1] { i -= 1 }
+    while i > 0 && word[i - 1] { i -= 1 }
+    i
+}
+
+priv fn word_right(line: str, col: u64) -> u64 {
+    let word = word_flags(line)
+    let i = col
+    while i < word.len() && !word[i] { i += 1 }
+    while i < word.len() && word[i] { i += 1 }
+    i
+}
+
+priv fn find_in(text: str, needle: str) -> Option<u64> {
+    let at: Option<u64> = try text.find(needle)
+    at
+}
+
+/// Whether `text` holds only white space.
+priv fn is_blank(text: str) -> bool { trimmed_end(text, 0, text.len()) == 0 }

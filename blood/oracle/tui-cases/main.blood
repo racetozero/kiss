@@ -1,0 +1,249 @@
+namespace oracle.tui
+
+/// One case: the hex fields of a line.
+priv fn fields(line: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let field: Vec<u8> = []
+    let i: u64 = 0
+    while i < line.len() {
+        if line[i] == ' ' {
+            out.push(std.mem.replace(mut field, []))
+            i += 1
+            continue
+        }
+        field.push(nibble(line[i]) << 4 | nibble(line[i + 1]))
+        i += 2
+    }
+    out.push(move field)
+    out
+}
+
+priv fn nibble(c: u8) -> u8 { if c <= '9' { c - '0' } else { c - 'a' + 10 } }
+
+priv fn text(field: Vec<u8>) -> str { std.text.from_utf8_lossy(field) }
+priv fn number(field: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in field { n = n * 10 + (c - '0').to_u64() }
+    n
+}
+
+priv fn show(mut out: std.bytes.Bytes, text: [u8]) {
+    for c in text {
+        if c >= 0x20 && c < 0x7F && c != '\\' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('\\')
+            out.push_hex(c.to_u64(), 2, .Lower)
+        }
+    }
+}
+
+priv fn show_all(mut out: std.bytes.Bytes, name: str, lines: [str]) {
+    out.push_str("$name ${lines.len()}\n")
+    for line in lines {
+        out.push_str("  ")
+        show(mut out, line)
+        out.push_byte('\n')
+    }
+}
+
+priv fn chars(mut out: std.bytes.Bytes) {
+    for c in 0u32..0x110000 {
+        if c >= 0xD800 && c < 0xE000 { continue }
+        let ch = std.text.Char(c)
+        let one = std.text.from_scalar(c)
+        out.push_hex(c.to_u64(), if c < 16 { 1 } else if c < 256 { 2 } else if c < 4096 { 3 } else if c < 65536 { 4 } else if c < 0x100000 { 5 } else { 6 }, .Lower)
+        let bits: [bool; 3] = [std.text.is_alphanumeric(ch), std.text.is_whitespace(ch), c < 32 || (c >= 127 && c < 160)]
+        out.push_byte(' ')
+        for bit in bits { out.push_byte(if bit { '1' } else { '0' }) }
+        out.push_byte(' ')
+        show(mut out, tui.lower_text(one))
+        out.push_byte(' ')
+        show(mut out, tui.fold_text(one))
+        let joined = "a${one}b"
+        let b: [u8] = joined
+        let clusters: u64 = 0
+        let at: u64 = 0
+        while at < b.len() {
+            at = tui.grapheme_end(b, at)
+            clusters += 1
+        }
+        out.push_str(" ${tui.text_width(one)} $clusters\n")
+    }
+}
+
+priv fn width(mut out: std.bytes.Bytes, case: Vec<Vec<u8>>) {
+    let b: [u8] = case[0]
+    out.push_u64(tui.text_width(b))
+    let at: u64 = 0
+    while at < b.len() {
+        let end = tui.grapheme_end(b, at)
+        out.push_str(" $at:${tui.text_width(b[at..end])}")
+        at = end
+    }
+    out.push_byte('\n')
+}
+
+priv fn wrap(mut out: std.bytes.Bytes, case: Vec<Vec<u8>>) {
+    let w = number(case[0])
+    let s = text(case[1])
+    out.push_str("width ${tui.display_width(s)}\n")
+    show_all(mut out, "strip", [tui.strip_ansi(s)])
+    show_all(mut out, "wrap", tui.wrap_text(s, w))
+    show_all(mut out, "terminal", tui.wrap_terminal_text(s, w))
+    show_all(mut out, "truncate", [tui.truncate_to_width(s, w)])
+    show_all(mut out, "fit", [tui.fit_to_width(s, w)])
+}
+
+priv fn key_text(kind: str, key: tui.KeyEvent) -> str {
+    let bit: [str; 2] = ["0", "1"]
+    let on: [u64; 3] = [if key.ctrl { 1 } else { 0 }, if key.alt { 1 } else { 0 }, if key.shift { 1 } else { 0 }]
+    "$kind $key ${bit[on[0]]}${bit[on[1]]}${bit[on[2]]}"
+}
+
+priv fn event_text(event: tui.InputEvent) -> str {
+    match event {
+        .Key(key) => key_text("key", key)
+        .KeyRepeat(key) => key_text("repeat", key)
+        .KeyRelease(key) => key_text("release", key)
+        .Paste(pasted) => "paste $pasted"
+        .Focus(on) => "focus $on"
+    }
+}
+
+priv fn keys(mut out: std.bytes.Bytes, case: Vec<Vec<u8>>) {
+    let b: [u8] = case[0]
+    for chunk in [std.num.max(b.len(), 1), 1, 3] {
+        let decoder = tui.InputDecoder.new()
+        let events: Vec<tui.InputEvent> = []
+        let at: u64 = 0
+        while at < b.len() {
+            let end = std.num.min(at + chunk, b.len())
+            decoder.feed(b[at..end], mut events)
+            at = end
+        }
+        out.push_str("pending ${decoder.escape_deadline() is .Some(_)}\n")
+        decoder.flush_escape(mut events)
+        show_all(mut out, "events", [event_text(e) for e in events])
+    }
+}
+
+priv fn spec(mut out: std.bytes.Bytes, case: Vec<Vec<u8>>) {
+    if tui.KeyEvent.parse(text(case[0])) is .Some(key) { show_all(mut out, "spec", ["$key"]) } else { out.push_str("none\n") }
+}
+
+priv fn fuzzy(mut out: std.bytes.Bytes, case: Vec<Vec<u8>>) {
+    let query = text(case[0])
+    let candidates: Vec<str> = [text(c) for c in case.view_of()[1..]]
+    let prepared = tui.PreparedFuzzyQuery.new(query)
+    out.push_str("mask ${prepared.required_ascii_mask() ?? 0}\n")
+    for c in candidates {
+        if prepared.score(c) is .Some(score) { out.push_str("$score\n") } else { out.push_str("none\n") }
+    }
+    for index in tui.fuzzy_rank(query, candidates) { out.push_str(" $index") }
+    out.push_byte('\n')
+}
+
+priv fn editor(mut out: std.bytes.Bytes, case: Vec<Vec<u8>>) {
+    let e = tui.Editor.new(tui.Theme.dark())
+    e.placeholder = "Ask anything"
+    let width = number(case[0])
+    show_all(mut out, "render", e.render(width))
+    let decoder = tui.InputDecoder.new()
+    for step in case.view_of()[1..] {
+        let rest: Vec<u8> = step.slice(1, step.len())
+        match step[0] {
+            'w' => width = number(rest)
+            'i' => e.insert_image(tui.EditorImage { data: text(rest), mime_type: "image/png" })
+            's' => e.set_text(text(rest))
+            'r' => out.push_str("replaced ${e.replace_prefix_before_cursor(text(rest), "<R>")}\n")
+            _ => {
+                let events: Vec<tui.InputEvent> = []
+                decoder.feed(rest, mut events)
+                decoder.flush_escape(mut events)
+                for event in events {
+                    if e.handle_event(event) is .Some(done) {
+                        show_all(mut out, "submit", [done.display_text.clone(), done.text.clone()])
+                        show_all(mut out, "images", [i.data.clone() for i in done.images])
+                    }
+                }
+            }
+        }
+        out.push_str("cursor ${e.cursor().row} ${e.cursor().col}\n")
+        show_all(mut out, "text", [e.text()])
+        let before: str = "${e.line_before_cursor()}"
+        show_all(mut out, "before", [move before])
+        show_all(mut out, "render", e.render(width))
+    }
+    show_all(mut out, "history", e.history_texts())
+}
+
+priv fn select(mut out: std.bytes.Bytes, case: Vec<Vec<u8>>) {
+    let width = number(case[0])
+    let items: Vec<tui.SelectItem> = []
+    for i in 0..(case.len() - 2) / 2 {
+        let detail = text(case[2 * i + 3])
+        items.push(tui.SelectItem { label: text(case[2 * i + 2]), detail: if detail.is_empty() { .None } else { .Some(move detail) }, value: i })
+    }
+    let list = tui.SelectList.new("Pick a thing", move items, tui.Theme.light())
+    let decoder = tui.InputDecoder.new()
+    let events: Vec<tui.InputEvent> = []
+    decoder.feed(case[1], mut events)
+    for event in events {
+        let .Key(key) = event else { continue }
+        match key.key {
+            .Up => list.move_selection(-1)
+            .Down => list.move_selection(1)
+            .PageDown => list.move_selection(7)
+            .F(2) => list.detail_below = !list.detail_below
+            .F(3) => width = width / 2 + 1
+            .F(4) => list.max_visible = list.max_visible / 2 + 1
+            _ => out.push_str("edit ${list.edit_filter(key)}\n")
+        }
+        let value: u64 = 9999
+        if list.current() is .Some(item) { value = item.value }
+        out.push_str("at ${list.selected} $value\n")
+        show_all(mut out, "compact", list.render_compact(width, "/"))
+        show_all(mut out, "render", list.render(width))
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let group = std.os.args()[0].clone()
+    let out = std.bytes.Bytes.new()
+    if group == "chars" {
+        chars(mut out)
+    } else {
+        let input = std.bytes.Bytes.new()
+        while std.sys.Stdio.read_in(mut input)? > 0 {}
+        let b = input.view_of()
+        let at: u64 = 0
+        let index: u64 = 0
+        while at < b.len() {
+            let start = at
+            let end = std.bytes.next_line(b, mut at)
+            out.push_str("# $index\n")
+            index += 1
+            let case = fields(b[start..end])
+            if group == "width" {
+                width(mut out, case)
+            } else if group == "wrap" {
+                wrap(mut out, case)
+            } else if group == "keys" {
+                keys(mut out, case)
+            } else if group == "spec" {
+                spec(mut out, case)
+            } else if group == "fuzzy" {
+                fuzzy(mut out, case)
+            } else if group == "editor" {
+                editor(mut out, case)
+            } else if group == "select" {
+                select(mut out, case)
+            } else {
+                std.sys.Stdio.eprintln("unknown group $group")
+                return
+            }
+        }
+    }
+    std.sys.Stdio.write_out(out)?
+}
