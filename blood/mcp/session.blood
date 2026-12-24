@@ -1,0 +1,327 @@
+/// The state of one server that callers and the connection's task share.
+///
+/// A caller asks for a connection, puts a message in [[State.events]], wakes the task and waits on a
+/// channel of its own for the reply. The task owns the transport; it never waits for a caller.
+namespace mcp
+
+@derive(Eq, Copy, Show)
+priv enum Phase {
+    /// No connection, and no task.
+    Idle
+    Connecting
+    Open
+    /// The task ends the connection. No new message is accepted.
+    Closing
+}
+
+/// Why a message did not reach the server, in the words of `rmcp`.
+priv struct SendFault {
+    text: str
+    /// The server wants a sign-in.
+    auth: bool = false
+}
+
+priv enum Reply {
+    Result(core.Json)
+    Refused(RpcError)
+    NotSent(SendFault)
+}
+
+priv linear struct Pending {
+    id: u64
+    sink: std.sync.Sink<Reply>
+}
+
+/// Work for the task of a connection.
+priv enum Event {
+    /// A request that a caller waits for.
+    Ask { id: u64, message: core.Json }
+    /// An answer to a request of the server. `era` is the session in which the request came.
+    Answer { message: core.Json, era: u64 }
+    /// Nobody waits for the reply to this request any more.
+    Forget { id: u64, era: u64 }
+    Close
+}
+
+priv struct State {
+    phase: Phase = .Idle
+    /// Counts connections, so that a late caller cannot touch the next one.
+    epoch: u64 = 0
+    failure: Option<str> = .None
+    /// Requests in flight, and when the last one ended.
+    active: u64 = 0
+    last_used: u64 = 0
+    next_id: u64 = 0
+    next_token: u64 = 0
+    /// Counts HTTP sessions of this connection.
+    era: u64 = 0
+    /// The version that every request names; only versions without `initialize` need it.
+    version: Option<str> = .None
+    /// Set when the server speaks the stateless version, which restricts its own requests.
+    strict: bool = false
+    pending: Vec<Pending>
+    waiters: Vec<std.sync.Sink<()>>
+    /// Where the caller that began the connection waits for the outcome.
+    attempt: Option<std.sync.Sink<Option<ai.Error>>> = .None
+    events: Vec<Event> = []
+    waker: Option<std.sys.Waker> = .None
+    cache: PageCache = PageCache {}
+}
+
+pub struct Slot {
+    pub name: str
+    pub entry: ServerEntry
+    /// Each secret value that the settings expand, with the text that stands for it.
+    priv secrets: Vec<(str, str)>
+    priv state: Mutex<State>
+}
+
+priv fn slot_new(name: str, entry: ServerEntry, secrets: Vec<(str, str)>) -> Slot {
+    let state = State { pending: Vec.new_linear<Pending>(), waiters: Vec.new_linear<std.sync.Sink<()>>() }
+    Slot { name: name.clone(), entry: entry.clone(), secrets: secrets.clone(), state: Mutex.new(move state) }
+}
+
+priv fn slot_release(move s: Slot) {
+    let Slot { state, .. } = move s
+    let State { pending, waiters, attempt, waker, .. } = Mutex.into_inner(move state)
+    drop_pending(move pending)
+    drop_waiters(move waiters)
+    if move attempt is .Some(sink) { std.sync.Sink.release(move sink) }
+    if move waker is .Some(w) { std.sys.Waker.release(move w) }
+}
+
+priv fn drop_pending(move list: Vec<Pending>) {
+    Vec.drain_with(move list) { move p =>
+        let Pending { sink, .. } = move p
+        std.sync.Sink.release(move sink)
+    }
+}
+
+priv fn drop_waiters(move list: Vec<std.sync.Sink<()>>) {
+    Vec.drain_with(move list) { move sink => std.sync.Sink.release(move sink) }
+}
+
+/// Tells everyone who waits for another phase to look again.
+priv fn changed(mut st: State) { drop_waiters(std.mem.replace(mut st.waiters, Vec.new_linear<std.sync.Sink<()>>())) }
+
+/// Wakes the task of the connection.
+priv fn ring(st: State) { if st.waker is .Some(w) { w.wake() } }
+
+priv fn post(mut st: State, move e: Event) {
+    st.events.push(move e)
+    ring(st)
+}
+
+/// Removes the request `id` from the list of those that wait for a reply.
+priv fn take_pending(mut st: State, id: u64) -> Option<std.sync.Sink<Reply>> {
+    let .Some(at) = st.pending.find_index { p => p.id == id } else { return .None }
+    let found = (try st.pending.remove(at)).ok()
+    let .Some(p) = move found else { return .None }
+    let Pending { sink, .. } = move p
+    .Some(move sink)
+}
+
+/// Hands `reply` to the caller of request `id`, if one still waits.
+priv fn settle(s: Slot, id: u64, move reply: Reply) {
+    let sink = s.state.with { mut st => take_pending(mut st, id) }
+    let .Some(to) = move sink else { return }
+    let _ = to.try_send(move reply)
+    std.sync.Sink.release(move to)
+}
+
+priv fn is_waiting(s: Slot, id: u64) -> bool { s.state.with { mut st => st.pending.find_index({ p => p.id == id }) is .Some(_) } }
+
+/// Hands a message of the server to whom it concerns. A request of the server becomes an answer in
+/// the event list. `asked_by` is the request on whose stream it came; `shared` means a transport
+/// that does not say.
+priv fn deliver(s: Slot, move m: Incoming, asked_by: Option<u64>, shared: bool) {
+    match m {
+        .Response { id, result } => if own_id(id) is .Some(n) { settle(s, n, .Result(result.clone())) }
+        .Error { id, error } => if id is .Some(given) && own_id(given) is .Some(n) { settle(s, n, .Refused(error.clone())) }
+        .Notification { method, params } => s.state.with { mut st => st.cache.notice(method, params) }
+        .Request { id, method, params } => s.state.with { mut st =>
+            let related = if shared { st.pending.len() > 0 } else {
+                if asked_by is .Some(n) { st.pending.find_index({ p => p.id == n }) is .Some(_) } else { false }
+            }
+            let message = answer(id, method, params, st.strict && !related)
+            let era = st.era
+            post(mut st, .Answer { message, era })
+        }
+    }
+}
+
+// The caller's side.
+
+/// Why a request has no result.
+priv enum CallFault {
+    /// The scope of the caller was cancelled.
+    Cancelled
+    TimedOut
+    Refused(RpcError)
+    NotSent(SendFault)
+    Closed
+    Unexpected
+    TooManyPages
+}
+
+/// The text of the failure as `rmcp` and `anyhow` print it.
+priv fn CallFault.text(f: CallFault) -> str {
+    match f {
+        .Cancelled => "cancelled"
+        .TimedOut => "timed out"
+        .Refused(e) => "Mcp error: $e"
+        .NotSent(e) => "Transport send error: ${e.text}"
+        .Closed => "Transport closed"
+        .Unexpected => "Unexpected response type"
+        .TooManyPages => "listing did not finish within $MAX_PAGES pages"
+    }
+}
+
+/// Sends one request on the connection `epoch` and waits for its result, until `end` on the clock of
+/// `std.perf.now_ns`. A caller that stops waiting tells the server so.
+priv fn ask(s: Slot, epoch: u64, method: str, params: core.Json, end: u64) -> core.Json fails { CallFault } {
+    let inbox = std.sync.Channel.new<Reply>(1)
+    let sent = s.state.with { mut st =>
+        if st.epoch != epoch || st.phase != .Open { Option<u64>.None } else {
+            let id = st.next_id
+            let token = st.next_token
+            st.next_id += 1
+            st.next_token += 1
+            st.pending.push_linear(Pending { id, sink: inbox.sink() })
+            let message = request(id, token, method, params, st.version)
+            post(mut st, .Ask { id, message })
+            .Some(id)
+        }
+    }
+    let .Some(id) = sent else {
+        std.sync.Channel.release(move inbox)
+        fail .Closed
+    }
+    let now = std.perf.now_ns()
+    let got = inbox.recv_timeout(if end > now { end - now } else { 1 })
+    std.sync.Channel.release(move inbox)
+    match got {
+        .Ok(.Result(v)) => v.clone()
+        .Ok(.Refused(e)) => fail .Refused(e.clone())
+        .Ok(.NotSent(e)) => fail .NotSent(e.clone())
+        .Err(why) => {
+            let cancelled = std.tasks.scope_cancelled()
+            let open = s.state.with { mut st =>
+                let waited = st.epoch == epoch && take_and_drop(mut st, id)
+                if waited {
+                    let era = st.era
+                    post(mut st, .Forget { id, era })
+                }
+                waited
+            }
+            if cancelled { fail .Cancelled }
+            if why is .Timeout || open { fail .TimedOut }
+            fail .Closed
+        }
+    }
+}
+
+priv fn take_and_drop(mut st: State, id: u64) -> bool {
+    let sink = take_pending(mut st, id)
+    let .Some(found) = move sink else { return false }
+    std.sync.Sink.release(move found)
+    true
+}
+
+/// Ends a caller's use of the connection `epoch` and starts its idle time.
+priv fn leave(s: Slot, epoch: u64) {
+    s.state.with { mut st =>
+        if st.epoch == epoch && st.active > 0 {
+            st.active -= 1
+            st.last_used = std.perf.now_ns()
+            if st.active == 0 { ring(st) }
+        }
+    }
+}
+
+// The side of the connection's task.
+
+/// Makes the task reachable, so that callers and other tasks can wake it.
+priv fn attach(s: Slot, move waker: std.sys.Waker) {
+    let old = s.state.with { mut st => std.mem.replace(mut st.waker, .Some(move waker)) }
+    if move old is .Some(w) { std.sys.Waker.release(move w) }
+}
+
+/// The handshake is done. The caller that began the connection counts as active from here.
+priv fn opened(s: Slot, version: str) {
+    s.state.with { mut st =>
+        st.phase = .Open
+        st.failure = .None
+        st.active = 1
+        st.last_used = std.perf.now_ns()
+        st.strict = version >= STATELESS_VERSION
+        st.version = if st.strict { .Some(version.clone()) } else { .None }
+        let attempt = std.mem.replace(mut st.attempt, .None)
+        if move attempt is .Some(sink) {
+            let _ = sink.try_send(.None)
+            std.sync.Sink.release(move sink)
+        }
+        changed(mut st)
+    }
+}
+
+/// The connection takes no more messages, and nobody gets a reply any more.
+priv fn closing(s: Slot) {
+    let lost = s.state.with { mut st =>
+        st.phase = .Closing
+        std.mem.replace(mut st.pending, Vec.new_linear<Pending>())
+    }
+    drop_pending(move lost)
+}
+
+/// The task has ended. `why` is what the caller that began the connection gets.
+priv fn ended(s: Slot, why: Option<ai.Error>) {
+    closing(s)
+    let waker = s.state.with { mut st =>
+        st.phase = .Idle
+        st.active = 0
+        st.events.clear()
+        if why is .Some(e) { st.failure = .Some(hide_secrets(s.secrets, e.text)) }
+        let attempt = std.mem.replace(mut st.attempt, .None)
+        if move attempt is .Some(sink) {
+            let _ = sink.try_send(if why is .Some(e) { .Some(e.clone()) } else { .None })
+            std.sync.Sink.release(move sink)
+        }
+        changed(mut st)
+        std.mem.replace(mut st.waker, .None)
+    }
+    if move waker is .Some(w) { std.sys.Waker.release(move w) }
+}
+
+priv fn take_events(s: Slot) -> Vec<Event> {
+    s.state.with { mut st => std.mem.replace(mut st.events, []) }
+}
+
+/// How long a server may sit unused before it is disconnected: its `idleTimeout` in minutes (10 by
+/// default), or never when its lifecycle is "persistent".
+priv fn idle_limit(entry: ServerEntry) -> Option<u64> {
+    if entry.lifecycle is .Some(l) && l == "persistent" { return .None }
+    let minutes = std.num.min(entry.idle_timeout ?? 10, 10_000_000)
+    .Some(minutes * 60_000_000_000)
+}
+
+/// How long the connection may still wait for work, or `.None` when it has no limit now.
+priv fn idle_left(s: Slot) -> Option<u64> {
+    let .Some(limit) = idle_limit(s.entry) else { return .None }
+    s.state.with { mut st =>
+        if st.active > 0 { Option<u64>.None } else {
+            let idle = std.perf.now_ns() - st.last_used
+            .Some(if idle >= limit { 0 } else { limit - idle })
+        }
+    }
+}
+
+/// Closes the connection when nobody used it for its whole limit.
+priv fn close_idle(s: Slot) -> bool {
+    let .Some(limit) = idle_limit(s.entry) else { return false }
+    s.state.with { mut st =>
+        let over = st.active == 0 && std.perf.now_ns() - st.last_used >= limit
+        if over { st.phase = .Closing }
+        over
+    }
+}

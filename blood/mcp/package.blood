@@ -11,4 +11,8 @@ Package {
     ]
     caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]
     test_caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process]
+    ffi: Ffi {
+        symbols: ["mcp_*"]
+        common: Link { c_sources: ["child.c"] }
+    }
 }
