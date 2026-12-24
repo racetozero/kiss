@@ -201,6 +201,7 @@ priv fn bedrock_event(kind: str, v: core.Json, mut b: Builder, mut state: Bedroc
 
 priv fn positive(v: Option<view core.Json>) -> u64 { if v is .Some(n) { n.as_u64() ?? 0 } else { 0 } }
 
+@overflow(wrap)
 priv fn bedrock_usage(usage: core.Json, mut out: Usage) {
     out.input = positive(usage.get("inputTokens"))
     out.output = positive(usage.get("outputTokens"))

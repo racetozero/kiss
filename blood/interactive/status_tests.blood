@@ -34,6 +34,23 @@ test "a status line replaces the footer only once it has output" {
     }
 }
 
+test "extreme numbers in the status line settings do not end the program" {
+    provide { TestIo } {
+        let b = bench(memory())
+        defer b.release()
+        let app = test_app()
+        let layer = core.parse_json("{\"statusLine\":{\"type\":\"command\",\"command\":\"true\",\"padding\":18446744073709551615,\"debounceMs\":18446744073709551615,\"timeoutMs\":18446744073709551615}}") ?? .Null
+        app.status_line = StatusLine.of(coding.Settings.from_layers(layer, .None, ""))
+        app.take_status_line(0, ["text"])
+        assert tui.display_width(app.footer(b.x(), 20)[0]) <= 20
+        assert app.refresh_status_line(b.x(), 5) is .None
+        app.take_status_line(1, ["text"])
+        // The next run waits for ever.
+        assert app.refresh_status_line(b.x(), 6) == .Some(std.u64.MAX)
+        assert status_line_output("echo out", "", "/", std.u64.MAX) == ["out"]
+    }
+}
+
 test "the status line payload keeps claude code field names" {
     provide { TestIo } {
         let b = bench(with_cache_usage())

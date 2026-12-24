@@ -26,6 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 import cases as case_table  # noqa: E402
+import helper_cases  # noqa: E402, F401 - adds its cases to the table
 from driver import Case, Outcome, run_case  # noqa: E402
 
 PATTERN = re.compile(
@@ -45,6 +46,11 @@ def normal(line: str, root: str, port: int) -> str:
     def name(match: re.Match[str]) -> str:
         return "#" * len(match.group()) if match.lastgroup == "random" else (match.lastgroup or "").upper()
 
+    # Two libraries name the fault of a picture or of a certificate in their own words.
+    line = re.sub(r"(is not a valid PNG): .*", r"\1", line)
+    line = re.sub(r"(voice: ).*(certificate).*", r"\1\2", line)
+    # They also pack the same pixels in different bytes.
+    line = re.sub(r"iVBORw0KGgo[A-Za-z0-9+/=]{20,}", "PNG", line)
     line = line.replace(root, "ROOT").replace(root.replace("/", "-").strip("-"), "SLUG")
     return PATTERN.sub(name, line.replace(f"127.0.0.1:{port}", "PROVIDER"))
 
@@ -80,8 +86,11 @@ def main() -> int:
     parser.add_argument("--lines", type=int, default=30, help="how much of a difference to show")
     args = parser.parse_args()
     chosen = [v for case in case_table.CASES for v in variants(case) if any(part in v.name for part in args.pick.split(","))]
-    # A short path, because the program cuts long ones.
-    work = Path(tempfile.mkdtemp(prefix="ks-", dir="/tmp")).resolve()
+    # A short path, because the program cuts long ones. In a container it gets the length that it has
+    # on a Mac, so that rows wrap at places that `normal` knows.
+    base = Path("/tmp").resolve() if sys.platform == "darwin" else Path("/private/tmp")
+    base.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="ks-", dir=base))
 
     def compare(item: tuple[int, Case]) -> tuple[Case, list[str], list[str]]:
         index, case = item

@@ -4,21 +4,27 @@ test "cancelling from another task ends a wait inside run" {
     provide { std.tasks.PoolTasks } {
         let c = Cancel.new()
         defer Cancel.release(move c)
-        let started = std.perf.now_ns()
+        let ready = std.sync.Channel.new<()>(1)
+        // Nothing is ever sent here, so only the cancellation ends a wait for it.
+        let never = std.sync.Channel.new<()>(1)
+        defer std.sync.Channel.release(move ready)
+        defer std.sync.Channel.release(move never)
         scope {
             let t = fork {
-                let _ = try std.tasks.sleep(std.time.millis(20))
+                ready.recv() ?? ()
                 c.cancel()
             }
             let ended = false
-            c.run() { ended = (try std.tasks.sleep(std.time.seconds(20))).is_err() }
+            c.run() {
+                ready.send(())
+                ended = (try never.recv()).is_err()
+            }
             std.tasks.Task.join_ok(move t)
             assert ended
         }
-        assert std.perf.now_ns() - started < 5_000_000_000
         assert c.is_cancelled()
         let seen = false
-        c.run() { seen = (try std.tasks.sleep(std.time.seconds(20))).is_err() }
+        c.run() { seen = (try never.recv()).is_err() }
         assert seen
     }
 }

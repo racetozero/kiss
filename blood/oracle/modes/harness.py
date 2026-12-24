@@ -228,10 +228,13 @@ def run_case(case: Case, program: Path, root: Path) -> Outcome:
     (root / "work").mkdir()
     (root / "home").mkdir()
     (root / "tmp").mkdir()
-    for name, content in case.files.items():
+    for i, (name, content) in enumerate(case.files.items()):
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content if isinstance(content, bytes) else content.replace("$ROOT", str(root)).encode())
+        # Linux gives several new files the same time, and lists of sessions go by that time.
+        moment = time.time_ns() - (len(case.files) - i) * 10**7
+        os.utime(path, ns=(moment, moment))
     for earlier in case.before:
         run_program(earlier, program, root)
     outcome = run_program(case, program, root)

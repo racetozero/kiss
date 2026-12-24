@@ -392,7 +392,9 @@ priv fn apply_openrouter_cost(mut usage: Usage, reported: core.Json) {
     usage.cost.total_from_provider = true
 }
 
-/// Prices the tokens. A total that the provider billed replaces the catalog estimate.
+/// Prices the tokens. A total that the provider billed replaces the catalog estimate. The counts of
+/// a server may not add up in 64 bits; see [[Usage.add]].
+@overflow(wrap)
 pub fn finalize_cost(mut usage: Usage, model: Model) {
     let c = model.cost
     let rates = ModelCostTier { input_tokens_above: 0, input: c.input, output: c.output, cache_read: c.cache_read, cache_write: c.cache_write }
@@ -444,6 +446,7 @@ priv fn message_tokens(m: Message) -> u64 {
 /// reply that still describes the prefix, plus an estimate for the messages after it. A message
 /// newer than a reply, such as a compaction summary put before it, means that the usage of that
 /// reply no longer applies.
+@overflow(wrap)
 priv fn estimate_context_tokens(messages: Vec<Message>) -> u64 {
     let latest = std.i64.MIN
     let tokens: u64 = 0
@@ -473,6 +476,7 @@ pub fn request_max_tokens(model: Model, context: Context, options: StreamOptions
 /// rejects input plus `max_tokens` above the window. So the larger of 4096 tokens and 15% of the
 /// input stays free while that leaves at least 32768 tokens of output. Otherwise only 4096 tokens
 /// stay free, and the output is capped at 32768.
+@overflow(wrap)
 pub fn fit_max_tokens(model: Model, input: u64, max_tokens: u64) -> u64 {
     let wanted = std.num.max(max_tokens, 1)
     if model.context_window == 0 { return wanted }

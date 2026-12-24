@@ -200,6 +200,21 @@ priv fn notices(env: ai.Environment, v: core.Json) -> core.Json {
     row(out)
 }
 
+/// The paths of a paste, and what each of them attaches.
+priv fn attach(env: ai.Environment, v: core.Json) -> core.Json needs { std.sys.Fs } {
+    let paths = parts.dropped_paths(text(v, "pasted"), env.home) ?? return .Null
+    let out = core.Json.array()
+    for path in paths {
+        let picture = match try parts.read_image_file(path) {
+            .Ok(.Some(found)) => if found.mime_type == "image/jpeg" || v.get_bool("scaled") == .Some(true) { core.Json.str(found.mime_type) } else { strings([found.mime_type.clone(), found.data.clone()]) }
+            .Ok(.None) => core.Json.Null
+            .Err(e) => core.Json.str(e.full().split(" could not be")[0])
+        }
+        out.push(row([core.Json.str(path), core.Json.str(parts.file_mention(text(v, "cwd"), path)), picture]))
+    }
+    out
+}
+
 pub fn main() needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.FsSys } fails { std.sys.IoError, core.JsonError } {
     let env = ai.Environment.read()
     let input = std.bytes.Bytes.new()
@@ -214,6 +229,7 @@ pub fn main() needs { std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.FsSys } f
                 "workflow" => workflow_frames(request)
                 "jobs" => job_frames(request)
                 "picker" => picker_frames(env, request)
+                "attach" => attach(env, request)
                 _ => notices(env, request)
             }
             std.sys.Stdio.write_out("${answer.dump()}\n")?

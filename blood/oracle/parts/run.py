@@ -3,8 +3,8 @@
 Usage: python3 oracle/parts/run.py RUST_ORACLE BLOOD_ORACLE [--seed N] [--count N]
 
 It covers the progress views of workflows and jobs, the session browser with the sessions of KISS,
-Pi, Claude Code and Codex in a temporary home, and the notices. Nothing of the user is read, and the
-commands of notices are printed, never run.
+Pi, Claude Code and Codex in a temporary home, files that are dropped onto the terminal, and the
+notices. Nothing of the user is read, and the commands of notices are printed, never run.
 """
 
 import argparse
@@ -12,10 +12,13 @@ import json
 import os
 import random
 import re
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
+import zlib
 from pathlib import Path
 
 WORDS = ["audit", "Fix", "the", "flicker", "日本語", "naïve", "🙂🙂", "a\tb", "https://example.com/very/long/path", "x" * 60, "İstanbul", "**bold**", "line\nbreak", "é", "👩‍👩‍👧", "", " ", "\u001b[31mred"]
@@ -107,6 +110,58 @@ def picker(r: random.Random, home: Path) -> dict:
     return frame(r) | {"kind": "picker", "cwd": r.choice(["/work/kiss", str(home), "/none"]), "kiss_dir": str(home / ".kiss/agent/sessions"), "global": r.random() < 0.7, "current": maybe(r, current), "query": r.choice(["", "", "kiss", "é"]), "keys": keys[:at] + typed + keys[at:]}
 
 
+NAMES = ["a.txt", "a b.txt", "näme 日本.png", "it's.txt", 'say "x".md', "100%.txt", "a%20b", "back\\slash", "Shot 9.41 PM.png", "tab\there", "dir", "dir with space", "dir/inner.png", "-x", "#hash?q", "[1]", "$HOME"]
+
+
+def png(width: int, height: int) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data))
+
+    rows = b"".join(b"\0" + bytes((x * y) % 251 for x in range(width * 3)) for y in range(height))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def dropped(home: Path) -> None:
+    """Files with names that terminals write in different ways, some of them images."""
+    root = home / "dropped"
+    whole = png(7, 5)
+    kinds = [b"", b"text", whole, whole[:40], b"GIF89a", b"\xff\xd8\xff\xe0junk", b"RIFF\0\0\0\0WEBPVP8 ", b"\x89PNG", b"RIFF\0\0\0\0WAVE...."]
+    for i, name in enumerate(NAMES):
+        if name.startswith("dir") and not name.endswith("png"):
+            (root / name).mkdir(parents=True, exist_ok=True)
+        else:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(whole if name.endswith("png") else kinds[i % len(kinds)])
+    (home / "wide.png").write_bytes(png(2300, 4))
+
+
+def attach(r: random.Random, home: Path) -> dict:
+    def written(path: str) -> str:
+        """A path in one of the ways of a terminal, or in a wrong one."""
+        way = r.randrange(9)
+        if way < 3:
+            return re.sub(r"""([\s\\'"()$#?&;\[\]])""", r"\\\1", path)
+        if way == 3:
+            return "file://" + r.choice(["", "", "localhost", "elsewhere"]) + urllib.parse.quote(path)
+        if way == 4:
+            return "file://" + path
+        if way == 5:
+            return f"'{path}'" if "'" not in path else f'"{path}"'
+        if way == 6:
+            return path.replace(str(home), "~")
+        if way == 7:
+            return path + r.choice(["/", "/.", ".gone", " ", "//"])
+        return path
+
+    pasted = "".join(written(f"{home}/dropped/{r.choice(NAMES)}") + r.choice([" ", "\n", "\r\n", "  ", "\t", " ", ""]) for _ in range(r.choice([1, 1, 1, 2, 3])))
+    if r.random() < 0.1:
+        return {"kind": "attach", "pasted": f"{home}/wide.png", "cwd": str(home), "scaled": True}
+    if r.random() < 0.15:
+        at = r.randrange(len(pasted))
+        pasted = pasted[:at] + r.choice(["'", '"', "\\", "%", "%zz", "\0", " ", ""]) + pasted[at + 1:]
+    return {"kind": "attach", "pasted": pasted, "cwd": r.choice([str(home), f"{home}/", f"{home}/dropped", f"{home}/drop", "/", f"{home}/dropped/dir"])}
+
+
 def notices(r: random.Random) -> dict:
     flags = ["focus", "finished", "working", "permission", "auth", "delivered"]
     step = lambda: r.choice([["wait", r.choice([10**9, 6 * 10**9])], ["poll"], ["poll"], ["key"], ["release"], ["paste"], ["cancelled"], ["started"], ["finished", True], ["permission", True], [r.choice(flags), r.random() < 0.7]])
@@ -143,6 +198,8 @@ def main() -> None:
         sessions(r, home)
         batches = [(kind.__name__, {}, [kind(r) for _ in range(options.count)]) for kind in (workflow, jobs)]
         batches.append(("picker", {}, [picker(r, home) for _ in range(options.count)]))
+        dropped(home)
+        batches.append(("attach", {}, [attach(r, home) for _ in range(options.count * 20)]))
         batches += [("notices", hosts(r), [notices(r)]) for _ in range(options.count)]
         for name, env, requests in batches:
             text = "".join(json.dumps(q, ensure_ascii=False) + "\n" for q in requests).encode()

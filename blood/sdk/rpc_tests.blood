@@ -106,6 +106,8 @@ test "a cancelled transport closes its output" {
 
 test "a transport with a failed writer stops reading commands" {
     provide { TestIo } {
+        // As the program does. Without it, Linux ends the test at the first write to the closed socket.
+        std.sys.Process.ignore_sigpipe()
         let faults = in_rpc(MockScript.text("hi")) { mut c, s, _dir, mut t =>
             let made = try socket_pair()
             if move made is .Ok(pair) {

@@ -61,6 +61,8 @@ def proof_shape(found: re.Match) -> str:
 def without_chance(text: str) -> str:
     """The output of the sign-in mode without its ports and its random secrets."""
     text = re.sub(r"(127\.0\.0\.1|localhost)(:|%3A)\d+", r"\1\2PORT", text)
+    # A visit after the end of a login gets no page. Whether it still connects is up to the system.
+    text = text.replace('page ""\n', "")
     text = re.sub(r"\b(code_verifier|code_challenge|challenge|verifier|state|nonce)(=|\": ?\")([\w-]{20,})", lambda m: f"{m[1]}{m[2]}{len(m[3])} random", text)
     text = re.sub(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}", "UUID", text)
     text = re.sub(r"> dpop: (\S+)", proof_shape, text)

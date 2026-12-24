@@ -28,6 +28,7 @@ test "dropped file mentions match the file menu" {
         std.sys.Fs.make_dir_all("$cwd/src")?
         assert file_mention(cwd, "$cwd/src") == "@src/"
         assert file_mention(cwd, "$cwd/a b.rs") == "@\"a b.rs\""
+        assert file_mention(cwd, "$cwd/src/.") == "@src/" && file_mention(cwd, "$cwd/src//") == "@src/"
         assert file_mention("$cwd/src", "$cwd/x.rs") == "@$cwd/x.rs"
     }
 }
@@ -96,6 +97,15 @@ test "large png files and clipboard images shrink until they fit" {
             let small = decoded(encoded)?
             assert small.w < 1200 && small.w > 0
         }
+    }
+}
+
+test "the output of a clipboard program is read whole" {
+    provide { std.sys.Host } {
+        assert printed_by(["sh", "-c", "printf 'a\\0b'; echo note >&2"])? == [97u8, 0, 98]
+        assert printed_by(["sh", "-c", "printf lost; exit 1"])?.is_empty()
+        assert (try printed_by(["no-such-clipboard-program"])) is .Err(e) && e.text.contains("no-such-clipboard-program: ")
+        assert (try png_image(b"no picture")) is .Err(e) && e.text == BAD_PICTURE
     }
 }
 

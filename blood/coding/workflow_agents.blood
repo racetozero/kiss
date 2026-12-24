@@ -92,7 +92,7 @@ priv fn run_workflow_agent(s: AgentSession, e: Engine, runner: SessionRunner, re
     runner.tokens.with { mut all =>
         for i in 0..all.len() {
             if all[i].0 == request.index {
-                all[i].1 += outcome.tokens
+                all[i].1 = all[i].1.wrapping_add(outcome.tokens)
                 return
             }
         }

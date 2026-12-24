@@ -3,7 +3,7 @@
 The program never reaches anything of the user: its home, its working directory and its temporary
 files are in a new directory, the provider is a scripted server on the loopback interface, and a
 sandbox refuses every other network address, the pasteboard, the keychain tool, `osascript` and
-`open`.
+`open`. Linux has no such sandbox, so there the driver runs only in a container.
 """
 
 from __future__ import annotations
@@ -147,6 +147,8 @@ class Case:
     size: tuple[int, int] = (100, 30)
     # Whether the case also runs in other sizes and with the light theme.
     varies: bool = False
+    # More members of the first model in the catalog.
+    model: dict[str, object] = field(default_factory=dict)
     # Files below the root that must also be equal afterwards.
     keeps: list[str] = field(default_factory=list)
 
@@ -168,16 +170,21 @@ class Session:
         self.started = time.monotonic()
         env = {
             "HOME": str(root / "home"), "PATH": "/usr/bin:/bin", "TMPDIR": str(root / "tmp"), "KISS_MODELS_FILE": str(root / "models.json"),
-            "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "en_US.UTF-8", "SHELL": "/bin/sh", **case.env,
+            "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "en_US.UTF-8", "SHELL": "/bin/sh",
+            **{name: value.replace("$ROOT", str(root)) for name, value in case.env.items()},
         }
         args = [arg.replace("$ROOT", str(root)) for arg in case.args]
-        profile = SANDBOX.replace("HOME", str(Path.home()))
+        command = [str(program), *args]
+        if sys.platform == "darwin":
+            command = ["/usr/bin/sandbox-exec", "-p", SANDBOX.replace("HOME", str(Path.home())), *command]
+        elif not Path("/.dockerenv").exists() and os.environ.get("CI") != "true":
+            raise SystemExit("this system has no sandbox-exec. Run the oracle in a Docker container without a network")
         self.pid, self.master = pty.fork()
         if self.pid == 0:
             try:
                 fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", case.size[1], case.size[0], 0, 0))
                 os.chdir(root / "work")
-                os.execve("/usr/bin/sandbox-exec", ["sandbox-exec", "-p", profile, str(program), *args], env)
+                os.execve(command[0], command, env)
             finally:
                 os._exit(127)
         self.resize(*case.size)
@@ -327,8 +334,10 @@ def run_case(case: Case, program: Path, root: Path) -> Outcome:
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content if isinstance(content, bytes) else content.replace("$ROOT", str(root)).encode())
+        if name.startswith("bin/"):
+            path.chmod(0o755)
     provider = Provider(case.replies)
-    (root / "models.json").write_text(catalog(provider.port, {}))
+    (root / "models.json").write_text(catalog(provider.port, case.model))
     session = Session(program, case, root, provider)
     try:
         case.script(session)

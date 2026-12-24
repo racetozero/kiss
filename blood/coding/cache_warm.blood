@@ -24,15 +24,15 @@ priv fn release_warming(move w: Warming) {
 
 /// When to refresh a cache that lasts `ttl_s`: after nine tenths of the time, and at least ten
 /// seconds before its end.
-priv fn warming_delay(ttl_s: u64) -> Option<u64> { if ttl_s > 10 { .Some(std.num.min(ttl_s * 9 / 10, ttl_s - 10)) } else { .None } }
+priv fn warming_delay(ttl_s: u64) -> Option<u64> { if ttl_s > 10 { .Some(std.num.min(ttl_s.saturating_mul(9) / 10, ttl_s - 10)) } else { .None } }
 
 /// Whether a refresh comes so late, for example after the machine slept, that the cache is gone.
-priv fn is_too_late(elapsed_ms: u64, ttl_s: u64, delay_s: u64) -> bool { elapsed_ms > delay_s * 1000 + ttl_s.saturating_sub(delay_s) * 500 }
+priv fn is_too_late(elapsed_ms: u64, ttl_s: u64, delay_s: u64) -> bool { elapsed_ms > delay_s.saturating_mul(1000).saturating_add(ttl_s.saturating_sub(delay_s).saturating_mul(500)) }
 
 /// Plans the refreshes for the request that `answer` came from. The answer itself is not in the
 /// session yet.
 priv fn schedule_warming(s: AgentSession, answer: ai.AssistantMessage) needs { Io } {
-    let prompt_tokens = answer.usage.input + answer.usage.cache_read + answer.usage.cache_write
+    let prompt_tokens = answer.usage.input.wrapping_add(answer.usage.cache_read).wrapping_add(answer.usage.cache_write)
     if prompt_tokens == 0 || answer.stop_reason is .Error | .Aborted { return }
     let messages = s.manager.with { mut m => m.context_message_count() }
     let planned: Option<Warming> = s.state.with { mut st =>
@@ -79,7 +79,7 @@ priv fn keep_warm(s: AgentSession, e: Engine, w: Warming) needs { Io, Provider, 
             let started = std.sync.wait_clock_ns()
             while !is_over(w.cancel) {
                 let from = std.sync.wait_clock_ns()
-                std.tasks.sleep(std.time.millis((w.delay_s * 1000).to_i64())) ?? return
+                std.tasks.sleep(std.time.seconds(std.num.min(w.delay_s, 1_000_000_000).to_i64())) ?? return
                 if is_too_late((std.sync.wait_clock_ns() - from) / 1_000_000, w.ttl_s, w.delay_s) { return }
                 let is_idle = !s.is_running()
                 let limit_s: u64 = if is_idle { 30 * 60 } else { 60 * 60 }

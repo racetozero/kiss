@@ -205,6 +205,18 @@ test "rotation skips limited accounts and wraps" {
     }
 }
 
+test "a cooldown of any length limits the account" {
+    provide { Io, std.sys.Env.Snapshot } {
+        let got = with_three { _, path => try {
+            let out = ""
+            if rotate_at(path, CODEX, "one", .Some(std.u64.MAX))? is .Some(s) { out.push("${s.index}") }
+            if rotate_at(path, CODEX, "two", .Some(std.i64.MAX.to_u64() / 1000))? is .Some(s) { out.push(" ${s.index}") }
+            "$out ${rotate_at(path, CODEX, "three", .None)? is .None}"
+        } catch { e => e.full() } }?
+        assert got == "1 2 true"
+    }
+}
+
 test "rotation wraps to an account whose cooldown ended" {
     provide { Io, std.sys.Env.Snapshot } {
         let got = with_three { _, path => try {

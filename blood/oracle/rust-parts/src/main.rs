@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+#[path = "../../../../crates/kiss/src/attachments.rs"]
+mod attachments;
 #[path = "../../../../crates/kiss/src/job_ui.rs"]
 mod job_ui;
 #[path = "../../../../crates/kiss/src/notifications.rs"]
@@ -343,6 +345,26 @@ fn notices(v: &Value) -> Value {
     Value::Array(out)
 }
 
+/// The paths of a paste, and what each of them attaches. The clipboard is never read.
+fn attach(v: &Value) -> Value {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let Some(paths) = attachments::dropped_paths(v["pasted"].as_str().unwrap(), home.as_deref()) else { return Value::Null };
+    let cwd = Path::new(v["cwd"].as_str().unwrap());
+    paths
+        .iter()
+        .map(|path| {
+            let image = match attachments::read_image_file(path) {
+                // Two encoders pack a scaled image in different bytes, so only its type counts.
+                Ok(Some(image)) if image.mime_type == "image/jpeg" || v["scaled"] == true => json!(image.mime_type),
+                Ok(Some(image)) => json!([image.mime_type, &*image.data]),
+                Ok(None) => Value::Null,
+                Err(error) => json!(error.to_string().split(" could not be").next()),
+            };
+            json!([path, attachments::file_mention(cwd, path), image])
+        })
+        .collect()
+}
+
 fn main() {
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
@@ -351,6 +373,7 @@ fn main() {
             "workflow" => workflow(&v),
             "jobs" => jobs(&v),
             "picker" => picker(&v),
+            "attach" => attach(&v),
             _ => notices(&v),
         };
         writeln!(out, "{answer}").unwrap();

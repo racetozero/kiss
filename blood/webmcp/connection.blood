@@ -6,7 +6,7 @@ namespace webmcp
 
 priv const CONNECT_MS: u64 = 75_000
 /// Nothing listens at the address. Connections to this computer have no other cause to fail.
-priv const REFUSED: str = "Connection refused (os error 61)"
+priv const REFUSED: str = if std.os.linux() { "Connection refused (os error 111)" } else { "Connection refused (os error 61)" }
 
 /// What follows the reply to a command.
 priv enum Then {

@@ -471,6 +471,8 @@ priv fn Inner.keep_snapshot(mut i: Inner, move next: Option<Shared<RunSnapshot>>
     if move std.mem.replace(mut i.cached, move next) is .Some(old) { Shared.release(move old) }
 }
 
+/// The counts come from servers, so their sums wrap instead of ending the program.
+@overflow(wrap)
 priv fn Inner.build_snapshot(i: Inner) -> RunSnapshot {
     let now = std.perf.now_ns()
     let total: u64 = 0

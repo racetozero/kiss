@@ -68,6 +68,7 @@ pub fn estimate_message_tokens(m: agent.AgentMessage) -> u64 {
 
 /// The tokens that an answer measured for everything up to itself. `.None` when it failed, or when
 /// it is from before `compacted_at`: it then measured the history that the compaction replaced.
+@overflow(wrap)
 priv fn measured_tokens(m: agent.AgentMessage, compacted_at: Option<i64>) -> Option<u64> {
     let .Assistant(a) = m else { return .None }
     if a.stop_reason is .Error | .Aborted { return .None }
@@ -80,6 +81,7 @@ priv fn measured_tokens(m: agent.AgentMessage, compacted_at: Option<i64>) -> Opt
 pub fn estimate_context_tokens(messages: [agent.AgentMessage]) -> u64 { estimate_since(messages, .None) }
 
 /// [[estimate_context_tokens]] after a compaction at `compacted_at`.
+@overflow(wrap)
 pub fn estimate_since(messages: [agent.AgentMessage], compacted_at: Option<i64>) -> u64 {
     let tokens: u64 = 0
     let i = messages.len()
@@ -112,7 +114,7 @@ pub fn SessionManager.estimate_request_tokens(m: SessionManager, context_file: b
     n = 0
     m.each_context_message { message =>
         n += 1
-        if n > last { tokens += estimate_message_tokens(message) }
+        if n > last { tokens = tokens.wrapping_add(estimate_message_tokens(message)) }
     }
     tokens
 }

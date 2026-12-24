@@ -100,6 +100,23 @@ test "output limit leaves a margin for input counted higher" {
     assert fit_max_tokens(m, 90_000, 64_000) == 64_000
 }
 
+test "token counts whose sum does not fit wrap around" {
+    let m = test_model("openai-completions", "openrouter")
+    let most = std.u64.MAX
+    let usage = Usage { input: most, output: most, cache_read: most, cache_write: most, cache_write_1h: most, reasoning: .Some(most), total_tokens: most }
+    finalize_cost(mut usage, m)
+    assert usage.total_tokens == most - 3
+    usage.add(usage.clone())
+    assert usage.input == most - 1 && usage.reasoning == .Some(most - 1)
+    m.context_window = most
+    m.max_tokens = most
+    let a = reply_from(m)
+    a.usage = usage.clone()
+    a.timestamp = 1
+    assert request_max_tokens(m, Context { messages: [.Assistant(move a), Message.user("x", 2)] }, StreamOptions {}) >= 1
+    for window in [1u64, most / 2, most] { for input in [0u64, most / 2, most] { assert fit_max_tokens(m, input, window) >= 1 } }
+}
+
 test "one hour cache writes use twice the input rate" {
     let m = test_model("bedrock-converse-stream", "amazon-bedrock")
     m.cost = ModelCost { input: 2.0, cache_write: 2.5 }
