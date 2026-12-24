@@ -8,7 +8,7 @@ priv fn stream_error(detail: str) -> str { "stream error: $detail" }
 
 /// A provider's error body, short enough to show.
 priv fn truncate_err(body: str) -> str {
-    let text = body.trim()
+    let text = trim(body).to_owned()
     if text.len() <= 600 { return text }
     let end: u64 = 600
     while !text.is_char_boundary(end) { end += 1 }
@@ -100,7 +100,7 @@ priv fn without_spaces(text: str) -> str {
 
 priv fn header_number(headers: net.Headers, name: str) -> Option<f64> {
     let .Some(text) = headers.get(name) else { return .None }
-    let .Some(x) = (try std.num.parse_f64(text.trim())).ok() else { return .None }
+    let .Some(x) = (try std.num.parse_f64(trim(text))).ok() else { return .None }
     if std.f64.is_finite(x) && x >= 0.0 { .Some(x) } else { .None }
 }
 

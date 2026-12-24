@@ -49,7 +49,7 @@ priv fn federation_access_token(client: Client) -> str needs { Io } fails { Erro
 
 /// Imports the login of another coding agent when exactly one matches `provider`. Answers whether
 /// it saved one.
-priv fn auto_import_unique(client: Client, provider: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Error } { false }
+priv fn auto_import_unique(client: Client, provider: str) -> bool { false }
 
 priv fn discover_cursor_models(client: Client, token: str) -> Vec<Model> needs { Io } fails { Error } {
     fail Error { text: "this build cannot list Cursor models yet" }

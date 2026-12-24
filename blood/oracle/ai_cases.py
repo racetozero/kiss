@@ -1,0 +1,435 @@
+#!/usr/bin/env python3
+"""Write the input files of the `ai` oracles into a directory.
+
+    python3 blood/oracle/ai_cases.py OUT_DIR [SEED] [STREAM_CASES] [TEXT_CASES]
+
+`ai_check.sh` runs it. The same seed gives the same files.
+"""
+
+import json
+import random
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+WORDS = ["a", "read", "Hello", " ", "é", "😀", "\n", "\t", '"', "\\", "/", "<b>", " ", "\x01", "漢字", "0", "{", "}", "…"]
+
+
+def text(r: random.Random, most: int = 6) -> str:
+    return "".join(r.choice(WORDS) for _ in range(r.randint(0, most)))
+
+
+def number(r: random.Random):
+    return r.choice([0, 1, -1, 7, 2**53, 1.5, 0.1, 1e-7, 1e21, 123456.789, -0.0])
+
+
+def value(r: random.Random, depth: int = 2):
+    kinds = ["text", "number", "bool", "null"] + (["list", "map"] if depth else [])
+    match r.choice(kinds):
+        case "text":
+            return text(r)
+        case "number":
+            return number(r)
+        case "bool":
+            return r.random() < 0.5
+        case "null":
+            return None
+        case "list":
+            return [value(r, depth - 1) for _ in range(r.randint(0, 3))]
+        case _:
+            return {text(r, 2): value(r, depth - 1) for _ in range(r.randint(0, 3))}
+
+
+def maybe(r: random.Random, target: dict, key: str, make, chance: float = 0.4) -> None:
+    if r.random() < chance:
+        target[key] = make()
+
+
+def usage(r: random.Random) -> dict:
+    out = {k: r.choice([0, 0, 5, 1200, 90000]) for k in ["input", "output", "cacheRead", "cacheWrite"]}
+    maybe(r, out, "cacheWrite1h", lambda: r.randint(0, 9))
+    maybe(r, out, "cacheReadAvailable", lambda: r.random() < 0.5)
+    maybe(r, out, "reasoning", lambda: r.randint(0, 9))
+    out["totalTokens"] = r.choice([0, 0, 5000])
+    out["cost"] = {k: r.choice([0, 0.25, 1e-6, 3]) for k in ["input", "output", "cacheRead", "cacheWrite", "total"]}
+    maybe(r, out["cost"], "totalFromProvider", lambda: r.random() < 0.5)
+    return out
+
+
+SIGNATURES = [
+    "sig", "", "reasoning", "reasoning_content", "reasoning_text",
+    '[{"type":"reasoning.text","text":"t","index":0}]', '[{"type":"reasoning.text"}]', "[]", " [1]",
+    '{"field":"reasoning_text","reasoning_opaque":"o"}', '{"field":null,"reasoning_opaque":"o"}', '{"reasoning_opaque":""}', "{",
+]
+
+
+def image(r: random.Random) -> dict:
+    # Header of a 1x1 PNG, or text that is no image.
+    png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
+    return {"type": "image", "data": r.choice([png, "aW1n", ""]), "mimeType": r.choice(["image/png", "image/jpeg"])}
+
+
+def block(r: random.Random, kinds: list[str]) -> dict:
+    kind = r.choice(kinds)
+    if kind == "text":
+        out = {"type": "text", "text": text(r)}
+        maybe(r, out, "textSignature", lambda: text(r), 0.2)
+    elif kind == "thinking":
+        out = {"type": "thinking", "thinking": text(r)}
+        maybe(r, out, "thinkingSignature", lambda: r.choice(SIGNATURES), 0.7)
+        maybe(r, out, "redacted", lambda: r.random() < 0.5, 0.3)
+    elif kind == "image":
+        out = image(r)
+    else:
+        out = {"type": "toolCall", "id": r.choice(["call_1", "call_a|fc_9", "é" * 70, ""]), "name": r.choice(["read", "bash"])}
+        out["arguments"] = {text(r, 2): value(r) for _ in range(r.randint(0, 3))}
+        maybe(r, out, "argumentsError", lambda: "bad", 0.1)
+    return out
+
+
+def message(r: random.Random, model: dict) -> dict:
+    kind = r.choice(["user", "assistant", "assistant", "toolResult"])
+    out = {"role": kind}
+    if kind == "user":
+        out["content"] = text(r) if r.random() < 0.5 else [block(r, ["text", "image"]) for _ in range(r.randint(0, 3))]
+    elif kind == "assistant":
+        same = r.random() < 0.7
+        out["content"] = [block(r, ["text", "thinking", "toolCall"]) for _ in range(r.randint(0, 4))]
+        out["api"] = model["api"] if same else "other"
+        out["provider"] = model["provider"] if same else "elsewhere"
+        out["model"] = model["id"] if same else "old"
+        maybe(r, out, "responseId", lambda: "r1", 0.2)
+        maybe(r, out, "providerThinkingLevel", lambda: r.choice(["low", "high", "odd"]))
+        out["usage"] = usage(r)
+        out["stopReason"] = r.choice(["stop", "toolUse", "length", "error", "aborted", "pending"])
+        maybe(r, out, "errorMessage", lambda: text(r), 0.2)
+    else:
+        out["toolCallId"] = r.choice(["call_1", "call_a|fc_9"])
+        out["toolName"] = "read"
+        out["content"] = [block(r, ["text", "image"]) for _ in range(r.randint(0, 3))]
+        maybe(r, out, "details", lambda: value(r), 0.3)
+        out["isError"] = r.random() < 0.4
+    out["timestamp"] = r.randint(0, 50)
+    return out
+
+
+FLAGS = [
+    "supportsDeveloperRole", "supportsReasoningEffort", "supportsUsageInStreaming", "supportsFinishReason",
+    "requiresReasoningContentOnAssistantMessages", "forceAdaptiveThinking", "supportsTemperature", "supportsMidConvoEffort",
+    "allowEmptySignature", "sendSessionAffinityHeaders", "requiresNonNullAssistantContent", "requiresToolsWithToolHistory",
+    "supportsMessageThreads",
+]
+
+
+def model(r: random.Random, api: str) -> dict:
+    claude = api == "anthropic-messages"
+    providers = ["anthropic", "anthropic", "relay", "openrouter", "github-copilot"] if claude else [
+        "openai", "custom", "openrouter", "opencode", "azure", "github-copilot", "groq"]
+    out = {
+        "id": r.choice(["claude-opus-4-6", "claude-x"] if claude else ["gpt-5.5", "gpt-x"]), "name": "M", "api": api,
+        "provider": r.choice(providers), "baseUrl": r.choice(["", "/", "/v1", "/openrouter.ai/v1//", "/api.openai.com/v1"]),
+        "reasoning": r.random() < 0.7, "input": ["text", "image"],
+        "contextWindow": r.choice([0, 9000, 200000, 1000000]), "maxTokens": r.choice([1, 1500, 8192, 64000]),
+        "cost": {"input": 3, "output": 15.5, "cacheRead": 0.3, "cacheWrite": 3.75,
+                 "tiers": [{"inputTokensAbove": 1000, "input": 6, "output": 22.5}]},
+    }
+    compat = {}
+    for flag in FLAGS:
+        maybe(r, compat, flag, lambda: r.random() < 0.6, 0.25)
+    maybe(r, compat, "thinkingFormat", lambda: r.choice(["openrouter", "qwen", "deepseek", "ant-ling", "other"]))
+    maybe(r, compat, "thinkingTokenBudgetField", lambda: "thinking_budget", 0.2)
+    maybe(r, compat, "maxTokensField", lambda: r.choice(["max_tokens", "max_completion_tokens", "odd"]), 0.3)
+    maybe(r, compat, "vllmPriority", lambda: r.randint(-3, 3), 0.1)
+    maybe(r, compat, "sessionAffinityFormat", lambda: r.choice(["openrouter", "openai", "openai-nosession", "odd"]), 0.3)
+    maybe(r, compat, "promptCacheKeyMode", lambda: r.choice(["auto", "enabled", "disabled"]), 0.3)
+    maybe(r, out, "compat", lambda: compat, 0.85)
+    levels = ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+    maybe(r, out, "thinkingLevelMap", lambda: {k: r.choice([None, "none", "high", "MAX", "odd", "low"]) for k in r.sample(levels, r.randint(1, 5))})
+    maybe(r, out, "headers", lambda: {"x-model": "one", "a-first": "two"}, 0.3)
+    maybe(r, out, "samplingParams", lambda: {"top_p": 0.9, "temperature": 0.4}, 0.2)
+    maybe(r, out, "samplingParamsByThinkingLevel", lambda: {"high": {"top_k": 5}, "off": {"top_p": 1}}, 0.2)
+    return out
+
+
+def options(r: random.Random, number: int) -> dict:
+    out: dict = {}
+    maybe(r, out, "credential", lambda: r.choice(["key", "key", "bearer token", "bearer anthropic-wif:tok", "oauth-token", "tid=1;proxy-ep=;x"]), 0.97)
+    maybe(r, out, "temperature", lambda: r.choice([0, 0.5, 1]))
+    maybe(r, out, "samplingParams", lambda: {"min_p": 0.05, "stop": ["x"], "seed": 3}, 0.2)
+    maybe(r, out, "maxTokens", lambda: r.choice([1, 2000, 32000]))
+    maybe(r, out, "reasoning", lambda: r.choice(["off", "minimal", "low", "medium", "high", "xhigh", "max"]), 0.7)
+    maybe(r, out, "toolChoice", lambda: r.choice(["auto", "none", "required", "read"]), 0.3)
+    maybe(r, out, "fastMode", lambda: True, 0.2)
+    maybe(r, out, "sessionId", lambda: f"s-{number}", 0.6)
+    maybe(r, out, "disableContinuation", lambda: True, 0.1)
+    return out
+
+
+def anthropic_events(r: random.Random) -> list[tuple[str | None, object]]:
+    counts = lambda: {k: r.randint(0, 5000) for k in ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"] if r.random() < 0.7}
+    start = {"type": "message_start", "message": {"id": "msg_1", "model": r.choice(["claude-x", "claude-opus-4-6"]), "usage": counts()}}
+    maybe(r, start["message"]["usage"], "cache_creation", lambda: {"ephemeral_1h_input_tokens": 9})
+    out = [("message_start", start)]
+    for index in range(r.randint(0, 4)):
+        kind = r.choice(["text", "thinking", "redacted_thinking", "tool_use", "odd"])
+        begin = {"type": kind}
+        if kind == "redacted_thinking":
+            begin["data"] = "hidden"
+        if kind == "tool_use":
+            begin |= {"id": "toolu_1", "name": "read", "input": {}}
+        out.append(("content_block_start", {"type": "content_block_start", "index": index, "content_block": begin}))
+        pieces = {"tool_use": r.choice([['{"path"', ':"a', 'é"}'], ["{}"], ['{"a": [1,'], ["nonsense"], []])}.get(kind, [text(r) for _ in range(r.randint(0, 4))])
+        name, field = {"text": ("text_delta", "text"), "thinking": ("thinking_delta", "thinking"), "tool_use": ("input_json_delta", "partial_json")}.get(kind, ("odd_delta", "text"))
+        for piece in pieces:
+            out.append(("content_block_delta", {"type": "content_block_delta", "index": index, "delta": {"type": name, field: piece}}))
+        if kind == "thinking" and r.random() < 0.7:
+            out.append(("content_block_delta", {"type": "content_block_delta", "index": index, "delta": {"type": "signature_delta", "signature": "sig"}}))
+        if r.random() < 0.9:
+            out.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
+    final = {"type": "message_delta", "delta": {"stop_reason": r.choice(["end_turn", "tool_use", "max_tokens", "stop_sequence", "refusal", "pause_turn", None])}, "usage": counts()}
+    maybe(r, final["usage"], "cost", lambda: 0.125)
+    maybe(r, final["usage"], "is_byok", lambda: r.random() < 0.3)
+    out += [("message_delta", final), ("message_stop", {"type": "message_stop"})]
+    if r.random() < 0.1:
+        out.insert(r.randint(1, len(out)), ("error", {"type": "error", "error": r.choice([{"type": "overloaded_error", "message": "Overloaded"}, {"message": "m"}, {}])}))
+    return out
+
+
+def chat_chunks(r: random.Random) -> list[object]:
+    base = {"id": "chatcmpl-1", "object": "chat.completion.chunk", "model": r.choice(["gpt-x", "gpt-5.5-2026"])}
+    out = []
+    def chunk(delta, **more):
+        item = dict(base)
+        maybe(r, item, "service_tier", lambda: r.choice(["default", "flex", "priority", None]), 0.2)
+        choice = {"index": 0, "delta": delta} | more
+        if r.random() < 0.5:
+            choice.setdefault("finish_reason", None)
+        item["choices"] = [choice]
+        maybe(r, item, "usage", lambda: None, 0.3)
+        out.append(item)
+    chunk({"role": "assistant", "content": ""})
+    for _ in range(r.randint(0, 6)):
+        match r.choice(["content", "content", "content", "reasoning", "opaque", "details", "tool", "tool", "null"]):
+            case "content":
+                for _ in range(r.randint(1, 4)):
+                    chunk({"content": text(r)})
+            case "reasoning":
+                field = r.choice(["reasoning_content", "reasoning", "reasoning_text"])
+                for _ in range(r.randint(1, 3)):
+                    chunk({field: text(r), "content": None})
+            case "opaque":
+                chunk({"reasoning_text": text(r), "reasoning_opaque": r.choice(["o1", "", "o2"])})
+            case "details":
+                for _ in range(r.randint(1, 4)):
+                    entry = r.choice([
+                        {"type": "reasoning.text", "text": text(r), "index": r.randint(0, 1)},
+                        {"type": "reasoning.text", "signature": "s", "format": "f", "index": 0},
+                        {"type": "reasoning.text", "text": None, "signature": "alone"},
+                        {"type": "reasoning.summary", "summary": text(r), "id": "i"},
+                        {"type": "reasoning.encrypted", "data": "d", "format": ""}, {"type": "odd"}, 5,
+                    ])
+                    chunk({"reasoning_details": [entry]})
+            case "tool":
+                index = r.randint(0, 2)
+                chunk({"tool_calls": [{"index": index, "id": f"call_{index}", "function": {"name": "read", "arguments": r.choice(["", "{}", '{"a":'])}}]})
+                chunk({"tool_calls": [{"index": index, "function": {"arguments": r.choice(["1}", "", "é"])}}]})
+            case _:
+                chunk({"content": None, "tool_calls": None})
+    reason = r.choice(["stop", "stop", "tool_calls", "length", "content_filter", "error", "network_error", None, ""])
+    if reason is not None:
+        more = {"finish_reason": reason}
+        maybe(r, more, "native_finish_reason", lambda: r.choice(["STOP", "MALFORMED_RESPONSE", "stop", ""]))
+        chunk({}, **more)
+    if r.random() < 0.6:
+        counts = {"prompt_tokens": r.randint(0, 9000), "completion_tokens": r.randint(0, 900)}
+        maybe(r, counts, "prompt_tokens_details", lambda: {k: r.randint(0, 5000) for k in ["cached_tokens", "cache_write_tokens"] if r.random() < 0.6})
+        maybe(r, counts, "completion_tokens_details", lambda: {"reasoning_tokens": r.choice([0, 7])})
+        maybe(r, counts, "reasoning_tokens", lambda: 5, 0.2)
+        maybe(r, counts, "cost", lambda: r.choice([0.25, -1, None]))
+        maybe(r, counts, "is_byok", lambda: r.random() < 0.6)
+        maybe(r, counts, "cost_details", lambda: r.choice([None, {"upstream_inference_cost": 0.5}, {"upstream_inference_cost": None, "upstream_inference_prompt_cost": 0.1, "upstream_inference_completions_cost": 0.2}]))
+        out.append(dict(base) | {"choices": [], "usage": counts})
+    if r.random() < 0.05:
+        out.insert(r.randint(0, len(out)), {"error": r.choice([{"message": "provider said no"}, None, "text"])})
+    if r.random() < 0.8:
+        out.append("[DONE]")
+    return out
+
+
+def reply(r: random.Random, api: str) -> list:
+    """The HTTP reply as pieces of text, with a wait in milliseconds between some of them."""
+    if r.random() < 0.12:
+        status = r.choice(["400 Bad Request", "401 Unauthorized", "404 Not Found", "429 Too Many Requests", "500 Internal Server Error", "529 Site Overloaded"])
+        body = r.choice(['{"error":{"message":"no"}}', "", " plain é ", "x" * 599 + "éé", '{"error":{"message":"thread: Extra inputs are not permitted"}}',
+                         '{"error":{"details":{"error_code":"thread_not_found"}}}'])
+        more = r.choice(["", "retry-after: 12\r\n", "retry-after: 1.2\r\n", "retry-after: soon\r\n"])
+        return [f"HTTP/1.1 {status}\r\n{more}connection: close\r\ncontent-length: {len(body.encode())}\r\n\r\n{body}"]
+    end = r.choice(["\n", "\n", "\r\n"])
+    lines = []
+    if api == "anthropic-messages":
+        named = r.random() < 0.8
+        for name, data in anthropic_events(r):
+            if named:
+                lines.append(f"event: {name}{end}")
+            lines.append(f"data: {json.dumps(data, ensure_ascii=r.random() < 0.5)}{end}{end}")
+    else:
+        for data in chat_chunks(r):
+            lines.append(f"data: {data if isinstance(data, str) else json.dumps(data, ensure_ascii=r.random() < 0.5, separators=r.choice([(',', ':'), (', ', ': ')]))}{end}{end}")
+    if r.random() < 0.15:
+        lines.insert(r.randint(0, len(lines)), r.choice([": ping", "data: broken {", "data: 5", "data: [1]", "event: ping", "data: {}"]) + end + end)
+    body = "".join(lines)
+    if r.random() < 0.2:
+        body = body[: r.randint(0, len(body))]
+    pieces = []
+    while body and r.random() < 0.8 and len(pieces) < 6:
+        cut = r.randint(1, len(body))
+        pieces.append(body[:cut])
+        body = body[cut:]
+        if r.random() < 0.3:
+            pieces.append(2)
+    pieces.append(body)
+    head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n"
+    return [head] + pieces
+
+
+def needs_reply(case: dict) -> bool:
+    """Whether the adapter gets as far as the network."""
+    return "credential" in case["options"]
+
+
+def is_refusal(answer: list, words: list[str]) -> bool:
+    return answer[0].startswith("HTTP/1.1 400") and any(word in answer[0] for word in words)
+
+
+def stream_cases(r: random.Random, count: int) -> list[dict]:
+    cases = []
+    while len(cases) < count:
+        api = r.choice(["anthropic-messages", "openai-completions"])
+        m = model(r, api)
+        case = {"model": m, "messages": [message(r, m) for _ in range(r.randint(0, 6))], "tools": [], "options": options(r, len(cases))}
+        maybe(r, case, "system", lambda: text(r))
+        if r.random() < 0.5:
+            case["tools"] = [{"name": "read", "description": text(r), "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "x": 1.5}}]
+        case["replies"] = [reply(r, api)] if needs_reply(case) else []
+        if m["provider"] == "azure":
+            continue  # Its address comes from the environment; see the unit tests.
+        if m["provider"] == "github-copilot" and "proxy-ep" in case["options"].get("credential", ""):
+            case["options"]["credential"] = "key"  # That token moves the request to another host.
+        # A thread that is refused is sent a second time.
+        threads = (m.get("compat") or {}).get("supportsMessageThreads") and "sessionId" in case["options"] and not case["options"].get("disableContinuation")
+        oauth = case["options"].get("credential") == "oauth-token" and m["provider"] == "anthropic"
+        if api == "anthropic-messages" and case["replies"] and threads and not oauth and is_refusal(case["replies"][0], ["thread"]):
+            case["replies"].append(reply(r, api))
+        cases.append(case)
+        # The next turn of the same conversation continues the thread.
+        if api == "anthropic-messages" and threads and case["replies"] and r.random() < 0.6:
+            following = json.loads(json.dumps(case))
+            following["appendReply"] = True
+            following["messages"] = case["messages"]
+            answer = reply(r, api)
+            following["replies"] = [answer] + ([reply(r, api)] if not oauth and is_refusal(answer, ["thread"]) else [])
+            cases.append(following)
+    # A cancelled stream keeps what arrived. The pause is much longer than the two programs need.
+    for api, lines in [
+        ("anthropic-messages", 'event: message_start\ndata: {"message":{"id":"m","usage":{"input_tokens":3}}}\n\nevent: content_block_start\ndata: {"index":0,"content_block":{"type":"tool_use","id":"t","name":"read"}}\n\nevent: content_block_delta\ndata: {"index":0,"delta":{"type":"input_json_delta","partial_json":"{\\"a\\":\\"b"}}\n\n'),
+        ("openai-completions", 'data: {"choices":[{"delta":{"content":"half"}}]}\n\n'),
+    ]:
+        cases.append({"model": {"id": "m", "api": api, "provider": "p", "baseUrl": ""}, "messages": [], "tools": [], "options": {"credential": "k"}, "cancelAt": 3,
+                      "replies": [["HTTP/1.1 200 OK\r\nconnection: close\r\n\r\n" + lines, 400]]})
+    return cases
+
+
+def broken(r: random.Random, source: str) -> str:
+    for _ in range(r.randint(0, 3)):
+        at = r.randint(0, len(source))
+        source = r.choice([source[:at], source[:at] + r.choice(WORDS + ["\\u12", "[", "]", ",", ":", "null"]) + source[at:], source[:at] + source[at + 1 :]])
+    return source
+
+
+def text_cases(r: random.Random, count: int) -> list[bytes]:
+    out = []
+    for _ in range(count):
+        plain = json.dumps({text(r, 2): value(r) for _ in range(r.randint(0, 4))}, ensure_ascii=r.random() < 0.5)
+        out.append(b"s" + broken(r, plain).encode())
+        out.append(b"a" + broken(r, plain).encode())
+        m = message(r, {"api": "a", "provider": "p", "id": "m"})
+        if r.random() < 0.4:
+            path = m
+            while True:
+                key = r.choice(list(path) if isinstance(path, dict) else range(len(path))) if path else None
+                if key is None:
+                    break
+                if isinstance(path[key], (dict, list)) and path[key] and r.random() < 0.6 and key not in ("arguments", "details"):
+                    path = path[key]
+                    continue
+                if isinstance(path, dict) and r.random() < 0.5:
+                    del path[key]
+                else:
+                    path[key] = r.choice([None, "odd", 5, -5, 1.5, True, [], {}])
+                break
+        out.append(b"m" + json.dumps(m).encode())
+        lines = "".join(r.choice(["data: ", "data:", "event: ", "event:x", ": c", "id: 1", "", "odd", "data"]) + r.choice(["", "a", "é", " b", "x:y"]) + r.choice(["\n", "\n", "\r\n", "\n\n"]) for _ in range(r.randint(0, 9)))
+        raw = lines.encode() + r.choice([b"", b"\r", b"data: \xc3", b"data: \xff\xfez\n\n"])
+        cuts = sorted(r.randint(0, len(raw)) for _ in range(r.randint(0, 4)))
+        parts = [raw[a:b] for a, b in zip([0] + cuts, cuts + [len(raw)])]
+        out.append(b"e" + b"\x01".join(parts))
+        limit = r.choice(["HTTP 429 Too Many Requests: ", "status: 429 ", "usage limit ", "HTTP 503: rate limit exceeded", "", '{"code": 429}', "Overloaded", "HTTP 4290 "])
+        out.append(b"l" + (limit + r.choice(["(retry-after: 5s)", '{"resets_in_seconds": 7.2}', '"retryDelay": "34s"', "retry in 3.", "retry in ..", "RETRY IN 9s", "retry-after: 0"])).encode())
+    return out
+
+
+def patterns(r: random.Random, count: int) -> list[str]:
+    names = json.loads((ROOT / "crates/kiss-ai/data/providers/openrouter.json").read_text())
+    ids = [m["id"] for group in names.values() for m in group.values()]
+    providers = ["", "", "", "anthropic", "openai", "azure-openai-responses", "openrouter", "together", "nobody", "groq"]
+    out = [f"{p}\t{q}" for p in providers for q in ["sonnet", "sonnet:high", "gpt", "openai/gpt", "*", "", "Kimi-K3", "moonshotai/Kimi-K3", "gpt-oss-120b", "azure-openai-responses/gpt-6.1-sol", "x:max", "claude-*:low"]]
+    for _ in range(count):
+        name = r.choice(ids)
+        a, b = sorted([r.randint(0, len(name)), r.randint(0, len(name))])
+        piece = r.choice([name, name[a:b], name[:a] + "*" + name[b:], name.upper(), "*" + name[a:], "openrouter/" + name])
+        out.append(f"{r.choice(providers)}\t{piece}{r.choice(['', '', ':high', ':odd'])}")
+    return out
+
+
+def bench_messages(r: random.Random) -> list[str]:
+    out = []
+    for i in range(2000):
+        words = " ".join(r.choice(["the", "quick", "brown", "fox", "\n", '"quoted"', "é"]) for _ in range(r.randint(20, 400)))
+        if i % 2:
+            out.append({"role": "assistant", "content": [{"type": "thinking", "thinking": words[:300], "thinkingSignature": "s" * 200}, {"type": "text", "text": words}, {"type": "toolCall", "id": f"call_{i}", "name": "read", "arguments": {"path": "/a/b", "limit": i}}],
+                        "api": "anthropic-messages", "provider": "anthropic", "model": "claude", "usage": usage(r), "stopReason": "toolUse", "timestamp": i})
+        else:
+            out.append({"role": "toolResult", "toolCallId": f"call_{i}", "toolName": "read", "content": [{"type": "text", "text": words * 3}], "isError": False, "timestamp": i})
+    return [json.dumps(m) for m in out]
+
+
+def main() -> None:
+    folder = Path(sys.argv[1])
+    seed, streams, texts = (int(sys.argv[i]) if len(sys.argv) > i else default for i, default in ((2, 1), (3, 1500), (4, 20000)))
+    folder.mkdir(parents=True, exist_ok=True)
+    r = random.Random(seed)
+    (folder / "streams.jsonl").write_text("".join(json.dumps(case) + "\n" for case in stream_cases(r, streams)))
+    (folder / "texts.bin").write_bytes(b"\0".join(text_cases(r, texts)))
+    (folder / "patterns.tsv").write_text("\n".join(patterns(r, 1500)))
+    (folder / "messages.jsonl").write_text("\n".join(bench_messages(r)))
+    # Homes for the two programs: one with logins and custom providers, and one that is empty.
+    for name in ["rust", "blood"]:
+        agent = folder / f"home-{name}/.kiss/agent"
+        agent.mkdir(parents=True, exist_ok=True)
+        (agent / "auth.json").write_text(json.dumps({
+            "anthropic": {"type": "oauth", "access": "oauth-token", "refresh": "r", "expires": 4000000000000, "accountId": "a"},
+            "groq": {"key": "g"}, "azure-openai-responses": "old", "zai": "z",
+            "github-copilot": {"type": "oauth", "access": "c", "refresh": "r", "expires": 4000000000000, "accountId": "", "availableModelIds": ["gpt-6.1-sol", "claude-fable-5"]},
+            "snowflake-cortex": {"key": "s", "env": {"SNOWFLAKE_CORTEX_BASE_URL": "https://a.example/api/v2/cortex/"}},
+        }))
+        (agent / "models.json").write_text(json.dumps({"providers": {
+            "zeta": {"baseUrl": "http://z", "api": "openai-completions", "name": "Zeta", "apiKey": "$ZETA_KEY", "compat": {"supportsFinishReason": False},
+                     "models": [{"id": "z1"}, {"id": "z/2", "name": "Two", "compat": {"vllmPriority": 3}, "samplingParams": {"top_p": 0.7}, "cost": {"input": 1, "output": 2}}]},
+            "anthropic": {"baseUrl": "http://proxy", "api": "anthropic-messages", "headers": {"b": "1"}, "models": [{"id": "claude-opus-5-5", "headers": {"a": "2"}, "promptCache": {"short": 5}}]},
+            "codex-lb": {"baseUrl": "http://c", "api": "openai-codex-responses", "authProvider": "zai", "models": [{"id": "gpt-6.1-sol"}]},
+        }}))
+        (folder / f"home-{name}/.claude.json").write_text(json.dumps({"userID": "ab" * 32, "oauthAccount": {"accountUuid": "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"}}))
+        (folder / f"empty-{name}").mkdir(exist_ok=True)
+
+
+main()

@@ -431,7 +431,7 @@ priv fn finish_locked(auth_path: str, provider: str, label: Option<str>, owner: 
     let _ = capture_add(provider, mut auth, mut pool)
     let added: Option<AccountInfo> = .None
     if std.mem.replace(mut pool.add_state, .Ready) is .Added { index: .Some(index), .. } && index < pool.accounts.len() {
-        if label is .Some(name) && !name.trim_view().is_empty() { pool.accounts[index].label = name.trim() }
+        if label is .Some(name) && !trim(name).is_empty() { pool.accounts[index].label = trim(name).to_owned() }
         added = .Some(pool_info(pool, provider).accounts[index].clone())
     }
     pools.set(provider, move pool)

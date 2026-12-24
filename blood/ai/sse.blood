@@ -48,7 +48,8 @@ pub fn SseParser.make_room(mut p: SseParser) {
 
 /// The stream is over: [[SseParser.next]] then also answers an event without its empty line.
 pub fn SseParser.finish(mut p: SseParser) {
-    if p.pos < p.buffer.len() { p.buffer.push_byte('\n') }
+    let n = p.buffer.len()
+    if p.pos < n && p.buffer.byte(n - 1) != '\n' { p.buffer.push_byte('\n') }
     p.ended = true
 }
 

@@ -200,7 +200,7 @@ priv fn validate_provider(request: AddProvider) fails { Error } {
         fail Error { text: "you selected no authentication and a credential source. Use no authentication, an API key environment variable, or an authentication provider; select only one" }
     }
     for h in request.headers.entries {
-        if h.0.trim_view().is_empty() || h.1.contains("\r") || h.1.contains("\n") { fail Error { text: "invalid HTTP header" } }
+        if trim(h.0).is_empty() || h.1.contains("\r") || h.1.contains("\n") { fail Error { text: "invalid HTTP header" } }
     }
 }
 

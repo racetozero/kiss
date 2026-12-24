@@ -186,10 +186,12 @@ priv fn read_anthropic(mut x: net.Exchange, mut b: Builder, mut state: Anthropic
 }
 
 /// Reads the text of a delta without a JSON tree. `.None` leaves the event to [[anthropic_event]].
-/// The whole document is checked first, so broken JSON is never used.
+/// `next_doc` checks the whole document first, so broken JSON is never used and the lookups after
+/// it are cheap.
 priv fn anthropic_delta(data: [u8], named: bool, mut b: Builder, mut state: AnthropicState, emit: Event -> ()) -> Option<Flow> fails { std.json.Bad } {
-    if !is_one_document(data) { return .None }
-    let c = std.json.Cursor.new(data)
+    let documents = std.json.Cursor.new(data)
+    let .Some(c) = documents.next_doc()? else { return .None }
+    if c.raw()?.len() != data.len() { return .None }
     if !named && !text_is(c.get_field("type")?, b"content_block_delta") { return .None }
     let index: u64 = if c.get_field("index")? is .Some(n) { n.as_u64() ?? 0 } else { 0 }
     let ours = for i in 0..state.blocks.len() { if state.blocks[i].0 == index { break state.blocks[i].1 } } else { return .Some(.Continue) }
@@ -206,12 +208,6 @@ priv fn anthropic_delta(data: [u8], named: bool, mut b: Builder, mut state: Anth
         if json_text(d.get_field("signature")?, mut state.delta) { b.set_thinking_signature(ours, state.delta) }
     }
     .Some(.Continue)
-}
-
-/// Whether `data` is one complete JSON text.
-priv fn is_one_document(data: [u8]) -> bool {
-    let c = std.json.Cursor.new(data)
-    (try c.skip_value()).is_ok() && c.at_end()
 }
 
 /// Whether `c` is the string `want`, which needs no escapes.

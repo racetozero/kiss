@@ -61,6 +61,22 @@ priv fn given(v: core.Json, key: str) -> Option<view core.Json> {
     if x.is_null() { .None } else { .Some(x) }
 }
 
+/// The variant name of an enum that serde tags with the member `key`.
+priv fn need_tag(v: core.Json, key: str, owner: str, variants: u64) -> str fails { Error } {
+    // serde reads a list as the members in order, so an empty one lacks the tag.
+    if !v.is_object() && !(v.is_array() && v.count() == 0) { fail wrong_type(v, "internally tagged enum $owner") }
+    let x = need(v, key)?
+    if x is .Str(s) { return s.clone() }
+    if x.as_u64() is .Some(n) { fail Error { text: "invalid value: integer `$n`, expected variant index 0 <= i < $variants" } }
+    fail wrong_type(x, "variant identifier")
+}
+
+priv fn need_struct(v: core.Json, key: str, owner: str) -> view core.Json fails { Error } {
+    let x = need(v, key)?
+    if !x.is_object() { fail wrong_type(x, "struct $owner") }
+    x
+}
+
 priv fn as_text(x: core.Json) -> str from {} fails { Error } {
     if x is .Str(s) { s.clone() } else { fail wrong_type(x, "a string") }
 }
@@ -175,7 +191,7 @@ pub fn ContentBlock.write_json(b: ContentBlock, mut out: std.bytes.Bytes) {
 }
 
 pub fn ContentBlock.from_json(v: core.Json) -> ContentBlock fails { Error } {
-    let kind = need_text(v, "type")?
+    let kind = need_tag(v, "type", "ContentBlock", 4)?
     match kind {
         "text" => .Text(TextContent { text: need_text(v, "text")?, signature: opt_text(v, "textSignature")? })
         "thinking" => .Thinking(ThinkingContent {
@@ -240,7 +256,7 @@ pub fn Usage.write_json(u: Usage, mut out: std.bytes.Bytes) {
 }
 
 pub fn Usage.from_json(v: core.Json) -> Usage fails { Error } {
-    let cost = need(v, "cost")?
+    if !v.is_object() { fail wrong_type(v, "struct Usage") }
     Usage {
         input: need_count(v, "input")?
         output: need_count(v, "output")?
@@ -250,14 +266,18 @@ pub fn Usage.from_json(v: core.Json) -> Usage fails { Error } {
         cache_read_available: flag(v, "cacheReadAvailable")?
         reasoning: if given(v, "reasoning") is .Some(n) { .Some(as_count(n)?) } else { .None }
         total_tokens: need_count(v, "totalTokens")?
-        cost: Cost {
-            input: need_number(cost, "input")?
-            output: need_number(cost, "output")?
-            cache_read: need_number(cost, "cacheRead")?
-            cache_write: need_number(cost, "cacheWrite")?
-            total: need_number(cost, "total")?
-            total_from_provider: flag(cost, "totalFromProvider")?
-        }
+        cost: Cost.from_json(need_struct(v, "cost", "Cost")?)?
+    }
+}
+
+pub fn Cost.from_json(v: core.Json) -> Cost fails { Error } {
+    Cost {
+        input: need_number(v, "input")?
+        output: need_number(v, "output")?
+        cache_read: need_number(v, "cacheRead")?
+        cache_write: need_number(v, "cacheWrite")?
+        total: need_number(v, "total")?
+        total_from_provider: flag(v, "totalFromProvider")?
     }
 }
 
@@ -270,6 +290,14 @@ pub fn StopReason.parse(s: str) -> StopReason fails { Error } {
         "error" => .Error
         "aborted" => .Aborted
         _ => fail Error { text: "unknown variant `$s`, expected one of `pending`, `stop`, `length`, `toolUse`, `error`, `aborted`" }
+    }
+}
+
+pub fn StopReason.from_json(v: core.Json) -> StopReason fails { Error } {
+    match v {
+        .Str(s) => StopReason.parse(s)?
+        .Object(_) => fail Error { text: "invalid value: map, expected map with a single key" }
+        _ => fail wrong_type(v, "string or map")
     }
 }
 
@@ -354,7 +382,7 @@ pub fn AssistantMessage.from_json(v: core.Json) -> AssistantMessage fails { Erro
         response_id: opt_text(v, "responseId")?
         provider_thinking_level: opt_text(v, "providerThinkingLevel")?
         usage: Usage.from_json(need(v, "usage")?)?
-        stop_reason: StopReason.parse(need_text(v, "stopReason")?)?
+        stop_reason: StopReason.from_json(need(v, "stopReason")?)?
         error_message: opt_text(v, "errorMessage")?
         raw_stop_reason: opt_text(v, "rawStopReason")?
         timestamp: need_timestamp(v, "timestamp")?
@@ -362,7 +390,7 @@ pub fn AssistantMessage.from_json(v: core.Json) -> AssistantMessage fails { Erro
 }
 
 pub fn Message.from_json(v: core.Json) -> Message fails { Error } {
-    let role = need_text(v, "role")?
+    let role = need_tag(v, "role", "Message", 3)?
     match role {
         "user" => .User(UserMessage {
             content: UserContent.from_json(need(v, "content")?)?

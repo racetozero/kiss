@@ -1,0 +1,419 @@
+namespace oracle.ai
+
+/// Everything that a mode can fail with, as text.
+struct Broken { why: str }
+
+fn line(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("$text\n") ?? () }
+
+fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    core.push_json_str(mut out, text)
+    out.into_str() ?? ""
+}
+
+fn read_file(path: str) -> str needs { std.sys.Fs } fails { Broken } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail Broken { why: "$path: ${kind.message()}" }
+        std.Malformed { .. } => fail Broken { why: "$path is not UTF-8" }
+    }
+}
+
+fn models(c: ai.Client) needs { ai.Io, std.sys.Stdio } {
+    let r = ai.Registry.load(c, .None)
+    let out = std.bytes.Bytes.new()
+    for i in 0..r.len() {
+        r.model(i).write_json(mut out)
+        out.push_byte('\n')
+    }
+    for i in r.available_models(c) {
+        out.push_str("$i ${r.provider(i)}/${r.id(i)}\t${r.display_name(i)}\tctx ${r.model(i).context_window / 1000}k\n")
+    }
+    for p in r.problems { out.push_str("problem $p\n") }
+    for p in ai.builtin_provider_ids() {
+        let name = if r.provider_default(c, p) is .Some(m) { "Some(${quoted(m.id)})" } else { "None" }
+        out.push_str("$p $name ${r.signed_in(c, p)} ${r.credential_provider(p)}\n")
+    }
+    std.sys.Stdio.write_out(out) ?? ()
+}
+
+fn patterns(c: ai.Client, path: str) needs { ai.Io, std.sys.Stdio } fails { Broken } {
+    let r = ai.Registry.load(c, .None)
+    for row in read_file(path)?.lines() {
+        let parts = row.split("\t")
+        let provider: Option<str> = if parts[0].is_empty() { .None } else { .Some(parts[0].clone()) }
+        if r.resolve(c, parts[1], provider) is .Some(found) {
+            let level = if found.thinking is .Some(l) { l.as_str() } else { "-" }
+            line("${found.model.provider}/${found.model.id} $level")
+        } else {
+            line("none")
+        }
+        let rows = r.match_patterns([parts[1].clone()])
+        line("  ${rows.len()} ${std.text.join(["${r.provider(i)}/${r.id(i)}" for i in rows], " ")}")
+    }
+}
+
+fn message_line(text: str) -> str {
+    try { ai.Message.from_json(core.parse_json(text) ?? .Null)?.dump() } catch { e => "error ${e.text}" }
+}
+
+fn argument_line(text: str) -> str {
+    try { ai.parse_tool_arguments(text)?.dump() } catch { e => "error ${quoted(e.text)}" }
+}
+
+fn sse_line(b: [u8]) -> str {
+    let p = ai.SseParser.new()
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from <= b.len() {
+        let to = std.bytes.find_byte(b, from, b.len(), 1)
+        p.make_room()
+        p.buffer.push_bytes(b[from..to])
+        from = to + 1
+        if from > b.len() { p.finish() }
+        while p.next() is .Some(e) {
+            let name = if e.has_name { quoted(std.text.from_utf8_lossy(p.name(e))) } else { "-" }
+            out.push("$name:${quoted(std.text.from_utf8_lossy(p.data(e)))}")
+        }
+    }
+    std.text.join(out, " ")
+}
+
+fn limit_line(text: str) -> str needs { std.sys.Clock } {
+    let .Some(hint) = ai.rate_limit_retry_after(text) else { return "None" }
+    if hint is .Some(n) { "Some(Some($n))" } else { "Some(None)" }
+}
+
+fn texts(path: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Broken } {
+    let b = std.sys.Fs.read(path) ?? fail Broken { why: "cannot read $path" }
+    let from: u64 = 0
+    while from <= b.len() {
+        let to = std.bytes.find_byte(b, from, b.len(), 0)
+        if to > from {
+            let text = std.text.from_utf8_lossy(b[from + 1..to])
+            match b[from] {
+                's' => line(if ai.parse_salvage(text) is .Some(v) { v.dump() } else { "none" })
+                'a' => line(argument_line(text))
+                'm' => line(message_line(text))
+                'l' => line(limit_line(text))
+                _ => line(sse_line(b[from + 1..to]))
+            }
+        }
+        from = to + 1
+    }
+}
+
+fn read_options(v: core.Json) -> ai.StreamOptions {
+    let options = ai.StreamOptions {}
+    if v.get_str("credential") is .Some(text) {
+        options.credential = .Some(if text.starts_with("bearer ") { .Bearer(text[7..].clone()) } else { .ApiKey(text.to_owned()) })
+    }
+    if v.get("temperature") is .Some(t) { options.temperature = t.as_f64() }
+    if v.get("samplingParams") is .Some(.Object(params)) {
+        for i in 0..params.len() { options.sampling_params.set(params.key_at(i), params.value_at(i).to_owned()) }
+    }
+    options.max_tokens = v.get_u64("maxTokens")
+    options.reasoning = ai.ThinkingLevel.parse((v.get_str("reasoning") ?? "").to_owned()) ?? .Off
+    if v.get_str("toolChoice") is .Some(choice) {
+        options.tool_choice = .Some(match choice {
+            "auto" => .Auto
+            "none" => .None
+            "required" => .Required
+            _ => .Function(choice.to_owned())
+        })
+    }
+    options.fast_mode = v.get_bool("fastMode") ?? false
+    if v.get_str("sessionId") is .Some(id) { options.session_id = .Some(id.to_owned()) }
+    options.disable_continuation = v.get_bool("disableContinuation") ?? false
+    options
+}
+
+fn timeless(m: ai.AssistantMessage) -> str {
+    let own = m.clone()
+    own.timestamp = 0
+    let out = std.bytes.Bytes.new()
+    own.write_json(mut out)
+    out.into_str() ?? ""
+}
+
+fn call_text(c: ai.ToolCall) -> str {
+    let out = std.bytes.Bytes.new()
+    c.write_json(mut out)
+    out.into_str() ?? ""
+}
+
+fn event_line(e: ai.Event) -> str {
+    match e {
+        .Start(m) => "start ${timeless(m)}"
+        .TextStart(i) => "text+ $i"
+        .TextDelta { index, delta } => "text $index ${quoted(delta)}"
+        .TextEnd { index, content } => "text- $index ${quoted(content)}"
+        .ThinkingStart(i) => "think+ $i"
+        .ThinkingDelta { index, delta } => "think $index ${quoted(delta)}"
+        .ThinkingEnd { index, content } => "think- $index ${quoted(content)}"
+        .ToolCallStart { index, call } => "call+ $index ${call_text(call)}"
+        .ToolCallDelta { index, delta } => "call $index ${quoted(delta)}"
+        .ToolCallEnd { index, call } => "call- $index ${call_text(call)}"
+        .Done { message, .. } => "done ${timeless(message)}"
+        .Error { message, .. } => "error ${timeless(message)}"
+    }
+}
+
+fn request_text(request: str) -> str {
+    let split = (try request.find("\r\n\r\n")).ok() ?? 0
+    let lines = request[..split].lines()
+    let out = "> ${lines[0]}\n"
+    let headers: Vec<str> = []
+    for i in 1..lines.len() {
+        let .Some(at) = (try lines[i].find(":")).ok() else { continue }
+        let name = lines[i][..at].lower()
+        let value = lines[i][at + 1..].trim()
+        if name == "host" || name == "accept-encoding" || name == "connection" || (name == "accept" && value == "*/*") { continue }
+        if name == "x-client-request-id" && value.len() == 36 { value = "random" }
+        headers.push("> $name: $value")
+    }
+    headers.sort()
+    out.push(std.text.join(headers, "\n"))
+    out.push("\n> ${request[split + 4..]}")
+    out
+}
+
+fn read_replies(v: core.Json) -> Vec<Vec<net.Step>> {
+    let out: Vec<Vec<net.Step>> = []
+    for reply in v.as_array() ?? { return out } {
+        let steps: Vec<net.Step> = []
+        for step in reply.as_array() ?? { return out } {
+            steps.push(if step.as_u64() is .Some(ms) { .Wait(ms) } else { .Send(step.text().to_owned()) })
+        }
+        steps.push(.Hangup)
+        out.push(move steps)
+    }
+    out
+}
+
+/// Runs one case and answers its events.
+fn run_case(c: ai.Client, case: core.Json, base: str, mut last: Option<ai.AssistantMessage>) -> Vec<str> needs { ai.Io } fails { ai.Error } {
+    let missing: core.Json = .Null
+    let model = ai.Model.from_json(case.get("model") ?? missing)?
+    model.base_url = "$base${model.base_url}"
+    let context = ai.Context {}
+    if case.get_str("system") is .Some(system) { context.system_prompt = .Some(system.to_owned()) }
+    if case.get("messages") is .Some(.Array(messages)) {
+        for m in messages { context.messages.push(ai.Message.from_json(m)?) }
+    }
+    // The next turn of a conversation: the last reply and a new prompt follow the messages.
+    if case.get_bool("appendReply") ?? false {
+        if last is .Some(reply) { context.messages.push(.Assistant(reply.clone())) }
+        context.messages.push(ai.Message.user("next", 60))
+    }
+    if case.get("tools") is .Some(.Array(tools)) {
+        for t in tools {
+            context.tools.push(ai.ToolDef {
+                name: (t.get_str("name") ?? "").to_owned(), description: (t.get_str("description") ?? "").to_owned(),
+                parameters: (t.get("parameters") ?? missing).to_owned(),
+            })
+        }
+    }
+    let options = read_options(case.get("options") ?? missing)
+    let cancel_at = case.get_u64("cancelAt") ?? std.u64.MAX
+    let cancel = core.Cancel.new()
+    defer cancel.release()
+    let lines: Vec<str> = []
+    cancel.run() {
+        last = .Some(ai.stream(c, model, context, options, { e =>
+            lines.push(event_line(e))
+            if lines.len() == cancel_at { cancel.cancel() }
+        }))
+    }
+    lines
+}
+
+fn streams(c: ai.Client, path: str) needs { ai.Io, std.sys.Net, std.sys.Stdio } fails { Broken } {
+    let text = read_file(path)?
+    let s = net.ScriptServer.new() ?? fail Broken { why: "no server" }
+    let number: u64 = 0
+    let last: Option<ai.AssistantMessage> = .None
+    for row in text.lines() {
+        line("# $number")
+        number += 1
+        let case = core.parse_json(row) ?? .Null
+        let missing: core.Json = .Null
+        let replies = read_replies(case.get("replies") ?? missing)
+        let lines: Vec<str> = []
+        scope {
+            let t = fork { try s.serve(replies) }
+            lines = run_case(c, case, s.url(""), mut last) ?? ["bad case"]
+            let _ = t.join_ok()
+        }
+        let seen = s.seen.with { mut seen => std.mem.take(mut seen) }
+        for request in seen { line(request_text(request)) }
+        line(std.text.join(lines, "\n"))
+    }
+    let _ = s.close()
+}
+
+/// Prints a credential file with its times left out.
+fn show_files(c: ai.Client, step: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let folder = c.env.agent_dir() ?? ""
+    for file in ["auth.json", "accounts.json"] {
+        let v = core.parse_json(std.sys.Fs.read_text("$folder/$file") ?? "") ?? .Null
+        if file == "accounts.json" { v = without_times(v) }
+        line("$step $file\n${v.dump_pretty()}")
+    }
+}
+
+fn without_times(pools: core.Json) -> core.Json {
+    let .Object(members) = pools else { return pools.clone() }
+    let out = core.Json.object()
+    for i in 0..members.len() {
+        let pool = members.value_at(i).to_owned()
+        let accounts = core.Json.array()
+        if pool.get("accounts") is .Some(.Array(list)) {
+            for a in list {
+                let own = a.clone()
+                own.set("addedAt", .Int(0))
+                if own.get("limitedUntil") is .Some(_) { own.set("limitedUntil", .Int(1)) }
+                accounts.push(move own)
+            }
+        }
+        pool.set("accounts", move accounts)
+        if pool.get("add_state") is .Some(state) && state.is_object() { pool.set("add_state", core.Json.str("open")) }
+        out.set(members.key_at(i).to_owned(), move pool)
+    }
+    out
+}
+
+fn login(access: str) -> ai.OAuthCredential {
+    ai.OAuthCredential {
+        access: access.clone(), refresh: "$access-refresh", expires: 4_000_000_000_000, account_id: "id",
+        available_model_ids: .Some(["m"]),
+    }
+}
+
+fn failure<T>(r: Result<T, ai.Error>) -> str { if r is .Err(e) { e.full() } else { "no error" } }
+
+fn accounts(c: ai.Client) needs { ai.Io, std.sys.Stdio } fails { ai.Error } {
+    c.store_api_key("zai", "k\"1")?
+    c.store_gateway_credential("snowflake-cortex", " tok ", "https://a.snowflakecomputing.com")?
+    c.store_azure_entra_id()?
+    c.store_oauth("openai-codex", login("one"))?
+    show_files(c, "stored")
+    c.begin_add("openai-codex")?
+    show_files(c, "begun")
+    c.store_oauth("openai-codex", login("two"))?
+    show_files(c, "logged in")
+    if c.finish_add("openai-codex", .Some(" work "))? is .Some(added) { line(c.added_message("openai-codex", added)) }
+    show_files(c, "added")
+    if c.mark_limited_and_rotate("openai-codex", "one", .Some(5))? is .Some(s) { line("${s.from} ${s.to} ${s.index} ${s.total} ${s.retry_after_secs}") }
+    show_files(c, "rotated")
+    line(failure(try c.activate_account("openai-codex", 7)))
+    line(failure(try c.activate_account("nobody", 0)))
+    line(failure(try c.store_gateway_credential("zai", "k", "https://a.b")))
+    line(failure(try c.store_gateway_credential("databricks-unity-gateway", "k", "https://a.b/c")))
+    let _ = c.remove_account("openai-codex", 1)?
+    show_files(c, "removed")
+    line("${c.remove_api_key("openai-codex")?} ${c.remove_api_key("openai-codex")?}")
+    show_files(c, "logged out")
+    line("[${std.text.join([quoted(id) for id in c.stored_provider_ids()], ", ")}]")
+}
+
+fn best_of(name: str, runs: u64, work: () -> u64) needs { std.sys.Stdio } {
+    let best = std.u64.MAX
+    for _ in 0..15 {
+        let from = std.perf.now_ns()
+        for _ in 0..runs { let _ = work().black_box() }
+        best = std.num.min(best, (std.perf.now_ns() - from) / runs)
+    }
+    line("$name: ${std.text.fmt_f64_fixed(best.to_f64() / 1000.0, 1)} us")
+}
+
+fn bench(c: ai.Client, path: str) needs { ai.Io, std.sys.Stdio } fails { Broken } {
+    best_of("registry load", 5, { => ai.Registry.from_builtin(c).len() })
+    let r = ai.Registry.from_builtin(c)
+    best_of("resolve provider/id", 20, { => if r.resolve(c, "anthropic/claude-opus-5-5", .None) is .Some(f) { f.index } else { 0 } })
+    best_of("resolve a part of a name", 20, { => if r.resolve(c, "sonnet:high", .None) is .Some(f) { f.index } else { 0 } })
+    let thirty: Vec<str> = []
+    let step = r.len() / 30
+    for i in 0u64..30 { thirty.push("${r.provider(i * step)}/${r.id(i * step)}") }
+    best_of("match 30 patterns", 3, { => r.match_patterns(thirty).len() })
+    let rows = read_file(path)?.lines()
+    best_of("read 2000 messages", 1, { =>
+        let n: u64 = 0
+        for row in rows { if (try ai.Message.from_json(core.parse_json(row) ?? .Null)).is_ok() { n += 1 } }
+        n
+    })
+    let messages: Vec<ai.Message> = []
+    for row in rows { messages.push(ai.Message.from_json(core.parse_json(row) ?? .Null) ?? ai.Message.user("", 0)) }
+    let out = std.bytes.Bytes.new()
+    best_of("write 2000 messages", 1, { =>
+        let n: u64 = 0
+        for m in messages {
+            out.clear()
+            m.write_json(mut out)
+            n += out.len()
+        }
+        n
+    })
+}
+
+/// Streams one large reply several times and prints the best time.
+fn bench_stream(c: ai.Client, api: str) needs { ai.Io, std.sys.Net, std.sys.Stdio } fails { Broken } {
+    let deltas: u64 = 20_000
+    let body = std.bytes.Bytes.new()
+    if api == "anthropic-messages" {
+        body.push_str("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"m\",\"model\":\"m\",\"usage\":{\"input_tokens\":1}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n")
+        for _ in 0..deltas { body.push_str("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"01234567890123456789\"}}\n\n") }
+        body.push_str("event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    } else {
+        for _ in 0..deltas { body.push_str("data: {\"id\":\"chatcmpl-1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"01234567890123456789\"},\"finish_reason\":null}],\"usage\":null}\n\n") }
+        body.push_str("data: {\"id\":\"chatcmpl-1\",\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    }
+    let s = net.ScriptServer.new() ?? fail Broken { why: "no server" }
+    let model = ai.Model { id: "m", api: api.clone(), provider: "p", base_url: s.url("") }
+    let options = ai.StreamOptions { credential: .Some(.ApiKey("k")) }
+    let reply: Vec<net.Step> = [.Send("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n${body.to_str() ?? ""}"), .Hangup]
+    let replies: Vec<Vec<net.Step>> = [move reply]
+    let best = std.u64.MAX
+    for _ in 0..15 {
+        let events: u64 = 0
+        let from = std.perf.now_ns()
+        scope {
+            let t = fork { try s.serve(replies) }
+            let _ = ai.stream(c, model, ai.Context {}, options, { _ => { events += 1 } })
+            best = std.num.min(best, std.perf.now_ns() - from)
+            let _ = t.join_ok()
+        }
+        if events < deltas { line("only $events events") }
+    }
+    let _ = s.close()
+    line("$api $deltas deltas: ${std.text.fmt_f64_fixed(best.to_f64() / 1000000.0, 1)} ms")
+}
+
+fn run(c: ai.Client, mode: str, path: str) needs { ai.Io, std.sys.Net, std.sys.Stdio } fails { Broken, ai.Error } {
+    match mode {
+        "models" => models(c)
+        "patterns" => patterns(c, path)?
+        "texts" => texts(path)?
+        "streams" => streams(c, path)?
+        "accounts" => accounts(c)?
+        "bench" => bench(c, path)?
+        "bench-stream" => bench_stream(c, path)?
+        _ => fail Broken { why: "unknown mode $mode" }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Stdio } {
+    provide { ai.Io } {
+        let args = std.os.args()
+        let c = ai.Client.new(ai.Environment.read())
+        let path = if args.len() > 1 { args[1] } else { "" }
+        let why = ""
+        try { run(c, args[0], path)? } catch {
+            Broken { why: text } => { why = text }
+            ai.Error { text, .. } => { why = text }
+        }
+        c.release()
+        if why.is_empty() { return 0 }
+        std.sys.Stdio.eprintln(why)
+        1
+    }
+}

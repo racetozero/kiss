@@ -392,9 +392,9 @@ pub fn Client.is_signed_in_local(c: Client, provider: str, declared: Dict<str>) 
 }
 
 /// Resolves a local credential, and then tries one automatic import from another tool.
-pub fn Client.resolve_api_key(c: Client, provider: str, declared: Dict<str>) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+pub fn Client.resolve_api_key(c: Client, provider: str, declared: Dict<str>) -> Option<str> needs { std.sys.Fs } {
     if c.resolve_credential_local(provider, declared) is .Some(found) { return .Some(found.value().to_owned()) }
-    if !(auto_import_unique(c, provider) ?? false) { return .None }
+    if !auto_import_unique(c, provider) { return .None }
     if c.resolve_credential_local(provider, declared) is .Some(found) { .Some(found.value().to_owned()) } else { .None }
 }
 
@@ -417,7 +417,7 @@ pub fn Client.resolve_credential(c: Client, provider: str, declared: Dict<str>) 
         }
     }
     let local = c.resolve_credential_local(provider, declared)
-    if local is .None && provider != "azure" && auto_import_unique(c, provider)? { local = c.resolve_credential_local(provider, declared) }
+    if local is .None && provider != "azure" && auto_import_unique(c, provider) { local = c.resolve_credential_local(provider, declared) }
     let .Some(found) = local else { return .None }
     if provider == "azure" { return .Some(found) }
     // Only the markers that stand for a token of request time are replaced here, so a provider
@@ -482,7 +482,7 @@ priv fn google_access_token() -> str needs { std.sys.Process } fails { Error } {
         e => fail Error { text: "run gcloud for Google Application Default Credentials", cause: io_text(e) }
     }
     if !(out.status is .Code { code: 0 }) { fail Error { text: "gcloud could not create a Google access token" } }
-    let token = std.text.from_utf8_lossy(out.stdout).trim()
+    let token = trim(std.text.from_utf8_lossy(out.stdout)).to_owned()
     if token.is_empty() { fail Error { text: "gcloud returned an empty Google access token" } }
     "vertex-oauth:$token"
 }
@@ -505,7 +505,7 @@ pub fn Client.provider_env(c: Client, provider: str, name: str) -> Option<str> n
     if c.env.filled(name) is .Some(value) { return .Some(value.to_owned()) }
     if c.auth_entry(provider) is .Some(.Detailed { env, .. }) {
         for pair in env.vars {
-            if pair.0 == name && !pair.1.trim_view().is_empty() { return .Some(pair.1.clone()) }
+            if pair.0 == name && !trim(pair.1).is_empty() { return .Some(pair.1.clone()) }
         }
     }
     .None
@@ -533,18 +533,18 @@ pub fn Client.store_oauth(c: Client, provider: str, login: OAuthCredential) need
 }
 
 pub fn Client.store_gateway_credential(c: Client, provider: str, key: str, base_url: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
-    if key.trim_view().is_empty() {
+    if trim(key).is_empty() {
         fail Error { text: "the $provider token is empty. Enter a non-empty bearer token and retry login" }
     }
     let (variable, normalized) = normalize_gateway_base_url(provider, base_url)?
     let env = Dict.new<str>()
     env.set(variable, move normalized)
-    c.store_api_key_with_env(provider, key.trim(), env)?
+    c.store_api_key_with_env(provider, trim(key).to_owned(), env)?
 }
 
 /// The setting that holds the gateway URL of `provider`, and the URL in its documented form.
 priv fn normalize_gateway_base_url(provider: str, base_url: str) -> (str, str) fails { Error } {
-    let url = std.url.parse(base_url.trim()) ?? fail Error {
+    let url = std.url.parse(trim(base_url)) ?? fail Error {
         text: "the $provider base URL '$base_url' is not an absolute URL. Use an HTTP or HTTPS URL with a host"
     }
     if url.scheme != "http" && url.scheme != "https" || url.host.is_empty() {

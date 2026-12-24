@@ -73,7 +73,7 @@ priv fn azure_base_url(env: Environment, base: str) -> str fails { Error } {
     } else {
         fail Error { text: "Azure OpenAI has no endpoint. Set AZURE_OPENAI_BASE_URL (for example https://<resource>.openai.azure.com/openai/v1) or AZURE_OPENAI_RESOURCE_NAME, then retry" }
     }
-    configured = without_end_slashes(configured.trim())
+    configured = without_end_slashes(trim(configured))
     let url = std.url.parse(configured) ?? fail Error {
         text: "Azure OpenAI base URL '$configured' is invalid. Use an https URL such as https://<resource>.openai.azure.com/openai/v1"
     }
@@ -170,8 +170,10 @@ priv fn some_text(v: core.Json, key: str) -> Option<view str> {
 priv fn chat_text_chunk(data: [u8], mut b: Builder, mut state: ChatState, emit: Event -> ()) -> bool fails { std.json.Bad } {
     // The first delta starts the block and ends the thinking, and OpenRouter sends more members.
     let .Some(index) = state.text else { return false }
-    if state.thinking is .Some(_) || !is_one_document(data) { return false }
-    let c = std.json.Cursor.new(data)
+    if state.thinking is .Some(_) { return false }
+    let documents = std.json.Cursor.new(data)
+    let .Some(c) = documents.next_doc()? else { return false }
+    if c.raw()?.len() != data.len() { return false }
     if c.get_field("error")? is .Some(_) { return false }
     if c.get_field("usage")? is .Some(usage) && !(usage.kind()? is .Null) { return false }
     let .Some(choices) = c.get_field("choices")? else { return false }
@@ -399,7 +401,7 @@ priv fn finish_completions(move b: Builder, mut state: ChatState, model: Model, 
 priv fn has_answer(m: AssistantMessage) -> bool {
     for block in m.content {
         if block is .ToolCall(_) { return true }
-        if block is .Text(t) && !t.text.trim_view().is_empty() { return true }
+        if block is .Text(t) && !trim(t.text).is_empty() { return true }
     }
     false
 }
@@ -500,7 +502,7 @@ priv fn chat_tool_result(r: ToolResultMessage) -> core.Json {
     let v = member("role", core.Json.str("tool"))
     v.set_str("tool_call_id", r.tool_call_id)
     // A blank output fails with HTTP 400.
-    v.set_str("content", if text.trim_view().is_empty() { "(no tool output)" } else { text })
+    v.set_str("content", if trim(text).is_empty() { "(no tool output)" } else { text })
     v
 }
 
@@ -535,7 +537,7 @@ priv fn chat_assistant(a: AssistantMessage, compat: ChatCompat) -> core.Json {
                 calls.push(move v)
             }
             .Thinking(t) => {
-                if !t.thinking.trim_view().is_empty() {
+                if !trim(t.thinking).is_empty() {
                     if !reasoning.is_empty() { reasoning.push("\n") }
                     reasoning.push(t.thinking)
                 }

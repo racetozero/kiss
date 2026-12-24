@@ -11,7 +11,7 @@ priv fn plain_image(w: u32, h: u32) -> image.Image {
 
 /// `MIME width height`, or why there is no scaled image.
 priv fn fitted_text(bytes: [u8]) -> str {
-    let fitted = try { fit_image(bytes)? } catch { _ => return "error" }
+    let fitted = try { fit_image(bytes)? } catch { Error { text, .. } => return "error: $text" }
     let .Some(f) = fitted else { return "fits" }
     let .Some(h) = image.probe(f.bytes, IMAGE_CAPS) else { return "unreadable" }
     "${f.mime_type} ${h.w} ${h.h}"
@@ -24,7 +24,7 @@ test "oversized photos stay jpeg and fit the side limit" {
 test "images that fit or cannot be read are left alone" {
     assert fitted_text(image.png_encode(plain_image(MAX_IMAGE_SIDE, 10))?) == "fits"
     assert fitted_text(b"\x89PNG\x01\x02\x03") == "fits"
-    assert fitted_text([0xffu8 for _ in 0..MAX_IMAGE_BYTES + 1]) == "error"
+    assert fitted_text([0xffu8 for _ in 0..MAX_IMAGE_BYTES + 1]) .starts_with("error: ")
 }
 
 test "base64 images are scaled only when over the limit" {

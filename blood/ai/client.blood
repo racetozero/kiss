@@ -35,7 +35,7 @@ pub fn Environment.var(e: Environment, name: str) -> Option<view str> {
 /// The value of `name`, or `.None` when it is not set or blank.
 pub fn Environment.filled(e: Environment, name: str) -> Option<view str> {
     let .Some(value) = e.vars.get_view(name) else { return .None }
-    if value.trim_view().is_empty() { .None } else { .Some(value) }
+    if trim(value).is_empty() { .None } else { .Some(value) }
 }
 
 /// Release it with [[Client.release]] when the last task that uses it has ended.

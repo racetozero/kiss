@@ -1,0 +1,49 @@
+#!/bin/sh
+# Compares the Blood `ai` package with the Rust crate on generated cases.
+#
+#   blood/oracle/ai_check.sh WORK_DIR [SEED] [STREAM_CASES] [TEXT_CASES]
+#
+# WORK_DIR gets the two programs, the cases and both outputs. Set CARGO_TARGET_DIR to keep the
+# Rust build elsewhere. An empty diff for each mode means parity.
+set -eu
+work=$1
+seed=${2:-1}
+here=$(cd "$(dirname "$0")" && pwd)
+mkdir -p "$work"
+work=$(cd "$work" && pwd)
+target=${CARGO_TARGET_DIR:-$here/rust-ai/target}
+rm -rf "$work/cases"
+python3 "$here/ai_cases.py" "$work/cases" "$seed" "${3:-1500}" "${4:-20000}"
+(cd "$here/rust-ai" && CARGO_TARGET_DIR="$target" cargo build --release --quiet)
+(cd "$here/.." && blood build oracle.ai.main -o "$work/ai-cases" >/dev/null)
+
+failed=0
+check() {
+    mode=$1
+    file=$2
+    home=$3
+    shift 3
+    for side in rust blood; do
+        program=$target/release/ai-oracle
+        [ "$side" = blood ] && program=$work/ai-cases
+        env -i PATH=/usr/bin:/bin TMPDIR="${TMPDIR:-/tmp}" HOME="$work/cases/$home-$side" "$@" \
+            "$program" "$mode" "$work/cases/$file" >"$work/$mode-$home.$side" 2>"$work/$mode-$home.$side.err" || {
+            echo "$side $mode failed: $(head -c 300 "$work/$mode-$home.$side.err")"
+            failed=1
+        }
+    done
+    if cmp -s "$work/$mode-$home.rust" "$work/$mode-$home.blood"; then
+        echo "ok   $mode ($home): $(wc -l <"$work/$mode-$home.rust" | tr -d ' ') equal lines"
+    else
+        echo "DIFF $mode ($home): diff $work/$mode-$home.rust $work/$mode-$home.blood"
+        failed=1
+    fi
+}
+
+check models - home ZETA_KEY=k OPENAI_API_KEY=k CLOUDFLARE_ACCOUNT_ID=acc DATABRICKS_HOST=https://w.example/ GOOGLE_CLOUD_LOCATION=global
+check models - empty
+check patterns patterns.tsv home OPENAI_API_KEY=k
+check texts texts.bin empty
+check streams streams.jsonl home
+check accounts - empty
+exit $failed
