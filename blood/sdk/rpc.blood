@@ -53,11 +53,7 @@ priv fn run_waiting(s: Session, l: Link) needs { Io, agent.Tools } {
 }
 
 /// Copies the events of the session until the session is closed or the task is cancelled.
-priv fn pump_events(s: Session, l: Link) {
-    let stream = s.events()
-    while stream.recv() is .Some(event) { put_line(l, event.clone()) }
-    stream.release()
-}
+priv fn pump_events(events: EventStream, l: Link) { while events.recv() is .Some(event) { put_line(l, event.clone()) } }
 
 /// Where the lines of a client go.
 @derive(Copy, Eq)
@@ -123,22 +119,24 @@ pub fn serve_streams(s: Session, input: std.os.Fd, output: std.os.Fd) needs { Io
     let gone = slot.inbox_signal(wake)
     let l = new_link()
     let done = if move gone is .Some(signal) {
-        let result = try exchange_lines(s, l, input, output, mut slot, wake, signal, polls)
+        exchange_lines(s, l, input, output, mut slot, wake, signal, polls)
         signal.release()
-        move result
+        Result<(), ai.Error>.Ok(())
     } else { Result<(), ai.Error>.Err(ai.Error.new("Could not watch the input of the RPC server")) }
     std.sync.IoSlot.close(move slot) ?? ()
     release_link(move l)
     done?
 }
 
-priv fn exchange_lines(s: Session, l: Link, input: std.os.Fd, output: std.os.Fd, mut slot: std.sync.IoSlot, wake: std.sync.WaitSource, gone: std.sync.InboxSignal, polls: bool) needs { Io, agent.Tools } fails { ai.Error } {
+priv fn exchange_lines(s: Session, l: Link, input: std.os.Fd, output: std.os.Fd, mut slot: std.sync.IoSlot, wake: std.sync.WaitSource, gone: std.sync.InboxSignal, polls: bool) needs { Io, agent.Tools } {
     let sources: Vec<std.sync.WaitSource> = [wake]
     // A device such as /dev/null cannot be watched, and does not let a reader wait either.
     if polls && (try slot.io(input.borrow(), std.sys.Interest.of(.Readable))).ok() is .Some(source) { sources.push(source) }
+    // Before the first command, so that no event of it is lost.
+    let events = s.events()
     scope {
         let writer = fork { write_lines(l, output, .Stream, gone) }
-        let pump = fork { pump_events(s, l) }
+        let pump = fork { pump_events(events, l) }
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let buffer = LineBuffer.new()
         let chunk = std.bytes.Bytes.with_capacity(WRITE_BATCH)
@@ -156,16 +154,22 @@ priv fn exchange_lines(s: Session, l: Link, input: std.os.Fd, output: std.os.Fd,
             let lines: Vec<str> = []
             if n == 0 {
                 is_open = false
-                if !std.bytes.is_valid_utf8(buffer.buffer) { put_line(l, parse_error_line(NOT_UTF8)) } else if buffer.finish() is .Some(last) { lines.push(last.clone()) }
+                if !std.bytes.is_valid_utf8(buffer.buffer) { put_line(l, parse_error_line(net.utf8_error(buffer.buffer))) } else if buffer.finish() is .Some(last) { lines.push(last.clone()) }
             }
-            let is_text = true
+            let fault: Option<str> = .None
             each_line(mut buffer, chunk, { line =>
-                if is_text && !std.bytes.is_valid_utf8(line) { is_text = false }
-                if is_text && text_of_line(line) is .Some(text) { lines.push(text.clone()) }
+                if fault is .None && !std.bytes.is_valid_utf8(line) {
+                    // The line feed belongs to what Rust checks, and ends a character that was cut.
+                    let whole = std.bytes.Bytes.new()
+                    whole.push_bytes(line)
+                    whole.push_byte('\n')
+                    fault = .Some(net.utf8_error(whole))
+                }
+                if fault is .None && text_of_line(line) is .Some(text) { lines.push(text.clone()) }
             })
             for line in lines { if dispatch(s, l, line) { tasks.push_linear(fork { run_waiting(s, l) }) } }
-            if !is_text {
-                put_line(l, parse_error_line(NOT_UTF8))
+            if fault is .Some(why) {
+                put_line(l, parse_error_line(why))
                 break
             }
         }
@@ -174,10 +178,8 @@ priv fn exchange_lines(s: Session, l: Link, input: std.os.Fd, output: std.os.Fd,
         std.sync.Channel.close(l.lines)
         writer.join_ok()
     }
+    events.release()
 }
-
-/// How Rust's standard library says that a line is no text.
-priv const NOT_UTF8: str = "stream did not contain valid UTF-8"
 
 // ----- WebSocket ------------------------------------------------------------
 
@@ -239,7 +241,10 @@ priv fn serve_client(s: Session, clients: std.sync.Channel<std.os.Fd>) needs { I
     std.sys.Net.close_quiet(move fd)
 }
 
-priv fn protocol_error(why: str) -> ai.Error { ai.Error.new("WebSocket protocol error: $why") }
+/// The Rust build prints the error with its cause, and the text of its WebSocket library has the
+/// cause already, so it is there twice.
+priv fn protocol_error(why: str) -> ai.Error { ai.Error.new("WebSocket protocol error: $why: $why") }
+priv fn socket_error(e: std.sys.IoError) -> ai.Error { ai.Error.new("IO error: ${ai.io_text(e)}: ${ai.io_text(e)}") }
 
 /// Answers the HTTP request that opens a WebSocket. A wrong request gets no answer, only the end of
 /// the connection, as from the Rust build.
@@ -248,7 +253,7 @@ priv fn shake_hands(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { a
     let end: u64 = 0
     loop {
         if !wait_readable(fd) { fail protocol_error("Handshake not finished") }
-        let n = std.sys.Net.recv(fd, mut rx) catch { e => fail ai.Error.new("IO error: ${ai.io_text(e)}") }
+        let n = std.sys.Net.recv(fd, mut rx) catch { e => fail socket_error(e) }
         if n == 0 { fail protocol_error("Handshake not finished") }
         end = std.bytes.find(rx, 0, rx.len(), b"\r\n\r\n")
         if end < rx.len() { break }
@@ -269,7 +274,7 @@ priv fn shake_hands(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll } fails { a
     if key.is_empty() { fail protocol_error("No \"Sec-WebSocket-Key\" header") }
     let is_key = key.len() == 24 && (try std.enc.base64_decode_vec(key, .Standard)).ok() is .Some(raw) && raw.len() == 16
     if !is_key { fail protocol_error("Invalid \"Sec-WebSocket-Key\" header value") }
-    std.sys.Net.send(fd, "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: ${net.ws_accept(key)}\r\n\r\n") catch { e => fail ai.Error.new("IO error: ${ai.io_text(e)}") }
+    std.sys.Net.send(fd, "HTTP/1.1 101 Switching Protocols\r\nconnection: Upgrade\r\nupgrade: websocket\r\nsec-websocket-accept: ${net.ws_accept(key)}\r\n\r\n") catch { e => fail socket_error(e) }
 }
 
 /// Serves one client until it closes the connection.
@@ -296,9 +301,10 @@ priv fn exchange_messages(s: Session, l: Link, fd: std.os.Fd, mut slot: std.sync
     let source = slot.io(fd.borrow(), std.sys.Interest.of(.Readable)) catch { e => fail coding.io_error(e) }
     let farewell: net.WsMessage = .Close { code: 1005, reason: "" }
     let fault: Option<ai.Error> = .None
+    let events = s.events()
     scope {
         let writer = fork { write_lines(l, fd, .WebSocket, gone) }
-        let pump = fork { pump_events(s, l) }
+        let pump = fork { pump_events(events, l) }
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let codec = net.WsCodec.new(true)
         let chunk = std.bytes.Bytes.new()
@@ -309,7 +315,7 @@ priv fn exchange_messages(s: Session, l: Link, fd: std.os.Fd, mut slot: std.sync
             let n = match received {
                 .Ok(n) => n
                 .Err(e) => {
-                    fault = .Some(ai.Error.new("IO error: ${ai.io_text(e)}"))
+                    fault = .Some(socket_error(e))
                     break
                 }
             }
@@ -337,7 +343,7 @@ priv fn exchange_messages(s: Session, l: Link, fd: std.os.Fd, mut slot: std.sync
                     .Text(t) => { text = t.clone() }
                     .Binary(bytes) => {
                         if !std.bytes.is_valid_utf8(bytes) {
-                            put_line(l, parse_error_line(utf8_error(bytes)))
+                            put_line(l, parse_error_line(net.utf8_error(bytes)))
                             continue
                         }
                         text = std.text.from_utf8_lossy(bytes)
@@ -365,6 +371,7 @@ priv fn exchange_messages(s: Session, l: Link, fd: std.os.Fd, mut slot: std.sync
         std.sync.Channel.close(l.lines)
         writer.join_ok()
     }
+    events.release()
     if fault is .Some(why) { fail why.clone() }
     farewell
 }
@@ -372,27 +379,9 @@ priv fn exchange_messages(s: Session, l: Link, fd: std.os.Fd, mut slot: std.sync
 /// The codes that a client may close with.
 priv fn is_close_code(code: u16) -> bool { (code >= 1000 && code <= 1003) || (code >= 1007 && code <= 1013) || (code >= 3000 && code <= 4999) }
 
-/// How the Rust library names a fault of the framing.
-priv fn codec_error(why: str) -> ai.Error { if why.starts_with("Space limit") || why.starts_with("UTF-8") { ai.Error.new(why) } else { protocol_error(why) } }
-
-/// The text of Rust's `Utf8Error`.
-priv fn utf8_error(b: [u8]) -> str {
-    let i: u64 = 0
-    while (try std.bytes.decode_utf8_at(b, i)).ok() is .Some(d) { i += d.len }
-    let lead = b[i]
-    let (width, low, high): (u64, u8, u8) = match lead {
-        0xE0 => (3, 0xA0, 0xBF)
-        0xED => (3, 0x80, 0x9F)
-        0xF0 => (4, 0x90, 0xBF)
-        0xF4 => (4, 0x80, 0x8F)
-        _ => (if lead < 0xC2 || lead > 0xF4 { 1 } else if lead < 0xE0 { 2 } else if lead < 0xF0 { 3 } else { 4 }, 0x80, 0xBF)
-    }
-    let good: u64 = 1
-    while good < width {
-        if i + good >= b.len() { return "incomplete utf-8 byte sequence from index $i" }
-        let next = b[i + good]
-        if if good == 1 { next < low || next > high } else { next < 0x80 || next > 0xBF } { break }
-        good += 1
-    }
-    "invalid utf-8 sequence of $good bytes from index $i"
+/// A fault of the framing.
+priv fn codec_error(why: str) -> ai.Error {
+    if why.starts_with("UTF-8") { return ai.Error.new(why) }
+    if why.starts_with("Space limit exceeded: ") { return ai.Error.new("$why: ${why[22..]}") }
+    protocol_error(why)
 }

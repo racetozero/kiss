@@ -1,0 +1,73 @@
+/// `kiss --mode rpc`: lines of JSON on standard input and output, for a program that started kiss,
+/// or over WebSocket with `--rpc-listen`, which a browser needs. `docs/rpc.md` has the protocol.
+namespace modes
+
+/// The options of the SDK for a command line.
+pub fn options_from_args(args: cmdline.Args, env: ai.Environment, cwd: str) -> sdk.SessionOptions needs { coding.Io } fails { ai.Error } {
+    let session: sdk.SessionSource = .Create
+    if args.no_session {
+        session = .InMemory
+    } else if args.session is .Some(reference) {
+        session = .Open(find_session(args, env, cwd, reference)?)
+    } else if args.fork_session is .Some(reference) {
+        session = .Fork(find_session(args, env, cwd, reference)?)
+    } else if args.continue_recent {
+        session = .ContinueRecent
+    }
+    let trust = args.trust_override()
+    sdk.SessionOptions {
+        cwd: cwd.clone()
+        model: args.model.clone()
+        provider: args.provider.clone()
+        thinking_level: if args.thinking is .Some(name) { ai.ThinkingLevel.parse(name) } else { .None }
+        api_key: args.api_key.clone()
+        models_file: env.vars.lookup("KISS_MODELS_FILE")
+        tools: if args.tools is .Some(_) { .Some(cmdline.split_csv(args.tools)) } else { .None }
+        exclude_tools: cmdline.split_csv(args.exclude_tools)
+        no_tools: args.no_tools
+        system_prompt: args.system_prompt.clone()
+        append_system_prompt: args.append_system_prompt.clone()
+        session
+        session_dir: args.session_dir.clone()
+        session_name: args.name.clone()
+        trust_project_files: trust == .Some(true)
+        ignore_project_files: trust == .Some(false)
+        no_context_files: args.no_context_files
+    }
+}
+
+/// The session file that an id or a path names.
+priv fn find_session(args: cmdline.Args, env: ai.Environment, cwd: str, reference: str) -> str needs { coding.Io } fails { ai.Error } {
+    let list = coding.SessionList.new()
+    let settings = coding.Settings.load(env, cwd, project_trusted(args, env, cwd))
+    coding.resolve_session(mut list, session_dir(args, env, settings), reference)?
+}
+
+/// `kiss --mode rpc [--rpc-listen ADDR]`
+pub fn run_rpc(args: cmdline.Args, env: ai.Environment, cwd: str) -> u8 needs { sdk.Io } fails { ai.Error } {
+    std.sys.Process.ignore_sigpipe()
+    let s = sdk.Session.create(env, options_from_args(args, env, cwd)?)?
+    let failed = serve(s, args.rpc_listen)
+    s.release()
+    if failed is .Some(error) { fail error.clone() }
+    0
+}
+
+priv fn serve(s: sdk.Session, listen: Option<str>) -> Option<ai.Error> needs { sdk.Io } {
+    let failed: Option<ai.Error> = .None
+    provide { agent.Tools.None } {
+        s.live() {
+            let done = try {
+                if listen is .Some(text) {
+                    let address = std.sys.SocketAddr.parse(text) catch { std.Malformed { .. } => fail ai.Error.new("invalid --rpc-listen address '$text': invalid socket address syntax") }
+                    sdk.serve_websocket(s, address)?
+                } else {
+                    sdk.serve_stdio(s)?
+                }
+            }
+            if done is .Err(error) { failed = .Some(error.clone()) }
+            sdk.stop_saving(s.agent)
+        }
+    }
+    failed
+}

@@ -231,9 +231,9 @@ test "error text containing quotes stays valid json" {
 }
 
 test "bytes that are no text are named as rust names them" {
-    assert utf8_error(b"ab\xFF") == "invalid utf-8 sequence of 1 bytes from index 2"
-    assert utf8_error(b"\xE2\x82") == "incomplete utf-8 byte sequence from index 0"
-    assert utf8_error(b"\xF0\x9F\x98(") == "invalid utf-8 sequence of 3 bytes from index 0"
+    assert net.utf8_error(b"ab\xFF") == "invalid utf-8 sequence of 1 bytes from index 2"
+    assert net.utf8_error(b"\xE2\x82") == "incomplete utf-8 byte sequence from index 0"
+    assert net.utf8_error(b"\xF0\x9F\x98(") == "invalid utf-8 sequence of 3 bytes from index 0"
 }
 
 priv fn serve_ws_for_test(s: Session, address: std.sys.SocketAddr, stop: core.Cancel) needs { Io, agent.Tools } { stop.run() { serve_websocket(s, address) ?? () } }

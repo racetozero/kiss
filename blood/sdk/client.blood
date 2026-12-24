@@ -3,6 +3,7 @@
 namespace sdk
 
 /// Gives each command an id of its own, so that the client finds the answer.
+@derive(Copy)
 pub struct Client { priv next_id: u64 = 1 }
 
 pub fn Client.new() -> Client { Client {} }
