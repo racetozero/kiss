@@ -22,7 +22,7 @@ test "add preserves unknown data and loads codex lb" {
             } catch { e => e.full() }
             c.release()
             out
-        }
+        }?
         assert got == "true 1 openai-codex-responses http://127.0.0.1:2455/backend-api/codex openai-codex"
     }
 }
@@ -47,7 +47,7 @@ test "codex proxy without auth resolves a placeholder credential" {
             request.auth_provider = .Some("openai-codex")
             out.push(" ${(try add_provider_at(path, request)).is_err()}")
             out
-        }
+        }?
         assert got == "not-needed true true"
     }
 }
@@ -68,7 +68,7 @@ test "environment key is stored as a reference" {
             } catch { e => e.full() }
             c.release()
             out
-        }
+        }?
         assert got == "$$CODEX_LB_API_KEY CODEX_LB_API_KEY 1 true false"
     }
 }

@@ -44,6 +44,8 @@ pub struct Client {
     pub pool: net.Pool
     priv auth_cache: Mutex<AuthCache>
     priv pool_cache: Mutex<PoolCache>
+    /// Images that were scaled down, by the hash of their data: the new data and MIME type.
+    priv fitted: Mutex<Map<u64, (str, str)>>
     /// The account logins that this process has begun.
     priv adds: Mutex<Vec<AddLock>>
     /// The providers whose OAuth token a request refreshes now.
@@ -53,15 +55,16 @@ pub struct Client {
 pub fn Client.new(move env: Environment) -> Client {
     Client {
         env: move env, pool: net.Pool.new(), auth_cache: Mutex.new(AuthCache {}), pool_cache: Mutex.new(PoolCache {}),
-        adds: Mutex.new(Vec.new_linear<AddLock>()), refreshing: Mutex.new(Set.new()),
+        fitted: Mutex.new(Map.new()), adds: Mutex.new(Vec.new_linear<AddLock>()), refreshing: Mutex.new(Set.new()),
     }
 }
 
 pub fn Client.release(move c: Client) needs { Io } {
-    let Client { pool, auth_cache, pool_cache, adds, refreshing, .. } = move c
+    let Client { pool, auth_cache, pool_cache, fitted, adds, refreshing, .. } = move c
     pool.release()
     let _ = Mutex.into_inner(move auth_cache)
     let _ = Mutex.into_inner(move pool_cache)
+    let _ = Mutex.into_inner(move fitted)
     let _ = Mutex.into_inner(move refreshing)
     Vec.drain_with(Mutex.into_inner(move adds)) { move lock => close_add_lock(move lock) }
 }

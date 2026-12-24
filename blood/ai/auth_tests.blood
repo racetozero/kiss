@@ -1,12 +1,10 @@
 namespace ai
 
-/// Runs `f` with a new directory. A failure inside it becomes text, because an open directory must
-/// not be left by `?`.
-priv fn in_temp_dir(f: str -> str) -> str needs { std.sys.Fs, std.sys.Env } {
-    let dir = std.r#test.TempDir.with_prefix("ai-auth") ?? { return "no temporary directory" }
-    let out = f(dir.path())
-    std.r#test.TempDir.close_quiet(move dir)
-    out
+/// Runs `f` with a new directory, which is removed after it.
+priv fn in_temp_dir(f: str -> str) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("ai-auth")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    f(dir.path())
 }
 
 /// The secret that `auth.json` at `path` has for `provider`.
@@ -51,7 +49,7 @@ test "reads old and new credentials" {
             let second = "${secret_at(path, "azure")} ${secret_at(path, "azure-openai-responses")}"
             std.sys.write_text(path, "{\"azure-openai-responses\":\"old-azure\",\"azure\":\"new-azure\"}") ?? ()
             "$first $second ${secret_at(path, "azure")}"
-        }
+        }?
         assert got == "one two three old-azure none new-azure"
     }
 }
@@ -77,7 +75,7 @@ test "a refreshed google ai ultra login keeps its dpop key and nonce" {
                 let same = saved.get("google-ai-ultra") is .Some(.OAuth(back)) && back == fresh
                 "${text.contains("\"dpopKey\"")} ${text.contains("\"dpopNonce\"")} $same"
             } catch { e => e.full() }
-        }
+        }?
         assert got == "true true true"
     }
 }
@@ -86,15 +84,16 @@ test "atomic write replaces file and keeps valid json" {
     provide { Io, std.sys.Env.Snapshot } {
         let got = in_temp_dir { dir =>
             let path = "$dir/agent/auth.json"
+            let why = ""
             try {
                 let auth = Dict.new<AuthEntry>()
                 auth.set("openai", .Key("secret"))
                 write_auth_at(path, auth)?
-            } catch { e => return e.full() }
-            let mode = (std.sys.Fs.stat(path) ?? { return "no file" }).mode & 0o777
+            } catch { e => { why = e.full() } }
+            let mode = if (try std.sys.Fs.stat(path)).ok() is .Some(st) { st.mode & 0o777 } else { 0 }
             let files = (std.sys.Fs.list("$dir/agent") ?? []).len()
-            "${secret_at(path, "openai")} $files $mode"
-        }
+            "$why${secret_at(path, "openai")} $files $mode"
+        }?
         assert got == "secret 1 384"
     }
 }
@@ -114,7 +113,7 @@ test "cached auth read reloads after an external change" {
             }
             c.release()
             out
-        }
+        }?
         assert got == "first first second-value second-value "
     }
 }
@@ -127,7 +126,7 @@ test "an update refuses to replace an auth file it cannot parse" {
             std.sys.write_text(path, unknown) ?? ()
             let why = set_key_at(path, "anthropic", "key")
             "${why.contains("is not valid")} ${why.contains("data did not match any variant of untagged enum AuthEntry")} ${(std.sys.Fs.read_text(path) ?? "") == unknown}"
-        }
+        }?
         assert got == "true true true"
     }
 }
@@ -144,7 +143,7 @@ test "locked updates do not lose other provider entries" {
             let bad: u64 = 0
             for i in 0u64..12 { if secret_at(path, "provider-$i") != "key-$i" { bad += 1 } }
             "$bad"
-        }
+        }?
         assert got == "0"
     }
 }

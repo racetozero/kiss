@@ -10,7 +10,7 @@ namespace ai
 /// The cooldown of a limited account, in seconds, when the provider reported no reset time.
 pub const DEFAULT_COOLDOWN: u64 = 900
 
-@derive(Eq)
+@derive(Eq, Copy)
 priv enum AddState {
     Ready
     /// A login for another account runs in the process `owner`.
@@ -230,9 +230,9 @@ priv fn recover_add_at(auth_path: str) needs { std.sys.Fs, std.sys.Clock } fails
     if pools.len() == 0 { return }
     let auth = read_auth_at(auth_path)?
     let changed = false
-    for i in 0..pools.entries.len() {
-        let provider = pools.entries[i].0.clone()
-        if capture_add(provider, mut auth, mut pools.entries[i].1) { changed = true }
+    for e in mut pools.entries {
+        let provider = e.0.clone()
+        if capture_add(provider, mut auth, mut e.1) { changed = true }
     }
     if changed { commit_at(auth_path, auth, pools)? }
 }

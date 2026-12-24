@@ -12,7 +12,9 @@ priv fn save_through_link(dir: str) -> str needs { std.sys.Fs, std.sys.Process }
         "${std.sys.Fs.lstat(link)?.kind is .Symlink} ${std.sys.Fs.read_text(target)?}"
     } catch {
         Error { text, .. } => text
-        _ => "failed"
+        std.sys.IoError { path, .. } => "io $path"
+        std.Malformed { .. } => "malformed"
+        std.sys.Nonzero { .. } => "ln failed"
     }
 }
 
