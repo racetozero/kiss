@@ -1,0 +1,920 @@
+/// The walk behind the file index: every entry below a directory that git's ignore rules allow, in
+/// the order the system lists them. It gives what Rust's `ignore` 0.4.35 and `globset` 0.4.22 give
+/// for `WalkBuilder::standard_filters(true).hidden(false)` without `.git` entries.
+///
+/// The interface is [[GitConfig]], [[walk]] and [[Rules]]. `blood/search` ports the same rules for
+/// grep and find: one of the two goes at the merge.
+namespace filesearch
+
+/// A set of bytes, for `[...]`.
+@derive(Copy)
+priv struct ByteSet { bits: [u64; 4] }
+
+priv fn ByteSet.add(mut s: ByteSet, from: u8, to: u8) {
+    for b in from.to_u64()..to.to_u64() + 1 { s.bits[b / 64] = s.bits[b / 64] | (1u64 << (b % 64)) }
+}
+priv fn ByteSet.has(s: ByteSet, b: u8) -> bool { (s.bits[b.to_u64() / 64] >> (b.to_u64() % 64)) & 1 == 1 }
+
+/// One piece of a glob. The names of the last three follow globset.
+priv enum Token {
+    Byte { b: u8 }
+    /// `?`
+    Any
+    /// `*`, which stays inside one path component.
+    Star
+    Class { set: ByteSet }
+    /// A leading `**/`.
+    AnyParents
+    /// A final `/**`.
+    Below
+    /// `/**/`
+    Between
+    Either { options: Vec<Vec<Token>> }
+}
+
+/// Reads a glob the way globset's parser does, with `\` as escape and an unclosed `[` as text.
+priv struct GlobParser {
+    text: str
+    at: u64 = 0
+    prev: u32 = 0
+    cur: u32 = 0
+    unclosed_class: bool = false
+    /// The open branches: the glob itself, then one for each alternative of each open `{`.
+    branches: Vec<Vec<Token>> = [[]]
+    /// How many branches there were when each open `{` began.
+    open: Vec<u64> = []
+}
+
+/// Not a character: before the first and after the last one.
+priv const NONE: u32 = 0
+
+/// The glob has a syntax error; git ignore files skip such a line.
+@derive(Copy)
+priv struct BadGlob {}
+
+priv fn GlobParser.peek(p: GlobParser) -> u32 {
+    if p.at < p.text.len() { std.text.decode_char(p.text, p.at).c } else { NONE }
+}
+
+priv fn GlobParser.bump(mut p: GlobParser) -> u32 {
+    p.prev = p.cur
+    p.cur = p.peek()
+    if p.at < p.text.len() { p.at += std.text.decode_char(p.text, p.at).len }
+    p.cur
+}
+
+priv fn GlobParser.push(mut p: GlobParser, move t: Token) fails { BadGlob } {
+    if p.branches.len() == 0 { fail BadGlob {} }
+    p.branches[p.branches.len() - 1].push(move t)
+}
+
+priv fn GlobParser.push_char(mut p: GlobParser, c: u32) fails { BadGlob } {
+    for b in utf8(c) { p.push(.Byte(b))? }
+}
+
+priv fn utf8(c: u32) -> Vec<u8> {
+    let s = ""
+    s.push_char(std.text.Char(c))
+    std.bytes.of_str(s)
+}
+
+priv fn parse_glob(text: str) -> Vec<Token> fails { BadGlob } {
+    let p = GlobParser { text: text.clone() }
+    while p.at < p.text.len() {
+        let c = p.bump()
+        match c {
+            '?' => p.push(.Any)?
+            '*' => p.star()?
+            '[' if !p.unclosed_class => p.class()?
+            '{' => {
+                if p.open.len() >= 100 { fail BadGlob {} }
+                p.open.push(p.branches.len())
+                p.branches.push([])
+            }
+            '}' => {
+                let from = p.open.pop() ?? fail BadGlob {}
+                let options: Vec<Vec<Token>> = []
+                while p.branches.len() > from { options.push(p.branches.pop() ?? break) }
+                options.reverse()
+                p.push(.Either(move options))?
+            }
+            ',' if p.open.len() > 0 => p.branches.push([])
+            '\\' => {
+                if p.at >= p.text.len() { fail BadGlob {} }
+                let escaped = p.bump()
+                p.push_char(escaped)?
+            }
+            _ => p.push_char(c)?
+        }
+    }
+    if p.branches.len() != 1 { fail BadGlob {} }
+    p.branches.pop() ?? fail BadGlob {}
+}
+
+priv fn GlobParser.star(mut p: GlobParser) fails { BadGlob } {
+    let before = p.prev
+    let next = p.peek()
+    if next != '*' { return p.push(.Star)? }
+    let _ = p.bump()
+    let after = p.peek()
+    let at_end = p.at >= p.text.len()
+    let last = p.branches.len() - 1
+    if p.branches[last].len() == 0 {
+        if !at_end && after != '/' {
+            p.push(.Star)?
+            return p.push(.Star)?
+        }
+        let _ = p.bump()
+        return p.push(.AnyParents)?
+    }
+    let starts_option = p.branches.len() > 1 && (before == ',' || before == '{')
+    let ends_option = p.branches.len() >= 2 && !at_end && (after == ',' || after == '}')
+    if (before != '/' && !starts_option) || !(at_end || ends_option || after == '/') {
+        p.push(.Star)?
+        return p.push(.Star)?
+    }
+    let is_suffix = at_end || ends_option
+    if !ends_option { let _ = p.bump() }
+    // The separator before `**` is part of what it matches.
+    let replaced = p.branches[last].pop() ?? fail BadGlob {}
+    match move replaced {
+        .AnyParents => p.push(.AnyParents)?
+        .Below => p.push(.Below)?
+        _ => p.push(if is_suffix { Token.Below } else { Token.Between })?
+    }
+}
+
+/// Reads `[...]` after its `[`.
+priv fn GlobParser.class(mut p: GlobParser) fails { BadGlob } {
+    let (at, prev, cur) = (p.at, p.prev, p.cur)
+    let ranges: Vec<(u32, u32)> = []
+    let negated = p.at < p.text.len() && (p.peek() == '!' || p.peek() == '^')
+    if negated { let _ = p.bump() }
+    let first = true
+    let in_range = false
+    loop {
+        if p.at >= p.text.len() {
+            p.at = at
+            p.prev = prev
+            p.cur = cur
+            p.unclosed_class = true
+            return p.push(.Byte('['))?
+        }
+        let c = p.bump()
+        if c == ']' && !first { break }
+        if c == '-' && !first && !in_range {
+            in_range = true
+            continue
+        }
+        if c == '[' && !in_range && p.peek() == ':' {
+            p.posix_class(mut ranges)
+        } else if in_range {
+            let last = ranges.len() - 1
+            if c < ranges[last].0 { fail BadGlob {} }
+            ranges[last] = (ranges[last].0, c)
+            in_range = false
+        } else { ranges.push((c, c)) }
+        first = false
+    }
+    if in_range { ranges.push(('-', '-')) }
+    // globset compiles to a regex over bytes, where a character outside ASCII is several members.
+    let set = ByteSet { bits: [0, 0, 0, 0] }
+    for r in ranges {
+        let from = utf8(r.0)
+        let to = utf8(r.1)
+        for i in 0..from.len() - 1 { set.add(from[i], from[i]) }
+        if r.0 == r.1 { set.add(from[from.len() - 1], from[from.len() - 1]) } else {
+            set.add(from[from.len() - 1], to[0])
+            for i in 1..to.len() { set.add(to[i], to[i]) }
+        }
+    }
+    if negated { for i in 0..4 { set.bits[i] = ~set.bits[i] } }
+    let slash: u64 = 47
+    set.bits[0] = set.bits[0] & ~(1u64 << slash)
+    p.push(.Class(set))?
+}
+
+/// Reads `[:name:]` after its `[`. When it is not that, `[` stands for itself; a well-formed but
+/// unknown name is skipped as globset skips it.
+priv fn GlobParser.posix_class(mut p: GlobParser, mut ranges: Vec<(u32, u32)>) {
+    let (at, prev, cur) = (p.at, p.prev, p.cur)
+    let _ = p.bump()
+    let name = ""
+    loop {
+        let more = p.at < p.text.len()
+        let c = p.bump()
+        if more && c == ':' && p.peek() == ']' {
+            let _ = p.bump()
+            break
+        }
+        if !more || c < 'a' || c > 'z' || name.len() >= 8 {
+            p.at = at
+            p.prev = prev
+            p.cur = cur
+            name = ""
+            break
+        }
+        name.push_char(std.text.Char(c))
+    }
+    let members: [u8] = match name {
+        "alnum" => "09AZaz"
+        "alpha" => "AZaz"
+        "blank" => "\t\t  "
+        "cntrl" => "\x00\x1f\x7f\x7f"
+        "digit" => "09"
+        "graph" => "!~"
+        "lower" => "az"
+        "print" => " ~"
+        "punct" => "!/:@[`{~"
+        "space" => "\t\r  "
+        "upper" => "AZ"
+        "xdigit" => "09AFaf"
+        _ => "[["
+    }
+    for i in 0..members.len() / 2 { ranges.push((members[2 * i].to_u32(), members[2 * i + 1].to_u32())) }
+}
+
+/// One step of a compiled glob; the targets are positions in the program.
+@derive(Copy)
+priv enum Inst {
+    Byte { b: u8 }
+    Set { set: ByteSet }
+    Split { a: u32, b: u32 }
+    Jump { to: u32 }
+    Never
+    Match
+}
+
+/// How a rule compares, from the cheapest to the general form.
+priv enum Shape {
+    /// The entry's name is this text.
+    Name { text: Vec<u8> }
+    /// The entry's name ends with this text (`*.rs`).
+    NameEnd { text: Vec<u8> }
+    /// The entry's name matches a glob without separators or alternatives.
+    NameGlob { tokens: Vec<Token> }
+    /// The whole path is this text.
+    Path { text: Vec<u8> }
+    /// Each component of the path matches the glob in its place.
+    Components { parts: Vec<Part> }
+    /// The whole path runs through a program.
+    Program { code: Vec<Inst> }
+}
+
+/// A component of a glob, or a run of `**` for any number of them.
+priv enum Part {
+    Many
+    Text { text: Vec<u8> }
+    Glob { tokens: Vec<Token> }
+}
+
+priv struct Rule { shape: Shape, allow: bool, only_directories: bool }
+
+/// The rules of one ignore file, matched against paths below the directory they hold for.
+pub struct Rules {
+    priv list: Vec<Rule>
+    /// How many lines were no valid globs.
+    pub skipped: u64 = 0
+}
+
+/// What a set of rules says about a path.
+@derive(Copy, Eq, Show)
+pub enum Verdict { Unknown, Ignore, Allow }
+
+/// Reads the text of a `.gitignore` file. A line that is not UTF-8 or no valid glob is skipped.
+pub fn Rules.parse(text: [u8]) -> Rules {
+    let rules = Rules { list: [] }
+    let from: u64 = 0
+    while from < text.len() {
+        let end = std.bytes.find_byte(text, from, text.len(), '\n')
+        let stop = if end > from && text[end - 1] == '\r' && end < text.len() { end - 1 } else { end }
+        let line = std.text.from_utf8_slice(text[from..stop]) ?? ""
+        while from == 0 && line.starts_with("\u{feff}") { line = line[3..].clone() }
+        try { rules.add_line(line)? } catch { BadGlob {} => rules.skipped += 1 }
+        from = end + 1
+    }
+    rules
+}
+
+/// The length of `line` without its trailing spaces; an escaped space stays.
+priv fn trimmed_len(line: str) -> u64 {
+    let end: u64 = line.len()
+    let spaces_from: Option<u64> = .None
+    let i: u64 = 0
+    while i < line.len() {
+        if line.byte(i) == '\\' {
+            if i + 1 >= line.len() { return line.len() }
+            i += 2
+            spaces_from = .None
+            continue
+        }
+        if line.byte(i) != ' ' { spaces_from = .None } else if spaces_from.is_none() { spaces_from = .Some(i) }
+        i += 1
+    }
+    spaces_from ?? end
+}
+
+priv fn Rules.add_line(mut rules: Rules, raw: str) fails { BadGlob } {
+    if raw.starts_with("#") { return }
+    let line: str = raw[..trimmed_len(raw)].clone()
+    let allow = false
+    let anchored = false
+    if line.starts_with("\\!") || line.starts_with("\\#") { line = line[1..].clone() } else {
+        if line.starts_with("!") {
+            allow = true
+            line = line[1..].clone()
+        }
+        if line.starts_with("/") {
+            anchored = true
+            line = line[1..].clone()
+        }
+    }
+    if line.len() == 0 { return }
+    let only_directories = line.ends_with("/")
+    if only_directories {
+        line = line[..line.len() - 1].clone()
+        if line.ends_with("\\") { line = line[..line.len() - 1].clone() }
+    }
+    // A glob without a separator matches at any depth.
+    if !anchored && !line.contains("/") && !(line == "**") { line = "**/$line" }
+    if line.ends_with("/**") { line.push("/*") }
+    let whole = parse_glob(line)?
+    // `**` alone matches everything; `**/` with nothing after it would match nothing.
+    if whole.len() == 1 && whole[0] is .AnyParents {
+        rules.list.push(Rule { shape: .NameEnd([]), allow, only_directories })
+        return
+    }
+    let plain: Vec<Vec<Token>> = [[]]
+    // Alternatives are cheaper as rules of their own, as long as they are few.
+    if !expand(whole, mut plain) { plain = [move whole] }
+    for tokens in move plain { rules.list.push(Rule { shape: shape_of(move tokens), allow, only_directories }) }
+}
+
+/// Appends `tokens` to every glob in `out`, once for each choice of alternatives. An empty
+/// alternative is dropped, as globset does. Answers false when there are too many.
+priv fn expand(tokens: Vec<Token>, mut out: Vec<Vec<Token>>) -> bool {
+    for t in tokens {
+        if !(t is .Either(_)) {
+            for glob in mut out { glob.push(t.clone()) }
+            continue
+        }
+        let .Either(options) = t else { return false }
+        let grown: Vec<Vec<Token>> = []
+        for option in options {
+            if option.len() == 0 { continue }
+            let some = out.clone()
+            if !expand(option, mut some) { return false }
+            // Nothing but empty alternatives inside.
+            if some.len() == out.len() && some[0].len() == out[0].len() { continue }
+            for glob in move some { grown.push(move glob) }
+            if grown.len() > 32 { return false }
+        }
+        if grown.len() > 0 { out = move grown }
+    }
+    true
+}
+
+/// Splits a glob at its separators. `.None` when a piece of it is not whole components.
+priv fn components(tokens: Vec<Token>) -> Option<Vec<Part>> {
+    let parts: Vec<Part> = []
+    let current: Vec<Token> = []
+    for i in 0..tokens.len() {
+        match tokens[i] {
+            .Byte(b) if b == '/' => {
+                parts.push(part_of(move current))
+                current = []
+            }
+            .AnyParents if i == 0 => parts.push(.Many)
+            .Between => {
+                parts.push(part_of(move current))
+                parts.push(.Many)
+                current = []
+            }
+            .Below | .Either(_) | .AnyParents => return .None
+            _ => current.push(tokens[i].clone())
+        }
+    }
+    parts.push(part_of(move current))
+    .Some(parts)
+}
+
+priv fn part_of(move tokens: Vec<Token>) -> Part {
+    let text: Vec<u8> = []
+    for t in tokens { if t is .Byte(b) { text.push(b) } }
+    if text.len() == tokens.len() { .Text(move text) } else { .Glob(move tokens) }
+}
+
+priv fn shape_of(move tokens: Vec<Token>) -> Shape {
+    let in_name = tokens.len() > 0 && tokens[0] is .AnyParents
+    let from: u64 = if in_name { 1 } else { 0 }
+    let literal = true
+    let simple = true
+    let text: Vec<u8> = []
+    for i in from..tokens.len() {
+        match tokens[i] {
+            .Byte(b) => {
+                if b == '/' { simple = false }
+                text.push(b)
+            }
+            .Any | .Star | .Class(_) => literal = false
+            _ => {
+                literal = false
+                simple = false
+            }
+        }
+    }
+    if literal && !in_name { return .Path(move text) }
+    if in_name && simple {
+        if literal { return .Name(move text) }
+        if tokens[1] is .Star && text.len() + 2 == tokens.len() { return .NameEnd(move text) }
+        tokens.reverse()
+        tokens.truncate(tokens.len() - 1)
+        tokens.reverse()
+        return .NameGlob(move tokens)
+    }
+    if components(tokens) is .Some(parts) { return .Components(move parts) }
+    let code: Vec<Inst> = []
+    compile(tokens, mut code)
+    code.push(.Match)
+    .Program(move code)
+}
+
+/// Appends the program for `tokens`, which are what globset turns into a regular expression.
+priv fn compile(tokens: Vec<Token>, mut code: Vec<Inst>) {
+    let not_slash = ByteSet { bits: [~(1u64 << 47u64), std.u64.MAX, std.u64.MAX, std.u64.MAX] }
+    let anything = ByteSet { bits: [std.u64.MAX, std.u64.MAX, std.u64.MAX, std.u64.MAX] }
+    for t in tokens {
+        let at = code.len().to_u32()
+        match t {
+            .Byte(b) => code.push(.Byte(b))
+            .Any => code.push(.Set(not_slash))
+            .Class(set) => code.push(.Set(set))
+            .Star => repeat(not_slash, mut code)
+            // (?:/?|.*/)
+            .AnyParents => {
+                code.push(.Split { a: at + 1, b: at + 4 })
+                code.push(.Split { a: at + 2, b: at + 8 })
+                code.push(.Byte('/'))
+                code.push(.Jump(at + 8))
+                repeat(anything, mut code)
+                code.push(.Byte('/'))
+            }
+            // /.*
+            .Below => {
+                code.push(.Byte('/'))
+                repeat(anything, mut code)
+            }
+            // (?:/|/.*/)
+            .Between => {
+                code.push(.Byte('/'))
+                code.push(.Split { a: at + 2, b: at + 6 })
+                repeat(anything, mut code)
+                code.push(.Byte('/'))
+            }
+            .Either(options) => {
+                // An empty alternative is dropped, as globset does.
+                let ends: Vec<u64> = []
+                let any = false
+                for option in options {
+                    let split = code.len()
+                    code.push(.Never)
+                    let body = code.len()
+                    compile(option, mut code)
+                    if code.len() == body {
+                        code.truncate(split)
+                        continue
+                    }
+                    any = true
+                    ends.push(code.len())
+                    code.push(.Never)
+                    code[split] = .Split { a: body.to_u32(), b: code.len().to_u32() }
+                }
+                if any { code.push(.Never) }
+                for e in ends { code[e] = .Jump(code.len().to_u32()) }
+            }
+        }
+    }
+}
+
+/// `set*`, in three steps.
+priv fn repeat(set: ByteSet, mut code: Vec<Inst>) {
+    let at = code.len().to_u32()
+    code.push(.Split { a: at + 1, b: at + 3 })
+    code.push(.Set(set))
+    code.push(.Jump(at))
+}
+
+/// The states a program is in after some bytes. `mark[i] == round` says that `i` is in `list`.
+priv struct Threads { list: Vec<u32>, mark: Vec<u64> }
+
+priv fn Threads.add(mut t: Threads, code: Vec<Inst>, pc: u32, round: u64) {
+    let i = pc.to_u64()
+    if t.mark[i] == round { return }
+    t.mark[i] = round
+    match code[i] {
+        .Split { a, b } => {
+            t.add(code, a, round)
+            t.add(code, b, round)
+        }
+        .Jump(to) => t.add(code, to, round)
+        _ => t.list.push(pc)
+    }
+}
+
+priv fn run_program(code: Vec<Inst>, path: [u8]) -> bool {
+    let now = Threads { list: [], mark: Vec.filled(code.len(), 0) }
+    let next = Threads { list: [], mark: Vec.filled(code.len(), 0) }
+    let round: u64 = 1
+    now.add(code, 0, round)
+    for b in path {
+        if now.list.len() == 0 { return false }
+        round += 1
+        next.list.clear()
+        for pc in now.list {
+            let hit = match code[pc.to_u64()] { .Byte(want) => want == b, .Set(set) => set.has(b), _ => false }
+            if hit { next.add(code, pc + 1, round) }
+        }
+        std.mem.swap(mut now, mut next)
+    }
+    for pc in now.list { if code[pc.to_u64()] is .Match { return true } }
+    false
+}
+
+/// Matches a name against bytes, `?`, `*` and classes: a failed match goes back to the last `*`.
+priv fn glob_matches(tokens: Vec<Token>, name: [u8]) -> bool {
+    let (t, n): (u64, u64) = (0, 0)
+    let star: Option<(u64, u64)> = .None
+    while true {
+        if t < tokens.len() && tokens[t] is .Star {
+            t += 1
+            star = .Some((t, n))
+            continue
+        }
+        if n == name.len() { return t == tokens.len() }
+        let hit = t < tokens.len() && (match tokens[t] { .Byte(b) => b == name[n], .Any => true, .Class(set) => set.has(name[n]), _ => false })
+        if hit {
+            t += 1
+            n += 1
+            continue
+        }
+        let Some(back) = star else { return false }
+        t = back.0
+        n = back.1 + 1
+        star = .Some((t, n))
+    }
+    false
+}
+
+priv fn Part.matches(p: Part, component: [u8]) -> bool {
+    match p {
+        .Text(text) => text.len() == component.len() && component == text
+        .Glob(tokens) => glob_matches(tokens, component)
+        .Many => true
+    }
+}
+
+/// [[glob_matches]] one level up: `**` is the star, and components are what it steps over.
+priv fn components_match(parts: Vec<Part>, path: [u8], name: [u8]) -> bool {
+    // The last part always stands for the name, which settles most paths.
+    if !parts[parts.len() - 1].matches(name) { return false }
+    let part: u64 = 0
+    let at: u64 = 0
+    let star: Option<(u64, u64)> = .None
+    while true {
+        if part < parts.len() && parts[part] is .Many {
+            part += 1
+            star = .Some((part, at))
+            continue
+        }
+        // One past the end is the place after the last component.
+        if at > path.len() { return part == parts.len() }
+        let end = std.bytes.find_byte(path, at, path.len(), '/')
+        if part < parts.len() && parts[part].matches(path[at..end]) {
+            part += 1
+            at = end + 1
+            continue
+        }
+        let Some(back) = star else { return false }
+        let skipped = std.bytes.find_byte(path, back.1, path.len(), '/')
+        part = back.0
+        at = skipped + 1
+        star = .Some((part, at))
+        if at > path.len() { return part == parts.len() }
+    }
+    false
+}
+
+/// The verdict of the last rule that matches `path`, whose last component is `name`.
+pub fn Rules.verdict(rules: Rules, path: [u8], name: [u8], is_directory: bool) -> Verdict {
+    let i = rules.list.len()
+    while i > 0 {
+        i -= 1
+        let r: view Rule = rules.list[i]
+        if r.only_directories && !is_directory { continue }
+        let hit = match r.shape {
+            .Name(text) => text.len() == name.len() && name == text
+            .NameEnd(text) => name.ends_with(text)
+            .Path(text) => text.len() == path.len() && path == text
+            .NameGlob(tokens) => glob_matches(tokens, name)
+            .Components(parts) => components_match(parts, path, name)
+            .Program(code) => run_program(code, path)
+        }
+        if hit { return if r.allow { .Allow } else { .Ignore } }
+    }
+    .Unknown
+}
+
+/// Where git's own configuration lives, read once from the environment.
+pub struct GitConfig {
+    pub home: str = ""
+    pub xdg: str = ""
+    pub global: str = ""
+    pub system: str = ""
+    /// The rules of the user's global ignore file hold relative to the working directory. Without
+    /// one they are off.
+    pub cwd: str = ""
+}
+
+pub fn GitConfig.from_env(env: std.sys.EnvMap, cwd: str) -> GitConfig {
+    GitConfig {
+        home: env.get("HOME") ?? ""
+        xdg: env.get("XDG_CONFIG_HOME") ?? ""
+        global: env.get("GIT_CONFIG_GLOBAL") ?? ""
+        system: env.get("GIT_CONFIG_SYSTEM") ?? ""
+        cwd: cwd.clone()
+    }
+}
+
+priv fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if path.len() == 0 { return .None }
+    (try std.sys.Fs.read(path)).ok()
+}
+
+/// The user's global ignore rules: `core.excludesFile` of the first configuration that has it, else
+/// git's default place.
+priv fn GitConfig.global_rules(g: GitConfig) -> Rules needs { std.sys.Fs } {
+    if g.cwd.len() == 0 { return Rules { list: [] } }
+    let config = if g.xdg.len() > 0 { g.xdg.clone() } else if g.home.len() > 0 { std.path.join(g.home, ".config") } else { "" }
+    let path = if config.len() > 0 { std.path.join(config, "git/ignore") } else { "" }
+    let files = [
+        g.global.clone()
+        if g.home.len() > 0 { std.path.join(g.home, ".gitconfig") } else { "" }
+        if config.len() > 0 { std.path.join(config, "git/config") } else { "" }
+        if g.system.len() > 0 { g.system.clone() } else { "/etc/gitconfig" }
+    ]
+    for file in files {
+        let Some(text) = read_file(file) else { continue }
+        let Some(found) = excludes_file(text) else { continue }
+        path = if found == "~" || found.starts_with("~/") { "${g.home}${found[1..]}" } else { found }
+        break
+    }
+    Rules.parse(read_file(path) ?? [])
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= '\t' && b <= '\r') }
+
+/// The value of `excludesfile` in a git configuration, found as the `ignore` crate finds it:
+/// `(?im-u)^\s*excludesfile\s*=\s*"?\s*(\S+?)\s*"?\s*$`.
+priv fn excludes_file(data: [u8]) -> Option<str> {
+    let key_len: u64 = 12
+    let line_start: u64 = 0
+    while line_start < data.len() {
+        let at = line_start
+        line_start = std.bytes.find_byte(data, at, data.len(), '\n') + 1
+        while at < data.len() && is_space(data[at]) { at += 1 }
+        if at + key_len > data.len() || !std.text.from_utf8_lossy(data[at..at + key_len]).eq_ignore_ascii_case("excludesfile") { continue }
+        at += key_len
+        while at < data.len() && is_space(data[at]) { at += 1 }
+        if at >= data.len() || data[at] != '=' { continue }
+        at += 1
+        while at < data.len() && is_space(data[at]) { at += 1 }
+        let quoted = at
+        if at < data.len() && data[at] == '"' {
+            at += 1
+            while at < data.len() && is_space(data[at]) { at += 1 }
+        }
+        // The opening quote is optional: when nothing follows it, it is the value itself.
+        for from in [at, quoted] {
+            let end = from
+            while end < data.len() && !is_space(data[end]) { end += 1 }
+            if end == from { continue }
+            if end - from > 1 && data[end - 1] == '"' && ends_line(data, end) {
+                return (try std.text.from_utf8_slice(data[from..end - 1])).ok()
+            }
+            let rest = end
+            while rest < data.len() && is_space(data[rest]) { rest += 1 }
+            if ends_line(data, end) || (rest < data.len() && data[rest] == '"' && ends_line(data, rest + 1)) {
+                return (try std.text.from_utf8_slice(data[from..end])).ok()
+            }
+        }
+    }
+    .None
+}
+
+/// Whether only blanks follow `at` on its line.
+priv fn ends_line(data: [u8], at: u64) -> bool {
+    let i = at
+    while i < data.len() && data[i] != '\n' && is_space(data[i]) { i += 1 }
+    i >= data.len() || data[i] == '\n'
+}
+
+@derive(Copy, Eq)
+priv enum Source { Ignore, Gitignore, Exclude }
+
+/// The rules of one file, and how much of the current path lies above its directory.
+priv struct Layer { rules: Rules, source: Source, skip: u64, level: u64 }
+
+/// One directory being listed.
+@derive(Copy)
+priv struct Frame {
+    /// The entries it still has, as a range of `Walk.items`.
+    next: u64
+    end: u64
+    /// What the walk goes back to when the directory ends.
+    names: u64
+    path: u64
+    layers: u64
+    repository: Option<u64>
+}
+
+@derive(Copy)
+priv struct Item { at: u32, len: u32, is_directory: bool }
+
+priv struct Walk {
+    /// The path of the current entry: the canonical root, then the part below it.
+    path: std.bytes.Bytes
+    /// The same with the root as the caller spelled it, which is what gets opened.
+    given: std.bytes.Bytes
+    root_len: u64
+    given_len: u64
+    layers: Vec<Layer> = []
+    /// The level of the innermost directory with a repository, counted from the file system's root.
+    repository: Option<u64> = .None
+    level: u64 = 0
+    frames: Vec<Frame> = []
+    items: Vec<Item> = []
+    names: std.bytes.Bytes = std.bytes.Bytes.new()
+    chunk: std.bytes.Bytes = std.bytes.Bytes.new()
+    global: Rules
+    /// The working directory and a separator. The global rules see a path below it without it.
+    here: str
+}
+
+priv fn read_at(dir: std.os.DirFd, name: str) -> Option<std.bytes.Bytes> needs { std.os.Libc, std.sys.Fs } {
+    let fd = dir.open_at_bytes(std.bytes.of_str(name), std.os.O_RDONLY | std.os.O_CLOEXEC, 0) ?? return .None
+    let out = std.bytes.Bytes.new()
+    let good = (try { while out.read_from_fd(fd, 4096)? > 0 {} }).is_ok()
+    std.sys.Fs.close_quiet(move fd)
+    if good || out.len() > 0 { .Some(out) } else { .None }
+}
+
+/// Whether something of this name is there, after links.
+priv fn kind_at(dir: std.os.DirFd, name: str) -> Option<std.sys.FileKind> needs { std.os.Libc } {
+    let st = dir.fstatat_bytes(std.bytes.of_str(name), 0) ?? return .None
+    .Some(std.sys.stat_meta(st).kind)
+}
+
+/// Adds the rules that hold in the directory `below`, a path in `dir` that is empty or ends in `/`.
+/// Its own part of the walked path ends at `skip`. The flags say which files a listing has shown;
+/// without a listing all are tried.
+priv fn Walk.enter(mut w: Walk, dir: std.os.DirFd, below: str, skip: u64, ignore: bool, gitignore: bool, git: bool, jj: bool) needs { std.os.Libc, std.sys.Fs } {
+    let level = w.level
+    w.level += 1
+    if ignore && read_at(dir, "$below.ignore") is .Some(text) { w.add_layer(text, .Ignore, skip, level) }
+    if gitignore && read_at(dir, "$below.gitignore") is .Some(text) { w.add_layer(text, .Gitignore, skip, level) }
+    let kind: Option<std.sys.FileKind> = if git { kind_at(dir, "$below.git") } else { .None }
+    if kind is .Some(k) {
+        w.repository = .Some(level)
+        let text = if k == .File { read_linked_exclude(dir, below) } else { read_at(dir, "$below.git/info/exclude") }
+        if text is .Some(t) { w.add_layer(t, .Exclude, skip, level) }
+    } else if jj && kind_at(dir, "$below.jj") is .Some(_) { w.repository = .Some(level) }
+}
+
+priv fn Walk.add_layer(mut w: Walk, text: [u8], source: Source, skip: u64, level: u64) {
+    let rules = Rules.parse(text)
+    if rules.list.len() > 0 { w.layers.push(Layer { rules: move rules, source, skip, level }) }
+}
+
+/// The exclude file of a linked worktree or submodule, whose `.git` is a file that names the real
+/// place. Like the `ignore` crate, this takes a relative place from the working directory.
+priv fn read_linked_exclude(dir: std.os.DirFd, below: str) -> Option<std.bytes.Bytes> needs { std.os.Libc, std.sys.Fs } {
+    let pointer = first_line(read_at(dir, "$below.git")?)?
+    if !pointer.starts_with("gitdir: ") { return .None }
+    let place = pointer[8..].clone()
+    let common = first_line(std.bytes.Bytes.from_vec(read_file(std.path.join(place, "commondir"))?))?
+    let shared = if common.starts_with(".") { std.path.join(place, common) } else { common }
+    .Some(std.bytes.Bytes.from_vec(read_file(std.path.join(shared, "info/exclude"))?))
+}
+
+priv fn first_line(text: [u8]) -> Option<str> {
+    if text.len() == 0 { return .None }
+    let end = std.bytes.find_byte(text, 0, text.len(), '\n')
+    let stop = if end < text.len() && end > 0 && text[end - 1] == '\r' { end - 1 } else { end }
+    (try std.text.from_utf8_slice(text[..stop])).ok()
+}
+
+/// Whether the ignore rules drop the entry at the end of `path`.
+priv fn Walk.drops(w: Walk, name_len: u64, is_directory: bool) -> bool {
+    let path = w.path.view_of()
+    let name = path[path.len() - name_len..]
+    for source in [Source.Ignore, Source.Gitignore, Source.Exclude] {
+        if source != .Ignore && w.repository.is_none() { return false }
+        let i = w.layers.len()
+        while i > 0 {
+            i -= 1
+            let layer: view Layer = w.layers[i]
+            if layer.source != source { continue }
+            // Git's own files stop at the innermost repository.
+            if source != .Ignore && layer.level < (w.repository ?? 0) { break }
+            let verdict = layer.rules.verdict(path[layer.skip..], name, is_directory)
+            if verdict != .Unknown { return verdict == .Ignore }
+        }
+    }
+    if w.repository.is_none() || w.global.list.len() == 0 { return false }
+    let given = w.given.view_of()
+    w.global.verdict(if std.bytes.starts_with(given, w.here) { given[w.here.len()..] } else { given }, name, is_directory) == .Ignore
+}
+
+/// Lists the directory at the end of the path and makes it the current one. One that cannot be read
+/// has no entries.
+priv fn Walk.open(mut w: Walk) needs { std.os.Libc, std.sys.Fs } {
+    let frame = Frame { next: w.items.len(), end: 0, names: w.names.len(), path: w.path.len(), layers: w.layers.len(), repository: w.repository }
+    let (ignore, gitignore, git, jj) = (false, false, false, false)
+    try {
+        let dir = std.os.DirFd.open_dir_bytes(w.given.view_of())?
+        let cursor = std.os.DirCursor.new()
+        let more = true
+        while more {
+            let entry = cursor.next(dir, mut w.chunk, 32_768) catch { std.os.Errno { .. } => .None }
+            if entry is .Some(e) {
+                let name = w.chunk.view_of()[e.name_off..e.name_off + e.name_len]
+                if name[0] == '.' {
+                    if name == b".ignore" { ignore = true } else if name == b".gitignore" { gitignore = true }
+                    else if name == b".git" { git = true } else if name == b".jj" { jj = true }
+                }
+                let is_directory = e.dtype == 4
+                if e.dtype == 0 { is_directory = std.sys.stat_meta(dir.fstatat_bytes(name, std.os.AT_SYMLINK_NOFOLLOW) ?? std.sys.zero_stat()).kind == .Dir }
+                w.items.push(Item { at: w.names.len().to_u32(), len: e.name_len.to_u32(), is_directory })
+                w.names.push_bytes(name)
+            } else { more = false }
+        }
+        w.enter(dir, "", w.path.len() + 1, ignore, gitignore, git, jj)
+        std.os.DirFd.close_quiet(move dir)
+    } catch { std.os.Errno { .. } => w.level += 1 }
+    frame.end = w.items.len()
+    w.frames.push(frame)
+}
+
+/// Calls `visit` with the path below `root` of every entry, a directory before what it holds, until
+/// `visit` answers false. Links are not followed, except for `root` itself. Entries that cannot be
+/// read are left out.
+pub fn walk(root: str, git: GitConfig, visit: ([u8], bool) -> bool) needs { std.os.Libc, std.sys.Fs } {
+    let canonical = std.path.resolve(root) ?? return
+    let w = Walk { path: std.bytes.Bytes.new(), given: std.bytes.Bytes.new(), root_len: 0, given_len: 0, global: git.global_rules(), here: if git.cwd == "/" { "/" } else { "${git.cwd}/" } }
+    // The rules above the root come from every directory on its real path.
+    let above = canonical.clone()
+    let parents: Vec<str> = []
+    while (try std.path.parent(above)).ok() is .Some(p) && p.len() < above.len() {
+        parents.push(p.clone())
+        above = p
+    }
+    parents.reverse()
+    // They are read from the top, because one of them may forbid to list it.
+    let top_dir = std.os.DirFd.open_dir("/") ?? return
+    for p in parents {
+        w.enter(top_dir, if p == "/" { "" } else { "${p[1..]}/" }, if p == "/" { 1 } else { p.len() + 1 }, true, true, true, true)
+    }
+    std.os.DirFd.close_quiet(move top_dir)
+    // Without the separator of `/`, so that every entry adds one.
+    w.path.push_str(if canonical == "/" { "" } else { canonical })
+    w.given.push_str(if root == "/" { "" } else { root })
+    w.root_len = w.path.len()
+    w.given_len = w.given.len()
+    w.open()
+    while w.frames.len() > 0 {
+        let top = w.frames.len() - 1
+        let f: Frame = w.frames[top]
+        w.path.truncate(f.path)
+        w.given.truncate(w.given_len + f.path - w.root_len)
+        if f.next == f.end {
+            w.names.truncate(f.names)
+            w.items.truncate(if top > 0 { w.frames[top - 1].end } else { 0 })
+            w.layers.truncate(f.layers)
+            w.repository = f.repository
+            w.level -= 1
+            w.frames.truncate(top)
+            continue
+        }
+        w.frames[top].next = f.next + 1
+        let item: Item = w.items[f.next]
+        let from = item.at.to_u64()
+        let len = item.len.to_u64()
+        w.path.push_byte('/')
+        w.path.push_bytes(w.names.view_of()[from..from + len])
+        w.given.push_byte('/')
+        w.given.push_bytes(w.names.view_of()[from..from + len])
+        if w.drops(len, item.is_directory) || std.bytes.ends_with(w.path, b"/.git") { continue }
+        if !visit(w.path.view_of()[w.root_len + 1..], item.is_directory) { return }
+        if item.is_directory { w.open() }
+    }
+}

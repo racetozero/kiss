@@ -1,0 +1,81 @@
+namespace filesearch
+
+/// The verdict of one ignore file for a file (not a directory) below it.
+priv fn verdict_of(rules: str, path: str) -> Verdict {
+    let from = path.len()
+    while from > 0 && path.byte(from - 1) != '/' { from -= 1 }
+    let bytes: [u8] = path
+    Rules.parse(rules).verdict(bytes, bytes[from..], false)
+}
+
+test "the last matching rule wins and a bang allows" {
+    assert verdict_of("*.log\n!keep.log\n", "a/b/x.log") == .Ignore
+    assert verdict_of("*.log\n!keep.log\n", "a/keep.log") == .Allow
+    assert verdict_of("*.log\n", "a/log") == .Unknown
+}
+
+test "a separator anchors a rule and a final one asks for a directory" {
+    assert verdict_of("/build", "build") == .Ignore
+    assert verdict_of("/build", "a/build") == .Unknown
+    assert verdict_of("a/build", "a/build") == .Ignore
+    assert verdict_of("build/", "build") == .Unknown
+}
+
+test "double stars span components" {
+    assert verdict_of("a/**/z", "a/z") == .Ignore
+    assert verdict_of("a/**/z", "a/b/c/z") == .Ignore
+    assert verdict_of("**/gen/*.rs", "x/y/gen/m.rs") == .Ignore
+    assert verdict_of("**/gen/*.rs", "gen/x/m.rs") == .Unknown
+    assert verdict_of("a/**", "a") == .Unknown
+    assert verdict_of("a/**", "a/b/c") == .Ignore
+}
+
+test "classes, alternatives and escapes follow globset" {
+    assert verdict_of("[[:digit:]]*.{txt,md}", "1x.md") == .Ignore
+    assert verdict_of("[!a]b", "ab") == .Unknown
+    assert verdict_of("{a{b,c},d}", "ac") == .Ignore
+    assert verdict_of("{}", "x") == .Unknown
+    assert verdict_of("\\{x\\}", "{x}") == .Ignore
+    assert verdict_of("[z", "[z") == .Ignore
+    // An invalid glob is skipped alone.
+    assert verdict_of("[z-a]\n{a\nb", "b") == .Ignore
+    assert Rules.parse("[z-a]\n{a\nb").skipped == 2
+}
+
+test "excludesfile is found as the ignore crate finds it" {
+    assert excludes_file(b"[core]\n\texcludesFile = \"/a/b\"\n") == .Some("/a/b")
+    assert excludes_file(b"excludesfile=~/x trailing\nEXCLUDESFILE = y") == .Some("y")
+    assert excludes_file(b"[core]\n excludes = a\n").is_none()
+}
+
+test "git rules need a repository and stop at the next one" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.test.TempDir.with_prefix("walk")?
+        defer std.test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.Fs.make_dir_all("$root/plain")?
+        std.sys.write_text("$root/plain/.gitignore", "x\n")?
+        std.sys.write_text("$root/plain/x", "")?
+        std.sys.write_text("$root/plain/.ignore", "y\n")?
+        std.sys.write_text("$root/plain/y", "")?
+        assert walked("$root/plain") == [".gitignore", ".ignore", "x"]
+        std.sys.Fs.make_dir_all("$root/repo/.git/info")?
+        std.sys.Fs.make_dir_all("$root/repo/inner/.jj")?
+        std.sys.write_text("$root/repo/.git/info/exclude", "x\n")?
+        std.sys.write_text("$root/repo/x", "")?
+        std.sys.write_text("$root/repo/inner/x", "")?
+        assert walked("$root/repo") == ["inner/", "inner/.jj/", "inner/x"]
+        assert walked("$root/repo/inner") == [".jj/", "x"]
+    }
+}
+
+/// Every entry of the walk, sorted, with `/` after a directory.
+priv fn walked(root: str) -> Vec<str> needs { std.os.Libc, std.sys.Fs } {
+    let out: Vec<str> = []
+    walk(root, GitConfig {}) { path, is_directory =>
+        out.push("${std.text.from_utf8_lossy(path)}${if is_directory { "/" } else { "" }}")
+        true
+    }
+    out.sort()
+    out
+}

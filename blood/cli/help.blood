@@ -1,0 +1,85 @@
+/// The help screen, in clap's default layout. Every width counts bytes: all help texts, names and
+/// choices are ASCII.
+namespace cmdline
+
+priv fn help(s: Scope) -> str {
+    let out = ""
+    if s.cmd.about.len() > 0 { out.push("${wrap(s.cmd.about, s.width, 0)}\n\n") }
+    out.push("${heading("Usage:")} ${usage(s, required_ids(s.cmd), [])}")
+    if s.cmd.commands.len() > 0 {
+        out.push("\n\n${heading("Commands:")}")
+        let rows: Vec<Row> = [Row { name: bold(c.name), width: c.name.len(), text: c.about.clone() } for c in s.cmd.commands]
+        push_rows(mut out, rows, s.width)
+    }
+    for positional in [true, false] {
+        let rows: Vec<Row> = [row_of(a) for a in s.cmd.args if a.positional() == positional]
+        if rows.len() == 0 { continue }
+        out.push("\n\n${heading(if positional { "Arguments:" } else { "Options:" })}")
+        push_rows(mut out, rows, s.width)
+    }
+    "${out.trim_end()}\n"
+}
+
+/// One line of a section: a styled name of `width` columns and what it means.
+priv struct Row { name: str, width: u64, text: str }
+
+priv fn row_of(a: Arg) -> Row {
+    let text = a.help.clone()
+    let note = notes(a)
+    if note.len() > 0 { text.push(if text.len() > 0 { " $note" } else { note }) }
+    if a.positional() {
+        let name = name_of(a)
+        return Row { width: name.len(), name, text }
+    }
+    let short = if a.short.len() > 0 { "${bold("-${a.short}")}, " } else { "    " }
+    Row { name: "$short${describe(a, a.required, true)}", width: name_of(a).len() + 4, text }
+}
+
+priv fn notes(a: Arg) -> str {
+    let out: Vec<str> = []
+    if a.default is .Some(value) { out.push("[default: $value]") }
+    if a.visible_alias.len() > 0 { out.push("[alias: --${a.visible_alias}]") }
+    if a.choices.len() > 0 { out.push("[possible values: ${std.text.join(a.choices, ", ")}]") }
+    std.text.join(out, " ")
+}
+
+/// Lays the rows out in two columns, or with every text on the line below its name when the names
+/// take more than 40% of the width and some text does not fit beside them.
+priv fn push_rows(mut out: str, rows: Vec<Row>, width: u64) {
+    let longest: u64 = 2
+    for r in rows { longest = std.num.max(longest, r.width) }
+    let taken = longest + 4
+    let below = width >= taken && taken * 5 > std.num.min(width, 1_000_000) * 2 && rows.any { r => r.text.len() > width - taken }
+    let indent = if below { 10u64 } else { taken }
+    let room = if width > indent { width - indent } else { 0 }
+    for r in rows {
+        out.push("\n  ${r.name}")
+        if below { out.push("\n          ") } else { out.push(std.text.repeat(" ", longest + 2 - r.width)) }
+        out.push(wrap(r.text, room, indent))
+    }
+}
+
+/// Breaks `text` at spaces into lines of at most `width` columns, each after the first behind
+/// `indent` spaces. A word that is longer than a line stays whole.
+priv fn wrap(text: str, width: u64, indent: u64) -> str {
+    let out = ""
+    let column: u64 = 0
+    let gap: u64 = 0
+    for word in text.split(" ") {
+        if word.len() == 0 {
+            gap += 1
+            continue
+        }
+        if out.len() > 0 && (column + gap > width || width - column - gap < word.len()) {
+            out.push("\n${std.text.repeat(" ", indent)}")
+            column = 0
+        } else {
+            out.push(std.text.repeat(" ", gap))
+            column += gap
+        }
+        out.push(word)
+        column += word.len()
+        gap = 1
+    }
+    out
+}
