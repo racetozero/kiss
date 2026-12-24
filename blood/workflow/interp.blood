@@ -1,0 +1,740 @@
+/// The evaluator: a stack machine that runs many fibers on one task.
+///
+/// A fiber is one flow of control: the script itself, or one branch of a `parallel()` or
+/// `pipeline()` call. It runs until it ends or meets an `agent()` call, which leaves a [[Job]]
+/// behind. The caller gives the answer back with [[give_answer]], and the fiber goes on where it
+/// stood. Only one fiber runs at a time, in a fixed order, so values need no locks and the same
+/// answers in the same order always give the same run.
+///
+/// The evaluator never panics on script input. Call depth and total steps are capped, because a
+/// stack overflow cannot be caught.
+namespace workflow
+
+/// The deepest chain of function calls a running script may make.
+priv const MAX_CALL_DEPTH: u32 = 64
+
+/// A workflow run that failed. A failure ends the run. An agent that fails merely returns null.
+@derive(Eq)
+pub struct RunError {
+    pub message: str
+    pub line: u32
+    pub column: u32
+}
+
+impl std.Show for RunError {
+    fn show(e: Self, mut s: str) { s.push("line ${e.line}:${e.column}: ${e.message}") }
+}
+
+/// One `agent()` call that waits for its answer.
+pub struct Job {
+    pub fiber: u32
+    pub request: AgentRequest
+    pub retries: u32
+}
+
+/// What a stack frame is for. Everything but `Script` is a loop inside a builtin that calls back
+/// into the script; its state lies on the value stack from `base` on.
+@derive(Copy, Eq)
+priv enum FrameKind {
+    Script
+    /// The list, the function, the output list, and the next position.
+    Map, Filter, Find, Some, Every
+    /// One branch of `parallel()`: the function to call.
+    Branch
+    /// One item of `pipeline()`: the list of stages and the next position.
+    Stages
+}
+
+@derive(Copy)
+priv struct Frame {
+    kind: FrameKind
+    /// Where the value stack ends once this frame is gone.
+    base: u64
+    /// For `Script`: what the caller goes on with.
+    pc: u32 = 0
+    scope: u32 = NONE
+    /// For the others: the call that errors inside the loop point at.
+    pos: Pos = Pos {}
+}
+
+priv struct Fiber {
+    id: u32
+    stack: Vec<Value>
+    frames: Vec<Frame>
+    pc: u32
+    scope: u32
+    depth: u32
+    /// The source position of the instruction that runs now.
+    pos: Pos
+    /// The value that the fiber goes on with when it runs next.
+    incoming: Value
+    /// The call that waits for this branch, and the branch's place in it.
+    join: u32
+    slot: u32
+}
+
+/// A `parallel()` or `pipeline()` call whose branches are running.
+priv struct Join {
+    parent: u32
+    /// The result list, already as long as the input.
+    out: u32
+    left: u64
+    /// The failure of the first branch in input order, with that branch's place.
+    fault: Option<(u32, RunError)>
+}
+
+/// How a call went on.
+@derive(Copy)
+priv enum Called {
+    Value(Value)
+    /// A script function was entered: its instructions come next.
+    Entered
+    /// The fiber waits for an agent or for branches.
+    Waiting
+}
+
+/// What a run only reads.
+priv struct Env {
+    code: Code
+    script: view Script
+    state: view RunState
+    limits: Limits
+}
+
+priv struct Interp {
+    heap: Heap
+    args: Value
+    cwd: Value
+    steps: u64
+    next_index: u32
+    /// Fiber 0 is the script itself.
+    fibers: Vec<Fiber>
+    idle: Vec<u32>
+    joins: Vec<Join>
+    idle_joins: Vec<u32>
+    /// Fibers that can go on, next one last. A stack and not a queue: a nested `parallel()` starts
+    /// all its branches before the next branch around it starts, which fixes the agent numbers.
+    ready: Vec<u32>
+    /// Agents to start, in order.
+    jobs: Vec<Job>
+    result: Option<Result<core.Json, RunError>>
+}
+
+priv fn Fiber.new(id: u32) -> Fiber {
+    Fiber { id, stack: [], frames: [], pc: 0, scope: NONE, depth: 0, pos: Pos {}, incoming: .Null, join: NONE, slot: 0 }
+}
+
+priv fn start(script: Script, args: core.Json, cwd: str) -> Interp {
+    let heap = Heap.new(script.ast)
+    let args = heap.from_json(args)
+    let cwd = heap.text(cwd.clone())
+    let main = Fiber.new(0)
+    main.scope = heap.scope(NONE)
+    main.frames.push(Frame { kind: .Script, base: 0 })
+    Interp {
+        heap: move heap, args, cwd, steps: 0, next_index: 0, fibers: [move main], idle: [], joins: [], idle_joins: []
+        ready: [0], jobs: [], result: .None
+    }
+}
+
+/// Runs fibers until every one waits or the script has ended.
+priv fn run_ready(mut it: Interp, env: Env) {
+    while it.ready.try_pop() is .Some(id) {
+        let f = std.mem.replace(mut it.fibers[id], Fiber.new(id))
+        let ended: Option<Result<Value, RunError>> = try {
+            if id == 0 && f.pc == 0 {
+                // The first turn starts at the first instruction instead of taking a value.
+                let first = it.exec(env, mut f)?
+                it.go_on(env, mut f, first)?
+            } else {
+                let incoming = std.mem.replace(mut f.incoming, .Null)
+                it.go_on(env, mut f, .Value(incoming))?
+            }
+        } catch { Fault { message } => .Some(.Err(RunError { message, line: f.pos.line, column: f.pos.column })) }
+        if ended is .None {
+            it.fibers[id] = move f
+            continue
+        }
+        let pos = f.pos
+        it.fibers[id] = move f
+        if move ended is .Some(result) { it.finish(id, move result, pos) }
+    }
+}
+
+/// Carries the outcome of a call through the frames above it, running script code as it goes.
+/// Answers the fiber's own result once no frame is left, or `.None` when it waits.
+priv fn Interp.go_on(mut it: Interp, env: Env, mut f: Fiber, from: Called) -> Option<Result<Value, RunError>> fails { Fault } {
+    let now = from
+    while true {
+        match now {
+            .Waiting => return .None
+            .Entered => { now = it.exec(env, mut f)? }
+            .Value(v) => {
+                let n = f.frames.len()
+                if n == 0 { return .Some(.Ok(v)) }
+                if f.frames[n - 1].kind is .Script {
+                    f.stack.push(v)
+                    now = .Entered
+                } else {
+                    now = resume_builtin(mut it, env, mut f, v)?
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Ends fiber `id` and passes its result to the call that waits for it.
+priv fn Interp.finish(mut it: Interp, id: u32, move result: Result<Value, RunError>, pos: Pos) {
+    let at = id
+    let outcome = move result
+    while at != 0 {
+        let join = it.fibers[at].join
+        let slot = it.fibers[at].slot
+        it.fibers[at].stack.clear()
+        it.fibers[at].frames.clear()
+        it.idle.push(at)
+        match move outcome {
+            .Ok(v) => { it.heap.arrays[it.joins[join].out][slot] = v }
+            .Err(e) => {
+                let earlier = if it.joins[join].fault is .Some(have) { have.0 < slot } else { false }
+                if !earlier { it.joins[join].fault = .Some((slot, move e)) }
+            }
+        }
+        it.joins[join].left -= 1
+        if it.joins[join].left > 0 { return }
+        it.idle_joins.push(join)
+        let parent = it.joins[join].parent
+        match move std.mem.replace(mut it.joins[join].fault, .None) {
+            .None => {
+                it.fibers[parent].incoming = .Array(it.joins[join].out)
+                it.ready.push(parent)
+                return
+            }
+            // The language has no `catch`, so the failure ends the parent as well.
+            .Some(failed) => { outcome = .Err(failed.1.clone()) }
+        }
+        at = parent
+    }
+    it.result = .Some(match move outcome {
+        .Ok(v) => try { .Ok(it.heap.to_json(v)?) } catch { Fault { message } => .Err(RunError { message, line: pos.line, column: pos.column }) }
+        .Err(e) => .Err(move e)
+    })
+}
+
+/// Gives a waiting fiber the answer of its agent.
+priv fn give_answer(mut it: Interp, fiber: u32, value: core.Json) {
+    it.fibers[fiber].incoming = it.heap.from_json(value)
+    it.ready.push(fiber)
+}
+
+/// Reuses the slots that nothing reaches. Every live value is on a stack, in a scope that a frame
+/// holds, in an unfinished result list, or one of the two host values. `running` is the fiber that
+/// is out of the table while it runs.
+@cold
+priv fn Interp.sweep(mut it: Interp, running: Fiber) {
+    let m = it.heap.marks()
+    m.value(it.args)
+    m.value(it.cwd)
+    mark_fiber(mut m, running)
+    for f in it.fibers { mark_fiber(mut m, f) }
+    for j in it.joins { if j.left > 0 { m.value(.Array(j.out)) } }
+    it.heap.sweep(move m)
+}
+
+priv fn mark_fiber(mut m: Marks, f: Fiber) {
+    for v in f.stack { m.value(v) }
+    m.value(f.incoming)
+    m.scope(f.scope)
+    for frame in f.frames { m.scope(frame.scope) }
+}
+
+// ----- instructions ---------------------------------------------------------
+
+@inline
+priv fn Interp.step(mut it: Interp, env: Env) fails { Fault } {
+    if it.steps >= env.limits.max_steps { fail Fault { message: "this script ran for more than ${env.limits.max_steps} steps and was stopped" } }
+    it.steps += 1
+}
+
+@inline
+priv fn Fiber.take(mut f: Fiber) -> Value {
+    let last = f.stack.len() - 1
+    let v = f.stack[last]
+    f.stack.truncate(last)
+    v
+}
+
+/// The place of the `back`-th value from the top, counted from one.
+@inline
+priv fn Fiber.top(f: Fiber, back: u64) -> u64 { f.stack.len() - back }
+
+/// Runs instructions from `f.pc` until the function on top returns or the fiber waits.
+priv fn Interp.exec(mut it: Interp, env: Env, mut f: Fiber) -> Called fails { Fault } {
+    while true {
+        let op = env.code.ops[f.pc]
+        f.pos = env.code.pos[f.pc]
+        f.pc += 1
+        match op {
+            .Step => it.step(env)?
+            .Statement => {
+                it.step(env)?
+                if env.state.is_stopped() { fail Fault { message: "the run was stopped" } }
+                if it.heap.wants_sweep() { it.sweep(f) }
+            }
+            .Const(v) => {
+                it.step(env)?
+                f.stack.push(v)
+            }
+            .Push(v) => f.stack.push(v)
+            .Pop => { let _ = f.take() }
+            .Name(name) => {
+                it.step(env)?
+                f.stack.push(it.heap.lookup(f.scope, name) ?? it.global(env, name)?)
+            }
+            .Function(def) => {
+                it.step(env)?
+                f.stack.push(.Function { def, scope: f.scope })
+            }
+            .Text => f.stack.push(it.heap.text(""))
+            .AddText(t) => {
+                let chunk = it.heap.texts[t].clone()
+                it.add_text(f.stack[f.top(1)], chunk)
+            }
+            .AddValue => {
+                let v = f.take()
+                let shown = it.heap.show(v)?
+                it.add_text(f.stack[f.top(1)], shown)
+            }
+            .Array(n) => {
+                let from = f.top(n.to_u64())
+                let items = f.stack.slice(from, f.stack.len())
+                f.stack.truncate(from)
+                f.stack.push(it.heap.array(move items))
+            }
+            .Object(span) => {
+                let names = env.script.ast.list(span)
+                let n = names.len() / 2
+                let from = f.top(n)
+                let fields: Vec<Field> = Vec.with_capacity(n)
+                for i in 0..n { fields.push(Field { name: names[i * 2], value: f.stack[from + i] }) }
+                f.stack.truncate(from)
+                f.stack.push(it.heap.object(move fields))
+            }
+            .Member(name) => {
+                let at = f.top(1)
+                f.stack[at] = it.member(f.stack[at], name)?
+            }
+            .Index => {
+                let index = f.take()
+                let at = f.top(1)
+                f.stack[at] = it.index(f.stack[at], index)?
+            }
+            .CheckMethod(name) => if f.stack[f.top(1)] is .Namespace(space) { let _ = namespace_member(it, space, name)? }
+            .Method { name, args } => {
+                let base = f.top(args.to_u64() + 1)
+                let called = call_method(mut it, env, mut f, name, base, args.to_u64())?
+                if called is .Value(v) { f.stack.push(v) } else if called is .Waiting { return .Waiting }
+            }
+            .Call(args) => {
+                let base = f.top(args.to_u64() + 1)
+                let called = call_value(mut it, env, mut f, f.stack[base], base, args.to_u64())?
+                if called is .Value(v) { f.stack.push(v) } else if called is .Waiting { return .Waiting }
+            }
+            .Unary(kind) => {
+                let at = f.top(1)
+                let v = f.stack[at]
+                f.stack[at] = match kind {
+                    .Not => .Bool(!it.heap.truthy(v))
+                    .Negate => .Number(-it.heap.to_number(v))
+                }
+            }
+            .Binary(kind) => {
+                let right = f.take()
+                let at = f.top(1)
+                f.stack[at] = it.binary(kind, f.stack[at], right)?
+            }
+            .New { date } => {
+                fail Fault { message: if date { repeatable("") } else { "`new` is not supported. A workflow script builds plain objects and arrays" } }
+            }
+            .Jump(to) => { f.pc = to }
+            .JumpUnless(to) => {
+                let v = f.take()
+                if !it.heap.truthy(v) { f.pc = to }
+            }
+            .Decide { op: kind, end } => {
+                let v = f.stack[f.top(1)]
+                let take_right = match kind {
+                    .And => it.heap.truthy(v)
+                    .Or => !it.heap.truthy(v)
+                    .NullCoalesce => v is .Null
+                }
+                if take_right { let _ = f.take() } else { f.pc = end }
+            }
+            .Declare(name) => {
+                let v = f.take()
+                it.heap.declare(f.scope, name, v)
+            }
+            .SetName(name) => {
+                let v = f.take()
+                if !it.heap.assign(f.scope, name, v) {
+                    fail Fault { message: "`${it.heap.texts[name]}` was assigned before it was declared" }
+                }
+            }
+            .SetMember(name) => {
+                let object = f.take()
+                let v = f.take()
+                let .Object(slot) = object else {
+                    fail Fault { message: "cannot set `${it.heap.texts[name]}` on ${object.kind()}" }
+                }
+                it.heap.set_field(slot, name, v)
+            }
+            .SetIndex => {
+                let index = f.take()
+                let object = f.take()
+                let v = f.take()
+                it.set_index(object, index, v)?
+            }
+            .Enter => { f.scope = it.heap.scope(f.scope) }
+            .Leave(n) => for _ in 0..n { f.scope = it.heap.parent_of(f.scope) }
+            .LoopStart => {
+                let at = f.top(1)
+                let .Array(list) = f.stack[at] else {
+                    fail Fault { message: "`for ... of` needs an array, but found ${f.stack[at].kind()}" }
+                }
+                f.stack[at] = it.heap.array(it.heap.arrays[list].clone())
+                f.stack.push(.Number(0.0))
+            }
+            .LoopNext { name, end } => {
+                let at = f.top(1)
+                if f.stack[at] is .Number(i) && f.stack[at - 1] is .Array(list) && i.to_u64() < it.heap.arrays[list].len() {
+                    f.stack[at] = .Number(i + 1.0)
+                    f.scope = it.heap.scope(f.scope)
+                    it.heap.declare(f.scope, name, it.heap.arrays[list][i.to_u64()])
+                } else {
+                    f.pc = end
+                }
+            }
+            .LoopEnd => f.stack.truncate(f.top(2))
+            .Return => {
+                let v = f.take()
+                let last = f.frames.len() - 1
+                let frame = f.frames[last]
+                f.frames.truncate(last)
+                f.stack.truncate(frame.base)
+                f.pc = frame.pc
+                f.scope = frame.scope
+                f.depth = f.depth.saturating_sub(1)
+                if last == 0 || !(f.frames[last - 1].kind is .Script) { return .Value(v) }
+                f.stack.push(v)
+            }
+        }
+    }
+    .Waiting
+}
+
+priv fn Interp.add_text(mut it: Interp, to: Value, more: str) {
+    if to is .Text(t) {
+        it.heap.used += more.len()
+        it.heap.texts[t].push(more)
+    }
+}
+
+/// The meaning of a name that no scope declares.
+priv fn Interp.global(it: Interp, env: Env, name: u32) -> Value fails { Fault } {
+    let .Some(global) = env.script.globals[name] else { fail Fault { message: "`${it.heap.texts[name]}` is not defined" } }
+    match global {
+        .Agent => .Builtin(.Agent)
+        .Parallel => .Builtin(.Parallel)
+        .Pipeline => .Builtin(.Pipeline)
+        .Phase => .Builtin(.Phase)
+        .Log => .Builtin(.Log)
+        .Args => it.args
+        .Cwd => it.cwd
+        .Number => .Builtin(.NumberCast)
+        .String => .Builtin(.StringCast)
+        .Boolean => .Builtin(.BooleanCast)
+        .ParseInt => .Builtin(.ParseInt)
+        .ParseFloat => .Builtin(.ParseFloat)
+        .IsNaN => .Builtin(.IsNaN)
+        .Math | .Json | .Object | .Array | .Date => .Namespace(global)
+    }
+}
+
+priv fn namespace_member(it: Interp, space: Global, name: u32) -> Builtin fails { Fault } {
+    let member = it.heap.texts[name]
+    match space {
+        .Math => match member {
+            "min" => .MathMin
+            "max" => .MathMax
+            "floor" => .MathFloor
+            "ceil" => .MathCeil
+            "abs" => .MathAbs
+            "round" => .MathRound
+            "random" => .MathRandom
+            _ => fail not_in_namespace(member)
+        }
+        .Json => match member {
+            "stringify" => .JsonStringify
+            "parse" => .JsonParse
+            _ => fail not_in_namespace(member)
+        }
+        .Object => match member {
+            "keys" => .ObjectKeys
+            "values" => .ObjectValues
+            "entries" => .ObjectEntries
+            _ => fail not_in_namespace(member)
+        }
+        .Array if member == "isArray" => .ArrayIsArray
+        .Date if member == "now" => .DateNow
+        _ => fail not_in_namespace(member)
+    }
+}
+
+priv fn not_in_namespace(member: str) -> Fault { Fault { message: "`$member` is not available on this namespace" } }
+
+/// Reads a field, a length, or a namespace member.
+priv fn Interp.member(it: Interp, object: Value, name: u32) -> Value fails { Fault } {
+    let field = it.heap.texts[name]
+    if object is .Namespace(space) { return .Builtin(namespace_member(it, space, name)?) }
+    if field == "length" {
+        return .Number(match object {
+            .Array(a) => it.heap.arrays[a].len().to_f64()
+            .Text(t) => it.heap.texts[t].char_count().to_f64()
+            _ => fail Fault { message: "${object.kind()} has no `length`" }
+        })
+    }
+    match object {
+        .Object(o) => it.heap.field(o, field)
+        .Null => fail Fault { message: "cannot read `$field` from null because an agent that failed returns null, so test the value first" }
+        _ => {
+            if is_method_name(field) { fail Fault { message: "`$field` is a method and must be called, as `value.$field(...)`" } }
+            fail Fault { message: "cannot read `$field` from ${object.kind()}" }
+        }
+    }
+}
+
+priv fn is_method_name(name: str) -> bool {
+    match name {
+        "map" | "filter" | "slice" | "join" | "push" | "includes" | "indexOf" | "concat" | "flat" | "find" | "some" | "every" => true
+        "reverse" | "sort" | "split" | "trim" | "toLowerCase" | "toUpperCase" | "startsWith" | "endsWith" | "replace" => true
+        "replaceAll" | "padStart" | "padEnd" => true
+        _ => false
+    }
+}
+
+/// `x` as a position in a list, or `.None` when it is not a whole number from zero on.
+priv fn position(x: f64) -> Option<u64> { if x >= 0.0 && x.fract() == 0.0 { .Some(x.to_u64()) } else { .None } }
+
+priv fn Interp.index(mut it: Interp, object: Value, index: Value) -> Value fails { Fault } {
+    match object {
+        .Array(a) => {
+            let .Number(x) = index else { fail Fault { message: "an array index must be a number" } }
+            let .Some(i) = position(x) else { return .Null }
+            if i < it.heap.arrays[a].len() { it.heap.arrays[a][i] } else { .Null }
+        }
+        .Object(o) => it.heap.field(o, it.heap.show(index)?)
+        .Text(t) => {
+            let .Number(x) = index else { fail Fault { message: "a string index must be a number" } }
+            let .Some(i) = position(x) else { return .Null }
+            let found: Option<u32> = .None
+            let n: u64 = 0
+            for c in it.heap.texts[t].chars() {
+                if n == i {
+                    found = .Some(c)
+                    break
+                }
+                n += 1
+            }
+            if found is .Some(c) { it.heap.text(std.text.from_scalar(c)) } else { .Null }
+        }
+        .Null => fail Fault { message: "cannot index null because an agent that failed returns null, so test the value first" }
+        _ => fail Fault { message: "cannot index ${object.kind()}" }
+    }
+}
+
+priv fn Interp.set_index(mut it: Interp, object: Value, index: Value, v: Value) fails { Fault } {
+    if object is .Array(a) && index is .Number(x) {
+        let .Some(i) = position(x) else { fail Fault { message: "an array index must be a whole number that is not negative" } }
+        let n = it.heap.arrays[a].len()
+        // Growing by assignment would leave holes, which this value model cannot represent.
+        if i >= n { fail Fault { message: "index $i is past the end of an array of $n items; use `push` to add to it" } }
+        it.heap.arrays[a][i] = v
+        return
+    }
+    let .Object(o) = object else { fail Fault { message: "cannot assign into ${object.kind()}" } }
+    if it.heap.text(it.heap.show(index)?) is .Text(name) { it.heap.set_field(o, name, v) }
+}
+
+priv fn Interp.binary(mut it: Interp, op: BinOp, a: Value, b: Value) -> Value fails { Fault } {
+    match op {
+        // `+` joins when either side is text, and adds otherwise.
+        .Add if a is .Text(_) || b is .Text(_) => {
+            let joined = it.heap.show(a)?
+            it.heap.show_into(b, mut joined)?
+            it.heap.text(move joined)
+        }
+        .Add => .Number(it.heap.to_number(a) + it.heap.to_number(b))
+        .Subtract => .Number(it.heap.to_number(a) - it.heap.to_number(b))
+        .Multiply => .Number(it.heap.to_number(a) * it.heap.to_number(b))
+        .Divide => .Number(it.heap.to_number(a) / it.heap.to_number(b))
+        .Remainder => .Number(it.heap.to_number(a) % it.heap.to_number(b))
+        .Equal => .Bool(it.heap.same(a, b))
+        .NotEqual => .Bool(!it.heap.same(a, b))
+        _ => {
+            if a is .Text(x) && b is .Text(y) {
+                let left = it.heap.texts[x]
+                let right = it.heap.texts[y]
+                return .Bool(match op {
+                    .Less => left < right
+                    .LessOrEqual => left <= right
+                    .Greater => left > right
+                    _ => left >= right
+                })
+            }
+            // Any comparison with NaN is false, as in JavaScript.
+            let left = it.heap.to_number(a)
+            let right = it.heap.to_number(b)
+            .Bool(match op {
+                .Less => left < right
+                .LessOrEqual => left <= right
+                .Greater => left > right
+                _ => left >= right
+            })
+        }
+    }
+}
+
+// ----- calls ----------------------------------------------------------------
+
+/// Calls `callee` with the last `args` values of the stack. Whatever the outcome, the stack then
+/// ends at `base`.
+priv fn call_value(mut it: Interp, env: Env, mut f: Fiber, callee: Value, base: u64, args: u64) -> Called fails { Fault } {
+    match callee {
+        .Function { def, scope } => {
+            if f.depth >= MAX_CALL_DEPTH { fail Fault { message: "functions called each other more than $MAX_CALL_DEPTH deep" } }
+            let made = env.script.ast.functions[def]
+            let params = env.script.ast.list(made.params)
+            let from = f.top(args)
+            let inner = it.heap.scope(scope)
+            for i in 0..params.len() { it.heap.declare(inner, params[i], if i < args { f.stack[from + i] } else { .Null }) }
+            f.stack.truncate(base)
+            f.frames.push(Frame { kind: .Script, base, pc: f.pc, scope: f.scope })
+            f.pc = env.code.entries[def]
+            f.scope = inner
+            f.depth += 1
+            .Entered
+        }
+        .Builtin(b) => call_builtin(mut it, env, mut f, b, base, args)?
+        _ => fail Fault { message: "${callee.kind()} is not a function and cannot be called" }
+    }
+}
+
+/// Goes on with the builtin loop on top of the frames. `v` is what its last callback returned; a
+/// loop that has just started has not called one yet.
+priv fn resume_builtin(mut it: Interp, env: Env, mut f: Fiber, v: Value) -> Called fails { Fault } {
+    let last = f.frames.len() - 1
+    let frame = f.frames[last]
+    let at = frame.base
+    f.pos = frame.pos
+    if frame.kind is .Branch {
+        let callee = f.stack[at]
+        f.frames.truncate(last)
+        return call_value(mut it, env, mut f, callee, at, 0)?
+    }
+    let got = v
+    if frame.kind is .Stages {
+        // A null means an agent was stopped or failed, so later stages have nothing to work on.
+        while f.stack[at] is .Array(stages) && f.stack[at + 1] is .Number(i) && i.to_u64() < it.heap.arrays[stages].len() && !(got is .Null) {
+            f.stack[at + 1] = .Number(i + 1.0)
+            f.stack.push(got)
+            let called = call_value(mut it, env, mut f, it.heap.arrays[stages][i.to_u64()], at + 2, 1)?
+            if called is .Value(next) { got = next } else { return called }
+        }
+        f.frames.truncate(last)
+        f.stack.truncate(at)
+        return .Value(got)
+    }
+    let result: Value = .Null
+    while f.stack[at] is .Array(items) && f.stack[at + 3] is .Number(next) {
+        let i = next.to_u64()
+        if i > 0 {
+            let item = it.heap.arrays[items][i - 1]
+            let yes = it.heap.truthy(got)
+            match frame.kind {
+                .Map => add_item(mut it, f.stack[at + 2], got)
+                .Filter => if yes { add_item(mut it, f.stack[at + 2], item) }
+                .Find => if yes {
+                    result = item
+                    break
+                }
+                _ => if yes != (frame.kind is .Every) {
+                    result = .Bool(yes)
+                    break
+                }
+            }
+        }
+        if i == it.heap.arrays[items].len() {
+            result = match frame.kind {
+                .Map | .Filter => f.stack[at + 2]
+                .Some => .Bool(false)
+                .Every => .Bool(true)
+                _ => .Null
+            }
+            break
+        }
+        f.stack[at + 3] = .Number(next + 1.0)
+        f.stack.push(it.heap.arrays[items][i])
+        f.stack.push(.Number(next))
+        let called = call_value(mut it, env, mut f, f.stack[at + 1], at + 4, 2)?
+        if called is .Value(r) { got = r } else { return called }
+    }
+    f.frames.truncate(last)
+    f.stack.truncate(at)
+    .Value(result)
+}
+
+priv fn add_item(mut it: Interp, to: Value, item: Value) {
+    if to is .Array(a) {
+        it.heap.used += 16
+        it.heap.arrays[a].push(item)
+    }
+}
+
+/// Starts one branch for each item of list `items` and leaves `f` waiting for all of them.
+/// `stages` is the list of a `pipeline()`, or null for `parallel()`, whose items are functions.
+priv fn start_branches(mut it: Interp, f: Fiber, items: u32, stages: Value) {
+    let n = it.heap.arrays[items].len()
+    let .Array(out) = it.heap.array(Vec.filled(n, Value.Null)) else { return }
+    let made = Join { parent: f.id, out, left: n, fault: .None }
+    let join = it.joins.len().to_u32()
+    if it.idle_joins.try_pop() is .Some(old) {
+        it.joins[old] = move made
+        join = old
+    } else {
+        it.joins.push(move made)
+    }
+    let i = n
+    while i > 0 {
+        // Backwards, so that the first branch is the next to run.
+        i -= 1
+        let item = it.heap.arrays[items][i]
+        let id = it.fibers.len().to_u32()
+        if it.idle.try_pop() is .Some(old) { id = old } else { it.fibers.push(Fiber.new(id)) }
+        let b = std.mem.replace(mut it.fibers[id], Fiber.new(id))
+        b.depth = f.depth
+        b.join = join
+        b.slot = i.to_u32()
+        b.incoming = item
+        if stages is .Null {
+            b.stack.push(item)
+            b.frames.push(Frame { kind: .Branch, base: 0, pos: f.pos })
+        } else {
+            b.stack.push(stages)
+            b.stack.push(.Number(0.0))
+            b.frames.push(Frame { kind: .Stages, base: 0, pos: f.pos })
+        }
+        it.fibers[id] = move b
+        it.ready.push(id)
+    }
+}

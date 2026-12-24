@@ -1,0 +1,181 @@
+namespace workflow
+
+/// The state as a viewer sees it, as a copy that needs no release.
+priv fn seen(s: RunState) -> RunSnapshot {
+    let shared = s.snapshot()
+    let copy = shared.with { now => now.clone() }
+    Shared.release(move shared)
+    copy
+}
+
+test "limits are clamped into a range the runtime can honor" {
+    let limits = Limits { max_concurrency: 500, max_agents: 100_000, max_fanout: std.u64.MAX, max_steps: 1 }.sanitized()
+    assert limits.max_concurrency == 16
+    assert limits.max_agents == 1000
+    assert limits.max_fanout == 4096
+    assert limits.max_steps == 1000
+}
+
+test "the default concurrency stays within bounds" {
+    provide { std.tasks.PoolTasks } {
+        let n = Limits.default().max_concurrency
+        assert n >= 2 && n <= 16
+    }
+}
+
+test "declared phases appear before any agent runs" {
+    let state = RunState.new(["Discover", "Audit"])
+    let snapshot = seen(state)
+    RunState.release(move state)
+    assert snapshot.phases.len() == 2
+    assert snapshot.phases[0].title == "Discover"
+    assert snapshot.total_agents() == 0
+}
+
+test "a script without phases gets one default phase" {
+    let state = RunState.new([])
+    let snapshot = seen(state)
+    RunState.release(move state)
+    assert snapshot.phases[0].title == DEFAULT_PHASE
+}
+
+test "an undeclared phase is added when it is first used" {
+    let state = RunState.new(["Discover"])
+    state.set_phase("Verify")
+    state.register_agent(0, "check", "prompt")
+    let snapshot = seen(state)
+    RunState.release(move state)
+    assert snapshot.phases.len() == 2
+    assert snapshot.phases[1].title == "Verify"
+    assert snapshot.phases[1].agents.len() == 1
+}
+
+test "snapshots are shared until the state changes" {
+    let state = RunState.new([])
+    let first = state.snapshot()
+    let second = state.snapshot()
+    // Both handles and the state's own hold one snapshot.
+    let holders = first.strong_count()
+    state.register_agent(0, "one", "prompt")
+    let third = state.snapshot()
+    let after = (first.strong_count(), third.strong_count())
+    Shared.release(move first)
+    Shared.release(move second)
+    Shared.release(move third)
+    RunState.release(move state)
+    assert holders == 3
+    assert after == (2, 2)
+}
+
+test "the version moves on every change so viewers never poll" {
+    provide { std.tasks.PoolTasks } {
+        let state = RunState.new([])
+        let updates = state.subscribe()
+        let before = (state.version(), updates.has_changed())
+        state.log("started")
+        let after = updates.has_changed()
+        let version = updates.next()
+        let settled = updates.has_changed()
+        Updates.release(move updates)
+        RunState.release(move state)
+        assert before == (0, false)
+        assert after
+        assert version == .Some(1)
+        assert !settled
+    }
+}
+
+test "finished counts ignore agents still working" {
+    let state = RunState.new([])
+    state.register_agent(0, "one", "p")
+    state.register_agent(1, "two", "p")
+    state.agent_started(0)
+    state.agent_finished(0, .Completed, .Some("ok"), .None, 12)
+    let snapshot = seen(state)
+    RunState.release(move state)
+    assert snapshot.total_agents() == 2
+    assert snapshot.finished_agents() == 1
+    assert snapshot.tokens == 12
+}
+
+/// Waits on a paused state in another task while `act` runs, and answers what the wait said.
+priv fn wait_through(state: RunState, act: () -> ()) -> bool needs { std.tasks.Tasks } {
+    let carried_on = false
+    scope {
+        let waiter = fork { state.wait_while_paused() }
+        let _ = try std.tasks.sleep(std.time.millis(5))
+        act()
+        carried_on = waiter.join_ok()
+    }
+    carried_on
+}
+
+test "a paused run continues after resume" {
+    provide { std.tasks.PoolTasks } {
+        let state = RunState.new([])
+        state.pause()
+        let paused = (state.is_paused(), seen(state).status)
+        let carried_on = wait_through(state) { state.resume() }
+        let status = seen(state).status
+        RunState.release(move state)
+        assert paused == (true, .Paused)
+        assert carried_on
+        assert status == .Running
+    }
+}
+
+test "a restart requested before the call begins still restarts it" {
+    let state = RunState.new([])
+    state.register_agent(0, "agent", "prompt")
+    state.restart_agent(0)
+    state.agent_started(0)
+    let next = state.take_restart(0)
+    let restarted = false
+    if move next is .Some(cancel) {
+        restarted = !cancel.is_cancelled()
+        core.Cancel.release(move cancel)
+    }
+    let snapshot = seen(state)
+    RunState.release(move state)
+    assert restarted
+    assert snapshot.phases[0].agents[0].status == .Queued
+}
+
+test "pausing a finished run changes nothing" {
+    let state = RunState.new([])
+    state.finish(.Completed, .None)
+    state.pause()
+    let after = (state.is_paused(), seen(state).status)
+    RunState.release(move state)
+    assert after == (false, .Completed)
+}
+
+test "stopping a paused run releases it" {
+    provide { std.tasks.PoolTasks } {
+        let state = RunState.new([])
+        state.pause()
+        let carried_on = wait_through(state) { state.stop() }
+        RunState.release(move state)
+        // False means "do not carry on", which is what a stopped run needs.
+        assert !carried_on
+    }
+}
+
+test "a viewer that waits is woken by a change" {
+    provide { std.tasks.PoolTasks } {
+        let state = RunState.new([])
+        let updates = state.subscribe()
+        let version: Option<u64> = .None
+        scope {
+            let changer = fork {
+                let _ = try std.tasks.sleep(std.time.millis(5))
+                state.log("late")
+            }
+            version = updates.next()
+            changer.join_ok()
+        }
+        Updates.release(move updates)
+        RunState.release(move state)
+        assert version == .Some(1)
+    }
+}

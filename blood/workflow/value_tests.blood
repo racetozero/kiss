@@ -1,0 +1,103 @@
+namespace workflow
+
+priv fn number(x: f64) -> str {
+    let out = ""
+    push_number(mut out, x)
+    out
+}
+
+priv fn empty_heap() -> Heap {
+    Heap.new(Ast { exprs: [], expr_pos: [], stmts: [], stmt_pos: [], lists: [], functions: [], names: Names.new(), texts: [] })
+}
+
+test "whole numbers print without a decimal point" {
+    assert number(3.0) == "3"
+    assert number(-0.0) == "0"
+    assert number(3.5) == "3.5"
+    assert number(1e20) == "100000000000000000000"
+    assert number(-1e20) == "-100000000000000000000"
+    assert number(std.f64.NAN) == "NaN"
+    assert number(std.f64.INFINITY) == "Infinity"
+}
+
+test "truthiness matches javascript" {
+    let h = empty_heap()
+    assert !h.truthy(.Null)
+    assert !h.truthy(.Number(0.0))
+    let empty = h.text("")
+    assert !h.truthy(empty)
+    let x = h.text("x")
+    assert h.truthy(x)
+    // An empty array is truthy, which is why scripts test `.length`.
+    let list = h.array([])
+    assert h.truthy(list)
+}
+
+test "containers compare by identity not contents" {
+    let h = empty_heap()
+    let first = h.array([.Number(1.0)])
+    let second = h.array([.Number(1.0)])
+    assert !h.same(first, second)
+    assert h.same(first, first)
+}
+
+test "json round trips through the value model" {
+    let json = core.parse_json(r#"{"files": ["a.rs", "b.rs"], "count": 2, "ok": true}"#)?
+    let h = empty_heap()
+    let value = h.from_json(json)
+    assert (h.to_json(value) ?? .Null) == json
+    assert value is .Object(o) && h.field(o, "count").as_number() == .Some(2.0)
+}
+
+test "whole numbers serialize as integers" {
+    let h = empty_heap()
+    // A count in a result or a prompt must read as `2`, not `2.0`.
+    assert (h.to_json(.Number(2.0)) ?? .Null).dump() == "2"
+    assert (h.to_json(.Number(2.5)) ?? .Null).dump() == "2.5"
+    for x in [-9223372036854775808.0f64, 9223372036854775808.0, 1e20, -1e20] {
+        assert (h.to_json(.Number(x)) ?? .Null).as_f64() == .Some(x)
+    }
+    assert (h.to_json(.Number(9223372036854775808.0)) ?? .Null) is .Float(_)
+    assert (h.to_json(.Number(std.f64.NAN)) ?? .Bool(true)).is_null()
+    assert (h.to_json(.Number(std.f64.INFINITY)) ?? .Bool(true)).is_null()
+}
+
+test "object fields keep their insertion order" {
+    let h = empty_heap()
+    let value = h.from_json(core.parse_json(r#"{"b": 1, "a": 2}"#)?)
+    assert (h.to_json(value) ?? .Null).dump() == r#"{"b":1,"a":2}"#
+}
+
+test "a value that contains itself is refused rather than followed for ever" {
+    let h = empty_heap()
+    let list = h.array([])
+    if list is .Array(a) { h.arrays[a].push(list) }
+    assert (try h.show(list)).is_err()
+    assert (try h.to_json(list)).is_err()
+}
+
+test "a sweep keeps what is marked and reuses the rest" {
+    let h = empty_heap()
+    let root = h.scope(NONE)
+    let inner = h.scope(root)
+    let kept = h.text("kept")
+    let lost = h.text("lost")
+    let list = h.array([kept])
+    h.declare(root, 7, list)
+    h.declare(inner, 8, lost)
+    let m = h.marks()
+    m.scope(root)
+    h.sweep(move m)
+    assert h.show(h.lookup(root, 7) ?? .Null)? == "kept"
+    // The lost text's slot is used again, and so is the lost scope's.
+    let next = h.text("next")
+    assert h.same(next, lost)
+    assert h.scope(root) == inner
+    assert h.lookup(inner, 8) is .None
+}
+
+test "full case mapping follows rust" {
+    assert to_upper("straße ŉ ﬁ") == "STRASSE ʼN FI"
+    assert to_lower("ΑΣ ΑΣΑ Σ İ") == "ας ασα σ i\u{307}"
+    assert trim("\u{a0} x\u{3000}\n") == "x"
+}

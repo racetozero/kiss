@@ -1,0 +1,138 @@
+/// One run of one script.
+namespace workflow
+
+priv struct Plan {
+    script: Script
+    args: core.Json
+    cwd: str
+    limits: Limits
+}
+
+/// A handle to a prepared run. Every handle goes back with [[Workflow.release]].
+///
+/// Building a workflow starts nothing. [[Workflow.run]] does the work, while `state` answers
+/// questions and takes the user's controls (pause, resume, stop, restart) from another task at any
+/// time, which is what lets a user interface watch and steer a run that is already going.
+pub struct Workflow {
+    priv plan: Shared<Plan>
+    pub state: RunState
+}
+
+pub fn Workflow.new(move script: Script, move args: core.Json, cwd: str, limits: Limits) -> Workflow {
+    let state = RunState.new(script.phases)
+    Workflow { plan: Shared.new(Plan { script, args, cwd: cwd.clone(), limits: limits.sanitized() }), state }
+}
+
+pub fn Workflow.share(w: Workflow) -> Workflow { Workflow { plan: w.plan.share(), state: w.state.share() } }
+
+pub fn Workflow.release(move w: Workflow) {
+    let Workflow { plan, state } = move w
+    Shared.release(move plan)
+    RunState.release(move state)
+}
+
+/// An agent's answer on its way back to the evaluator.
+priv struct Answer { fiber: u32, value: core.Json }
+
+/// Runs the script to completion with `runner` as its agents.
+///
+/// A stopped run is not an error: it returns null, and the snapshot keeps the finished work. When
+/// the scope around this call is cancelled, the run stops its agents, waits for them and ends as
+/// stopped.
+pub fn Workflow.run<R: AgentRunner + std.Shareable + ?Discard>(w: Workflow, runner: R) -> core.Json needs { std.tasks.Tasks } fails { RunError } {
+    let result = w.plan.with { p => run_plan(p, w.state, runner) }
+    match move result {
+        .Ok(v) => {
+            w.state.finish(.Completed, .None)
+            v
+        }
+        .Err(e) => {
+            if w.state.is_stopped() {
+                w.state.finish(.Stopped, .None)
+                return .Null
+            }
+            w.state.finish(.Failed, .Some("$e"))
+            fail e
+        }
+    }
+}
+
+/// The evaluator stays on this task. Up to `max_concurrency` workers call the runner, and two
+/// channels carry the jobs out and the answers back.
+priv fn run_plan<R: AgentRunner + std.Shareable + ?Discard>(plan: Plan, state: RunState, runner: R) -> Result<core.Json, RunError> needs { std.tasks.Tasks } {
+    let env = Env { code: compile(plan.script.ast, plan.script.body), script: plan.script, state, limits: plan.limits }
+    let it = start(plan.script, plan.args, plan.cwd)
+    let jobs = std.sync.Channel.unbounded<Job>()
+    let answers = std.sync.Channel.unbounded<Answer>()
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let waiting: u64 = 0
+        while true {
+            run_ready(mut it, env)
+            if it.result is .Some(_) { break }
+            for job in move std.mem.take(mut it.jobs) {
+                let _ = jobs.send(move job)
+                waiting += 1
+            }
+            while workers.len_linear() < std.num.min(waiting, plan.limits.max_concurrency) {
+                workers.push_linear(fork { work(state, runner, jobs, answers) })
+            }
+            // The wait ends without an answer only when the scope around the run was cancelled.
+            let Some(first) = (try answers.recv()).ok() else { break }
+            give_answer(mut it, first.fiber, first.value)
+            waiting -= 1
+        }
+        if it.result is .None { state.stop() }
+        std.sync.Channel.close(jobs)
+        workers.drain_with { move t => t.join_ok() }
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move answers)
+    std.mem.replace(mut it.result, .None) ?? .Err(RunError { message: "the run was stopped", line: 0, column: 0 })
+}
+
+/// Runs jobs until the evaluator closes their channel.
+priv fn work<R: AgentRunner + std.Shareable + ?Discard>(state: RunState, runner: R, jobs: std.sync.Channel<Job>, answers: std.sync.Channel<Answer>) {
+    while (try jobs.recv()).ok() is .Some(job) {
+        let _ = answers.send(Answer { fiber: job.fiber, value: run_job(state, runner, job) })
+    }
+}
+
+/// Runs one agent, with restarts and retries, and answers what its `agent()` call returns.
+priv fn run_job<R: AgentRunner + std.Shareable + ?Discard>(state: RunState, runner: R, job: Job) -> core.Json {
+    let id = job.request.index
+    if !state.wait_while_paused() {
+        state.agent_finished(id, .Stopped, .None, .None, 0)
+        return .Null
+    }
+    let cancel = state.agent_token(id)
+    let attempts: u32 = 0
+    let outcome = loop {
+        state.agent_started(id)
+        let outcome = runner.run_agent(job.request, cancel)
+        if move state.take_restart(id) is .Some(next) {
+            core.Cancel.release(move std.mem.replace(mut cancel, move next))
+            attempts = 0
+        } else if attempts < job.retries && outcome is .Failed(_) && !cancel.is_cancelled() {
+            attempts += 1
+        } else {
+            break outcome
+        }
+    }
+    core.Cancel.release(move cancel)
+    let tokens = runner.tokens_used(id)
+    match move outcome {
+        .Done(value) => {
+            state.agent_finished(id, .Completed, .Some(summarize(value)), .None, tokens)
+            value
+        }
+        .Stopped => {
+            state.agent_finished(id, .Stopped, .None, .None, tokens)
+            .Null
+        }
+        .Failed(e) => {
+            state.agent_finished(id, .Failed, .None, .Some(move e), tokens)
+            .Null
+        }
+    }
+}
