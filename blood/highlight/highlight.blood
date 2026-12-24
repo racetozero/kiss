@@ -1,0 +1,112 @@
+namespace highlight
+
+/// Larger code is shown plain, as in the Rust renderer.
+priv const MOST_BYTES: u64 = 512 * 1024
+priv const MOST_LINES: u64 = 10_000
+priv const MOST_LINE_BYTES: u64 = 4 * 1024
+
+/// Highlights `code` once. Returns one string per line, or `.None` if no syntax is called
+/// `language`, or if the code is larger than 512 KiB, 10,000 lines or 4 KiB in a line.
+///
+/// Each call decodes the syntax again. Keep an `Engine` to highlight more than one block.
+pub fn highlight_block(code: str, language: str, theme: ThemeName) -> Option<Vec<str>> {
+    let e = Engine.new()
+    e.highlight_block(code, language, theme)
+}
+
+/// As the free function, with everything that earlier calls have decoded.
+pub fn Engine.highlight_block(mut e: Engine, code: str, language: str, theme: ThemeName) -> Option<Vec<str>> {
+    let text: [u8] = code
+    if text.len() > MOST_BYTES { return .None }
+    let newlines: u64 = 0
+    let line_start: u64 = 0
+    for i in 0..text.len() {
+        if text[i] == '\n' {
+            if i - line_start > MOST_LINE_BYTES { return .None }
+            newlines += 1
+            line_start = i + 1
+        }
+    }
+    if text.len() - line_start > MOST_LINE_BYTES { return .None }
+    if newlines + (if line_start < text.len() { 1 } else { 0 }) > MOST_LINES { return .None }
+    let lines = e.start(language, theme)?
+    let end = text.len()
+    while end > 0 && text[end - 1] == '\n' { end -= 1 }
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..=end {
+        if i < end && text[i] != '\n' { continue }
+        out.push(lines.push_line(mut e, code[from..i])?)
+        from = i + 1
+    }
+    .Some(out)
+}
+
+/// Highlights the next line, given without its newline. Lines that are done need no second look
+/// when more code arrives. Returns `.None` if the syntax refers to one that does not exist; the
+/// whole block is then shown plain.
+pub fn Lines.push_line(mut st: Lines, mut e: Engine, line: str) -> Option<str> {
+    let text: Vec<u8> = Vec.with_capacity(line.len() + 1)
+    let bytes: [u8] = line
+    for b in bytes { text.push(b) }
+    text.push('\n')
+    if !e.parse_line(mut st, text) { return .None }
+    let out = std.bytes.Bytes.with_capacity(line.len() * 3 + 32)
+    let at: u64 = 0
+    for c in e.changes {
+        let next = c.at.to_u64()
+        if next > at {
+            e.span(st, bytes, at, next, mut out)
+            at = next
+        }
+        // syntect drops the rest of a line that restores scopes which nothing cleared.
+        if !st.change(mut e.styles[st.styles], e.syntaxes.scopes, c.what) {
+            at = text.len()
+            break
+        }
+    }
+    e.span(st, bytes, at, text.len(), mut out)
+    .Some(out.to_str() ?? "")
+}
+
+/// Appends `line[from..to]` in the current style, without the newline.
+priv fn Engine.span(e: Engine, st: Lines, line: [u8], from: u64, to: u64, mut out: std.bytes.Bytes) {
+    let end = if to > line.len() { line.len() } else { to }
+    if from >= end { return }
+    let styles: view Styles = e.styles[st.styles]
+    let escape = if st.path == EMPTY_PATH && st.lost_base { styles.bare } else { styles.known[st.path.to_u64()].escape }
+    out.push_bytes(styles.escapes.view_of()[escape.from.to_u64()..(escape.from + escape.len).to_u64()])
+    out.push_bytes(line[from..end])
+    out.push_str("\x1b[0m")
+}
+
+/// Changes the stack of scopes. Returns false if there is nothing to restore.
+priv fn Lines.change(mut st: Lines, mut styles: Styles, scopes: Vec<Scope>, what: What) -> bool {
+    match what {
+        .Push(scope) => { st.path = styles.push(scopes, st.path, scope) }
+        .Pop(count) => {
+            for _i in 0..count {
+                if st.path == EMPTY_PATH {
+                    st.lost_base = true
+                    break
+                }
+                st.path = styles.known[st.path.to_u64()].parent
+            }
+        }
+        .Clear(top) => {
+            let taken: Vec<u32> = []
+            while st.path != EMPTY_PATH && taken.len() < top.to_u64() {
+                let p = styles.known[st.path.to_u64()]
+                taken.push(p.scope)
+                st.path = p.parent
+            }
+            taken.reverse()
+            st.cleared.push(taken)
+        }
+        .Restore => {
+            let taken = try { st.cleared.pop()? } catch { NotFound => return false }
+            for scope in taken { st.path = styles.push(scopes, st.path, scope) }
+        }
+    }
+    true
+}

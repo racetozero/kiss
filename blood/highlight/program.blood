@@ -64,6 +64,7 @@ struct Regex {
     slots: u32
     /// Uses `\G`, so its result depends on where the search starts.
     anchored_to_search: bool
+    keeps_groups: bool
 }
 
 /// Every compiled pattern, in one piece of storage.
@@ -168,6 +169,7 @@ fn Programs.compile(mut g: Programs, text: [u8], keep_groups: bool) -> Regex fai
         groups: p.groups.len().to_u32() * 2,
         slots: g.slots,
         anchored_to_search: g.anchored_to_search,
+        keeps_groups: g.keep_groups,
     }
     g.pattern = p
     out
