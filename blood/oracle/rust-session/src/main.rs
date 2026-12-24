@@ -113,10 +113,11 @@ async fn run_op(session: &Arc<AgentSession>, op: &Value, case: &Value, work: &Pa
         "level" => session.set_thinking_level(ThinkingLevel::parse(&text(op, "level")).unwrap()),
         "advisor" => session.set_advisor(Some((model(&case["other"], port, index), ThinkingLevel::High))),
         "navigate" => {
-            let target = {
+            let target: Option<String> = {
                 let manager = session.manager.lock().unwrap();
-                let count = manager.entry_count();
-                (count > 0).then(|| manager.info(op["pick"].as_u64().unwrap() as usize % count).id.to_string())
+                let count = manager.entry_count().max(1);
+                let entry = manager.entries().nth(op["pick"].as_u64().unwrap() as usize % count);
+                entry.map(|entry| entry.unwrap().id().to_string())
             };
             let Some(target) = target else { return };
             match session.navigate_tree(&target, op["summarize"] == true, None, CancellationToken::new()).await {

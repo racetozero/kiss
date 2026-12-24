@@ -2940,6 +2940,7 @@ dependencies = [
  "kiss-agent-ai",
  "kiss-agent-sdk",
  "kiss-coding",
+ "serde",
  "serde_json",
  "tokio",
  "tokio-util",

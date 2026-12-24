@@ -2,6 +2,7 @@
 """Whole-session scenarios for the oracle, and the scripted provider that answers them.
 
     python3 blood/oracle/session_cases.py cases DIR SEED COUNT     write DIR/cases.jsonl
+    python3 blood/oracle/session_cases.py bench DIR HISTORY TURNS  write one long session instead
     python3 blood/oracle/session_cases.py trees DIR/cases.jsonl DIR/files
                                                                    make the working directories
     python3 blood/oracle/session_cases.py serve DIR/cases.jsonl LOG PORT_FILE
@@ -56,6 +57,16 @@ def tool_call(r: random.Random) -> Json:
     return call(r, "bash", {"command": r.choice(["echo hello", "exit 3", "cat a.txt", "printf 'x\\ny'"])})
 
 
+def batch(r: random.Random) -> list[Json]:
+    """The calls of one message. `bash` makes them run one after the other. Without it they run at
+    the same time, so none may see what another one does."""
+    calls = [tool_call(r) for _ in range(r.choice([1, 1, 1, 2, 3]))]
+    names = {c["name"] for c in calls}
+    if len(calls) == 1 or "bash" in names or not names & {"write", "edit"}:
+        return calls
+    return [call(r, "write", {"path": f"w{i}.txt", "content": words(r, 1, 9)}) for i in range(len(calls))]
+
+
 def usage(r: random.Random, window: int) -> Json:
     prompt = r.randint(1, max(2, int(window * r.choice([0.01, 0.1, 0.5, 0.95]))))
     return {"prompt": prompt, "cached": r.randrange(prompt) if r.random() < 0.5 else 0, "completion": r.randint(1, 200)}
@@ -85,7 +96,7 @@ def reply(r: random.Random, window: int) -> Json:
     if roll < 0.23:
         return {**out, "stop": "length"}
     if roll < 0.70:
-        out["calls"] = [tool_call(r) for _ in range(r.choice([1, 1, 1, 2, 3]))]
+        out["calls"] = batch(r)
     return out
 
 
@@ -156,6 +167,9 @@ def random_case(r: random.Random, index: int) -> Json:
             "event": r.choice(["message_end", "tool_execution_start", "tool_execution_end", "turn_end", "message_update", "compaction_start", "retry"]),
             "nth": r.randint(1, 8), "do": r.choice(["steer", "follow_up", "steer", "abort", "shell", "next_turn"]), "text": words(r, 1, 6),
         })
+        # The other calls of the batch may or may not have ended by then.
+        if c["triggers"][-1]["event"] == "tool_execution_end" and c["triggers"][-1]["do"] == "abort":
+            c["triggers"][-1]["event"] = "turn_end"
     c["replies"] = {
         "root": [reply(r, window) for _ in range(r.randint(3, 14))],
         "aside": [r.choice([{"text": "## Goal\n" + words(r, 3, 30), "usage": usage(r, window)}] * 5 + [dict(r.choice(FAULTS))]) for _ in range(6)],
@@ -297,6 +311,17 @@ return { first, ok: second.ok }
     return out
 
 
+def bench_case(history: int, turns: int) -> Json:
+    """One long conversation of 2 KiB messages, and one prompt that calls a tool in every turn."""
+    r = random.Random(1)
+    c = base("a long session", 100_000_000)
+    for _ in range(history // 2):
+        c["history"] += [user("u" * 2048), answer("a" * 2048)]
+    c["ops"] = [{"op": "prompt", "text": "go"}]
+    c["replies"]["root"] = [{"text": "t" * 200, "calls": [call(r, "read", {"path": "a.txt"})]} for _ in range(turns)]
+    return c
+
+
 # ----- the provider -----------------------------------------------------------
 
 
@@ -357,6 +382,7 @@ class Provider(BaseHTTPRequestHandler):
         if "status" in step:
             self.send(step["status"], "application/json", step["body"])
             return
+        slow = any(t["event"] == "message_update" and t["do"] == "abort" for t in self.cases[index]["triggers"])
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Transfer-Encoding", "chunked")
@@ -366,7 +392,9 @@ class Provider(BaseHTTPRequestHandler):
                 data = piece.encode()
                 self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
                 self.wfile.flush()
-                if step.get("hold"):
+                # After an abort the Rust build may still take an event that is there already, at
+                # random. So a reply that may be aborted comes slowly.
+                if slow:
                     time.sleep(0.02)
             if step.get("hold"):
                 time.sleep(8)
@@ -383,11 +411,19 @@ class Provider(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # A client that aborts closes its connection.
+        if not isinstance(sys.exception(), ConnectionError):
+            super().handle_error(request, client_address)
+
+
 def serve(cases: Path, log: Path, port_file: Path) -> None:
     Provider.cases = [json.loads(line) for line in cases.read_text().splitlines()]
     Provider.log = log.open("w")
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
-    server.daemon_threads = True
+    server = Server(("127.0.0.1", 0), Provider)
     port_file.write_text(str(server.server_address[1]))
     server.serve_forever()
 
@@ -419,6 +455,9 @@ def main() -> None:
             path = Path(directory) / "cases.jsonl"
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text("".join(json.dumps(c, ensure_ascii=False) + "\n" for c in made))
+        case ["bench", directory, history, turns]:
+            Path(directory).mkdir(parents=True, exist_ok=True)
+            (Path(directory) / "cases.jsonl").write_text(json.dumps(bench_case(int(history), int(turns))) + "\n")
         case ["trees", cases, target]:
             trees(Path(cases), Path(target))
         case ["serve", cases, log, port_file]:
