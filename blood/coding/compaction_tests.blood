@@ -32,6 +32,19 @@ test "context estimate uses latest usage and only its tail" {
     assert estimate_context_tokens([.Assistant(full.clone()), answer("new response"), user("tailtailtail")]) == 3
 }
 
+test "a context estimate survives usage that does not fit" {
+    let full = reply("test", "test", "")
+    full.usage = ai.Usage { input: std.u64.MAX, output: std.u64.MAX, cache_read: 5, cache_write: 1 }
+    assert estimate_context_tokens([.Assistant(full.clone()), user("tailtailtail")]) == 7
+    let stats = DecisionStats { input_tokens: std.u64.MAX }
+    let decisions: Vec<Decision> = []
+    read_decisions("{\"answers\":{},\"usage\":{\"input_tokens\":2,\"output_tokens\":3}}", 0, mut decisions, mut stats) ?? ()
+    assert stats.input_tokens == 1 && stats.output_tokens == 3
+    // How long to wait for the next refresh of a cache, and whether it came too late.
+    assert warming_delay(std.u64.MAX) is .Some(_)
+    assert !is_too_late(5, std.u64.MAX, std.u64.MAX - 10)
+}
+
 test "context estimate ignores usage from before compaction and failed replies" {
     // The kept answer measured the history before the compaction.
     let messages = [user("12345678"), measured(900_000, 1000)]

@@ -230,6 +230,60 @@ fn pattern_case(mut d: Dice) {
     let _ = rules.verdict(text, 0, d.one_in(2))
 }
 
+/// What opens a level in each language: the reader, the text for each level, and the text inside.
+const OPENERS: [(str, str, str); 62] = [
+    ("markdown", "> ", "x"), ("markdown", "- ", "x"), ("markdown", "1. ", "x"), ("markdown", "*a ", "x"), ("markdown", "**", "x"), ("markdown", "[", "x"), ("markdown", "![", "x"), ("markdown", "[a](", "x")
+    ("markdown", "`", "x"), ("markdown", "<", "x"), ("markdown", "<div>\n", "x"), ("markdown", "_a*", "x"), ("markdown", "~~a", "x"), ("markdown", "&", "x"), ("markdown", "| a ", "\n|--|"), ("markdown", "$$", "x")
+    ("latex", "{", "x"), ("latex", "\\frac{", "x"), ("latex", "\\frac{a}{", "x"), ("latex", "\\sqrt{", "x"), ("latex", "\\sqrt[", "x"), ("latex", "\\left(", "x"), ("latex", "x^", "x"), ("latex", "x^{", "x"), ("latex", "x_{a^", "x"), ("latex", "\\begin{matrix}", "x")
+    ("latex", "\\hat", "x"), ("latex", "\\text{", "x"), ("latex", "\\binom{a}{", "x"), ("latex", "\\left(x\\right)^{", "x")
+    ("yaml", "[", "x"), ("yaml", "{a: ", "x"), ("yaml", "{", "x"), ("yaml", "- ", "x"), ("yaml", "? ", "x"), ("yaml", "a: &a ", "x"), ("yaml", "!!map ", "x"), ("yaml", "[{b: ", "x"), ("yaml", "\"", "x")
+    ("pattern", "(", "a"), ("pattern", "(?:", "a"), ("pattern", "(?=", "a"), ("pattern", "[", "a"), ("pattern", "[^[", "a"), ("pattern", "a|", "a"), ("pattern", "{a,", "b"), ("pattern", "(a|", "b"), ("pattern", "a*?", "b"), ("pattern", "(?i:", "b")
+    ("script", "(", "1"), ("script", "[", "1"), ("script", "{a: ", "1"), ("script", "!", "1"), ("script", "- ", "1"), ("script", "`$${", "1"), ("script", "if (1) ", "return 1"), ("script", "1 ? ", "1"), ("script", "() => ", "1"), ("script", "a.b(", "1")
+    ("diagram", "subgraph a\n", "A --> B\n"), ("diagram", "A --> ", "B\n"), ("diagram", "A[\"", "x")
+]
+
+/// A text with very many levels, with and without its ends. A reader that calls itself for each
+/// level needs a limit, because running out of stack ends the program.
+fn deep_case(mut d: Dice) needs { std.tasks.Tasks } {
+    let counts: [u64; 6] = [20, 130, 1000, 10_000, 40_000, 100_000]
+    let opener = OPENERS[d.below(62)]
+    // The time for a diagram grows with the square of its links, in Rust too; kiss draws at most 60.
+    let n = if opener.0 == "diagram" { d.below(300) } else { counts[d.below(6)] + d.below(20) }
+    let close: str = match opener.1.byte(opener.1.len() - 1) { '(' | ':' if opener.0 == "pattern" => ")", '(' => ")", '[' => "]", '{' => "}", _ => "" }
+    let text = "${opener.1.repeat(n)}${opener.2}${if d.one_in(2) { close.repeat(n) } else { "" }}"
+    match opener.0 {
+        "markdown" => {
+            let r = tui.MarkdownRenderer.new(tui.Theme.dark())
+            let _ = r.render(text, if d.one_in(2) { 80 } else { d.width() })
+        }
+        "latex" => { let _ = diagrams.latex(text, d.one_in(2)) }
+        "yaml" => tried(try coding.parse_front_matter(text))
+        "pattern" => {
+            if move (try rx.Regex.compile(text, rx.Options {})) is .Ok(re) {
+                let m = re.matcher()
+                let _ = m.is_match(re, "aaaa")
+            }
+            if move (try rx.EcmaRegex.compile(text)) is .Ok(re) {
+                let m = re.matcher()
+                tried(try m.is_match(re, "aaaa"))
+            }
+            if move (try search.Glob.compile(text, search.GlobOptions {})) is .Ok(g) { let _ = g.is_match("aaaa") }
+        }
+        "script" => {
+            let source = "export const meta = { name: 'a', description: 'b' }\nconst a = $text\n"
+            if move (try workflow.Script.parse(source)) is .Err(e) { let _ = e.render(source) }
+        }
+        _ => { let _ = diagrams.draw_mermaid("graph TD\n$text", 80, true, .None) }
+    }
+    if n < 2000 {
+        let _ = ai.parse_salvage(text)
+        tried(try core.parse_json(text))
+        let _ = highlight.highlight_block(text, "markdown", .CatppuccinMocha)
+        let _ = highlight.highlight_block(text, "rust", .CatppuccinMocha)
+        let _ = highlight.highlight_block(text, "js", .CatppuccinMocha)
+    }
+}
+
 /// A search and replace, and a diff of any two texts.
 fn edit_case(mut d: Dice, corpus: Vec<str>) {
     let raw = d.markdown(corpus)

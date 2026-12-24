@@ -50,7 +50,8 @@ const WORDS: [str; 62] = [
 fn Dice.word(mut d: Dice) -> str {
     let w = WORDS[d.below(WORDS.len())].clone()
     match d.below(24) {
-        0 => w.repeat(d.below(3000))
+        // Every wrapped row repeats the open styles, in Rust too, so many of them cost quadratic time.
+        0 => w.repeat(d.below(if w.contains("\u{1b}") { 200 } else { 3000 }))
         1 => "$w${WORDS[d.below(WORDS.len())]}"
         2 => d.number_text()
         _ => w

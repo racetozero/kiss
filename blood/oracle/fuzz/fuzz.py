@@ -39,7 +39,7 @@ SANDBOX = """(version 1)(allow default)
 """
 # Cases for each group in a run with `--count 1000`; slow groups get fewer.
 WEIGHT = {
-    "markdown": 4, "diagram": 10, "latex": 20, "code": 1, "width": 10, "terminal": 2, "command-line": 10, "typed": 20, "pattern": 20, "edit": 10,
+    "markdown": 4, "diagram": 10, "latex": 20, "code": 1, "width": 10, "terminal": 2, "command-line": 10, "typed": 20, "pattern": 20, "deep": 0.6, "edit": 10,
     "script": 5, "image": 0.5, "record": 40, "session": 1, "project": 0.5, "stream": 4, "tool": 5,
 }
 

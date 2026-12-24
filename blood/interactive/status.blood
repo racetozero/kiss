@@ -32,7 +32,7 @@ pub fn App.refresh_status_line(mut app: App, x: Ctx, now: u64) -> Option<u64> ne
     if app.status_line is .Some(line) {
         if line.is_running { return .None }
         // The time comes before the payload, so typing builds it seldom.
-        let next = if line.started_at is .Some(last) { last + line.config.debounce() * 1_000_000 } else { 0 }
+        let next = if line.started_at is .Some(last) { last.saturating_add(line.config.debounce().saturating_mul(1_000_000)) } else { 0 }
         if now < next { return .Some(next) }
         app.name.refresh(x.session)
         payload = status_payload(app, x.session)
@@ -114,11 +114,13 @@ priv fn text_or_null(text: Option<str>) -> core.Json { if text is .Some(t) { .St
 /// Runs the command with `payload` on its standard input and answers its first lines. A failure of
 /// any kind gives no lines.
 priv fn status_line_output(command: str, payload: str, cwd: str, timeout_ms: u64) -> Vec<str> needs { std.sys.Process } {
-    let end = std.sync.wait_clock_ns() + timeout_ms * 1_000_000
+    // The time comes from the user's settings. A day is as good as for ever.
+    let limit_ns = std.num.min(timeout_ms, 86_400_000) * 1_000_000
+    let end = std.sync.wait_clock_ns() + limit_ns
     let shell = std.sys.command("sh")
     shell.args = ["-c", command.clone()]
     shell.cwd = cwd.clone()
-    shell.timeout_ns = timeout_ms * 1_000_000
+    shell.timeout_ns = limit_ns
     let options = std.sys.SpawnOptions { stdout: .Capture, stderr: .Null, ..std.sys.SpawnOptions.piped() }
     let child = std.sys.spawn_io(shell, options) ?? return []
     let text = std.bytes.Bytes.new()
@@ -165,7 +167,8 @@ priv fn fixed(value: f64, places: u64) -> str { std.text.fmt_f64_fixed_ties_even
 /// The last rows: the directory and the name of the session, then usage and model.
 pub fn App.footer(app: App, x: Ctx, width: u64) -> Vec<str> needs { std.sys.Clock, std.sys.Fs } {
     if app.status_line is .Some(line) && !line.lines.is_empty() {
-        let pad = " ".repeat(line.config.padding ?? 0)
+        // The padding is any number from the user's settings, and nothing right of the window shows.
+        let pad = " ".repeat(std.num.min(line.config.padding ?? 0, width + 1))
         return [tui.truncate_to_width("$pad$l", width) for l in line.lines]
     }
     let s = x.session

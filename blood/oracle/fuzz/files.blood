@@ -150,8 +150,11 @@ fn stream_case(mut d: Dice, desk: Desk, corpus: Vec<str>) needs { coding.Io, std
     let own = ai.Client.new(desk.client.env.clone())
     scope {
         let t = fork { try server.serve(replies) }
-        let last: Option<ai.AssistantMessage> = .None
-        tried(try oracle.ai.run_case(own, case, server.url(""), mut last))
+        // After damage, each side may wait for the other.
+        try { with_timeout(std.time.seconds(2)) {
+            let last: Option<ai.AssistantMessage> = .None
+            tried(try oracle.ai.run_case(own, case, server.url(""), mut last))
+        } } catch { std.tasks.Timeout { .. } => {} }
         server.stop()
         let _ = t.join_ok()
     }
@@ -215,9 +218,9 @@ fn tool_case(mut d: Dice, desk: Desk, kit: coding.Toolkit) needs { coding.Io, ag
     let args = d.json_near(row[space + 1..])
     // A command must be one of ours, because damage can make any other one.
     if name == "bash" { args.set_str("command", if d.one_in(3) { d.word().replace("/", "_") } else { "echo hi" }) }
+    keep_inside(mut args)
     if name == "write" || name == "edit" {
         std.sys.Fs.write("${desk.dir}/tree/b.txt", std.bytes.of_str("alpha\nbeta\r\n\u{feff}界\n")) ?? ()
-        if args.get_str("path") is .Some(p) && (p.starts_with("/") || p.contains("..")) { args.set_str("path", "b.txt") }
     }
     provide { agent.Tools.None, agent.Tools.Basic(kit.basic), coding.SearchTools.Layer(kit.search) } {
         let ready = agent.Tools.prepare_arguments(name, move args)

@@ -119,11 +119,18 @@ fn schema_group(v: core.Json) {
     if move (try schema.Validator.compile(rules)) is .Ok(checker) { let _ = checker.failures(value, 50) }
 }
 
-fn search_group(v: core.Json, desk: Desk) needs { coding.Io } {
+fn search_group(given: core.Json, desk: Desk) needs { coding.Io } {
+    let v = given.clone()
+    keep_inside(mut v)
     let home: Option<str> = .Some(desk.dir.clone())
     tried(try search.grep(search.GrepRequest.from_args(v, desk.dir, home), desk.search, desk.cancel))
     tried(try search.find(search.FindRequest.from_args(v, desk.dir, home), desk.search, desk.cancel))
     tried(try search.ls(search.LsRequest.from_args(v, desk.dir, home)))
+}
+
+/// A path must not lead out of the directory of this run, and least of all to the whole disk.
+fn keep_inside(mut args: core.Json) {
+    if args.get_str("path") is .Some(p) && (p.starts_with("/") || p.starts_with("~") || p.contains("..")) { args.set_str("path", "tree") }
 }
 
 /// One record with damage in its tree, and at times in its text as well.

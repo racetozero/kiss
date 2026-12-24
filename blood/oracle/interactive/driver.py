@@ -168,7 +168,8 @@ class Session:
         self.started = time.monotonic()
         env = {
             "HOME": str(root / "home"), "PATH": "/usr/bin:/bin", "TMPDIR": str(root / "tmp"), "KISS_MODELS_FILE": str(root / "models.json"),
-            "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "en_US.UTF-8", "SHELL": "/bin/sh", **case.env,
+            "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "en_US.UTF-8", "SHELL": "/bin/sh",
+            **{name: value.replace("$ROOT", str(root)) for name, value in case.env.items()},
         }
         args = [arg.replace("$ROOT", str(root)) for arg in case.args]
         command = [str(program), *args]
@@ -310,8 +311,10 @@ class Session:
     def close(self) -> None:
         if self.status is None:
             os.kill(self.pid, signal.SIGKILL)
-            os.waitpid(self.pid, 0)
+        # First, because the end of a program can wait until somebody takes its last output.
         os.close(self.master)
+        if self.status is None:
+            os.waitpid(self.pid, 0)
 
 
 @dataclass
@@ -327,6 +330,8 @@ def run_case(case: Case, program: Path, root: Path) -> Outcome:
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(content if isinstance(content, bytes) else content.replace("$ROOT", str(root)).encode())
+        if name.startswith("bin/"):
+            path.chmod(0o755)
     provider = Provider(case.replies)
     (root / "models.json").write_text(catalog(provider.port, {}))
     session = Session(program, case, root, provider)

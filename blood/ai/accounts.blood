@@ -587,7 +587,7 @@ priv fn rotate_at(auth_path: str, provider: str, failed_secret: str, retry_after
 priv fn rotate(mut auth: Dict<AuthEntry>, mut pools: Dict<AccountPool>, provider: str, failed_secret: str, cooldown: u64, now: i64) -> Option<AccountSwitch> {
     let .Some(at) = pools.index_of(provider) else { return .None }
     let .Some(failed) = pools.entries[at].1.find(failed_secret) else { return .None }
-    pools.entries[at].1.accounts[failed].limited_until = .Some(now + cooldown.to_i64() * 1000)
+    pools.entries[at].1.accounts[failed].limited_until = .Some(now.saturating_add(std.num.min(cooldown.saturating_mul(1000), std.i64.MAX.to_u64()).to_i64()))
     let total = pools.entries[at].1.accounts.len()
     let index = pools.entries[at].1.active
     // Otherwise another request or another kiss process has rotated already.

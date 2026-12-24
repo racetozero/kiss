@@ -26,6 +26,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 
 import cases as case_table  # noqa: E402
+import helper_cases  # noqa: E402, F401 - adds its cases to the table
 from driver import Case, Outcome, run_case  # noqa: E402
 
 PATTERN = re.compile(

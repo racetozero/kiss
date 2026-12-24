@@ -504,6 +504,7 @@ priv fn answer_to(response: core.Json, key: str) -> Option<core.Json> {
 }
 
 /// Adds the decisions for `count` calls of a batch.
+@overflow(wrap)
 pub fn read_decisions(body: str, count: u64, mut decisions: Vec<Decision>, mut stats: DecisionStats) fails { ai.Error } {
     let response = read_response(body) catch { e => fail e.context("parse Decision response") }
     for n in 0..count {

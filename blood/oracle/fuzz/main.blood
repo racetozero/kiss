@@ -63,6 +63,7 @@ fn run(group: str, folder: str, desk: Desk, seed: u64, from: u64, count: u64) ->
             "command-line" => command_line_case(mut d)
             "typed" => typed_case(mut d, corpus)
             "pattern" => pattern_case(mut d)
+            "deep" => deep_case(mut d)
             "edit" => edit_case(mut d, corpus)
             "script" => script_case(mut d, corpus)
             "image" => image_case(mut d, shots)

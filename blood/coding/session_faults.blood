@@ -96,6 +96,7 @@ priv enum ContextPressure {
 }
 
 /// Whether `reply` failed because the window of `model` is full.
+@overflow(wrap)
 priv fn context_pressure(reply: ai.AssistantMessage, model: ai.Model) -> Option<ContextPressure> {
     // An error of another model says nothing about the window of this one.
     if reply.provider != model.provider || reply.model != model.id { return .None }

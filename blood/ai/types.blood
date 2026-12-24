@@ -78,6 +78,9 @@ pub struct Usage {
     pub cost: Cost = Cost {}
 }
 
+/// Counts come from servers and from files, so a sum may not fit. It wraps, as in the Rust release
+/// build, because a wrong number must not end the program.
+@overflow(wrap)
 pub fn Usage.add(mut u: Usage, other: Usage) {
     // A sum is provider-reported only when every part is.
     u.cost.total_from_provider = other.cost.total_from_provider && (u.cost.total_from_provider || u == Usage {})

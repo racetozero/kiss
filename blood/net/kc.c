@@ -54,7 +54,7 @@ struct kc_opts {
   X(curl_easy_recv) X(curl_easy_send) X(curl_easy_setopt) X(curl_easy_strerror) \
   X(curl_global_init) X(curl_multi_add_handle) X(curl_multi_cleanup) X(curl_multi_info_read) \
   X(curl_multi_init) X(curl_multi_remove_handle) X(curl_multi_setopt) \
-  X(curl_multi_socket_action) X(curl_slist_append) X(curl_slist_free_all)
+  X(curl_multi_socket_action) X(curl_multi_timeout) X(curl_slist_append) X(curl_slist_free_all)
 #define FIELD(name) __typeof__(name) *name;
 #define LOAD(name) if (!(*(void **)&found.name = dlsym(so, #name))) return;
 struct curl_calls { CURL_CALLS(FIELD) };
@@ -101,6 +101,7 @@ static void init(void) {
 #define curl_multi_remove_handle lib.curl_multi_remove_handle
 #define curl_multi_setopt lib.curl_multi_setopt
 #define curl_multi_socket_action lib.curl_multi_socket_action
+#define curl_multi_timeout lib.curl_multi_timeout
 #define curl_slist_append lib.curl_slist_append
 #define curl_slist_free_all lib.curl_slist_free_all
 
@@ -424,12 +425,18 @@ void kc_upload(struct kc *k, const uint8_t *p, size_t n);
 /* Handles readiness on `fd` (mask 1 read, 2 write), or an elapsed timer when `fd` is -1. */
 void kc_step(struct kc *k, int32_t fd, int32_t mask) {
   int running = 0, left = 0;
-  if (fd < 0) {
-    k->timer_ms = -1;
-    curl_multi_socket_action(k->multi, CURL_SOCKET_TIMEOUT, 0, &running);
-  } else {
-    curl_multi_socket_action(k->multi, fd, mask, &running);
+  long timer = -1;
+  if (k->up_paused) {
+    /* curl 8.5 (Ubuntu 24.04) reads nothing more after a frame of HTTP/2 while an upload is paused.
+     * `on_read` pauses it again at once when there is still nothing to send. */
+    k->up_paused = 0;
+    curl_easy_pause(k->easy, CURLPAUSE_CONT);
   }
+  curl_multi_socket_action(k->multi, fd < 0 ? CURL_SOCKET_TIMEOUT : fd, fd < 0 ? 0 : mask, &running);
+  /* curl tells `on_timer` only about a new time. A timer that `kc_upload` set, or one that ended a
+   * moment too early, would leave curl waiting for a time that we no longer know, so ask. */
+  curl_multi_timeout(k->multi, &timer);
+  k->timer_ms = timer;
   if (k->ended && k->up_open) kc_upload(k, NULL, 0);
   CURLMsg *m;
   while ((m = curl_multi_info_read(k->multi, &left)))
