@@ -1,0 +1,21 @@
+# Answers the requests of `oracle/engines` from the real Rust crates. See src/main.rs.
+[package]
+name = "engines-oracle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+kiss-agent = { path = "../../../crates/kiss-agent" }
+kiss-coding = { path = "../../../crates/kiss-coding" }
+globset = "=0.4.22"
+grep-matcher = "=0.1.10"
+grep-regex = "=0.1.15"
+serde_json = { version = "=1.0.154", features = ["preserve_order"] }
+similar = "=3.2.1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }
+tokio-util = "0.7"
+
+# Standalone: not a member of the repository's Cargo workspace.
+[workspace]

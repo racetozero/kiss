@@ -1,0 +1,66 @@
+namespace oracle.engines
+
+priv fn failed(message: str) -> core.Json {
+    let v = core.Json.object()
+    v.set_str("error", message)
+    v
+}
+
+priv fn number_or_null(n: Option<u64>) -> core.Json {
+    if n is .Some(x) { core.Json.from_u64(x) } else { .Null }
+}
+
+priv fn diff(request: core.Json) -> core.Json {
+    let d = textdiff.unified(request.get_str("old") ?? "", request.get_str("new") ?? "", 3, "src/file.rs")
+    let v = core.Json.object()
+    v.set_str("patch", d.patch)
+    v.set("first", number_or_null(d.first_changed_line))
+    v
+}
+
+priv fn edit(request: core.Json) -> core.Json {
+    let raw = request.get_str("raw") ?? ""
+    let .Some(given) = request.get("args") else { return .Null }
+    let args = textdiff.prepare_arguments(given.to_owned())
+    try {
+        let e = textdiff.apply(raw, textdiff.parse_edits(args)?, "f.txt")?
+        let details = core.Json.object()
+        details.set_str("diff", e.patch)
+        details.set_str("patch", e.patch)
+        details.set("firstChangedLine", number_or_null(e.first_changed_line))
+        let v = core.Json.object()
+        v.set_str("text", "Successfully replaced ${e.blocks} block(s) in f.txt.")
+        v.set("details", move details)
+        v.set_str("content", e.content)
+        v
+    } catch {
+        e => {
+            let v = failed(e.message)
+            v.set_str("content", raw)
+            v
+        }
+    }
+}
+
+priv fn answer(request: core.Json) -> core.Json {
+    match request.get_str("op") ?? "" {
+        "diff" => diff(request)
+        "edit" => edit(request)
+        _ => failed("unknown op")
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, core.JsonError } {
+    let input = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut input)? > 0 {}
+    let b = input.view_of()
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while from < b.len() {
+        let to = std.bytes.find_byte(b, from, b.len(), '\n')
+        answer(core.parse_json_bytes(b[from..to])?).dump_into(mut out)
+        out.push_byte('\n')
+        from = to + 1
+    }
+    std.sys.Stdio.write_out(out)?
+}

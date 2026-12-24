@@ -1,0 +1,7 @@
+/// Answers the requests of `oracle/rust-engines` from the Blood engines, one JSON line for each.
+Package {
+    name: "oracle.engines"
+    entry: "oracle.engines.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "core" }, Dep { name: "textdiff" }]
+}
