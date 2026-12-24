@@ -164,7 +164,7 @@ priv fn parse_string(b: [u8], mut at: u64, mut scratch: Vec<u8>) -> str fails { 
     if at < b.len() && b[at] == '"' {
         at += 1
         let raw = b[from..at - 1]
-        return std.text.from_utf8_slice(raw) ?? fail bad_utf8(b, at, raw)
+        return exact_text(raw) ?? fail bad_utf8(b, at, raw)
     }
     let len = at - from
     make_room(mut scratch, 0, len + ROOM, b.len())
@@ -198,7 +198,7 @@ priv fn parse_string(b: [u8], mut at: u64, mut scratch: Vec<u8>) -> str fails { 
         copy_plain(b, mut at, mut scratch, mut len)
     }
     let text = scratch.view_of()[..len]
-    std.text.from_utf8_slice(text) ?? fail bad_utf8(b, at, text)
+    exact_text(text) ?? fail bad_utf8(b, at, text)
 }
 
 /// What [[copy_plain]] can write behind the text, and an escape before it.
