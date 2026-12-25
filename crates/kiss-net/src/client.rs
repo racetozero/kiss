@@ -240,6 +240,9 @@ impl Client {
                     request.headers.remove(name);
                 }
             }
+            if let Some(referer) = referer(&request.url, &next) {
+                request.headers.insert(header::REFERER, referer);
+            }
             request.url = next;
         }
     }
@@ -336,6 +339,18 @@ fn connection_key(url: &Url, pin: Option<&str>, http1: bool) -> String {
         url.origin().ascii_serialization(),
         pin.unwrap_or_default()
     )
+}
+
+/// Where a redirect to `next` comes from. A page behind TLS is not named to one without it.
+fn referer(from: &Url, next: &Url) -> Option<HeaderValue> {
+    if from.scheme() == "https" && next.scheme() == "http" {
+        return None;
+    }
+    let mut from = from.clone();
+    let _ = from.set_username("");
+    let _ = from.set_password(None);
+    from.set_fragment(None);
+    HeaderValue::from_str(from.as_str()).ok()
 }
 
 fn is_redirect(status: StatusCode) -> bool {
