@@ -6,6 +6,7 @@ members = [
   "crates/kiss-workflow",
   "crates/kiss-agent",
   "crates/kiss-coding",
+  "crates/kiss-diagrams",
   "crates/kiss-highlight",
   "crates/kiss-mcp",
   "crates/kiss-net",
@@ -64,6 +65,7 @@ kiss-agent = { path = "crates/kiss-agent", version = "0.0.51" }
 kiss-ai = { package = "kiss-agent-ai", path = "crates/kiss-ai", version = "0.0.51", default-features = false }
 kiss-bench = { path = "crates/kiss-bench", version = "0.0.51" }
 kiss-coding = { path = "crates/kiss-coding", version = "0.0.51" }
+kiss-diagrams = { path = "crates/kiss-diagrams", version = "0.0.51" }
 kiss-highlight = { path = "crates/kiss-highlight", version = "0.0.51" }
 kiss-mcp = { path = "crates/kiss-mcp", version = "0.0.51" }
 kiss-net = { path = "crates/kiss-net", version = "0.0.51" }
@@ -74,14 +76,12 @@ kiss-tui = { path = "crates/kiss-tui" }
 kiss-workflow = { path = "crates/kiss-workflow", version = "0.0.51" }
 kiss-webmcp = { path = "crates/kiss-webmcp" }
 libc = "0.2"
-mdwright-latex = "0.1.3"
 memchr = "2"
 lz4_flex = { version = "0.14", default-features = false, features = [
   "alloc",
   "safe-encode",
   "safe-decode",
 ] }
-mermaid-text = "0.58"
 mimalloc = "0.1.52"
 miniz_oxide = { version = "0.9", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }

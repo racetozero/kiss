@@ -3,6 +3,7 @@
 
 use crate::text::{ansi_sequence_end, display_width, osc8_target, strip_ansi, wrap_text};
 use crate::theme::Theme;
+use kiss_diagrams::{math_block, math_line, mermaid};
 use kiss_highlight::Highlighter;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
@@ -12,12 +13,6 @@ const MAX_LINK_BYTES: usize = 2 * 1024;
 const MIN_TABLE_COLUMN_WIDTH: usize = 3;
 /// A grid row taller than this reads worse than a `Header: value` record.
 const MAX_TABLE_ROW_LINES: usize = 4;
-/// `(layer_gap, node_gap)` for flowchart and state diagrams. The crate default
-/// layer gap of six rows leaves long empty edges in top-down flowcharts.
-const MERMAID_COMPACT_GAPS: (usize, usize) = (2, 2);
-/// A flowchart that is too wide renders again with a smaller width hint, down
-/// to this many columns. The crate wraps node labels to fit the hint.
-const MERMAID_MIN_WIDTH_HINT: usize = 24;
 
 /// Shared by all renderers, because it keeps what the languages of earlier code blocks need.
 static HIGHLIGHTER: LazyLock<Mutex<Highlighter>> = LazyLock::new(Mutex::default);
@@ -28,105 +23,6 @@ pub enum MermaidMode {
     Final,
     #[default]
     Streaming,
-}
-
-/// `mermaid-text` parses only `->`, `-->`, `->>` and `-->>` in a sequence
-/// diagram, and rejects the whole diagram at the first other arrow. Mermaid
-/// also has cross (`-x`), async (`-)`) and two-way (`<<->>`) arrows. Draw them
-/// as arrows with a head, solid or dashed as written. Only the first arrow
-/// before the `:` changes, so message text stays as written.
-fn sequence_arrows_mermaid_text_parses(source: &str) -> String {
-    // At one position, a longer arrow wins over its prefix.
-    const ARROWS: [(&str, &str); 10] = [
-        ("<<-->>", "-->>"),
-        ("<<->>", "->>"),
-        ("-->>", "-->>"),
-        ("--x", "-->>"),
-        ("--)", "-->>"),
-        ("-->", "-->"),
-        ("->>", "->>"),
-        ("-x", "->>"),
-        ("-)", "->>"),
-        ("->", "->"),
-    ];
-    // Lines that start with these words are not messages.
-    const KEYWORDS: [&str; 24] = [
-        "participant",
-        "actor",
-        "create",
-        "destroy",
-        "note",
-        "loop",
-        "alt",
-        "else",
-        "opt",
-        "par",
-        "par_over",
-        "and",
-        "critical",
-        "option",
-        "break",
-        "rect",
-        "box",
-        "end",
-        "autonumber",
-        "activate",
-        "deactivate",
-        "title",
-        "link",
-        "links",
-    ];
-    let mut out = String::with_capacity(source.len());
-    for (index, line) in source.split('\n').enumerate() {
-        if index > 0 {
-            out.push('\n');
-        }
-        let head = &line[..line.find(':').unwrap_or(line.len())];
-        let first_word = head.split_whitespace().next().unwrap_or_default();
-        let arrow = if KEYWORDS
-            .iter()
-            .any(|keyword| first_word.eq_ignore_ascii_case(keyword))
-        {
-            None
-        } else {
-            head.char_indices().find_map(|(start, _)| {
-                ARROWS
-                    .iter()
-                    .find(|(token, _)| head[start..].starts_with(token))
-                    .map(|&(token, replacement)| (start, token, replacement))
-            })
-        };
-        // In `web-xhr->>api` the `-x` is part of a name: the crate already
-        // finds the `->>` after it, so leave the line as written.
-        match arrow {
-            Some((start, token, replacement))
-                if token != replacement
-                    && (token.starts_with('<') || !head[start + token.len()..].contains("->")) =>
-            {
-                out.push_str(&line[..start]);
-                out.push_str(replacement);
-                out.push_str(&line[start + token.len()..]);
-            }
-            _ => out.push_str(line),
-        }
-    }
-    out
-}
-
-fn latex_relational_joins(source: &str) -> String {
-    [
-        ("\\leftouterjoin", "⟕"),
-        ("\\rightouterjoin", "⟖"),
-        ("\\fullouterjoin", "⟗"),
-        ("\\bowtie", "⋈"),
-        ("\\Join", "⋈"),
-        ("\\ltimes", "⋉"),
-        ("\\rtimes", "⋊"),
-    ]
-    .into_iter()
-    .fold(source.to_string(), |text, (command, symbol)| {
-        text.replace(command, symbol)
-    })
 }
 
 pub struct MarkdownRenderer {
@@ -585,21 +481,10 @@ impl MarkdownRenderer {
                         current.push_str(s);
                     }
                 }
-                Event::InlineMath(math) => {
-                    let normalized = latex_relational_joins(&math);
-                    if let Ok(rendered) = mdwright_latex::render_unicode_math(&normalized)
-                        && rendered.lines().len() == 1
-                    {
-                        current.push_str(&self.theme.fg("mdCode", &rendered.as_text()));
-                    } else {
-                        let rendered = mdwright_latex::translate_latex_to_unicode(&normalized);
-                        if rendered.is_lossless() {
-                            current.push_str(&self.theme.fg("mdCode", rendered.text()));
-                        } else {
-                            current.push_str(&format!("${math}$"));
-                        }
-                    }
-                }
+                Event::InlineMath(math) => match math_line(&math) {
+                    Some(line) => current.push_str(&self.theme.fg("mdCode", &line)),
+                    None => current.push_str(&format!("${math}$")),
+                },
                 Event::DisplayMath(math) => {
                     flush(
                         &mut current,
@@ -609,19 +494,13 @@ impl MarkdownRenderer {
                         width,
                         &self.theme,
                     );
-                    let normalized = latex_relational_joins(&math);
-                    match mdwright_latex::render_unicode_math(&normalized) {
-                        Ok(rendered) if rendered.width() <= width => {
-                            out.extend(
-                                rendered
-                                    .lines()
-                                    .iter()
-                                    .map(|line| self.theme.fg("mdCode", line)),
-                            );
-                        }
-                        _ => out.push(self.theme.fg("mdCode", &format!("$${math}$$"))),
-                    }
+                    let lines = math_block(&math);
+                    let fits = |line: &String| display_width(line) <= width;
+                    let lines = lines.filter(|lines| lines.iter().all(fits));
+                    let lines = lines.unwrap_or_else(|| vec![format!("$${math}$$")]);
+                    out.extend(lines.iter().map(|line| self.theme.fg("mdCode", line)));
                 }
+
                 Event::SoftBreak => current.push(' '),
                 Event::HardBreak => flush(
                     &mut current,
@@ -700,65 +579,11 @@ impl MarkdownRenderer {
         }
 
         let inner_width = width.saturating_sub(self.code_indent.len()).max(10);
-        let kind = mermaid_text::detect::detect(source.trim()).ok();
-        let diagram_source = match kind {
-            Some(mermaid_text::detect::DiagramKind::Sequence) => {
-                Cow::Owned(sequence_arrows_mermaid_text_parses(source.trim()))
-            }
-            _ => Cow::Borrowed(source.trim()),
-        };
-        // Compact gaps keep top-down flowcharts short. When they are too wide,
-        // the crate's own compaction may still fit the diagram by wrapping labels.
-        let mut options = mermaid_text::RenderOptions {
-            max_width: Some(inner_width),
-            max_width_strict: true,
-            gaps_override: Some(MERMAID_COMPACT_GAPS),
-            ..Default::default()
-        };
-        let mut result = mermaid_text::render_with_options(&diagram_source, &options);
-        if matches!(result, Err(mermaid_text::Error::TooWide { .. })) {
-            options.gaps_override = None;
-            result = mermaid_text::render_with_options(&diagram_source, &options);
-        }
-        // The crate wraps node labels in one try only. A smaller width hint
-        // wraps them more, so try smaller hints until the diagram fits. An
-        // unfinished diagram shows its source, so it does not pay for this.
-        if complete_fence
-            && matches!(
-                kind,
-                Some(
-                    mermaid_text::detect::DiagramKind::Flowchart
-                        | mermaid_text::detect::DiagramKind::State
-                )
-            )
-        {
-            let mut hint = inner_width;
-            while let Err(mermaid_text::Error::TooWide { requested, actual }) = result
-                && hint * 3 / 4 >= MERMAID_MIN_WIDTH_HINT
-            {
-                hint = hint * 3 / 4;
-                options.max_width = Some(hint);
-                options.max_width_strict = false;
-                result = mermaid_text::render_with_options(&diagram_source, &options).and_then(
-                    |diagram| {
-                        let diagram_width =
-                            diagram.lines().map(display_width).max().unwrap_or_default();
-                        if diagram_width <= inner_width {
-                            Ok(diagram)
-                        } else {
-                            Err(mermaid_text::Error::TooWide {
-                                requested,
-                                actual: actual.min(diagram_width),
-                            })
-                        }
-                    },
-                );
-            }
-        }
-        let notice = match result {
-            Ok(diagram) if !diagram.trim().is_empty() => {
+        // An unfinished diagram that is too wide shows its source, so it does not pay for more
+        // attempts to make it fit.
+        let notice = match mermaid(source, inner_width, complete_fence) {
+            Ok(diagram) if !diagram.is_empty() => {
                 return diagram
-                    .trim_end_matches('\n')
                     .lines()
                     .map(|line| format!("{}{}", self.code_indent, self.theme.fg("mdCode", line)))
                     .collect();
@@ -766,13 +591,14 @@ impl MarkdownRenderer {
             // An unfinished diagram is often invalid or incomplete; keep its source quietly.
             _ if is_streaming || !complete_fence => return source_lines(),
             Ok(_) => return source_lines(),
-            Err(mermaid_text::Error::TooWide { actual, .. }) => format!(
-                "Mermaid diagram needs {actual} columns, but only {inner_width} are available. Widen the terminal to see the diagram."
+            Err(kiss_diagrams::Error::TooWide { columns }) => format!(
+                "Mermaid diagram needs {columns} columns, but only {inner_width} are available. Widen the terminal to see the diagram."
             ),
             Err(error) => format!(
                 "Mermaid diagram not rendered: {error}. The source is shown above. Fix the diagram syntax, or set Mermaid rendering to \"off\" in /settings to show Mermaid blocks as code."
             ),
         };
+
         let mut lines = source_lines();
         lines.extend(
             wrap_text(&notice, inner_width)
@@ -1571,17 +1397,9 @@ mod tests {
             false,
             MermaidMode::Final,
         );
-        let default_height = mermaid_text::render_with_width(source, Some(78))
-            .unwrap()
-            .trim_end()
-            .lines()
-            .count();
         assert!(lines.join("\n").contains("Report error"), "{lines:?}");
-        assert!(
-            lines.len() < default_height,
-            "{} >= {default_height}",
-            lines.len()
-        );
+        // The default gaps give 37 lines.
+        assert!(lines.len() < 37, "{} lines", lines.len());
     }
 
     #[test]
@@ -1624,10 +1442,7 @@ mod tests {
     #[test]
     fn mermaid_sequence_arrows_the_crate_lacks_become_arrows_it_draws() {
         let source = "sequenceDiagram\n  A-)B: async -) stays\n  B--)A: dashed async\n  A-xB: cross\n  B--xA: dashed cross\n  A<<->>B: both ways\n  Note over A: -x stays\n  A->>B: plain\n  web-xhr->>A: name with -x";
-        assert_eq!(
-            sequence_arrows_mermaid_text_parses(source),
-            "sequenceDiagram\n  A->>B: async -) stays\n  B-->>A: dashed async\n  A->>B: cross\n  B-->>A: dashed cross\n  A->>B: both ways\n  Note over A: -x stays\n  A->>B: plain\n  web-xhr->>A: name with -x"
-        );
+
         let text = render_mermaid_plain(
             &format!("```mermaid\n{source}\n```"),
             false,
