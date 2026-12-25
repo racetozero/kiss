@@ -54,6 +54,26 @@ enum CellRows {
     },
 }
 
+impl CellRows {
+    /// Join the live rows of a cell into one compact text.
+    fn freeze(&mut self) {
+        let CellRows::Live(cached) = std::mem::replace(self, CellRows::Missing) else {
+            unreachable!("only live cells freeze");
+        };
+        let mut text = String::with_capacity(cached.lines.iter().map(|line| line.len()).sum());
+        let mut ends = Vec::with_capacity(cached.lines.len());
+        for line in cached.lines {
+            text.push_str(&line);
+            ends.push(u32::try_from(text.len()).expect("a cell has less than 4 GiB of rows"));
+        }
+        *self = CellRows::Frozen {
+            key: cached.key,
+            text: Packed::new(&text),
+            ends: ends.into_boxed_slice(),
+        };
+    }
+}
+
 /// Text compressed with LZ4. Styled rows repeat escape codes and padding,
 /// and real session rows shrink to about a third. A full replay reads
 /// them back faster than it writes them.
@@ -98,6 +118,10 @@ fn frozen_rows<'a>(text: &'a str, ends: &'a [u32]) -> impl Iterator<Item = &'a s
         row
     })
 }
+
+/// How many rows stay live while a long session renders. It is more than a terminal shows, so the
+/// rows that the renderer must hold are among them. Tests make it small.
+const LIVE_ROWS: usize = if cfg!(test) { 9 } else { 1024 };
 
 pub(super) struct Transcript {
     cells: Vec<Cell>,
@@ -378,50 +402,34 @@ impl Transcript {
         self.rows
             .resize_with(self.cells.len(), || CellRows::Missing);
 
-        let mut frame: Vec<Arc<str>> = Vec::new();
-        // The logical row of the next frame row.
-        let mut row = self.frozen_rows;
+        // A frame that the renderer writes from its start may contain cells that no frame had yet.
+        // So each cell of a long session freezes as soon as enough rows follow it, and the rows of
+        // all cells are never in memory together.
+        let replays =
+            self.thawed.is_empty() && renderer.is_some_and(|renderer| renderer.replays(self.epoch));
+        let mut live = 0;
+        for index in self.frozen..self.cells.len() {
+            self.render_live(index, width, style);
+            live += self.live_lines(index).len() + 1;
+            while replays && live > LIVE_ROWS {
+                let leaving = self.live_lines(self.frozen).len() + 1;
+                if live - leaving < LIVE_ROWS || !self.freeze_first(width) {
+                    break;
+                }
+                live -= leaving;
+            }
+        }
+
+        let mut frame: Vec<Arc<str>> = Vec::with_capacity(live + self.head.len());
         if self.frozen == 0 {
             frame.extend(head.iter().cloned());
-            row = head.len();
         }
         let blank: Arc<str> = Arc::from("");
         for index in self.frozen..self.cells.len() {
-            let cell = &self.cells[index];
-            let key = style.key(cell);
-            let separator = usize::from(row > 0);
-            if separator == 1 {
+            if self.frozen_rows > 0 || !frame.is_empty() {
                 frame.push(blank.clone());
             }
-            row += separator;
-            if let CellRows::Live(cached) = &self.rows[index]
-                && cached.width == width
-                && cached.key == key
-            {
-                frame.extend(cached.lines.iter().cloned());
-                row += cached.lines.len();
-                continue;
-            }
-            let (lines, streaming) = if let Cell::AssistantStreaming(text) = cell {
-                let mut streaming =
-                    match std::mem::replace(&mut self.rows[index], CellRows::Missing) {
-                        CellRows::Live(cached) => cached.streaming.unwrap_or_default(),
-                        _ => Default::default(),
-                    };
-                let lines = streaming.render(style.md, text, width, style.mermaid_mode);
-                (lines, Some(streaming))
-            } else {
-                (render_cell(cell, width, style), None)
-            };
-            let lines: Vec<Arc<str>> = lines.into_iter().map(Arc::from).collect();
-            frame.extend(lines.iter().cloned());
-            row += lines.len();
-            self.rows[index] = CellRows::Live(CachedCellLines {
-                width,
-                key,
-                lines,
-                streaming,
-            });
+            frame.extend(self.live_lines(index).iter().cloned());
         }
         // The renderer holds rows from `held_from` only. A thawed row before
         // that which changed needs a full replay, as a change above the
@@ -440,6 +448,67 @@ impl Transcript {
         }
         self.prefix_in_frame = true;
         frame
+    }
+
+    /// Bring the live rows of a cell up to date.
+    fn render_live(&mut self, index: usize, width: usize, style: &CellStyle<'_>) {
+        let cell = &self.cells[index];
+        let key = style.key(cell);
+        if let CellRows::Live(cached) = &self.rows[index]
+            && cached.width == width
+            && cached.key == key
+        {
+            return;
+        }
+        let (lines, streaming) = if let Cell::AssistantStreaming(text) = cell {
+            let mut streaming = match std::mem::replace(&mut self.rows[index], CellRows::Missing) {
+                CellRows::Live(cached) => cached.streaming.unwrap_or_default(),
+                _ => Default::default(),
+            };
+            let lines = streaming.render(style.md, text, width, style.mermaid_mode);
+            (lines, Some(streaming))
+        } else {
+            (render_cell(cell, width, style), None)
+        };
+        self.rows[index] = CellRows::Live(CachedCellLines {
+            width,
+            key,
+            lines: lines.into_iter().map(Arc::from).collect(),
+            streaming,
+        });
+    }
+
+    fn live_lines(&self, index: usize) -> &[Arc<str>] {
+        match &self.rows[index] {
+            CellRows::Live(cached) => &cached.lines,
+            _ => &[],
+        }
+    }
+
+    /// Freeze the first live cell before any frame has it. Answers false for a cell that must stay
+    /// live: an answer that still grows, or one with a row that the renderer must wrap.
+    fn freeze_first(&mut self, width: usize) -> bool {
+        let fits = |lines: &[Arc<str>]| {
+            lines
+                .iter()
+                .all(|line| line.len() <= width || kiss_tui::text::display_width(line) <= width)
+        };
+        let CellRows::Live(cached) = &self.rows[self.frozen] else {
+            return false;
+        };
+        if cached.streaming.is_some()
+            || !fits(&cached.lines)
+            || (self.frozen == 0 && !fits(&self.head))
+        {
+            return false;
+        }
+        if self.frozen == 0 {
+            self.frozen_rows = self.head.len();
+        }
+        self.frozen_rows += usize::from(self.frozen_rows > 0) + cached.lines.len();
+        self.rows[self.frozen].freeze();
+        self.frozen += 1;
+        true
     }
 
     /// Freeze the cells that the renderer has just written, unchanged and
@@ -486,22 +555,9 @@ impl Transcript {
             return;
         }
         renderer.release_rows(row);
-        for cell_rows in &mut self.rows[self.frozen..end] {
-            let CellRows::Live(cached) = std::mem::replace(cell_rows, CellRows::Missing) else {
-                unreachable!("only live cells freeze");
-            };
-            let mut text = String::with_capacity(cached.lines.iter().map(|line| line.len()).sum());
-            let mut ends = Vec::with_capacity(cached.lines.len());
-            for line in cached.lines {
-                text.push_str(&line);
-                ends.push(u32::try_from(text.len()).expect("a cell has less than 4 GiB of rows"));
-            }
-            *cell_rows = CellRows::Frozen {
-                key: cached.key,
-                text: Packed::new(&text),
-                ends: ends.into_boxed_slice(),
-            };
-        }
+        self.rows[self.frozen..end]
+            .iter_mut()
+            .for_each(CellRows::freeze);
         self.frozen = end;
         self.frozen_rows = row;
     }

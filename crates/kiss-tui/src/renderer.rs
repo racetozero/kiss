@@ -134,6 +134,12 @@ impl DiffRenderer {
         self.base
     }
 
+    /// Whether the next frame, with frozen rows of `epoch`, is written from its first row. Rows that
+    /// no frame had yet can then be among the frozen ones.
+    pub fn replays(&self, epoch: u64) -> bool {
+        self.line_count() == 0 || (self.base > 0 && self.epoch != Some(epoch))
+    }
+
     /// Whether the previous frame, at `width`, wrote `line` at logical `row`
     /// as the same allocation: the row fit the width, had no cursor marker,
     /// and was not wrapped. Only such rows can join a frozen prefix.

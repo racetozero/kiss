@@ -11487,10 +11487,16 @@ mod tests {
                                 text: SavedText::default(),
                             });
                         }
-                        18 => app.cells.replace(vec![
-                            Cell::User(value.clone()),
-                            Cell::AssistantFinal(value.clone()),
-                        ]),
+                        // Another session, short or long.
+                        18 => app.cells.replace(
+                            (0..1 + index % 12)
+                                .map(|at| match at % 3 {
+                                    0 => Cell::User(value.clone()),
+                                    1 => Cell::AssistantStreaming(value.clone()),
+                                    _ => Cell::AssistantFinal(value.clone()),
+                                })
+                                .collect(),
+                        ),
                         _ => {}
                     }
                 }
