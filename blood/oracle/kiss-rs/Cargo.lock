@@ -2161,11 +2161,13 @@ version = "0.0.51"
 dependencies = [
  "anstream",
  "clap",
+ "crossterm",
  "ignore",
  "kiss-agent-ai",
  "kiss-coding",
  "kiss-tui",
  "mimalloc",
+ "rustix",
  "tokio",
  "tokio-util",
 ]

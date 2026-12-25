@@ -9402,7 +9402,6 @@ fn reload_interactive(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser as _;
     use kiss_coding::settings::{CompactionMode, ReasoningEffortMode};
 
     #[test]

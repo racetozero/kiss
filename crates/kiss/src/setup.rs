@@ -390,7 +390,6 @@ pub async fn build_startup(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser as _;
 
     #[test]
     fn changed_pi_provider_defaults_are_preferred() {

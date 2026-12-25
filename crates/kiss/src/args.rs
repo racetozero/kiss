@@ -1,520 +1,419 @@
-//! CLI argument parsing.
+//! The command line of kiss: what a parse gives, as types. The table in
+//! [`table`] says which arguments there are and what each one means.
 
-use clap::{Parser, Subcommand, ValueEnum};
+mod error;
+mod help;
+mod parser;
+mod style;
+// One line for each argument.
+#[rustfmt::skip]
+mod table;
+mod terminal;
 
-/// Accept provider IDs that Pi renamed, such as `azure-openai-responses`.
-fn provider_id(value: &str) -> Result<String, std::convert::Infallible> {
-    Ok(kiss_ai::registry::canonical_provider_id(value).to_owned())
-}
+pub use parser::Stop;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+use kiss_ai::provider_config::ProviderApi;
+use kiss_ai::registry::canonical_provider_id;
+use parser::Matches;
+use std::ffi::OsString;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum McpScope {
     User,
     Project,
 }
 
-#[derive(Debug, Clone, clap::Args)]
+#[derive(Debug, Clone)]
 pub struct McpServerArgs {
-    /// Streamable HTTP endpoint.
-    #[arg(long, conflicts_with = "stdio")]
     pub url: Option<String>,
-
-    /// Environment value for a stdio server. Repeat as KEY=VALUE.
-    #[arg(long = "env", value_name = "KEY=VALUE")]
     pub env: Vec<String>,
-
-    /// HTTP header. Repeat as KEY=VALUE.
-    #[arg(long = "header", value_name = "KEY=VALUE")]
     pub headers: Vec<String>,
-
-    /// Working directory for a stdio server.
-    #[arg(long)]
     pub cwd: Option<String>,
-
-    /// One line that tells the model what the server is for.
-    #[arg(long)]
     pub description: Option<String>,
-
-    /// HTTP authentication mode: oauth, bearer, or none.
-    #[arg(long, value_name = "MODE", conflicts_with = "auth_provider")]
     pub auth: Option<String>,
-
-    /// Send the token of this KISS provider login, such as radius. User scope only.
-    #[arg(long, value_name = "PROVIDER", value_parser = provider_id)]
     pub auth_provider: Option<String>,
-
-    /// Bearer token value. Environment expansion uses ${NAME}.
-    #[arg(long, value_name = "TOKEN", conflicts_with = "bearer_token_env")]
     pub bearer_token: Option<String>,
-
-    /// Environment variable that contains a bearer token.
-    #[arg(long, value_name = "NAME")]
     pub bearer_token_env: Option<String>,
-
-    /// OAuth scopes, separated by spaces.
-    #[arg(long, value_name = "SCOPES")]
     pub oauth_scope: Option<String>,
-
-    /// Preregistered OAuth client ID.
-    #[arg(long)]
     pub client_id: Option<String>,
-
-    /// OAuth client secret.
-    #[arg(long)]
     pub client_secret: Option<String>,
-
-    /// Use the OAuth client_credentials grant.
-    #[arg(long)]
     pub client_credentials: bool,
-
-    /// OAuth callback URI.
-    #[arg(long)]
     pub redirect_uri: Option<String>,
-
-    /// client_name for OAuth dynamic client registration.
-    #[arg(long, value_name = "NAME")]
     pub oauth_client_name: Option<String>,
-
-    /// Authorization server metadata URL to use instead of discovery.
-    #[arg(long, value_name = "URL")]
     pub auth_server_metadata_url: Option<String>,
-
-    /// Identify KISS with this Client ID Metadata Document (https URL)
-    /// instead of dynamic client registration.
-    #[arg(long, value_name = "URL")]
     pub client_metadata_url: Option<String>,
-
-    /// OAuth client registration: auto (the default), dcr, or cimd.
-    #[arg(long, value_name = "MODE", value_parser = ["auto", "dcr", "cimd"])]
     pub oauth_client_registration: Option<String>,
-
-    /// Request timeout in milliseconds.
-    #[arg(long)]
     pub timeout_ms: Option<u64>,
-
-    /// Stdio command and arguments. Put these after `--`.
-    #[arg(last = true, value_name = "COMMAND", conflicts_with = "url")]
     pub stdio: Vec<String>,
 }
 
-#[derive(Debug, Clone, Subcommand)]
+#[derive(Debug, Clone)]
 pub enum McpCommand {
-    /// List configured MCP servers.
     List {
-        #[arg(long)]
         json: bool,
     },
-
-    /// Show one MCP server without secrets.
     Get {
         name: String,
-        #[arg(long)]
         json: bool,
     },
-
-    /// Add an MCP server.
     Add {
         name: String,
-        #[arg(long, value_enum, default_value = "user")]
         scope: McpScope,
-        #[command(flatten)]
         server: Box<McpServerArgs>,
     },
-
-    /// Update an MCP server.
     Update {
         name: String,
-        #[arg(long, value_enum, default_value = "user")]
         scope: McpScope,
-        #[command(flatten)]
         server: Box<McpServerArgs>,
     },
-
-    /// Remove an MCP server from one scope.
     Remove {
         name: String,
-        #[arg(long, value_enum, default_value = "user")]
         scope: McpScope,
     },
-
-    /// Enable an MCP server.
     Enable {
         name: String,
-        #[arg(long, value_enum, default_value = "user")]
         scope: McpScope,
     },
-
-    /// Disable an MCP server.
     Disable {
         name: String,
-        #[arg(long, value_enum, default_value = "user")]
         scope: McpScope,
     },
-
-    /// Sign in to an OAuth MCP server.
     Login {
         name: String,
-        /// Print the URL and accept a pasted redirect URL.
-        #[arg(long)]
         no_browser: bool,
     },
-
-    /// Remove saved OAuth credentials for an MCP server.
-    Logout { name: String },
-
-    /// Connect to a server and list its capabilities.
-    Test { name: String },
+    Logout {
+        name: String,
+    },
+    Test {
+        name: String,
+    },
 }
 
-#[derive(Debug, Clone, Subcommand)]
+#[derive(Debug, Clone)]
 pub enum ProviderCommand {
-    /// List custom providers.
     List {
-        #[arg(long)]
         json: bool,
     },
-
-    /// Add or replace a custom OpenAI-compatible provider.
     Add {
-        /// Provider ID used in provider/model selectors.
         id: String,
-
-        /// Root API URL, without an inferred `/v1` suffix.
-        #[arg(long)]
         base_url: String,
-
-        /// API wire format: chat-completions, responses, or codex.
-        #[arg(long)]
-        api: kiss_ai::provider_config::ProviderApi,
-
-        /// Model ID served by this provider.
-        #[arg(long)]
+        api: ProviderApi,
         model: String,
-
-        /// Provider display name.
-        #[arg(long)]
         name: Option<String>,
-
-        /// Model display name.
-        #[arg(long)]
         model_name: Option<String>,
-
-        /// Environment variable that contains the provider API key.
-        #[arg(long, conflicts_with = "auth_provider")]
         api_key_env: Option<String>,
-
-        /// Existing provider whose saved credentials authenticate this provider.
-        #[arg(long, value_parser = provider_id)]
         auth_provider: Option<String>,
-
-        /// Use a placeholder key for a server that needs no client authentication.
-        #[arg(long, conflicts_with_all = ["api_key_env", "auth_provider"])]
         no_auth: bool,
-
-        /// HTTP header. Repeat as KEY=VALUE.
-        #[arg(long = "header", value_name = "KEY=VALUE")]
         headers: Vec<String>,
-
-        /// Mark this model as a reasoning model.
-        #[arg(long)]
         reasoning: bool,
-
-        /// Model context window.
-        #[arg(long, default_value_t = 128_000)]
         context_window: u64,
-
-        /// Maximum output tokens.
-        #[arg(long, default_value_t = 16_384)]
         max_tokens: u64,
     },
-
-    /// Remove a custom provider.
-    Remove { id: String },
+    Remove {
+        id: String,
+    },
 }
 
-#[derive(Debug, Clone, Subcommand)]
+#[derive(Debug, Clone)]
 pub enum Command {
-    /// Serve KISS as an Agent Client Protocol agent over standard I/O.
     Acp,
-
-    /// Show historical provider KV-cache rates.
     CacheUsage {
-        /// Limit the report to a session ID prefix or JSONL file path.
-        #[arg(long, value_name = "ID_OR_FILE")]
         session: Option<String>,
-
-        /// Limit the report to one provider ID.
-        #[arg(long)]
         provider: Option<String>,
     },
-
-    /// Diagnose local health and provider network access.
     Doctor {
-        /// Show one connectivity row for each provider.
-        #[arg(long)]
         summary: bool,
     },
-
-    /// Update KISS to the latest GitHub release.
     Update,
-
-    /// Configure and use Model Context Protocol servers.
     Mcp {
-        #[command(subcommand)]
         command: McpCommand,
     },
-
-    /// Configure OpenAI-compatible model providers.
     Provider {
-        #[command(subcommand)]
         command: ProviderCommand,
     },
-
-    /// Save credentials for a provider.
     Login {
-        /// Provider ID. OpenAI Codex uses ChatGPT subscription login.
-        #[arg(default_value = "openai-codex", value_parser = provider_id)]
         provider: String,
-
-        /// Use a headless flow. Cursor prints a sign-in link; OpenAI Codex uses a device code.
-        #[arg(
-            long = "device-auth",
-            alias = "device-code",
-            visible_alias = "no-browser",
-            conflicts_with = "browser"
-        )]
         device_auth: bool,
-
-        /// Use browser login. This is the OAuth default.
-        #[arg(long)]
+        #[expect(
+            dead_code,
+            reason = "a browser is the default; the flag only excludes others"
+        )]
         browser: bool,
-
-        /// Store this API key without an interactive prompt.
-        #[arg(long, value_name = "KEY")]
         api_key: Option<String>,
-
-        /// Account or workspace URL for a gateway provider.
-        #[arg(long, value_name = "URL", conflicts_with_all = ["browser", "device_auth", "entra_id"])]
         base_url: Option<String>,
-
-        /// Use the Microsoft Entra default credential chain (Azure OpenAI).
-        #[arg(long = "entra-id", conflicts_with_all = ["api_key", "browser", "device_auth"])]
         entra_id: bool,
-
-        /// Add this login as another account in the provider's pool instead
-        /// of replacing the saved one. KISS switches to the next pooled
-        /// account when the active one is rate limited.
-        #[arg(long = "add-account", conflicts_with = "entra_id")]
         add_account: bool,
-
-        /// Label for the added account (default: "account N").
-        #[arg(long = "account-label", value_name = "LABEL", requires = "add_account")]
         account_label: Option<String>,
     },
-
-    /// Remove saved credentials for a provider.
     Logout {
-        #[arg(default_value = "openai-codex", value_parser = provider_id)]
         provider: String,
     },
-
-    /// Show credential sources without showing secrets.
     Auth {
-        /// `import`, or a provider to show. By default, show all Pi providers.
-        /// `kiss auth login <provider>` and `kiss auth logout <provider>` are
-        /// `kiss login` and `kiss logout`.
         action_or_provider: Option<String>,
-
-        /// Provider to import when the first argument is `import`.
-        #[arg(value_parser = provider_id)]
         provider: Option<String>,
-
-        /// Import without an interactive confirmation.
-        #[arg(long, short = 'y')]
         yes: bool,
     },
 }
 
-#[derive(Debug, Clone, Parser)]
-#[command(
-    name = "kiss",
-    version,
-    about = "kiss: a fast, minimal terminal coding agent",
-    disable_help_subcommand = true
-)]
+#[derive(Debug, Clone)]
 pub struct Args {
-    #[command(subcommand)]
     pub command: Option<Command>,
-
-    /// Messages and @file attachments.
-    #[arg(value_name = "MESSAGES")]
     pub messages: Vec<String>,
-
-    /// Print response and exit (non-interactive).
-    #[arg(short = 'p', long)]
     pub print: bool,
-
-    /// Output mode: `json` emits one event per line. `rpc` also accepts
-    /// commands as JSON lines on stdin (see docs/rpc.md).
-    #[arg(long, value_name = "MODE")]
     pub mode: Option<String>,
-
-    /// Serve `--mode rpc` over WebSocket on this address instead of stdin and
-    /// stdout, for example 127.0.0.1:9944. Browser clients need this.
-    #[arg(long, value_name = "ADDR")]
     pub rpc_listen: Option<String>,
-
-    /// Export a session file to HTML: --export <in> [out]
-    #[arg(long, num_args = 1..=2, value_name = "FILE")]
     pub export: Option<Vec<String>>,
-
-    // --- model options ---
-    /// Provider to search for --model, such as anthropic, openai, or google.
-    /// Requires --model.
-    #[arg(long, requires = "model", value_parser = provider_id)]
     pub provider: Option<String>,
-
-    /// Model pattern or id. Supports provider/id and :<thinking> suffix.
-    #[arg(long)]
     pub model: Option<String>,
-
-    /// API key override for the selected provider.
-    #[arg(long)]
     pub api_key: Option<String>,
-
-    /// Thinking level: off, minimal, low, medium, high, xhigh, max.
-    #[arg(long)]
     pub thinking: Option<String>,
-
-    /// Comma-separated patterns for Ctrl+P model cycling.
-    #[arg(long)]
     pub models: Option<String>,
-
-    /// List available models, optionally filtered.
-    #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "SEARCH")]
     pub list_models: Option<String>,
-
-    // --- session options ---
-    /// Continue most recent session.
-    #[arg(short = 'c', long = "continue")]
     pub continue_recent: bool,
-
-    /// Browse and select a session.
-    #[arg(short = 'r', long)]
+    #[expect(dead_code, reason = "kiss accepts the flag but does nothing with it")]
     pub resume: bool,
-
-    /// Use a specific session file or partial session id.
-    #[arg(long)]
     pub session: Option<String>,
-
-    /// Fork a session file or partial id into a new session.
-    #[arg(long)]
     pub fork: Option<String>,
-
-    /// Custom session storage directory.
-    #[arg(long)]
     pub session_dir: Option<String>,
-
-    /// Ephemeral mode. Do not save the session.
-    #[arg(long)]
     pub no_session: bool,
-
-    /// Let the model edit its live conversation through a context file (experimental).
-    #[arg(long)]
     pub experimental_context_file: bool,
-
-    /// Set session display name at startup.
-    #[arg(short = 'n', long)]
     pub name: Option<String>,
-
-    // --- tool options ---
-    /// Allowlist tools (comma separated). `*` matches any characters.
-    /// `+name` and `-name` entries change the default tools instead.
-    /// The MCP tool stays on unless an entry names it.
-    #[arg(short = 't', long)]
     pub tools: Option<String>,
-
-    /// Disable tools (comma separated). `*` matches any characters.
-    #[arg(long = "exclude-tools", short_alias = 'x')]
     pub exclude_tools: Option<String>,
-
-    /// Disable all tools.
-    #[arg(long = "no-tools")]
     pub no_tools: bool,
-
-    /// Disable MCP servers for this run.
-    #[arg(long = "no-mcp")]
     pub no_mcp: bool,
-
-    // --- resource options ---
-    /// Load a skill file or directory (repeatable).
-    #[arg(long = "skill")]
     pub skills: Vec<String>,
-
-    /// Disable skill discovery.
-    #[arg(long)]
     pub no_skills: bool,
-
-    /// Load a prompt template (repeatable).
-    #[arg(long = "prompt-template")]
     pub prompt_templates: Vec<String>,
-
-    /// Disable prompt template discovery.
-    #[arg(long)]
     pub no_prompt_templates: bool,
-
-    /// Load a theme file (repeatable).
-    #[arg(long = "theme")]
     pub themes: Vec<String>,
-
-    /// Disable theme discovery.
-    #[arg(long)]
     pub no_themes: bool,
-
-    /// Disable AGENTS.md / CLAUDE.md discovery.
-    #[arg(long = "no-context-files", short_alias = 'C')]
     pub no_context_files: bool,
-
-    // --- system prompt ---
-    /// Replace the default system prompt.
-    #[arg(long)]
     pub system_prompt: Option<String>,
-
-    /// Append to the system prompt.
-    #[arg(long)]
     pub append_system_prompt: Option<String>,
-
-    // --- trust ---
-    /// Trust project-local files for this run.
-    #[arg(short = 'a', long)]
     pub approve: bool,
-
-    /// Ignore project-local files for this run.
-    #[arg(long = "no-approve")]
     pub no_approve: bool,
-
-    /// Force verbose startup output.
-    #[arg(long)]
+    #[expect(dead_code, reason = "kiss accepts the flag but does nothing with it")]
     pub verbose: bool,
+}
+
+impl From<Matches> for Args {
+    fn from(mut given: Matches) -> Self {
+        Self {
+            command: given
+                .command
+                .take()
+                .map(|(name, given)| command(name, *given)),
+            messages: given.all("MESSAGES"),
+            print: given.has("print"),
+            mode: given.one("mode"),
+            rpc_listen: given.one("rpc-listen"),
+            export: given.has("export").then(|| given.all("export")),
+            provider: provider_id(given.one("provider")),
+            model: given.one("model"),
+            api_key: given.one("api-key"),
+            thinking: given.one("thinking"),
+            models: given.one("models"),
+            list_models: given.one("list-models"),
+            continue_recent: given.has("continue"),
+            resume: given.has("resume"),
+            session: given.one("session"),
+            fork: given.one("fork"),
+            session_dir: given.one("session-dir"),
+            no_session: given.has("no-session"),
+            experimental_context_file: given.has("experimental-context-file"),
+            name: given.one("name"),
+            tools: given.one("tools"),
+            exclude_tools: given.one("exclude-tools"),
+            no_tools: given.has("no-tools"),
+            no_mcp: given.has("no-mcp"),
+            skills: given.all("skill"),
+            no_skills: given.has("no-skills"),
+            prompt_templates: given.all("prompt-template"),
+            no_prompt_templates: given.has("no-prompt-templates"),
+            themes: given.all("theme"),
+            no_themes: given.has("no-themes"),
+            no_context_files: given.has("no-context-files"),
+            system_prompt: given.one("system-prompt"),
+            append_system_prompt: given.one("append-system-prompt"),
+            approve: given.has("approve"),
+            no_approve: given.has("no-approve"),
+            verbose: given.has("verbose"),
+        }
+    }
+}
+
+fn command(name: &str, mut given: Matches) -> Command {
+    match name {
+        "acp" => Command::Acp,
+        "cache-usage" => Command::CacheUsage {
+            session: given.one("session"),
+            provider: given.one("provider"),
+        },
+        "doctor" => Command::Doctor {
+            summary: given.has("summary"),
+        },
+        "update" => Command::Update,
+        "mcp" => Command::Mcp {
+            command: mcp_command(given),
+        },
+        "provider" => Command::Provider {
+            command: provider_command(given),
+        },
+        "login" => Command::Login {
+            provider: canonical_provider_id(&given.need("PROVIDER")).to_owned(),
+            device_auth: given.has("device-auth"),
+            browser: given.has("browser"),
+            api_key: given.one("api-key"),
+            base_url: given.one("base-url"),
+            entra_id: given.has("entra-id"),
+            add_account: given.has("add-account"),
+            account_label: given.one("account-label"),
+        },
+        "logout" => Command::Logout {
+            provider: canonical_provider_id(&given.need("PROVIDER")).to_owned(),
+        },
+        "auth" => Command::Auth {
+            action_or_provider: given.one("ACTION_OR_PROVIDER"),
+            provider: provider_id(given.one("PROVIDER")),
+            yes: given.has("yes"),
+        },
+        _ => unreachable!("the table has a command {name} that has no type"),
+    }
+}
+
+fn mcp_command(mut given: Matches) -> McpCommand {
+    let Some((command, mut given)) = given.command.take() else {
+        unreachable!("the parser needs a command after `kiss mcp`")
+    };
+    if command == "list" {
+        return McpCommand::List {
+            json: given.has("json"),
+        };
+    }
+    let name = given.need("NAME");
+    let scope = match given.one("scope").as_deref() {
+        Some("project") => McpScope::Project,
+        _ => McpScope::User,
+    };
+    match command {
+        "get" => McpCommand::Get {
+            name,
+            json: given.has("json"),
+        },
+        "add" => McpCommand::Add {
+            name,
+            scope,
+            server: Box::new((*given).into()),
+        },
+        "update" => McpCommand::Update {
+            name,
+            scope,
+            server: Box::new((*given).into()),
+        },
+        "remove" => McpCommand::Remove { name, scope },
+        "enable" => McpCommand::Enable { name, scope },
+        "disable" => McpCommand::Disable { name, scope },
+        "login" => McpCommand::Login {
+            name,
+            no_browser: given.has("no-browser"),
+        },
+        "logout" => McpCommand::Logout { name },
+        "test" => McpCommand::Test { name },
+        _ => unreachable!("the table has a command mcp {command} that has no type"),
+    }
+}
+
+impl From<Matches> for McpServerArgs {
+    fn from(mut given: Matches) -> Self {
+        Self {
+            url: given.one("url"),
+            env: given.all("env"),
+            headers: given.all("header"),
+            cwd: given.one("cwd"),
+            description: given.one("description"),
+            auth: given.one("auth"),
+            auth_provider: provider_id(given.one("auth-provider")),
+            bearer_token: given.one("bearer-token"),
+            bearer_token_env: given.one("bearer-token-env"),
+            oauth_scope: given.one("oauth-scope"),
+            client_id: given.one("client-id"),
+            client_secret: given.one("client-secret"),
+            client_credentials: given.has("client-credentials"),
+            redirect_uri: given.one("redirect-uri"),
+            oauth_client_name: given.one("oauth-client-name"),
+            auth_server_metadata_url: given.one("auth-server-metadata-url"),
+            client_metadata_url: given.one("client-metadata-url"),
+            oauth_client_registration: given.one("oauth-client-registration"),
+            timeout_ms: given.one("timeout-ms").map(checked),
+            stdio: given.all("COMMAND"),
+        }
+    }
+}
+
+fn provider_command(mut given: Matches) -> ProviderCommand {
+    let Some((command, mut given)) = given.command.take() else {
+        unreachable!("the parser needs a command after `kiss provider`")
+    };
+    match command {
+        "list" => ProviderCommand::List {
+            json: given.has("json"),
+        },
+        "add" => ProviderCommand::Add {
+            id: given.need("ID"),
+            base_url: given.need("base-url"),
+            api: checked(given.need("api")),
+            model: given.need("model"),
+            name: given.one("name"),
+            model_name: given.one("model-name"),
+            api_key_env: given.one("api-key-env"),
+            auth_provider: provider_id(given.one("auth-provider")),
+            no_auth: given.has("no-auth"),
+            headers: given.all("header"),
+            reasoning: given.has("reasoning"),
+            context_window: checked(given.need("context-window")),
+            max_tokens: checked(given.need("max-tokens")),
+        },
+        "remove" => ProviderCommand::Remove {
+            id: given.need("ID"),
+        },
+        _ => unreachable!("the table has a command provider {command} that has no type"),
+    }
+}
+
+/// Accepts provider IDs that Pi renamed, such as `azure-openai-responses`.
+fn provider_id(given: Option<String>) -> Option<String> {
+    given.map(|id| canonical_provider_id(&id).to_owned())
+}
+
+/// The value of a text that the parser has checked.
+fn checked<T: std::str::FromStr<Err: std::fmt::Debug>>(text: String) -> T {
+    text.parse().expect("the table checks this value")
 }
 
 impl Args {
     /// Parse the command line. `kiss auth login …` and `kiss auth logout …`
     /// mean `kiss login …` and `kiss logout …`, as in Pi.
-    pub fn try_parse_cli<I, T>(argv: I) -> Result<Self, clap::Error>
+    pub fn try_parse_cli<I, T>(argv: I) -> Result<Self, Stop>
     where
         I: IntoIterator<Item = T>,
-        T: Into<std::ffi::OsString>,
+        T: Into<OsString>,
     {
-        let mut argv: Vec<std::ffi::OsString> = argv.into_iter().map(Into::into).collect();
-        if argv.get(1).is_some_and(|arg| arg == "auth")
-            && argv
-                .get(2)
-                .is_some_and(|arg| arg == "login" || arg == "logout")
+        let mut argv: Vec<OsString> = argv.into_iter().map(Into::into).collect();
+        if let [_, auth, action, ..] = argv.as_slice()
+            && auth == "auth"
+            && (action == "login" || action == "logout")
         {
             argv.remove(1);
         }
-        Self::try_parse_from(argv)
+        parser::parse(&table::KISS, argv).map(Self::from)
+    }
+
+    /// Parses a command line that a test knows to be right.
+    #[cfg(test)]
+    pub fn parse_from<const N: usize>(argv: [&str; N]) -> Self {
+        Self::try_parse_cli(argv).expect("a valid command line")
     }
 
     /// The per-run trust choice: `--approve` wins over `--no-approve`, and
@@ -551,10 +450,23 @@ impl Args {
 mod tests {
     use super::*;
 
+    fn parse<const N: usize>(argv: [&str; N]) -> Result<Args, Stop> {
+        Args::try_parse_cli(argv)
+    }
+
+    /// The text for `argv` without styles, as [`Stop::print`] writes it.
+    fn answer<const N: usize>(argv: [&str; N], width: usize) -> (String, i32, bool) {
+        let stop = parse(argv).unwrap_err();
+        (
+            style::plain(&stop.render(width)),
+            stop.exit_code(),
+            stop.is_error(),
+        )
+    }
+
     #[test]
     fn parses_codex_device_login() {
-        let args =
-            Args::try_parse_from(["kiss", "login", "openai-codex", "--device-code"]).unwrap();
+        let args = parse(["kiss", "login", "openai-codex", "--device-code"]).unwrap();
         assert!(matches!(
             args.command,
             Some(Command::Login {
@@ -567,7 +479,7 @@ mod tests {
 
     #[test]
     fn parses_add_account_login() {
-        let args = Args::try_parse_from([
+        let args = parse([
             "kiss",
             "login",
             "openai-codex",
@@ -581,25 +493,22 @@ mod tests {
             Some(Command::Login { provider, add_account: true, account_label: Some(label), .. })
                 if provider == "openai-codex" && label == "work"
         ));
-        assert!(
-            Args::try_parse_from(["kiss", "login", "anthropic", "--account-label", "x"]).is_err()
-        );
+        assert!(parse(["kiss", "login", "anthropic", "--account-label", "x"]).is_err());
     }
 
     #[test]
     fn auth_login_and_logout_are_login_and_logout() {
-        let args =
-            Args::try_parse_cli(["kiss", "auth", "login", "radius", "--no-browser"]).unwrap();
+        let args = parse(["kiss", "auth", "login", "radius", "--no-browser"]).unwrap();
         assert!(matches!(
             args.command,
             Some(Command::Login { provider, device_auth: true, .. }) if provider == "radius"
         ));
-        let args = Args::try_parse_cli(["kiss", "auth", "logout", "openrouter"]).unwrap();
+        let args = parse(["kiss", "auth", "logout", "openrouter"]).unwrap();
         assert!(matches!(
             args.command,
             Some(Command::Logout { provider }) if provider == "openrouter"
         ));
-        let args = Args::try_parse_cli(["kiss", "auth", "anthropic"]).unwrap();
+        let args = parse(["kiss", "auth", "anthropic"]).unwrap();
         assert!(matches!(
             args.command,
             Some(Command::Auth { action_or_provider: Some(provider), .. }) if provider == "anthropic"
@@ -608,7 +517,7 @@ mod tests {
 
     #[test]
     fn parses_cursor_login_without_a_browser() {
-        let args = Args::try_parse_from(["kiss", "login", "cursor", "--no-browser"]).unwrap();
+        let args = parse(["kiss", "login", "cursor", "--no-browser"]).unwrap();
         assert!(
             matches!(args.command, Some(Command::Login { provider, device_auth: true, .. }) if provider == "cursor")
         );
@@ -616,7 +525,7 @@ mod tests {
 
     #[test]
     fn parses_gateway_login_url() {
-        let args = Args::try_parse_from([
+        let args = parse([
             "kiss",
             "login",
             "snowflake-cortex",
@@ -641,13 +550,13 @@ mod tests {
 
     #[test]
     fn parses_update_command() {
-        let args = Args::try_parse_from(["kiss", "update"]).unwrap();
+        let args = parse(["kiss", "update"]).unwrap();
         assert!(matches!(args.command, Some(Command::Update)));
     }
 
     #[test]
     fn parses_experimental_context_file() {
-        let args = Args::try_parse_from([
+        let args = parse([
             "kiss",
             "--experimental-context-file",
             "--no-session",
@@ -658,16 +567,12 @@ mod tests {
         assert!(args.experimental_context_file);
         assert!(args.no_session);
         assert_eq!(args.messages, ["test"]);
-        assert!(
-            !Args::try_parse_from(["kiss"])
-                .unwrap()
-                .experimental_context_file
-        );
+        assert!(!parse(["kiss"]).unwrap().experimental_context_file);
     }
 
     #[test]
     fn parses_cache_usage_filters() {
-        let args = Args::try_parse_from([
+        let args = parse([
             "kiss",
             "cache-usage",
             "--session",
@@ -687,7 +592,7 @@ mod tests {
 
     #[test]
     fn parses_doctor_summary() {
-        let args = Args::try_parse_from(["kiss", "doctor", "--summary"]).unwrap();
+        let args = parse(["kiss", "doctor", "--summary"]).unwrap();
         assert!(matches!(
             args.command,
             Some(Command::Doctor { summary: true })
@@ -696,14 +601,14 @@ mod tests {
 
     #[test]
     fn keeps_prompt_arguments() {
-        let args = Args::try_parse_from(["kiss", "fix", "the", "tests"]).unwrap();
+        let args = parse(["kiss", "fix", "the", "tests"]).unwrap();
         assert_eq!(args.messages, ["fix", "the", "tests"]);
         assert!(args.command.is_none());
     }
 
     #[test]
     fn parses_external_auth_import() {
-        let args = Args::try_parse_from(["kiss", "auth", "import", "anthropic", "--yes"]).unwrap();
+        let args = parse(["kiss", "auth", "import", "anthropic", "--yes"]).unwrap();
         assert!(matches!(
             args.command,
             Some(Command::Auth {
@@ -716,8 +621,7 @@ mod tests {
 
     #[test]
     fn end_of_options_keeps_flag_shaped_prompt_text() {
-        let args =
-            Args::try_parse_from(["kiss", "--print", "--", "--provider", "openai", "-c"]).unwrap();
+        let args = parse(["kiss", "--print", "--", "--provider", "openai", "-c"]).unwrap();
         assert!(args.print);
         assert_eq!(args.provider, None);
         assert!(!args.continue_recent);
@@ -726,7 +630,7 @@ mod tests {
 
     #[test]
     fn parses_mcp_crud_and_headless_login() {
-        let add = Args::try_parse_from([
+        let add = parse([
             "kiss",
             "mcp",
             "add",
@@ -749,7 +653,7 @@ mod tests {
             }) if name == "demo" && server.stdio == ["demo-server", "--stdio"]
         ));
 
-        let login = Args::try_parse_from(["kiss", "mcp", "login", "demo", "--no-browser"]).unwrap();
+        let login = parse(["kiss", "mcp", "login", "demo", "--no-browser"]).unwrap();
         assert!(matches!(
             login.command,
             Some(Command::Mcp {
@@ -763,7 +667,7 @@ mod tests {
 
     #[test]
     fn old_azure_provider_id_means_azure() {
-        let args = Args::try_parse_from([
+        let args = parse([
             "kiss",
             "--provider",
             "azure-openai-responses",
@@ -773,7 +677,7 @@ mod tests {
         .unwrap();
         assert_eq!(args.provider.as_deref(), Some("azure"));
         for command in ["login", "logout"] {
-            let args = Args::try_parse_from(["kiss", command, "azure-openai-responses"]).unwrap();
+            let args = parse(["kiss", command, "azure-openai-responses"]).unwrap();
             assert!(matches!(
                 args.command,
                 Some(Command::Login { provider, .. } | Command::Logout { provider })
@@ -784,7 +688,7 @@ mod tests {
 
     #[test]
     fn parses_custom_codex_provider() {
-        let args = Args::try_parse_from([
+        let args = parse([
             "kiss",
             "provider",
             "add",
@@ -809,5 +713,67 @@ mod tests {
                 }
             }) if id == "codex-lb"
         ));
+    }
+
+    #[test]
+    fn approve_wins_and_comma_lists_drop_empty_entries() {
+        let trust = |argv| {
+            Args::try_parse_cli::<[&str; 3], _>(argv)
+                .unwrap()
+                .trust_override()
+        };
+        assert_eq!(trust(["kiss", "--approve", "--no-approve"]), Some(true));
+        assert_eq!(trust(["kiss", "-p", "--no-approve"]), Some(false));
+        assert_eq!(trust(["kiss", "-p", "x"]), None);
+        assert_eq!(Args::split_csv(&Some(" a, ,b ,".into())), ["a", "b"]);
+        assert!(Args::split_csv(&None).is_empty());
+    }
+
+    #[test]
+    fn an_error_goes_to_standard_error_and_help_to_standard_output() {
+        let (text, code, is_error) = answer(["kiss", "--verison"], 100);
+        assert!(text.starts_with(
+            "error: unexpected argument '--verison' found\n\n  tip: a similar argument exists: '--version'\n"
+        ));
+        assert_eq!((code, is_error), (2, true));
+        let (text, code, is_error) = answer(["kiss", "mcp", "remove", "-h"], 100);
+        assert_eq!(
+            text,
+            "Remove an MCP server from one scope
+
+Usage: kiss mcp remove [OPTIONS] <NAME>
+
+Arguments:
+  <NAME>  
+
+Options:
+      --scope <SCOPE>  [default: user] [possible values: user, project]
+  -h, --help           Print help
+"
+        );
+        assert_eq!((code, is_error), (0, false));
+        let (text, code, is_error) = answer(["kiss", "mcp"], 100);
+        assert!(text.contains("Usage: kiss mcp <COMMAND>"));
+        assert_eq!((code, is_error), (2, true));
+        let (text, code, _) = answer(["kiss", "--version"], 100);
+        assert_eq!(
+            (text, code),
+            (concat!("kiss ", env!("CARGO_PKG_VERSION"), "\n").into(), 0)
+        );
+    }
+
+    /// Every id that an argument names must belong to an argument.
+    #[test]
+    fn the_table_names_arguments_that_exist() {
+        fn check(command: &parser::Command) {
+            for arg in command.args() {
+                let requires = [arg.requires].into_iter().filter(|id| !id.is_empty());
+                for id in arg.conflicts.iter().copied().chain(requires) {
+                    assert!(command.find(id).is_some(), "{} names {id}", arg.id());
+                }
+            }
+            command.commands.iter().for_each(check);
+        }
+        check(&table::KISS);
     }
 }

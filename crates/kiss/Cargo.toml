@@ -26,7 +26,6 @@ jiff = { workspace = true, features = [
   "tzdb-bundle-platform",
   "tzdb-zoneinfo",
 ] }
-clap.workspace = true
 crossterm.workspace = true
 dirs.workspace = true
 futures.workspace = true
@@ -55,6 +54,9 @@ tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 url.workspace = true
 xxhash-rust.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix.workspace = true
 
 [dev-dependencies]
 kiss-bench.workspace = true

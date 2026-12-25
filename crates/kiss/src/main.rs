@@ -44,10 +44,9 @@ fn main() -> ExitCode {
     terminal_hosts::take_program_resume_token();
     let args = match Args::try_parse_cli(std::env::args_os()) {
         Ok(args) => args,
-        Err(err) => {
-            // clap prints `--help` and `--version` on stdout, errors on stderr.
-            let _ = err.print();
-            return exit_code(err.exit_code());
+        Err(stop) => {
+            stop.print();
+            return exit_code(stop.exit_code());
         }
     };
     // Every mode resolves paths from the working directory.
