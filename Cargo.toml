@@ -46,11 +46,9 @@ catalog_package = "@earendil-works/pi-ai@1.11.0"
 [workspace.dependencies]
 anyhow = "1"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
-agent-client-protocol = { version = "5.6.1", features = ["stdio"] }
 async-trait = "0.1"
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
 base64 = "0.22"
-clap = { version = "4", features = ["derive", "wrap_help"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 dirs = "7"
 fs2 = "0.4"
@@ -100,12 +98,12 @@ regex-automata = { version = "0.4", default-features = false, features = [
 ] }
 regex-syntax = "0.8"
 rpassword = "7"
+rustix = { version = "1", default-features = false, features = ["std", "stdio", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 webpki-root-certs = "1"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
 self-replace = "1"
 sha2 = "0.11"
 similar = "3"

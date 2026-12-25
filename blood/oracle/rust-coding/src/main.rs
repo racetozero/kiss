@@ -50,6 +50,11 @@ mod decision {
         }
     }
 }
+#[path = "../../../../crates/kiss-coding/src"]
+mod sources {
+    pub mod frontmatter;
+}
+use sources::frontmatter;
 #[allow(dead_code)]
 mod skills {
     include!(concat!(env!("OUT_DIR"), "/skills.rs"));

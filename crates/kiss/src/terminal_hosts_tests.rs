@@ -1,5 +1,4 @@
 use super::*;
-use clap::Parser;
 use kiss_tui::BlockedKind;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;

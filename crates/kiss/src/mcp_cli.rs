@@ -388,7 +388,6 @@ mod tests {
 
     #[test]
     fn http_flags_set_description_oauth_options_and_provider_auth() {
-        use clap::Parser as _;
         let parse = |extra: &[&str]| {
             let mut argv = vec![
                 "kiss",
@@ -399,7 +398,7 @@ mod tests {
                 "https://mcp.example.com",
             ];
             argv.extend_from_slice(extra);
-            match crate::args::Args::try_parse_from(argv).unwrap().command {
+            match crate::args::Args::try_parse_cli(argv).unwrap().command {
                 Some(crate::args::Command::Mcp {
                     command: McpCommand::Add { server, .. },
                 }) => new_server(&server).unwrap(),

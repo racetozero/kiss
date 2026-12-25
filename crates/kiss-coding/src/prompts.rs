@@ -1,7 +1,8 @@
 //! Prompt templates: Markdown files whose name becomes a `/command`, with
 //! positional-argument expansion.
 
-use crate::skills::{parse_frontmatter, split_frontmatter};
+use crate::frontmatter::parse_frontmatter;
+use crate::skills::split_frontmatter;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq)]

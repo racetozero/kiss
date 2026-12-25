@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::frontmatter::{Frontmatter, parse_frontmatter};
 use anyhow::{Context, Result};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,52 +90,6 @@ pub fn expand_invocation(invocation: &SkillInvocation, skills: &[Skill]) -> Resu
     output.push_str(&invocation.request);
     output.push_str("\n</user_request>");
     Ok(output)
-}
-
-/// The frontmatter keys that skills and prompt templates read.
-#[derive(Default)]
-pub(crate) struct Frontmatter {
-    pub name: Option<String>,
-    pub description: Option<String>,
-    pub argument_hint: Option<String>,
-    pub disable_model_invocation: bool,
-}
-
-/// Read YAML frontmatter. A key whose value has another type than KISS
-/// reads counts as absent, and valid YAML that is not a mapping has no keys,
-/// as with the earlier YAML parser. Trailing line breaks of text values are
-/// removed.
-pub(crate) fn parse_frontmatter(text: &str) -> Result<Frontmatter, serde_saphyr::Error> {
-    #[derive(serde::Deserialize)]
-    #[serde(untagged)]
-    enum Value {
-        Text(String),
-        Flag(bool),
-        Other(serde::de::IgnoredAny),
-    }
-    type Keys = std::collections::HashMap<String, Value>;
-    let options = serde_saphyr::options! { strict_booleans: true, with_snippet: false };
-    let keys = match serde_saphyr::from_str_with_options::<Option<Keys>>(text, options.clone()) {
-        Ok(keys) => keys.unwrap_or_default(),
-        Err(error) => {
-            serde_saphyr::from_str_with_options::<serde::de::IgnoredAny>(text, options)
-                .map_err(|_| error)?;
-            Keys::new()
-        }
-    };
-    let text = |key: &str| match keys.get(key) {
-        Some(Value::Text(text)) => Some(text.trim_end_matches(['\n', '\r']).to_string()),
-        _ => None,
-    };
-    Ok(Frontmatter {
-        name: text("name"),
-        description: text("description"),
-        argument_hint: text("argument-hint"),
-        disable_model_invocation: matches!(
-            keys.get("disable-model-invocation"),
-            Some(Value::Flag(true))
-        ),
-    })
 }
 
 /// Split a Markdown document into (frontmatter, body).
@@ -319,29 +274,6 @@ mod tests {
         let (fm, body) = split_frontmatter("no frontmatter");
         assert!(fm.is_none());
         assert_eq!(body, "no frontmatter");
-    }
-
-    #[test]
-    fn frontmatter_ignores_values_of_other_types() {
-        let read = |text: &str| {
-            let frontmatter = parse_frontmatter(text).unwrap();
-            (
-                frontmatter.name,
-                frontmatter.description,
-                frontmatter.disable_model_invocation,
-            )
-        };
-        assert_eq!(
-            read("name: 5\ndescription: >\n  folded\n  text\ndisable-model-invocation: yes"),
-            (None, Some("folded text".into()), false)
-        );
-        assert_eq!(
-            read("title: {{TITLE}}\n1: one\ndescription: d\ndisable-model-invocation: true"),
-            (None, Some("d".into()), true)
-        );
-        assert_eq!(read("- name\n- description"), (None, None, false));
-        assert_eq!(read(""), (None, None, false));
-        assert!(parse_frontmatter("description: [unclosed").is_err());
     }
 
     #[test]

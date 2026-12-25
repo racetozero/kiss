@@ -84,7 +84,6 @@ pub async fn run(args: &Args) -> Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::Parser as _;
 
     #[test]
     fn no_session_means_nothing_is_written_to_disk() {
