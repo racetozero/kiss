@@ -24,9 +24,6 @@ portable = []
 native = [
   "portable",
   "dep:anyhow",
-  "dep:azure_core",
-  "dep:azure_identity",
-  "dep:async-trait",
   "dep:aws-lc-rs",
   "dep:base64",
   "dep:bytes",
@@ -69,9 +66,6 @@ tokio-util = { version = "0.7", features = ["rt"] }
 thiserror.workspace = true
 
 anyhow = { workspace = true, optional = true }
-azure_core = { workspace = true, optional = true }
-azure_identity = { workspace = true, optional = true }
-async-trait = { workspace = true, optional = true }
 aws-lc-rs = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 bytes = { version = "1", optional = true }
@@ -91,7 +85,8 @@ regex = { workspace = true, optional = true }
 kiss-net = { workspace = true, optional = true }
 sha1 = { version = "0.11", optional = true }
 sha2 = { workspace = true, optional = true }
-tokio-tungstenite = { workspace = true, optional = true }
+# Only the frames: `kiss-net` opens the connection, with its TLS.
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"], optional = true }
 url = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 xxhash-rust = { workspace = true, optional = true }

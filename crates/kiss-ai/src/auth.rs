@@ -15,6 +15,7 @@ pub mod anthropic_federation;
 mod azure;
 pub mod cursor;
 mod device_code;
+mod entra;
 pub mod external;
 pub mod github_copilot;
 pub mod google_ai_ultra;
