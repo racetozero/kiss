@@ -4,7 +4,7 @@ use crate::client::Client;
 use crate::curl::Transfer;
 use crate::error::{Error, Kind};
 use crate::request::{ByteStream, Request};
-use crate::wait::{Driver, ready_now, register};
+use crate::wait::{Driver, Watch};
 use crate::{Result, Url};
 use bytes::Bytes;
 use futures_core::Stream;
@@ -13,7 +13,6 @@ use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
-use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 
 /// A request that runs.
@@ -352,7 +351,7 @@ impl Stream for Chunks {
 
 /// A connection that speaks another protocol than HTTP now. TLS stays with curl.
 pub struct Upgraded {
-    io: AsyncFd<std::os::fd::OwnedFd>,
+    io: Watch,
     transfer: Transfer,
     /// What came with the head of the reply.
     early: Bytes,
@@ -361,7 +360,7 @@ pub struct Upgraded {
 impl Upgraded {
     fn new(transfer: Transfer) -> io::Result<Self> {
         Ok(Self {
-            io: register(transfer.active_socket())?,
+            io: Watch::new(transfer.active_socket())?,
             transfer,
             early: Bytes::new(),
         })
@@ -399,10 +398,10 @@ impl AsyncRead for Upgraded {
                 into.advance(count.map_err(io::Error::other)?);
                 return Poll::Ready(Ok(()));
             }
-            let mut guard = ready!(this.io.poll_read_ready(cx))?;
-            if ready_now(&this.io) & crate::curl::READ == 0 {
-                guard.clear_ready();
+            if this.io.poll_ready(cx, crate::curl::READ)? == 0 {
+                return Poll::Pending;
             }
+            this.io.settle(crate::curl::READ);
         }
     }
 }
@@ -418,10 +417,10 @@ impl AsyncWrite for Upgraded {
             if let Some(count) = this.transfer.send(bytes) {
                 return Poll::Ready(count.map_err(io::Error::other));
             }
-            let mut guard = ready!(this.io.poll_write_ready(cx))?;
-            if ready_now(&this.io) & crate::curl::WRITE == 0 {
-                guard.clear_ready();
+            if this.io.poll_ready(cx, crate::curl::WRITE)? == 0 {
+                return Poll::Pending;
             }
+            this.io.settle(crate::curl::WRITE);
         }
     }
 

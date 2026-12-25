@@ -1486,6 +1486,7 @@ dependencies = [
  "futures-core",
  "http",
  "libc",
+ "rustix",
  "serde",
  "serde_json",
  "serde_urlencoded",

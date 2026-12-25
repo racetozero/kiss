@@ -1,13 +1,13 @@
 //! Waiting for the sockets of a [`Transfer`] in the reactor of Tokio.
 
 use crate::curl::{Interest, READ, Socket, Transfer, WRITE};
+use rustix::event::{PollFd, PollFlags, Timespec};
 use std::future::Future as _;
 use std::io;
-use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
-use tokio::io::unix::AsyncFd;
+use tokio::net::TcpStream;
 use tokio::time::{Instant, Sleep};
 
 /// A transfer with what its owner has to wait for. The sockets are in the reactor only while a
@@ -22,7 +22,7 @@ pub(crate) struct Driver {
 
 struct Watched {
     birth: u32,
-    io: AsyncFd<OwnedFd>,
+    io: Watch,
 }
 
 impl Driver {
@@ -70,45 +70,14 @@ impl Driver {
             let Some(interest) = self.interest(birth) else {
                 continue;
             };
-            let mut readable = None;
-            let mut writable = None;
-            if interest.wants & READ != 0
-                && let Poll::Ready(guard) = watched.io.poll_read_ready(cx)
-            {
-                readable = Some(guard?);
-            }
-            if interest.wants & WRITE != 0
-                && let Poll::Ready(guard) = watched.io.poll_write_ready(cx)
-            {
-                writable = Some(guard?);
-            }
-            let events = c_mask(readable.is_some(), writable.is_some());
+            let events = watched.io.poll_ready(cx, interest.wants)?;
             if events == 0 {
                 continue;
             }
             self.transfer.step(interest.socket, events);
             acted = true;
-            // The reactor reports only changes, and curl may leave bytes in the socket. So a
-            // socket counts as ready until the system says that it is not.
-            let still = if self
-                .transfer
-                .sockets()
-                .iter()
-                .any(|open| open.birth == birth)
-            {
-                ready_now(&watched.io)
-            } else {
-                0
-            };
-            if still & READ == 0
-                && let Some(mut guard) = readable
-            {
-                guard.clear_ready();
-            }
-            if still & WRITE == 0
-                && let Some(mut guard) = writable
-            {
-                guard.clear_ready();
+            if self.interest(birth).is_some() {
+                self.watched[at].io.settle(events);
             }
             self.after_step();
         }
@@ -160,7 +129,7 @@ impl Driver {
             {
                 self.watched.push(Watched {
                     birth: interest.birth,
-                    io: register(interest.socket)?,
+                    io: Watch::new(interest.socket)?,
                 });
             }
         }
@@ -168,36 +137,64 @@ impl Driver {
     }
 }
 
-fn c_mask(readable: bool, writable: bool) -> i32 {
-    let read = if readable { READ } else { 0 };
-    read | if writable { WRITE } else { 0 }
-}
-
-/// Puts a duplicate of a socket of curl into the reactor. curl closes some of its sockets without a
-/// word. Another thread can get the number of such a socket at once, and taking the old one out of the
+/// A duplicate of a socket of curl in the reactor. curl closes some of its sockets without a word.
+/// Another thread can get the number of such a socket at once, and taking the old one out of the
 /// reactor would then take out the new one. Nobody else has the number of the duplicate.
-pub(crate) fn register(socket: Socket) -> io::Result<AsyncFd<OwnedFd>> {
-    // SAFETY: curl has just named this socket, and it does not close it before the next call.
-    let own = unsafe { BorrowedFd::borrow_raw(socket) }.try_clone_to_owned()?;
-    // SAFETY: the value owns its descriptor and always gives the same one.
-    unsafe { Ok(AsyncFd::register(own)?) }
-}
+///
+/// It is a `TcpStream` because Tokio watches that on every system. Nothing reads or writes through
+/// it, so it may also hold the other kinds of sockets that curl uses inside.
+pub(crate) struct Watch(TcpStream);
 
-/// What the socket could do at this moment without waiting.
-pub(crate) fn ready_now(io: &AsyncFd<OwnedFd>) -> i32 {
-    let mut state = libc::pollfd {
-        fd: io.as_raw_fd(),
-        events: libc::POLLIN | libc::POLLOUT,
-        revents: 0,
-    };
-    // SAFETY: one valid entry, and a time limit of zero.
-    let count = unsafe { libc::poll(&mut state, 1, 0) };
-    if count <= 0 {
-        return 0;
+impl Watch {
+    pub fn new(socket: Socket) -> io::Result<Self> {
+        // SAFETY: curl has just named this socket, and it does not close it before the next call.
+        #[cfg(unix)]
+        let own = unsafe { std::os::fd::BorrowedFd::borrow_raw(socket) }.try_clone_to_owned()?;
+        // SAFETY: as above.
+        #[cfg(windows)]
+        let own = unsafe { std::os::windows::io::BorrowedSocket::borrow_raw(socket) }
+            .try_clone_to_owned()?;
+        let own = std::net::TcpStream::from(own);
+        // Some curl versions let the socket that wakes them after a name lookup block.
+        own.set_nonblocking(true)?;
+        TcpStream::from_std(own).map(Self)
     }
-    let failed = state.revents & (libc::POLLERR | libc::POLLHUP) != 0;
-    c_mask(
-        failed || state.revents & libc::POLLIN != 0,
-        failed || state.revents & libc::POLLOUT != 0,
-    )
+
+    /// The part of `wants` that the socket can do. The task wakes for the rest.
+    pub fn poll_ready(&self, cx: &mut Context<'_>, wants: i32) -> io::Result<i32> {
+        let mut can = 0;
+        if wants & READ != 0
+            && let Poll::Ready(ready) = self.0.poll_read_ready(cx)
+        {
+            ready?;
+            can |= READ;
+        }
+        if wants & WRITE != 0
+            && let Poll::Ready(ready) = self.0.poll_write_ready(cx)
+        {
+            ready?;
+            can |= WRITE;
+        }
+        Ok(can)
+    }
+
+    /// The reactor reports only changes, and curl may leave bytes in the socket. So a socket counts
+    /// as ready until the system says that it is not.
+    pub fn settle(&self, events: i32) {
+        for (event, interest, flag) in [
+            (READ, tokio::io::Interest::READABLE, PollFlags::IN),
+            (WRITE, tokio::io::Interest::WRITABLE, PollFlags::OUT),
+        ] {
+            if events & event != 0 {
+                let _ = self.0.try_io(interest, || {
+                    let mut asked = [PollFd::new(&self.0, flag)];
+                    let count = rustix::event::poll(&mut asked, Some(&Timespec::default()))?;
+                    if count == 0 {
+                        return Err(io::ErrorKind::WouldBlock.into());
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
 }
