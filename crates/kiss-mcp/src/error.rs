@@ -76,7 +76,8 @@ impl fmt::Display for Lifecycle {
     }
 }
 
-/// A message that did not reach the server.
+/// A message that did not reach the server. The transports have the names of the types of `rmcp`,
+/// which kiss used before, because this text did not change with the library.
 #[derive(Debug, Error)]
 #[error("Transport [{transport}] error: {cause}")]
 pub(crate) struct TransportError {

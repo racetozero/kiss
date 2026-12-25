@@ -25,7 +25,7 @@ use tokio::time::{Instant, sleep, sleep_until, timeout};
 
 const MAX_POSTS: usize = 16;
 /// How many answers may wait for a server that asks more than it takes.
-const MAX_CONTROLS: usize = 1024;
+const MAX_CONTROLS: usize = 64;
 /// The limit for a notice or an answer.
 const CONTROL_LIMIT: Duration = Duration::from_secs(5);
 /// The limit for the messages of a lost session to finish, and for a new session to begin.
@@ -218,25 +218,33 @@ async fn first_answer(reply: Reply) -> Result<(Message, Option<String>), HttpErr
             return Err(HttpError::Unexpected("expect initialized, accepted".into()));
         }
     };
+    let unexpected = |what: &str| Err(HttpError::Unexpected(what.to_string()));
     let mut events = EventReader::default();
-    while let Some(chunk) = response.chunk().await.map_err(HttpError::Client)? {
-        events.push(&chunk);
-        while let Ok(Some(event)) = events.next() {
-            let data = event.data.unwrap_or_default();
-            if data.trim().is_empty() {
-                continue;
-            }
-            match read_message(&data) {
-                Some(message @ (Message::Response { .. } | Message::Error { .. })) => {
-                    drain(response).await;
-                    return Ok((message, session));
+    loop {
+        let event = match events.next() {
+            Ok(Some(event)) => event,
+            Ok(None) => match response.chunk().await.map_err(HttpError::Client)? {
+                Some(chunk) => {
+                    events.push(&chunk);
+                    continue;
                 }
-                Some(_) => {}
-                None => return Err(HttpError::Unexpected("invalid message".into())),
+                None => return unexpected("empty sse stream"),
+            },
+            Err(_) => return unexpected("broken sse stream"),
+        };
+        let data = event.data.unwrap_or_default();
+        if data.trim().is_empty() {
+            continue;
+        }
+        match read_message(&data) {
+            Some(message @ (Message::Response { .. } | Message::Error { .. })) => {
+                drain(response).await;
+                return Ok((message, session));
             }
+            Some(_) => {}
+            None => return unexpected("invalid message"),
         }
     }
-    Err(HttpError::Unexpected("empty sse stream".into()))
 }
 
 fn read_message(data: &str) -> Option<Message> {

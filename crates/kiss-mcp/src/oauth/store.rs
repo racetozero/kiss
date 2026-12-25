@@ -51,7 +51,7 @@ impl StoredCredentials {
 
 /// The answer of a token endpoint.
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(rename = "StandardTokenResponse")] // the name in the error for a damaged file
+#[serde(expecting = "struct StandardTokenResponse")]
 pub struct TokenResponse {
     pub access_token: String,
     #[serde(deserialize_with = "lower_case")]

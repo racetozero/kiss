@@ -255,7 +255,7 @@ fn is_notification(method: &str) -> bool {
     )
 }
 
-/// Servers log this name, and some decide by it.
+/// The name under which servers have always known kiss. It is that of the library that spoke for it.
 fn client_info() -> Value {
     json!({"name": "rmcp", "version": "3.12.1"})
 }

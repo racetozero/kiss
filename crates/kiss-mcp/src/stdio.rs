@@ -29,8 +29,8 @@ const GRACE: Duration = Duration::from_secs(3);
 const MAX_LINE: usize = 16 << 20;
 /// The part of such a line in which the id of a request is looked for.
 const LINE_HEAD: usize = 8 << 10;
-/// When this many messages wait for a server that does not read, its own output waits, too.
-const MAX_QUEUE: usize = 1024;
+/// When this many bytes of answers wait for a server that does not read, its own output waits, too.
+const MAX_BACKLOG: usize = 1 << 20;
 const READ_SIZE: usize = 16 << 10;
 
 /// A server that was started.
@@ -42,7 +42,8 @@ pub(crate) struct Server {
 }
 
 struct Outgoing {
-    /// The request of a caller, who must learn when the line cannot be sent.
+    /// The request of a caller, who must learn when the line cannot be sent. Without it the line is
+    /// a notice or an answer.
     id: Option<u64>,
     line: Bytes,
 }
@@ -200,8 +201,14 @@ impl Server {
     async fn turn(&mut self) -> Turn {
         loop {
             let front = self.queue.front().map_or(&[][..], |message| &message.line);
+            let backlog: usize = self
+                .queue
+                .iter()
+                .filter(|message| message.id.is_none())
+                .map(|message| message.line.len())
+                .sum();
             tokio::select! {
-                read = self.output.next(), if self.queue.len() < MAX_QUEUE => match read {
+                read = self.output.next(), if backlog < MAX_BACKLOG => match read {
                     Some(Ok(message)) => return Turn::Message(message),
                     Some(Err(Unreadable(id))) => self.send(None, &message::invalid_request(id)),
                     None => return Turn::Ended,

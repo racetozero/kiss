@@ -16,7 +16,7 @@ enum Kind {
     Count,
     /// A number that is kept as an `f32`.
     Fraction,
-    /// Milliseconds. A negative number counts as 0.
+    /// Milliseconds. A number out of range counts as 0.
     Duration,
     OneOf(&'static [&'static str]),
     /// `private`, `public`, or an empty text, which counts as absent.
@@ -382,8 +382,11 @@ fn is_task(result: &Map<String, Value>) -> bool {
 /// Finds the kind of a result and drops what the kind does not know. A result of no known kind stays
 /// as it is.
 pub(crate) fn read(result: Value) -> (ResultKind, Value) {
-    let Value::Object(members) = result else {
-        return (ResultKind::Custom, result);
+    let members = match result {
+        Value::Object(members) => members,
+        // Some languages write an empty map as an empty list.
+        Value::Array(items) if items.is_empty() => Map::new(),
+        _ => return (ResultKind::Custom, result),
     };
     for (kind, shape, holds) in &KINDS {
         if fits_all(&members, shape) && holds(&members) {
@@ -463,7 +466,11 @@ impl Kind {
             (Fraction, value) => (value.as_f64().unwrap_or_default() as f32).into(),
             (Duration, value) => value
                 .as_u64()
-                .unwrap_or_else(|| value.as_f64().unwrap_or_default() as u64)
+                .or_else(|| {
+                    let number = value.as_f64()?;
+                    (number < u64::MAX as f64).then_some(number as u64)
+                })
+                .unwrap_or(0)
                 .into(),
             (Struct(members), Value::Object(object)) => keep_all(object, members).into(),
             (List(kind), Value::Array(items)) => {
@@ -575,6 +582,7 @@ mod tests {
             ResultKind::Acknowledgement
         );
         assert_eq!(kind(json!({})), ResultKind::Empty);
+        assert_eq!(kind(json!([])), ResultKind::Empty);
         assert_eq!(kind(json!("text")), ResultKind::Custom);
     }
 

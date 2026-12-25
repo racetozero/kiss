@@ -1430,6 +1430,39 @@ done
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_server_does_not_outlive_the_runtime_of_the_program() {
+        let temp = tempfile::tempdir().unwrap();
+        // A server that goes on after the end of its input, with a helper.
+        let script = r#"
+sleep 300 &
+echo "$$ $!" > "$1"
+read -r line
+printf '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"stdio-test","version":"1.0.0"}}}\n'
+read -r line
+read -r line
+printf '{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}\n'
+trap '' TERM
+while :; do sleep 300; done
+"#;
+        let pids = temp.path().join("pids");
+        let server = stdio_server(&temp, script, &[pids.to_str().unwrap()]);
+        let manager =
+            McpManager::with_paths(loaded(&temp, server), temp.path().join("cache.json"), None);
+        let program = tokio::runtime::Runtime::new().unwrap();
+        let listed = program.block_on(manager.list_tools(Some("demo"), &CancellationToken::new()));
+        assert_eq!(listed.unwrap(), ToolListing::default());
+        drop(program);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for pid in std::fs::read_to_string(&pids).unwrap().split_whitespace() {
+            assert!(
+                runtime.block_on(ends_soon(pid)),
+                "process {pid} is still running"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_server_that_is_not_configured_is_an_error() {
         let temp = tempfile::tempdir().unwrap();
