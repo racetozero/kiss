@@ -2130,8 +2130,13 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
     let mut file_search = FileSearchService::new(file_search_tx);
     file_search.warm(session.manager.lock().unwrap().cwd().to_path_buf());
 
+    let mut status = terminal_host_state(&app, &session);
     'main: loop {
-        let status = terminal_host_state(&app, &session);
+        // The last events of a run say how it ended. Until the app has seen them, a session that no
+        // longer runs would count as idle and not as done.
+        if event_rx.is_empty() {
+            status = terminal_host_state(&app, &session);
+        }
         if session.is_running() {
             app.notifications.started();
         }
@@ -2577,12 +2582,20 @@ fn handle_session_event(
             app.queue_note = if steering.is_empty() && follow_up.is_empty() {
                 None
             } else {
+                // The note is one row, so a message with several lines goes on one line.
+                let on_one_line = |messages: &[String]| {
+                    let messages: Vec<String> = messages
+                        .iter()
+                        .map(|message| message.split_whitespace().collect::<Vec<_>>().join(" "))
+                        .collect();
+                    messages.join(" | ")
+                };
                 let mut parts = Vec::new();
                 if !steering.is_empty() {
-                    parts.push(format!("queued: {}", steering.join(" | ")));
+                    parts.push(format!("queued: {}", on_one_line(&steering)));
                 }
                 if !follow_up.is_empty() {
-                    parts.push(format!("follow-up: {}", follow_up.join(" | ")));
+                    parts.push(format!("follow-up: {}", on_one_line(&follow_up)));
                 }
                 Some(parts.join("  ·  "))
             };
