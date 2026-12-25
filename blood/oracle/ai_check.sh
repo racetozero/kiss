@@ -5,17 +5,26 @@
 #
 # WORK_DIR gets the two programs, the cases and both outputs. Set CARGO_TARGET_DIR to keep the
 # Rust build elsewhere. An empty diff for each mode means parity.
+#
+# To compare two other programs, such as two versions of the Rust one, set AI_RUST and AI_BLOOD to
+# them. Then nothing is built.
 set -eu
 work=$1
 seed=${2:-1}
 here=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$work"
 work=$(cd "$work" && pwd)
-target=${CARGO_TARGET_DIR:-$here/rust-ai/target}
 rm -rf "$work/cases"
 python3 "$here/ai_cases.py" "$work/cases" "$seed" "${3:-1500}" "${4:-20000}"
-(cd "$here/rust-ai" && CARGO_TARGET_DIR="$target" cargo build --release --quiet)
-(cd "$here/.." && blood build oracle.ai.main -o "$work/ai-cases" >/dev/null)
+if [ -z "${AI_RUST:-}" ]; then
+    target=${CARGO_TARGET_DIR:-$here/rust-ai/target}
+    (cd "$here/rust-ai" && CARGO_TARGET_DIR="$target" cargo build --release --quiet)
+    AI_RUST=$target/release/ai-oracle
+fi
+if [ -z "${AI_BLOOD:-}" ]; then
+    AI_BLOOD=$work/ai-cases
+    (cd "$here/.." && blood build oracle.ai.main -o "$AI_BLOOD" >/dev/null)
+fi
 
 failed=0
 check() {
@@ -24,8 +33,8 @@ check() {
     home=$3
     shift 3
     for side in rust blood; do
-        program=$target/release/ai-oracle
-        [ "$side" = blood ] && program=$work/ai-cases
+        program=$AI_RUST
+        [ "$side" = blood ] && program=$AI_BLOOD
         env -i PATH=/usr/bin:/bin TMPDIR="${TMPDIR:-/tmp}" HOME="$work/cases/$home-$side" "$@" \
             "$program" "$mode" "$work/cases/$file" >"$work/$mode-$home.$side.raw" 2>"$work/$mode-$home.$side.err" || {
             echo "$side $mode failed: $(head -c 300 "$work/$mode-$home.$side.err")"
@@ -51,7 +60,7 @@ check bedrock bedrock.jsonl home AWS_ACCESS_KEY_ID=AKID AWS_SECRET_ACCESS_KEY=se
 check sockets sockets.jsonl home
 check accounts - empty
 check signin signin.jsonl empty
-"$target/release/ai-oracle" proofs "$work/signin-empty.blood.raw"
+"$AI_RUST" proofs "$work/signin-empty.blood.raw"
 check external external empty
 
 # These servers need TLS or HTTP/2, so the Rust program plays them and runs either program.
@@ -59,9 +68,9 @@ served() {
     mode=$1
     file=$2
     for side in rust blood; do
-        program=$target/release/ai-oracle
-        [ "$side" = blood ] && program=$work/ai-cases
-        "$target/release/ai-oracle" "$mode" $file "$program" >"$work/$mode.$side.raw" || failed=1
+        program=$AI_RUST
+        [ "$side" = blood ] && program=$AI_BLOOD
+        "$AI_RUST" "$mode" $file "$program" >"$work/$mode.$side.raw" || failed=1
         python3 "$here/ai_normalize.py" "$mode" <"$work/$mode.$side.raw" >"$work/$mode.$side"
     done
     if cmp -s "$work/$mode.rust" "$work/$mode.blood"; then
@@ -78,8 +87,8 @@ served matrix ""
 
 for script in ai_aws_credentials ai_credentials; do
     for side in rust blood; do
-        program=$target/release/ai-oracle
-        [ "$side" = blood ] && program=$work/ai-cases
+        program=$AI_RUST
+        [ "$side" = blood ] && program=$AI_BLOOD
         python3 "$here/$script.py" "$program" >"$work/$script.$side"
     done
     if cmp -s "$work/$script.rust" "$work/$script.blood"; then
