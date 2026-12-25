@@ -943,4 +943,14 @@ mod tests {
             & 0o777;
         assert_eq!(mode, 0o600);
     }
+
+    #[test]
+    fn secret_query_parameters_are_hidden_in_a_shown_url() {
+        assert_eq!(
+            redact_url("https://u:p@h.example/mcp?key=s%20x&mode=a+b#f"),
+            "https://u:p@h.example/mcp?key=[REDACTED]&mode=a+b#f"
+        );
+        assert_eq!(redact_url("not a url"), "not a url");
+        assert_eq!(redact_url("https://h.example"), "https://h.example/");
+    }
 }

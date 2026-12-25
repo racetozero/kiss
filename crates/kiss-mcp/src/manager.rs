@@ -1383,6 +1383,16 @@ done
             trigger.cancel();
         });
         assert_eq!(call("hang", &stop).await, "MCP tool call cancelled");
+        let error = crate::McpTool::new(manager.clone())
+            .execute(
+                "call-1",
+                json!({"action": "call", "server": "demo", "name": "echo"}),
+                stop,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "MCP tool call cancelled");
         let notice = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2,"reason":"request abandoned by the caller"}}"#;
         let told = async {
             while !std::fs::read_to_string(&log).unwrap().contains(notice) {
