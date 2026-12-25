@@ -504,6 +504,7 @@ async fn probe(target: Target) -> CheckResult {
     let request = if target.connection == Connection::WebSocket {
         client
             .get(url)
+            .header("accept", "*/*")
             .header("connection", "Upgrade")
             .header("upgrade", "websocket")
             .header("sec-websocket-version", "13")

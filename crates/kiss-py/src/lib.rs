@@ -21,7 +21,7 @@ use pyo3_async_runtimes::tokio::future_into_py;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-// Use the same allocator as the `kiss` binary. See crates/kiss/src/main.rs.
+// The allocator that the `kiss` binary uses for small blocks. See crates/kiss/src/memory.rs.
 #[global_allocator]
 static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 

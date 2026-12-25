@@ -33,5 +33,23 @@ serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", features = ["rt-multi-thread"] }
 
 [profile.release]
-lto = "thin"
+# For size: 7 MB in place of 35. The packages below search and parse, and there the time counts.
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
+strip = "symbols"
+
+[profile.release.package.aho-corasick]
+opt-level = 3
+
+[profile.release.package.kiss-search]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.regex-automata]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
