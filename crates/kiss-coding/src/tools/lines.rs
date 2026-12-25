@@ -149,20 +149,18 @@ fn read_more(file: &mut File, data: &mut Vec<u8>, len: &mut usize) -> io::Result
 fn from_utf16(bytes: &[u8]) -> String {
     let (mark, mut rest) = bytes.split_at(2);
     rest = rest.strip_prefix(mark).unwrap_or(rest);
-    let units = rest.chunks_exact(2);
-    let odd = !units.remainder().is_empty();
-    let units = units.map(|unit| {
-        let unit = [unit[0], unit[1]];
+    let (units, odd) = rest.as_chunks::<2>();
+    let units = units.iter().map(|unit| {
         if mark == [0xFF, 0xFE] {
-            u16::from_le_bytes(unit)
+            u16::from_le_bytes(*unit)
         } else {
-            u16::from_be_bytes(unit)
+            u16::from_be_bytes(*unit)
         }
     });
     let mut text: String = char::decode_utf16(units)
         .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
         .collect();
-    if odd {
+    if !odd.is_empty() {
         text.push(char::REPLACEMENT_CHARACTER);
     }
     text

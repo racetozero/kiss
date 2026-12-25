@@ -17,7 +17,7 @@ use std::sync::Arc;
 const WALKERS: usize = if cfg!(target_os = "macos") { 3 } else { 4 };
 /// How many directories the first and later steps read. A walk that ends early has read few in vain.
 const FIRST_AHEAD: usize = 8;
-const LAST_AHEAD: usize = 256;
+const LAST_AHEAD: usize = 128;
 
 /// The three ignore files of one directory.
 #[derive(Default)]

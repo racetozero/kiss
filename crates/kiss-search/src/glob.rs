@@ -468,6 +468,8 @@ pub struct Glob {
     /// The glob is `**`, which matches everything.
     is_everything: bool,
     matches_empty: bool,
+    /// The text that every match ends in. Most paths fail on it at once.
+    end: Vec<u8>,
     /// How many words a set of positions has.
     width: usize,
     first: Vec<u64>,
@@ -482,6 +484,20 @@ fn set_bits(words: &mut [u64], positions: &[u32]) {
     for position in positions {
         words[*position as usize / 64] |= 1 << (position & 63);
     }
+}
+
+/// The characters after the last token of another kind.
+fn literal_end(tokens: &[Token]) -> String {
+    let is_char = |token: &Token| matches!(token, Token::Char(_));
+    let from = tokens
+        .iter()
+        .rposition(|token| !is_char(token))
+        .map_or(0, |at| at + 1);
+    let chars = tokens[from..].iter().filter_map(|token| match token {
+        Token::Char(c) => Some(*c),
+        _ => None,
+    });
+    chars.collect()
 }
 
 /// The numbers of the bits that are set.
@@ -510,6 +526,7 @@ impl Glob {
         let mut glob = Self {
             is_everything: tokens == [Token::AnyDirsBefore],
             matches_empty: all.is_optional,
+            end: literal_end(tokens).into_bytes(),
             width,
             first: vec![0; width],
             last: vec![0; width],
@@ -534,6 +551,9 @@ impl Glob {
         };
         if self.is_everything {
             return true;
+        }
+        if !path.ends_with(&self.end) {
+            return false;
         }
         if self.width > 1 {
             return self.is_match_wide(path);
