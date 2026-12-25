@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 kiss-agent = { path = "../../../crates/kiss-agent" }
 kiss-coding = { path = "../../../crates/kiss-coding" }
+kiss-schema = { path = "../../../crates/kiss-schema" }
 globset = "=0.4.22"
 grep-matcher = "=0.1.10"
 grep-regex = "=0.1.15"

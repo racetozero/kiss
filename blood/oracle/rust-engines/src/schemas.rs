@@ -503,6 +503,11 @@ fn garbage(rng: &mut Rng) -> Vec<(Value, Value)> {
 pub fn requests() -> Vec<Value> {
     // Another seed gives other random schemas.
     let seed: u64 = std::env::var("ENGINES_SEED").map_or(0, |text| text.parse().expect("ENGINES_SEED is a number"));
+    cases(seed).into_iter().map(|(schema, args)| json!({"op": "schema", "schema": schema, "args": args})).collect()
+}
+
+/// Schemas with a value for each. The seed changes only the random ones.
+pub fn cases(seed: u64) -> Vec<(Value, Value)> {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15 ^ (seed << 20));
     let mut out: Vec<(Value, Value)> = fixed();
     for draft in DRAFTS {
@@ -544,5 +549,5 @@ pub fn requests() -> Vec<Value> {
         let schema = with_draft(schema, draft);
         out.push((schema, value(&mut rng, 3)));
     }
-    out.into_iter().map(|(schema, args)| json!({"op": "schema", "schema": schema, "args": args})).collect()
+    out
 }

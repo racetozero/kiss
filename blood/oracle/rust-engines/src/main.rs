@@ -4,7 +4,11 @@
 //! that they name. `engines-oracle`
 //! without arguments reads requests from standard input and prints one answer line for each.
 //! The Blood program `oracle/engines` answers the same requests, and `diff` compares the two.
+//!
+//! `engines-oracle compare FIRST LAST` compares the crates `kiss-schema` and `jsonschema` on about
+//! 61,000 cases for each seed from FIRST to LAST. It fails when there is a difference.
 
+mod compare;
 mod generate;
 mod regexes;
 mod schemas;
@@ -147,6 +151,13 @@ async fn answer(request: &Value) -> Value {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [mode, first, last] = &args[..]
+        && mode == "compare"
+    {
+        let seed = |text: &str| text.parse().expect("a seed is a whole number, as in `compare 0 4`");
+        let differences = compare::run(seed(first)..=seed(last));
+        std::process::exit(i32::from(differences > 0));
+    }
     let mut out = BufWriter::new(std::io::stdout().lock());
     if args.first().is_some_and(|arg| arg == "gen") {
         for request in generate::requests(&args[1]) {
