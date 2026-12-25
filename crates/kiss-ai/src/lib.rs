@@ -9,7 +9,11 @@ pub mod api;
 #[cfg(feature = "native")]
 pub mod auth;
 #[cfg(feature = "native")]
+mod aws;
+#[cfg(feature = "native")]
 pub mod config_file;
+#[cfg(feature = "native")]
+mod environment;
 pub mod event;
 #[cfg(feature = "native")]
 pub mod images;

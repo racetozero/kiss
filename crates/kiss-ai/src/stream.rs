@@ -207,8 +207,12 @@ pub fn http_client() -> &'static kiss_net::Client {
 /// handshakes. Call it inside a Tokio runtime.
 #[cfg(feature = "native")]
 pub fn open_connection(model: &Model) {
+    let client = match model.api.as_str() {
+        "bedrock-converse-stream" => crate::aws::client(),
+        _ => http_client(),
+    };
     if let Ok(url) = kiss_net::Url::parse(&model.base_url) {
-        tokio::spawn(async move { http_client().warm(url).await });
+        tokio::spawn(async move { client.warm(url).await });
     }
 }
 
