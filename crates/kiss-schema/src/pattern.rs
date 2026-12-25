@@ -500,6 +500,19 @@ mod tests {
     }
 
     #[test]
+    fn a_long_text_is_not_too_hard() {
+        let text = "é b".repeat(20_000);
+        for (pattern, expected) in [
+            ("(?<!é )b", "no"),
+            ("(?<!x|é)b", "yes"),
+            ("^(?:(?!ab).)*$", "yes"),
+            ("(?<=b)$", "yes"),
+        ] {
+            assert_eq!(answer(pattern, &text), expected, "{pattern}");
+        }
+    }
+
+    #[test]
     fn a_large_count_needs_no_large_automaton() {
         let text = "a".repeat(5_000);
         for (pattern, expected) in [

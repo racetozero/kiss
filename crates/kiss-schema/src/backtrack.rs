@@ -32,6 +32,8 @@ enum Op {
     LookAround {
         is_behind: bool,
         is_negated: bool,
+        /// The most bytes that the body takes, when that is known.
+        longest: Option<usize>,
         end: usize,
     },
     Back {
@@ -280,6 +282,9 @@ impl Compiler<'_> {
                 is_negated,
             } => {
                 let before = (self.translator.clone(), self.is_folded);
+                let plain = Some(body).filter(|body| is_behind && self.is_plain(body));
+                let plain = plain.and_then(|body| self.translate(body));
+                let longest = plain.and_then(|hir| hir.properties().maximum_len());
                 let start = self.push(Op::Accept)?;
                 // A look-behind has to end where it stands, so the engine cannot match its rest.
                 self.node(body, !is_behind)?;
@@ -287,6 +292,7 @@ impl Compiler<'_> {
                 self.ops[start] = Op::LookAround {
                     is_behind,
                     is_negated,
+                    longest,
                     end: self.ops.len(),
                 };
                 (self.translator, self.is_folded) = before;
@@ -395,11 +401,12 @@ impl Search<'_> {
                 &Op::LookAround {
                     is_behind,
                     is_negated,
+                    longest,
                     end,
                 } => {
                     let before = self.registers.clone();
                     let found = if is_behind {
-                        self.ends_at(op + 1, at)?
+                        self.ends_at(op + 1, at, longest)?
                     } else {
                         self.run(op + 1, at, None)?
                     };
@@ -455,12 +462,14 @@ impl Search<'_> {
         }
     }
 
-    /// Whether the body at `op` matches some text that ends at `end`.
-    fn ends_at(&mut self, op: usize, end: usize) -> Result<bool, TooHard> {
+    /// Whether the body at `op` matches some text of up to `longest` bytes that ends at `end`.
+    fn ends_at(&mut self, op: usize, end: usize, longest: Option<usize>) -> Result<bool, TooHard> {
         let text = self.text;
-        let starts = text[..end].char_indices().rev().map(|(at, _)| at);
-        for start in [end].into_iter().chain(starts) {
-            self.tries += 1;
+        let first = longest.map_or(0, |longest| end.saturating_sub(longest));
+        let starts = (first..=end).rev().filter(|at| text.is_char_boundary(*at));
+        for start in starts {
+            // Without a limit all of the text before each place is tried again.
+            self.tries += usize::from(longest.is_none());
             if self.run(op, start, Some(end))? {
                 return Ok(true);
             }
