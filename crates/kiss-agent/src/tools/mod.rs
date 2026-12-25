@@ -1,4 +1,5 @@
 pub mod bash;
+mod diff;
 pub mod edit;
 pub mod mutation_queue;
 pub mod path;

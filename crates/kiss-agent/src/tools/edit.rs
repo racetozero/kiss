@@ -2,6 +2,7 @@
 //! BOM and line-ending preservation, diff details.
 
 use crate::tool::{AgentTool, ToolResult, ToolUpdateSink};
+use crate::tools::diff::unified_diff;
 use crate::tools::mutation_queue::lock_path;
 use crate::tools::path::resolve;
 use kiss_ai::ContentBlock;
@@ -136,21 +137,6 @@ fn apply_edits<'a>(
     }
     out.push_str(&content[cursor..]);
     Ok((out, replacements))
-}
-
-fn unified_diff(path: &str, old: &str, new: &str) -> (String, Option<usize>) {
-    let diff = similar::TextDiff::from_lines(old, new);
-    let first_changed = diff
-        .ops()
-        .iter()
-        .find(|op| !matches!(op.tag(), similar::DiffTag::Equal))
-        .map(|op| op.new_range().start + 1);
-    let patch = diff
-        .unified_diff()
-        .context_radius(3)
-        .header(&format!("a/{path}"), &format!("b/{path}"))
-        .to_string();
-    (patch, first_changed)
 }
 
 fn parse_edits(args: &Value) -> anyhow::Result<Vec<Edit>> {

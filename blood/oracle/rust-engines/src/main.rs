@@ -26,7 +26,10 @@ use std::io::{BufRead, BufWriter, Write};
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
 
-/// The edit tool's diff call, from crates/kiss-agent/src/tools/edit.rs.
+#[path = "../../../../crates/kiss-agent/src/tools/diff/mod.rs"]
+mod diff;
+
+/// The call that the edit tool made before it had a diff of its own.
 fn unified_diff(old: &str, new: &str) -> Value {
     let diff = similar::TextDiff::from_lines(old, new);
     let first = diff
@@ -40,6 +43,53 @@ fn unified_diff(old: &str, new: &str) -> Value {
         .header("a/src/file.rs", "b/src/file.rs")
         .to_string();
     json!({"patch": patch, "first": first})
+}
+
+/// Random texts and random edits of them: the diff of kiss against `similar`.
+fn compare_diffs(first: u64, last: u64) -> usize {
+    const ENDS: [&str; 5] = ["\n", "\n", "\n", "\r\n", "\r"];
+    let mut differences = 0;
+    for seed in first..=last {
+        let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut next = |limit: usize| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % limit
+        };
+        let names = [1, 2, 3, 8, 30, 200, 5000][next(7)];
+        let most = [6, 40, 300, 1200, 4000][next(5)];
+        let is_plain = next(4) > 0;
+        let mut line = |next: &mut dyn FnMut(usize) -> usize| {
+            format!("{}{}", next(names), if is_plain { "\n" } else { ENDS[next(5)] })
+        };
+        let old: Vec<String> = (0..next(most + 1)).map(|_| line(&mut next)).collect();
+        let mut new = if next(5) == 0 { (0..next(most + 1)).map(|_| line(&mut next)).collect() } else { old.clone() };
+        let most_edits = [2, 5, 40, 400][next(4)];
+        for _ in 0..next(most_edits) {
+            let at = next(new.len() + 1);
+            let most_gone = [2, 4, 200][next(3)];
+            let gone = next(most_gone).min(new.len() - at);
+            let most_come = [2, 4, 200][next(3)];
+            let come: Vec<String> = match next(3) {
+                0 if !old.is_empty() => {
+                    let from = next(old.len());
+                    old[from..(from + next(300)).min(old.len())].to_vec()
+                }
+                _ => (0..next(most_come)).map(|_| line(&mut next)).collect(),
+            };
+            new.splice(at..at + gone, come);
+            new.truncate(6000);
+        }
+        let (mut old, mut new) = (old.concat(), new.concat());
+        if next(4) == 0 { old.pop(); }
+        if next(4) == 0 { new.pop(); }
+        let own = diff::unified_diff("src/file.rs", &old, &new);
+        if json!({"patch": own.0, "first": own.1}) != unified_diff(&old, &new) {
+            differences += 1;
+            println!("seed {seed} differs");
+        }
+    }
+    println!("{} pairs of texts, {differences} differences", last - first + 1);
+    differences
 }
 
 fn truncated(result: TruncationResult) -> Value {
@@ -64,6 +114,10 @@ async fn answer(request: &Value) -> Value {
     let flag = |key: &str| request[key].as_bool().unwrap_or(false);
     let number = |key: &str| request[key].as_u64().unwrap_or(0) as usize;
     match text("op") {
+        "diff" if std::env::var_os("ENGINES_OWN").is_some() => {
+            let (patch, first) = diff::unified_diff("src/file.rs", text("old"), text("new"));
+            json!({"patch": patch, "first": first})
+        }
         "diff" => unified_diff(text("old"), text("new")),
         "edit" => {
             let dir = tempfile::tempdir().unwrap();
@@ -174,6 +228,12 @@ fn main() {
         let seed = |text: &str| text.parse().expect("a seed is a whole number, as in `compare 0 4`");
         let differences = compare::run(seed(first)..=seed(last));
         std::process::exit(i32::from(differences > 0));
+    }
+    if let [mode, first, last] = &args[..]
+        && mode == "compare-diffs"
+    {
+        let number = |text: &str| text.parse().expect("a seed is a whole number");
+        std::process::exit(i32::from(compare_diffs(number(first), number(last)) > 0));
     }
     let mut out = BufWriter::new(std::io::stdout().lock());
     if args.first().is_some_and(|arg| arg == "gen") {
