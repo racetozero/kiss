@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Changed
+
+- KISS is a third of its size (10 MB in place of 30 on Apple silicon), starts
+  with less than half of the memory, and opens long sessions, searches files
+  and shows streamed answers with much less processor time.
+- All connections use libcurl: the one of macOS there, and one that is a part of
+  the program on Linux and Windows. MCP sign-in now follows `HTTPS_PROXY`,
+  `NO_PROXY` and `SSL_CERT_FILE` as the providers do.
+
+### Fixed
+
+- A tool server that ignores the end of its input no longer stays alive after
+  KISS ends.
+- A queued message with several lines no longer breaks the rows below it. It
+  shows on one row until it is sent.
+
 ## 0.0.51 - 2026-12-21
 
 ### Changed

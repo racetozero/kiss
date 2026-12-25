@@ -473,8 +473,8 @@ jobs:
         run: |
           set -euo pipefail
           version="${VERSION#v}"
-          test "$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name | IN("kiss-bench", "kiss-agent-ai", "kiss-agent", "kiss-workflow", "kiss-coding", "kiss-mcp", "kiss-agent-sdk")) | .version' | sort -u)" = "$version"
-          for crate in kiss-bench kiss-agent-ai kiss-agent kiss-workflow kiss-coding kiss-mcp kiss-agent-sdk; do
+          test "$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name | IN("kiss-bench", "kiss-net", "kiss-agent-ai", "kiss-schema", "kiss-agent", "kiss-workflow", "kiss-search", "kiss-coding", "kiss-mcp", "kiss-agent-sdk")) | .version' | sort -u)" = "$version"
+          for crate in kiss-bench kiss-net kiss-agent-ai kiss-schema kiss-agent kiss-workflow kiss-search kiss-coding kiss-mcp kiss-agent-sdk; do
             # Reruns after a partial release must not try to republish versions.
             # crates.io answers 403 to requests without a descriptive User-Agent.
             if curl -fsS -A "kiss-release (https://github.com/racetozero/kiss)" "https://crates.io/api/v1/crates/$crate/$version" > /dev/null; then

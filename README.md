@@ -437,10 +437,8 @@ connect directly. Install the corporate root certificate in the operating
 system trust store, or set `SSL_CERT_FILE` to a PEM certificate file.
 KISS checks server certificates for HTTP and WebSocket connections against
 the system roots. It uses its bundled Mozilla roots only when the system has
-none, as in a container image without a CA bundle. MCP OAuth sign-in
-uses the operating system's certificate check, which reads `SSL_CERT_FILE`
-only on Linux. Bedrock
-uses the AWS SDK proxy settings from the environment.
+none, as in a container image without a CA bundle. These settings hold for
+all providers, for Bedrock, and for MCP servers and their sign-in.
 
 The automatic test suite checks each built-in provider with a local TLS
 interception proxy.
