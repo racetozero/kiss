@@ -89,13 +89,19 @@ pub fn FileSearch.release(move s: FileSearch) {
     std.sync.Channel.release(move results)
 }
 
+/// Hears of every answer that [[FileSearch.run]] put into [[FileSearch.results]].
+pub shareable service Listener { fn answered() }
+
+/// For somebody who waits for the results themselves.
+pub layer Listener.None: Listener { fn answered() {} }
+
 /// Scans and searches until [[FileSearch.close]] or the end of the scope around it.
-pub fn FileSearch.run(s: FileSearch) needs { std.tasks.Tasks, std.os.Libc, std.sys.Fs } {
+pub fn FileSearch.run(s: FileSearch) needs { Listener, std.tasks.Tasks, std.os.Libc, std.sys.Fs } {
     let _ = std.tasks.for_n_bounded(WORKERS, WORKERS) { _ =>
         while (try s.jobs.recv()).ok() is .Some(job) {
             match move job {
                 .Scan { id, root } => run_scan(s, id, root)
-                .Search(request) => run_search(s, move request)
+                .Search(request) => if run_search(s, move request) { Listener.answered() }
             }
         }
     }
@@ -214,9 +220,10 @@ priv fn run_scan(s: FileSearch, id: u64, root: str) needs { std.os.Libc, std.sys
     for request in move ready { post(s, .Search(move request)) }
 }
 
-priv fn run_search(s: FileSearch, move request: Request) needs { std.tasks.Tasks } {
+/// Answers whether it put a result into `results`.
+priv fn run_search(s: FileSearch, move request: Request) -> bool needs { std.tasks.Tasks } {
     let ticket = Ticket { live: s.live, id: request.id }
-    if is_stale(ticket) { return }
+    if is_stale(ticket) { return false }
     let path = request.query.root.clone()
     let text = request.query.query.clone()
     let used: Vec<Previous> = []
@@ -236,7 +243,7 @@ priv fn run_search(s: FileSearch, move request: Request) needs { std.tasks.Tasks
         }
         taken
     }
-    if index.len() == 0 { return }
+    if index.len() == 0 { return false }
     let reuse = used.len() > 0 && used[0].version == version && text.len() > used[0].query.len() && text.starts_with(used[0].query) && used[0].matched.len() * 4 < index[0].len() * 3
     let limited = index[0].limited
     let found = search_index(index[0], request.query, if reuse { .Some(used[0].matched) } else { .None }, ticket)
@@ -265,4 +272,5 @@ priv fn run_search(s: FileSearch, move request: Request) needs { std.tasks.Tasks
         let Request { id, query } = move request
         let _ = s.results.try_send(FileSearchResult { request_id: id, prefix: query.prefix.clone(), values: move values, index_limited: limited }).is_ok()
     }
+    done
 }

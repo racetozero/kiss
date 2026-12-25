@@ -15,7 +15,7 @@ pub struct Ctx {
 }
 
 /// The services of the UI task.
-pub bundle Ui = { parts.Io, coding.Frontend, tui.TerminalOut }
+pub bundle Ui = { Wait, parts.Io, coding.Frontend, tui.TerminalOut }
 
 @derive(Copy, Eq)
 pub enum VoiceMode { Off, Hold, Tap }

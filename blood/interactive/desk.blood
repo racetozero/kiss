@@ -3,7 +3,7 @@
 namespace interactive
 
 /// What background tasks need: everything that the UI task needs, and the session's own services.
-pub bundle Work = { parts.Io, parts.Pasteboard, mcp.Io, coding.Provider, coding.Frontend, agent.Tools, std.sys.Stdio }
+pub bundle Work = { Wait, parts.Io, parts.Pasteboard, mcp.Io, coding.Provider, coding.Frontend, agent.Tools, std.sys.Stdio }
 
 /// Work that takes time. The values are copies, so nothing is shared with the UI task.
 pub enum Task {
@@ -92,10 +92,16 @@ priv fn release_running(move r: Running) {
 }
 
 /// Sends a message to the UI task. A closed screen hears nothing any more.
-pub fn Desk.post(d: Desk, move event: Event) { let _ = d.inbox.try_send(Msg { event }).is_ok() }
+pub fn Desk.post(d: Desk, move event: Event) needs { Wait } {
+    let _ = d.inbox.try_send(Msg { event }).is_ok()
+    ring()
+}
 
 /// Sends a message that counts only while task `slot` has the command slot.
-pub fn Desk.report(d: Desk, slot: u64, move event: Event) { let _ = d.inbox.try_send(Msg { slot, event }).is_ok() }
+pub fn Desk.report(d: Desk, slot: u64, move event: Event) needs { Wait } {
+    let _ = d.inbox.try_send(Msg { slot, event }).is_ok()
+    ring()
+}
 
 priv fn next_id(d: Desk) -> u64 { d.last_id.fetch_add(1, .Relaxed) + 1 }
 
@@ -130,7 +136,7 @@ pub fn Desk.close(d: Desk) {
 // ----- approval of workflows ------------------------------------------------
 
 /// Asks the user whether a workflow may run, and waits. A screen that goes away is no consent.
-pub fn Desk.ask_approval(d: Desk, plan: coding.WorkflowPlan) -> coding.ApprovalDecision {
+pub fn Desk.ask_approval(d: Desk, plan: coding.WorkflowPlan) -> coding.ApprovalDecision needs { Wait } {
     let id = next_id(d)
     d.asks.with { mut list => list.push(Ask { id, decision: .None }) }
     d.post(.Approval { plan: plan.clone(), ask: id })

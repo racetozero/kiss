@@ -93,7 +93,7 @@ pub enum Event {
 
 /// Sends the events of the session to the inbox. It runs in the task that causes an event and
 /// copies only what the screen shows.
-pub layer Screen(desk: Desk): coding.Frontend {
+pub layer Screen(desk: Desk): coding.Frontend needs { Wait } {
     fn event(e: coding.SessionEvent) { if screen_event(e) is .Some(event) { desk.post(event.clone()) } }
     fn warning(text: str) { desk.post(.Warning(text.clone())) }
     fn approve(plan: coding.WorkflowPlan) -> coding.ApprovalDecision { desk.ask_approval(plan) }

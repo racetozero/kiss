@@ -2,7 +2,7 @@
 namespace interactive
 
 /// What the tests need.
-priv bundle TestIo = { parts.Io, tui.TerminalOut }
+priv bundle TestIo = { Wait, parts.Io, tui.TerminalOut }
 
 /// The client reads no file of the person who runs the tests: its home does not exist.
 priv fn no_home() -> ai.Environment { ai.Environment.empty("/nonexistent/kiss-tests") }

@@ -7,7 +7,7 @@ priv fn query(root: str, prefix: str, text: str) -> FileSearchQuery {
 priv fn paths(values: Vec<FileSearchMatch>) -> Vec<str> { [v.path.clone() for v in values] }
 
 test "a cancelled index scan releases waiters" {
-    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Listener.None } {
         let dir = std.test.TempDir.with_prefix("scan")?
         defer std.test.TempDir.close_quiet(move dir)
         let service = FileSearch.new(search.GitEnv {})
@@ -32,7 +32,7 @@ test "prefix resolution preserves home and parent spelling" {
 }
 
 test "index is recursive and respects gitignore" {
-    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Listener.None } {
         let dir = std.test.TempDir.with_prefix("index")?
         defer std.test.TempDir.close_quiet(move dir)
         std.sys.Fs.make_dir_all("${dir.path()}/src/nested")?
@@ -80,7 +80,7 @@ test "empty reused search uses the default order" {
 }
 
 test "newer search cancels an old result" {
-    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Listener.None } {
         let dir = std.test.TempDir.with_prefix("newer")?
         defer std.test.TempDir.close_quiet(move dir)
         std.sys.write_text("${dir.path()}/alpha.rs", "alpha")?
@@ -106,7 +106,7 @@ test "newer search cancels an old result" {
 }
 
 test "invalidation finds a new file" {
-    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Listener.None } {
         let dir = std.test.TempDir.with_prefix("invalid")?
         defer std.test.TempDir.close_quiet(move dir)
         std.sys.write_text("${dir.path()}/first.rs", "first")?
@@ -139,7 +139,7 @@ test "invalidation finds a new file" {
 }
 
 test "a refresh keeps the old index usable and then finds a new file" {
-    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc } {
+    provide { std.tasks.PoolTasks, std.sys.Host, std.os.Libc, Listener.None } {
         let dir = std.test.TempDir.with_prefix("refresh")?
         defer std.test.TempDir.close_quiet(move dir)
         std.sys.write_text("${dir.path()}/first.rs", "first")?

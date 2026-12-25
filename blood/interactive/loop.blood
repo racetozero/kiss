@@ -75,6 +75,8 @@ priv struct Pace {
     render_at: u64 = 0
     /// When the spinner turns next.
     spin_at: u64 = 0
+    /// The last turn left messages for the next one.
+    has_more: bool = false
     /// The first connection to the provider was opened, because the user began to write a prompt.
     warmed: bool = false
 }
@@ -84,8 +86,6 @@ priv fn drive(mut c: Console, x: Ctx, first: FirstState, move editor: tui.Editor
     let app = first_app(x, first, move editor, move notifications)
     app.begin_session(x, first)
     x.files.warm(session_cwd(x.session))
-    let inbox = x.desk.inbox.with_receiver { rx => c.slot.chan(rx) }
-    let found = x.files.results.with_receiver { rx => c.slot.chan(rx) }
     let pace = Pace {}
     let result: Result<(), ai.Error> = .Ok(())
     loop {
@@ -93,28 +93,27 @@ priv fn drive(mut c: Console, x: Ctx, first: FirstState, move editor: tui.Editor
             result = .Err(terminal_error(e))
             break
         } }
-        let sources = [inbox.source(), found.source(), c.window, c.keys]
         // Until a frame that is planned already, more text of an answer changes nothing on the screen,
         // and waking for each piece costs more than drawing. Only the window and the keys count.
-        let first: u32 = if pace.dirty && next is .Some(_) && app.is_busy(x.session) { 2 } else { 0 }
-        let ready = std.sync.wait_any(mut c.slot, sources[first.to_u64()..if c.keys_ended { 3 } else { 4 }], next) ?? break
-        let woken: Option<u32> = if ready is .Some(i) { .Some(first + i) } else { .None }
+        let is_drawn_soon = pace.dirty && next is .Some(_) && app.is_busy(x.session)
+        if pace.has_more && !is_drawn_soon { next = .Some(0) }
+        let woken = c.wait(!is_drawn_soon, next) ?? break
         let now = std.sync.wait_clock_ns()
-        if c.check_window(woken == .Some(2), now) {
+        if c.check_window(woken & WINDOW != 0, now) {
             pace.dirty = true
             pace.render_at = now
         }
         // Everything that is ready changes the state before the next frame.
-        for _ in 0..MESSAGES_PER_TURN {
-            let .Ok(msg) = c.slot.chan_recv(inbox) else { break }
+        pace.has_more = for _ in 0..MESSAGES_PER_TURN {
+            let .Ok(msg) = x.desk.inbox.try_recv() else { break false }
             app.receive(x, move msg)
             pace.dirty = true
-        }
-        while c.slot.chan_recv(found) is .Ok(files) {
+        } else { true }
+        while x.files.results.try_recv() is .Ok(files) {
             app.take_files(move files)
             pace.dirty = true
         }
-        let events = if woken == .Some(3) { c.read_events() } else { c.late_escape(now) }
+        let events = if woken & KEYS != 0 { c.read_events() } else { c.late_escape(now) }
         let quits = for event in events {
             if app.input(x, event) is .Quit { break true }
             app.update_border(x.session)
@@ -128,8 +127,6 @@ priv fn drive(mut c: Console, x: Ctx, first: FirstState, move editor: tui.Editor
         }
         app.keep_time(x, mut pace, now)
     }
-    let _ = c.slot.remove_chan(move inbox)
-    let _ = c.slot.remove_chan(move found)
     result
 }
 

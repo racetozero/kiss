@@ -128,7 +128,12 @@ pub struct InputDecoder {
     priv buffer: std.bytes.Bytes
     /// When the buffer first held a lone escape prefix, on the monotonic clock.
     priv escape_since: Option<u64> = .None
+    /// The buffer starts with a paste whose end has not come.
+    priv in_paste: bool = false
 }
+
+priv const PASTE_START: [u8; 6] = b"\x1b[200~"
+priv const PASTE_END: [u8; 6] = b"\x1b[201~"
 
 /// How long a split escape sequence can take before ESC is a key.
 priv const ESCAPE_WINDOW_NS: u64 = 30_000_000
@@ -139,7 +144,13 @@ priv struct Decoded { event: Option<InputEvent>, len: u64 }
 pub fn InputDecoder.new() -> InputDecoder { InputDecoder { buffer: std.bytes.Bytes.new() } }
 
 pub fn InputDecoder.feed(mut d: InputDecoder, bytes: [u8], mut out: Vec<InputEvent>) {
+    let before = d.buffer.len()
     d.buffer.push_bytes(bytes)
+    if d.in_paste {
+        // Only the new part, and an end that began before it, can finish the paste.
+        let from = std.num.max(before.saturating_sub(PASTE_END.len() - 1), PASTE_START.len())
+        if std.bytes.find(d.buffer, from, d.buffer.len(), PASTE_END) == d.buffer.len() { return }
+    }
     let at: u64 = 0
     {
         let b = d.buffer.view_of()
@@ -150,12 +161,17 @@ pub fn InputDecoder.feed(mut d: InputDecoder, bytes: [u8], mut out: Vec<InputEve
         }
     }
     d.buffer.consume(at)
+    d.in_paste = d.buffer.view_of().starts_with(PASTE_START)
     if pending_escape(d.buffer) is .None {
         d.escape_since = .None
     } else if d.escape_since is .None {
         d.escape_since = .Some(std.perf.now_ns())
     }
 }
+
+/// Whether the last bytes belong to a paste that goes on. Only its end, which has a `~`, makes an
+/// event then.
+pub fn InputDecoder.is_in_paste(d: InputDecoder) -> bool { d.in_paste }
 
 /// The key the buffer means if no more bytes arrive: a lone ESC is Escape, and `ESC [` or `ESC O`
 /// is Alt with that character. Longer partial sequences, such as a paste, keep waiting.
@@ -308,10 +324,9 @@ priv fn decode_csi(b: [u8]) -> Option<Decoded> {
     if params.len() == 0 && (last == 'I' || last == 'O') { return .Some(Decoded { event: .Some(.Focus(last == 'I')), len }) }
 
     if last == '~' && params == b"200" {
-        let stop: [u8; 6] = b"\x1b[201~"
-        let at = std.bytes.find(b, len, b.len(), stop)
+        let at = std.bytes.find(b, len, b.len(), PASTE_END)
         if at == b.len() { return .None }
-        return .Some(Decoded { event: .Some(.Paste(std.text.from_utf8_lossy(b[len..at]))), len: at + 6 })
+        return .Some(Decoded { event: .Some(.Paste(std.text.from_utf8_lossy(b[len..at]))), len: at + PASTE_END.len() })
     }
 
     // Modifiers: CSI 1;<mods> X or CSI <num>;<mods> ~, with an event type after a colon.

@@ -266,7 +266,7 @@ priv fn search_beside(files: filesearch.FileSearch, x: Ctx, body: (mut App, Ctx,
     let app = test_app()
     let n = MenuNotes {}
     scope {
-        let service = fork { files.run() }
+        let service = fork { provide { filesearch.Listener.None } { files.run() } }
         body(mut app, x, mut n)
         files.close()
         service.join_ok()

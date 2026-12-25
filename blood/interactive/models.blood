@@ -40,7 +40,7 @@ pub fn key_label(keys: tui.Keybindings, action: tui.Action) -> str {
 priv fn save_default_hint(keys: tui.Keybindings) -> str { if keys.key_for(.SaveDefault) is .Some(key) { "$key or shift+enter" } else { "shift+enter" } }
 
 /// Opens the model list, or the advisor list. The first time it asks the accounts for their models.
-pub fn App.open_catalog(mut app: App, x: Ctx, pattern: Option<str>, purpose: ModelPurpose) needs { std.sys.Fs } {
+pub fn App.open_catalog(mut app: App, x: Ctx, pattern: Option<str>, purpose: ModelPurpose) needs { std.sys.Fs, Wait } {
     let known = std.mem.replace(mut app.catalog, .None)
     if move known is .Some(registry) {
         // The answer comes as a message, as it does after a read.

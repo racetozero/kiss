@@ -39,6 +39,6 @@ Package {
     test_caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio, .Tty]
     ffi: Ffi {
         symbols: ["kw_*"]
-        common: Link { c_sources: ["winch.c"] }
+        common: Link { c_sources: ["wait.c"] }
     }
 }

@@ -184,6 +184,27 @@ test "an invalid byte is dropped and later input still decodes" {
     assert decode_all(b"\xe1\x03") == [InputEvent.Key(KeyEvent.with_ctrl('c'))]
 }
 
+test "a paste may be cut anywhere" {
+    let wire: [u8] = b"a\x1b[200~one~\x1b[20 two\x1b[201~b\x1b[200~\x1b[201~c"
+    let whole = InputDecoder.new()
+    let want: Vec<InputEvent> = []
+    whole.feed(wire, mut want)
+    assert want == [InputEvent.Key(KeyEvent.char('a')), .Paste("one~\x1b[20 two"), .Key(KeyEvent.char('b')), .Paste(""), .Key(KeyEvent.char('c'))]
+    for first in 1..wire.len() {
+        for second in first..wire.len() {
+            let d = InputDecoder.new()
+            let events: Vec<InputEvent> = []
+            d.feed(wire[..first], mut events)
+            let is_inside = (first >= 7 && first < 25) || (first >= 32 && first < 38)
+            assert d.is_in_paste() == is_inside
+            d.feed(wire[first..second], mut events)
+            d.feed(wire[second..], mut events)
+            assert events == want
+            assert !d.is_in_paste()
+        }
+    }
+}
+
 test "a partial escape prefix times out as an alt key" {
     let decoder = InputDecoder.new()
     let events: Vec<InputEvent> = []

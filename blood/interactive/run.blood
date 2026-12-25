@@ -1,16 +1,38 @@
 /// The run of the interactive mode: the start while the user already types, and the loop.
 ///
-/// The loop waits with [[std.sync.wait_any]] for a key, a changed window, a message or a found file,
-/// and for the next moment that something needs. It has no timer that runs while nothing happens.
+/// The loop waits for a key, a changed window, a message or a found file, and for the next moment
+/// that something needs. It has no timer that runs while nothing happens.
 namespace interactive
 
 /// What the mode needs from the program root.
-pub bundle RunIo = { parts.Io, parts.Pasteboard, mcp.Io, tui.TerminalIo, Winch }
+pub bundle RunIo = { parts.Io, parts.Pasteboard, mcp.Io, tui.TerminalIo, Wait }
 
-pub extern service Winch {
+/// The functions of `wait.c`.
+pub shareable extern service Wait {
     priv fn open() -> i32 = "kw_open"
-    priv fn clear() = "kw_clear"
+    priv fn ring() = "kw_ring"
+    priv fn peek(what: i32) -> i32 = "kw_peek"
+    priv fn listen(what: i32) -> i32 = "kw_listen"
+    priv fn take(what: i32) -> i32 = "kw_take"
+    priv fn paste(is_inside: i32) = "kw_paste"
+    priv fn keys(mut out: [u8]) -> i64 = "kw_keys"
 }
+
+/// What [[Console.wait]] answers, as bits.
+priv const RING: i32 = 1
+priv const WINDOW: i32 = 2
+priv const KEYS: i32 = 4
+
+/// Ends the wait of the screen. Send the message first.
+pub fn ring() needs { Wait } { Wait.ring() }
+
+/// Wakes the screen when the file search has an answer.
+pub layer FoundFiles: filesearch.Listener needs { Wait } {
+    fn answered() { ring() }
+}
+
+/// A wait never lasts longer, in case the scope around it was cancelled meanwhile.
+priv const LONGEST_WAIT_NS: u64 = 60_000_000_000
 
 /// The shortest time between two frames while the user types, and while something works.
 priv const FRAME_NS: u64 = 16_000_000
@@ -29,10 +51,6 @@ pub struct Console {
     renderer: tui.DiffRenderer
     decoder: tui.InputDecoder
     resize: Resize
-    slot: std.sync.IoSlot
-    /// Standard input and the changes of the window; the first two sources of every wait.
-    keys: std.sync.WaitSource
-    window: std.sync.WaitSource
     keys_ended: bool = false
 }
 
@@ -43,22 +61,15 @@ priv fn window_size() -> Size needs { tui.TerminalOut } {
     Size { width: size.0, height: size.1 }
 }
 
-priv fn Console.open(env: ai.Environment) -> Console needs { tui.TerminalIo, Winch, std.sys.Poll } fails { ai.Error } {
-    let slot = std.sync.IoSlot.new()
-    let raw = tui.RawMode.enter() catch { e => {
-        slot.close() ?? ()
-        fail terminal_error(e)
-    } }
-    let readable = std.sys.Interest.of(.Readable)
-    // Neither descriptor is ours to close.
-    let input = std.os.from_raw(0)
-    let window_fd = std.os.from_raw(Winch.open())
-    let keys = slot.io(input.borrow(), readable) ?? std.sync.WaitSource.none()
-    let window = slot.io(window_fd.borrow(), readable) ?? std.sync.WaitSource.none()
-    let _ = std.os.into_raw(move input)
-    let _ = std.os.into_raw(move window_fd)
+priv fn Console.open(env: ai.Environment) -> Console needs { tui.TerminalIo, Wait } fails { ai.Error } {
+    let raw = tui.RawMode.enter() catch { e => fail terminal_error(e) }
+    let error = Wait.open()
+    if error != 0 {
+        let _ = raw.leave()
+        fail ai.Error.new("kiss could not listen to the terminal (os error $error). It needs two free file descriptors and one more thread: close other programs, or raise the limits with `ulimit -n 1024` and `ulimit -u 1024`, and start kiss again.")
+    }
     let program: Option<str> = if env.var("TERM_PROGRAM") is .Some(name) { .Some(name.to_owned()) } else { .None }
-    Console { raw: .Some(raw), terminal: tui.Terminal.new(program), renderer: tui.DiffRenderer.new(), decoder: tui.InputDecoder.new(), resize: Resize.new(window_size()), slot, keys, window }
+    Console { raw: .Some(raw), terminal: tui.Terminal.new(program), renderer: tui.DiffRenderer.new(), decoder: tui.InputDecoder.new(), resize: Resize.new(window_size()) }
 }
 
 /// Gives the terminal back. A second call does nothing.
@@ -67,29 +78,46 @@ priv fn Console.leave(mut c: Console) needs { tui.TerminalIo } {
     if move raw is .Some(r) { let _ = r.leave() }
 }
 
-priv fn Console.release(move c: Console) needs { tui.TerminalIo, std.sys.Poll } {
-    c.leave()
-    let Console { raw, slot, .. } = move c
+priv fn Console.release(move c: Console) needs { tui.TerminalIo } {
+    let Console { raw, .. } = move c
     if move raw is .Some(r) { let _ = r.leave() }
-    slot.close() ?? ()
+}
+
+/// Waits until `deadline` for a key, a changed window and, with `hears_bell`, a message. Answers what
+/// happened; 0 says only that it is time to look at the clock. `.None` when the scope around the
+/// screen was cancelled.
+pub fn Console.wait(c: Console, hears_bell: bool, deadline: Option<u64>) -> Option<i32> needs { Wait, std.os.Libc } {
+    let what = if hears_bell { RING | WINDOW | KEYS } else { WINDOW | KEYS }
+    let fd = Wait.listen(what)
+    let now = std.sync.wait_clock_ns()
+    let left = if deadline is .Some(at) { std.num.min(at.saturating_sub(now), LONGEST_WAIT_NS) } else { LONGEST_WAIT_NS }
+    if left > 0 && Wait.peek(what) == 0 {
+        // This wait lets the pool use the place of this thread. It counts in milliseconds.
+        let _ = std.os.term_poll(fd, std.os.POLLIN, ((left + 999_999) / 1_000_000).to_i32())
+    }
+    let got = Wait.take(what)
+    if std.tasks.scope_cancelled() { .None } else { .Some(got) }
 }
 
 /// Whether the user typed something that nobody has read.
-pub fn Console.has_input(mut c: Console) -> bool needs { std.sys.Poll } {
-    if c.keys_ended { return false }
-    (std.sync.wait_any(mut c.slot, [c.keys], .Some(0)) ?? .None) is .Some(_)
-}
+pub fn Console.has_input(c: Console) -> bool needs { Wait } { !c.keys_ended && Wait.peek(KEYS) == KEYS }
 
-/// Reads what the terminal sent and turns it into events. The end of an escape key alone also comes
-/// from here, when its time is over.
-pub fn Console.read_events(mut c: Console) -> Vec<tui.InputEvent> needs { std.sys.Stdio } {
+/// Takes what the terminal sent and turns it into events. The end of an escape key alone also comes
+/// from [[Console.late_escape]], when its time is over.
+pub fn Console.read_events(mut c: Console) -> Vec<tui.InputEvent> needs { Wait } {
     let events: Vec<tui.InputEvent> = []
-    let bytes = std.bytes.Bytes.new()
-    if (std.sys.Stdio.read_in(mut bytes) ?? 0) == 0 {
-        c.keys_ended = true
-        return events
+    let room: [u8; 4096] = [0; 4096]
+    while !c.keys_ended {
+        let n = Wait.keys(mut room)
+        if n == 0 { break }
+        if n < 0 {
+            c.keys_ended = true
+        } else {
+            c.decoder.feed(room[..n.to_u64()], mut events)
+            // Before the next look, so that no key after the paste stays unheard.
+            Wait.paste(if c.decoder.is_in_paste() { 1 } else { 0 })
+        }
     }
-    c.decoder.feed(bytes, mut events)
     events
 }
 
@@ -101,11 +129,8 @@ pub fn Console.late_escape(mut c: Console, now: u64) -> Vec<tui.InputEvent> {
 }
 
 /// Looks after a changed window. Answers whether the frame must be drawn again.
-pub fn Console.check_window(mut c: Console, changed: bool, now: u64) -> bool needs { tui.TerminalOut, Winch } {
-    if changed {
-        Winch.clear()
-        c.resize.observe(window_size(), now)
-    }
+pub fn Console.check_window(mut c: Console, changed: bool, now: u64) -> bool needs { tui.TerminalOut } {
+    if changed { c.resize.observe(window_size(), now) }
     let .Some(at) = c.resize.deadline() else { return false }
     if now < at { return false }
     let redraw = c.resize.settle(now)
@@ -203,19 +228,12 @@ priv fn make_session(made: std.sync.Channel<Result<modes.Startup, ai.Error>>, ar
     if move made.try_send(move startup) is .Err(back) {
         match move back { .Full { item } | .Closed { item } => if move item is .Ok(s) { s.release() } }
     }
+    ring()
 }
 
 /// Shows the editor and takes keys until the session is made.
 priv fn type_ahead(mut c: Console, mut editor: tui.Editor, mut notifications: parts.Notifications, made: std.sync.Channel<Result<modes.Startup, ai.Error>>) -> StartResult needs { RunIo } {
     if (try c.terminal.set_activity(true, 0)) is .Err(e) { return .Failed(terminal_error(e)) }
-    let ready = made.with_receiver { rx => c.slot.chan(rx) }
-    let result = c.await_session(mut editor, mut notifications, ready)
-    let late = c.slot.remove_chan(move ready)
-    if move late is .Some(item) { if move item is .Ok(s) { s.release() } }
-    result
-}
-
-priv fn Console.await_session(mut c: Console, mut editor: tui.Editor, mut notifications: parts.Notifications, ready: std.sync.ChanSource<Result<modes.Startup, ai.Error>>) -> StartResult needs { RunIo } {
     let theme = tui.Theme.dark()
     let submits = false
     let dirty = true
@@ -231,20 +249,19 @@ priv fn Console.await_session(mut c: Console, mut editor: tui.Editor, mut notifi
         }
         let deadline = earlier(c.resize.deadline(), c.decoder.escape_deadline())
         if dirty && !c.resize.is_pending() { deadline = earlier(deadline, .Some(render_at)) }
-        let sources = [ready.source(), c.window, c.keys]
-        let woken = std.sync.wait_any(mut c.slot, sources[..if c.keys_ended { 2 } else { 3 }], deadline) ?? break
+        let woken = c.wait(true, deadline) ?? break
         now = std.sync.wait_clock_ns()
-        if c.slot.chan_recv(ready) is .Ok(startup) {
+        if c.check_window(woken & WINDOW != 0, now) {
+            dirty = true
+            render_at = now
+        }
+        if made.try_recv() is .Ok(startup) {
             return match move startup {
                 .Ok(s) => .Ready { startup: s, submits }
                 .Err(error) => .Failed(error)
             }
         }
-        if c.check_window(woken == .Some(1), now) {
-            dirty = true
-            render_at = now
-        }
-        let events = if woken == .Some(2) { c.read_events() } else { c.late_escape(now) }
+        let events = if woken & KEYS != 0 { c.read_events() } else { c.late_escape(now) }
         let quits = false
         for event in events {
             notifications.input(event)
@@ -291,7 +308,7 @@ priv fn with_session(mut c: Console, engine: coding.Engine, desk: Desk, browser:
             let upkeep = fork { x.engine.client.upkeep() }
             let life = fork { x.session.live(x.engine) { let _ = ended.wait() } }
             let work = fork { x.desk.serve(x.session, x.engine, x.browser) }
-            let search_ = fork { x.files.run() }
+            let search_ = fork { provide { FoundFiles } { x.files.run() } }
             result = drive(mut c, x, first, move editor, move notifications, hosts)
             // The user gets the terminal back before the last work has ended.
             c.leave()
