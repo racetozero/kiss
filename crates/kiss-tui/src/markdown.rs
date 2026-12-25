@@ -3,17 +3,11 @@
 
 use crate::text::{ansi_sequence_end, display_width, osc8_target, strip_ansi, wrap_text};
 use crate::theme::Theme;
+use kiss_highlight::Highlighter;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
-use std::sync::OnceLock;
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{FontStyle, Style as SyntaxStyle, Theme as SyntaxTheme};
-use syntect::parsing::SyntaxSet;
-use two_face::theme::EmbeddedThemeName;
+use std::sync::{LazyLock, Mutex, PoisonError};
 
-const MAX_HIGHLIGHT_BYTES: usize = 512 * 1024;
-const MAX_HIGHLIGHT_LINES: usize = 10_000;
-const MAX_HIGHLIGHT_LINE_BYTES: usize = 4 * 1024;
 const MAX_LINK_BYTES: usize = 2 * 1024;
 const MIN_TABLE_COLUMN_WIDTH: usize = 3;
 /// A grid row taller than this reads worse than a `Header: value` record.
@@ -25,28 +19,8 @@ const MERMAID_COMPACT_GAPS: (usize, usize) = (2, 2);
 /// to this many columns. The crate wraps node labels to fit the hint.
 const MERMAID_MIN_WIDTH_HINT: usize = 24;
 
-fn syntax_set() -> &'static SyntaxSet {
-    static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
-    SYNTAX_SET.get_or_init(two_face::syntax::extra_newlines)
-}
-
-fn syntax_theme(theme: &Theme) -> &'static SyntaxTheme {
-    static DARK: OnceLock<SyntaxTheme> = OnceLock::new();
-    static LIGHT: OnceLock<SyntaxTheme> = OnceLock::new();
-    if theme.name.eq_ignore_ascii_case("light") {
-        LIGHT.get_or_init(|| {
-            two_face::theme::extra()
-                .get(EmbeddedThemeName::CatppuccinLatte)
-                .clone()
-        })
-    } else {
-        DARK.get_or_init(|| {
-            two_face::theme::extra()
-                .get(EmbeddedThemeName::CatppuccinMocha)
-                .clone()
-        })
-    }
-}
+/// Shared by all renderers, because it keeps what the languages of earlier code blocks need.
+static HIGHLIGHTER: LazyLock<Mutex<Highlighter>> = LazyLock::new(Mutex::default);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MermaidMode {
@@ -809,32 +783,15 @@ impl MarkdownRenderer {
     }
 
     fn highlight_code(&self, source: &str, language: &str) -> Option<Vec<String>> {
-        if source.len() > MAX_HIGHLIGHT_BYTES
-            || source.lines().count() > MAX_HIGHLIGHT_LINES
-            || source
-                .split('\n')
-                .any(|line| line.len() > MAX_HIGHLIGHT_LINE_BYTES)
-        {
-            return None;
-        }
-        let syntaxes = syntax_set();
-        let syntax = syntaxes
-            .find_syntax_by_token(language)
-            .or_else(|| syntaxes.find_syntax_by_extension(language))?;
-        let mut highlighter = HighlightLines::new(syntax, syntax_theme(&self.theme));
-        source
-            .trim_end_matches('\n')
-            .split('\n')
-            .map(|line| {
-                let source_line = format!("{line}\n");
-                let ranges = highlighter.highlight_line(&source_line, syntaxes).ok()?;
-                let mut rendered = self.code_indent.clone();
-                for (style, text) in ranges {
-                    append_syntax_span(&mut rendered, style, text.trim_end_matches('\n'));
-                }
-                Some(rendered)
-            })
-            .collect()
+        let theme = if self.theme.name.eq_ignore_ascii_case("light") {
+            kiss_highlight::Theme::Light
+        } else {
+            kiss_highlight::Theme::Dark
+        };
+        HIGHLIGHTER
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .highlight(source, language, theme, &self.code_indent)
     }
 
     /// Draw a boxed grid in the style of Claude Code: bold centered headers,
@@ -1035,25 +992,6 @@ impl MarkdownRenderer {
         }
         out
     }
-}
-
-fn append_syntax_span(output: &mut String, style: SyntaxStyle, text: &str) {
-    if text.is_empty() {
-        return;
-    }
-    let color = style.foreground;
-    output.push_str(&format!("\x1b[38;2;{};{};{}m", color.r, color.g, color.b));
-    if style.font_style.contains(FontStyle::BOLD) {
-        output.push_str("\x1b[1m");
-    }
-    if style.font_style.contains(FontStyle::ITALIC) {
-        output.push_str("\x1b[3m");
-    }
-    if style.font_style.contains(FontStyle::UNDERLINE) {
-        output.push_str("\x1b[4m");
-    }
-    output.push_str(text);
-    output.push_str("\x1b[0m");
 }
 
 fn linkify_bare_urls<'a>(styled: &'a str, theme: &Theme, heading: bool) -> Cow<'a, str> {
