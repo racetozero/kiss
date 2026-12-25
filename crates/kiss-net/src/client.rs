@@ -181,6 +181,11 @@ impl Client {
         }
     }
 
+    /// Whether a proxy serves `url`. Then the proxy looks up its host, not this computer.
+    pub fn uses_proxy(&self, url: &Url) -> bool {
+        !self.0.route.proxy_for(url).is_empty()
+    }
+
     /// Sends a request, follows its redirects, and answers when the head of the reply is here.
     pub async fn execute(&self, mut request: Request) -> Result<Response> {
         let mut hops = 0;
