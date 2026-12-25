@@ -1,113 +1,39 @@
-//! MCP OAuth 2.1 orchestration and persistent credential storage.
+//! Sign-in to a tool server with OAuth 2.1: the browser login with PKCE, the login of a program with
+//! its own secret, and the use of a saved login.
 
-use crate::config::{ClientRegistration, OAuthConfig, OAuthGrantType};
-use anyhow::{Context as _, Result, bail};
-use async_trait::async_trait;
-use rmcp::transport::auth::{
-    AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationRequest,
-    AuthorizationSession, ClientCredentialsConfig, CredentialStore, OAuthState, StoredCredentials,
-};
-use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+mod addresses;
+mod discovery;
+mod exchange;
+mod store;
+mod token;
+
+pub use store::{FileCredentialStore, StoredCredentials, TokenResponse, has_credentials, logout};
+pub(crate) use token::SignIn;
+
+use crate::config::{ClientRegistration, OAuthConfig, OAuthGrantType, is_document_url};
+use anyhow::{Context as _, Result, anyhow, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use discovery::{Discovery, Metadata};
+use kiss_net::{HeaderMap, HeaderValue, header};
+use serde::Deserialize;
+use serde_json::json;
+use sha2::{Digest as _, Sha256};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use token::{ClientIdentity, TokenError};
+use url::Url;
 
 const DEFAULT_REDIRECT_URI: &str = "http://127.0.0.1:3118/callback";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-struct CredentialFile {
-    servers: BTreeMap<String, CredentialEnvelope>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct CredentialEnvelope {
-    server_url: String,
-    credentials: StoredCredentials,
-}
-
-#[derive(Debug, Clone)]
-pub struct FileCredentialStore {
-    path: PathBuf,
-    server_name: String,
-    server_url: String,
-}
-
-impl FileCredentialStore {
-    pub fn discover(server_name: &str, server_url: &str) -> Result<Self> {
-        let path = kiss_ai::paths::agent_dir()
-            .context("no home directory")?
-            .join("mcp-oauth.json");
-        Ok(Self::new(path, server_name, server_url))
-    }
-
-    pub fn new(
-        path: PathBuf,
-        server_name: impl Into<String>,
-        server_url: impl Into<String>,
-    ) -> Self {
-        Self {
-            path,
-            server_name: server_name.into(),
-            server_url: server_url.into(),
-        }
-    }
-
-    /// Read, change and write the file under its lock, so a save for one
-    /// server cannot drop the credentials another server saved meanwhile.
-    /// `change` returns its result and whether it changed the file.
-    fn update<T>(
-        &self,
-        change: impl FnOnce(&mut CredentialFile) -> (T, bool),
-    ) -> std::result::Result<T, AuthError> {
-        kiss_ai::config_file::with_lock(&self.path, || {
-            let mut file: CredentialFile = kiss_ai::config_file::read_json(&self.path)?;
-            let (result, changed) = change(&mut file);
-            if changed {
-                kiss_ai::config_file::write_private_json(&self.path, &file)?;
-            }
-            Ok(result)
-        })
-        .map_err(|error| AuthError::InternalError(format!("{error:#}")))
-    }
-}
-
-#[async_trait]
-impl CredentialStore for FileCredentialStore {
-    async fn load(&self) -> std::result::Result<Option<StoredCredentials>, AuthError> {
-        self.update(|file| match file.servers.get(&self.server_name) {
-            None => (None, false),
-            Some(envelope) if envelope.server_url == self.server_url => {
-                (Some(envelope.credentials.clone()), false)
-            }
-            // Credentials saved for another URL must not be sent to this one.
-            Some(_) => {
-                file.servers.remove(&self.server_name);
-                (None, true)
-            }
-        })
-    }
-
-    async fn save(&self, credentials: StoredCredentials) -> std::result::Result<(), AuthError> {
-        self.update(|file| {
-            file.servers.insert(
-                self.server_name.clone(),
-                CredentialEnvelope {
-                    server_url: self.server_url.clone(),
-                    credentials,
-                },
-            );
-            ((), true)
-        })
-    }
-
-    async fn clear(&self) -> std::result::Result<(), AuthError> {
-        self.update(|file| ((), file.servers.remove(&self.server_name).is_some()))
-    }
-}
-
+/// A browser login that waits for its answer.
 pub struct PendingLogin {
-    state: OAuthState,
+    sign_in: SignIn,
+    /// The random text that the browser must bring back.
+    state: String,
+    /// The secret whose hash went out with the URL.
+    verifier: String,
+    scopes: Vec<String>,
     pub authorization_url: String,
     pub redirect_uri: String,
 }
@@ -122,6 +48,8 @@ impl std::fmt::Debug for PendingLogin {
     }
 }
 
+/// Begins a browser login. `challenge` is what [`crate::probe_oauth_challenge`] answered. The user
+/// opens the URL of the result, and [`finish_login`] gets the address that the browser is sent to.
 pub async fn begin_login(
     server_name: &str,
     server_url: &str,
@@ -145,16 +73,15 @@ async fn begin_login_with_path(
         .redirect_uri
         .clone()
         .unwrap_or_else(|| DEFAULT_REDIRECT_URI.to_string());
-    let mut manager = base_manager(server_name, server_url, oauth, credential_path).await?;
+    let base = parse_server_url(server_url)?;
+    let store = FileCredentialStore::open(credential_path, server_name, server_url)?;
+    let mut discovery = Discovery::new(&base, oauth.skip_issuer_metadata_validation);
     let metadata = match &oauth.auth_server_metadata_url {
         Some(url) => fetch_metadata(server_name, url).await?,
-        None => {
-            manager
-                .resolve_metadata_from_challenge(challenge)
-                .await
-                .context("discover the MCP OAuth authorization server")?
-                .metadata
-        }
+        None => discovery
+            .run(challenge)
+            .await
+            .context("discover the MCP OAuth authorization server")?,
     };
     // KISS opens the authorization URL with the platform URL handler, which
     // would also run `file:` URLs and custom protocol handlers.
@@ -170,22 +97,15 @@ async fn begin_login_with_path(
         ),
     ] {
         if let Some(url) = url
-            && !url::Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+            && !Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
         {
             bail!(
                 "the authorization server of MCP server `{server_name}` sent {field} {url:?}, which is not an http or https URL. KISS does not open it. Ask the server owner to fix the OAuth metadata, or set oauth.authServerMetadataUrl to a correct document"
             )
         }
     }
-    let mut request = AuthorizationRequest::new(&redirect_uri)
-        .with_client_name(oauth.client_name.as_deref().unwrap_or("KISS MCP Client"));
-    let cimd_supported = metadata
-        .additional_fields
-        .get("client_id_metadata_document_supported")
-        .and_then(serde_json::Value::as_bool)
-        == Some(true);
+    let cimd_supported = metadata.claims("client_id_metadata_document_supported");
     let use_cimd = match oauth.client_registration {
-        // rmcp silently falls back to dynamic registration without support.
         ClientRegistration::Cimd if !cimd_supported => bail!(
             "the authorization server of MCP server `{server_name}` does not support Client ID Metadata Documents. Set oauth.clientRegistration to \"auto\" or \"dcr\" to use dynamic client registration"
         ),
@@ -195,45 +115,107 @@ async fn begin_login_with_path(
         }
         ClientRegistration::Dcr => false,
     };
-    if use_cimd && let Some(url) = &oauth.client_metadata_url {
-        request = request.with_client_metadata_url(url);
+    let scopes = choose_scopes(oauth, &discovery, &metadata);
+    let client = async {
+        let document = oauth.client_metadata_url.as_deref().filter(|_| use_cimd);
+        let client =
+            choose_client(&base, &metadata, oauth, document, &redirect_uri, &scopes).await?;
+        metadata.check_endpoints()?;
+        if let Err(error) = Url::parse(&redirect_uri) {
+            bail!("OAuth error: Invalid re URL: {error}")
+        }
+        metadata.check_code_flow()?;
+        Ok(client)
     }
-    manager.set_metadata(metadata);
-    if let Some(scopes) = &oauth.scope {
-        request = request.with_scopes(scopes.split_whitespace());
-    }
-    if let Some(client_id) = &oauth.client_id {
-        request = request.with_preregistered_client(client_id);
-    }
-    if let Some(client_secret) = &oauth.client_secret {
-        request = request.with_client_secret(client_secret);
-    }
-    // Build the session directly. `OAuthState::start_authorization` would
-    // discover the metadata again and replace a configured document.
-    let session = AuthorizationSession::new(manager, request)
-        .await
-        .map_err(|(_, error)| error)
-        .context("start MCP OAuth authorization")?;
-    let state = OAuthState::Session(session);
-    let authorization_url = add_authorization_params(
-        &state.get_authorization_url().await?,
-        &oauth.authorization_params,
-    )?;
+    .await
+    .context("start MCP OAuth authorization")?;
+
+    let state = random_text::<16>();
+    let verifier = random_text::<32>();
+    let resource = discovery.resource.unwrap_or_else(|| base.to_string());
+    let mut url = Url::parse(&metadata.authorization_endpoint)?;
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier));
+    let scope = scopes.join(" ");
+    url.query_pairs_mut()
+        .extend_pairs([
+            ("response_type", "code"),
+            ("client_id", &client.id),
+            ("state", &state),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("redirect_uri", &redirect_uri),
+        ])
+        .extend_pairs((!scope.is_empty()).then_some(("scope", &scope)))
+        .append_pair("resource", &resource);
     Ok(PendingLogin {
+        authorization_url: add_authorization_params(url.as_str(), &oauth.authorization_params)?,
+        sign_in: SignIn {
+            base,
+            store,
+            metadata,
+            client,
+            resource,
+        },
         state,
-        authorization_url,
+        verifier,
+        scopes,
         redirect_uri,
     })
 }
 
-pub async fn finish_login(mut pending: PendingLogin, callback_url: &str) -> Result<()> {
-    pending
-        .state
-        .handle_callback_url(callback_url.trim())
+/// Ends a browser login with the address that the browser was sent to, and saves the tokens.
+pub async fn finish_login(pending: PendingLogin, callback_url: &str) -> Result<()> {
+    complete(&pending, callback_url.trim())
         .await
         .context("complete MCP OAuth authorization")
 }
 
+async fn complete(pending: &PendingLogin, callback_url: &str) -> Result<()> {
+    let url = Url::parse(callback_url)
+        .map_err(|error| anyhow!(error).context(format!("URL parse error: {error}")))?;
+    let parameters: BTreeMap<_, _> = url.query_pairs().collect();
+    let code = parameters
+        .get("code")
+        .context("OAuth authorization failed: Authorization callback missing code")?;
+    let state = parameters
+        .get("state")
+        .context("OAuth authorization failed: Authorization callback missing state")?;
+    if *state != pending.state {
+        bail!("Internal error: Authorization state not found")
+    }
+    let sign_in = &pending.sign_in;
+    let sends_issuer = sign_in
+        .metadata
+        .claims("authorization_response_iss_parameter_supported");
+    match (&sign_in.metadata.issuer, parameters.get("iss")) {
+        (Some(expected), Some(received)) if received != expected => {
+            bail!("Authorization server issuer mismatch: expected {expected}, received {received}")
+        }
+        (Some(expected), None) if sends_issuer => {
+            bail!("Authorization server response missing required issuer: expected {expected}")
+        }
+        (None, received) if received.is_some() || sends_issuer => bail!(
+            "OAuth authorization failed: Authorization callback issuer cannot be validated because expected issuer was not recorded"
+        ),
+        _ => {}
+    }
+    let token = sign_in
+        .request_token(
+            &[
+                ("grant_type", "authorization_code"),
+                ("code", code),
+                ("code_verifier", &pending.verifier),
+            ],
+            Some(&pending.redirect_uri),
+        )
+        .await
+        .or_else(TokenError::second_look)
+        .map_err(|error| anyhow!("OAuth token exchange failed: {error}"))?;
+    let scopes = token.scopes().unwrap_or_else(|| pending.scopes.clone());
+    sign_in.save(token, scopes).await
+}
+
+/// Signs in as a program, with the client id and secret of the settings.
 pub async fn login_client_credentials(
     server_name: &str,
     server_url: &str,
@@ -242,68 +224,206 @@ pub async fn login_client_credentials(
     if oauth.grant_type != OAuthGrantType::ClientCredentials {
         bail!("MCP server `{server_name}` does not use client_credentials")
     }
-    let client_id = oauth
+    let id = oauth
         .client_id
         .clone()
         .context("client_credentials needs clientId")?;
-    let client_secret = oauth
+    let secret = oauth
         .client_secret
         .clone()
         .context("client_credentials needs clientSecret")?;
-    let scopes = oauth
-        .scope
-        .as_deref()
-        .map(|value| value.split_whitespace().map(String::from).collect())
-        .unwrap_or_default();
-    let mut state =
-        OAuthState::Unauthorized(new_manager(server_name, server_url, oauth, None).await?);
-    state
-        .authenticate_client_credentials(ClientCredentialsConfig::ClientSecret {
-            client_id,
-            client_secret,
-            scopes,
-            resource: Some(server_url.to_string()),
-        })
-        .await
-        .context("authenticate MCP client credentials")
-}
-
-pub async fn new_manager(
-    server_name: &str,
-    server_url: &str,
-    oauth: &OAuthConfig,
-    credential_path: Option<PathBuf>,
-) -> Result<AuthorizationManager> {
-    let mut manager = base_manager(server_name, server_url, oauth, credential_path).await?;
+    let base = parse_server_url(server_url)?;
+    let store = FileCredentialStore::open(None, server_name, server_url)?;
+    // A configured document must be there, but the server's own documents decide.
     if let Some(url) = &oauth.auth_server_metadata_url {
-        manager.set_metadata(fetch_metadata(server_name, url).await?);
+        fetch_metadata(server_name, url).await?;
     }
-    Ok(manager)
+    async {
+        let metadata = Discovery::new(&base, oauth.skip_issuer_metadata_validation)
+            .run(None)
+            .await?;
+        let secret_in_body = match metadata.auth_methods() {
+            None => true,
+            Some(methods) if methods.contains(&"client_secret_post") => true,
+            Some(methods) if methods.contains(&"client_secret_basic") => false,
+            Some(methods) => bail!(
+                "Client credentials error: Authorization server does not support auth method 'client_secret_post'. Supported: {methods:?}"
+            ),
+        };
+        metadata.check_endpoints()?;
+        let sign_in = SignIn {
+            base: base.clone(),
+            store,
+            metadata,
+            client: ClientIdentity {
+                id,
+                secret: Some(secret),
+                secret_in_body,
+            },
+            resource: server_url.to_string(),
+        };
+        let scope = oauth.scope.as_deref().unwrap_or_default();
+        let scope = scope.split_whitespace().collect::<Vec<_>>().join(" ");
+        let mut form = vec![("grant_type", "client_credentials")];
+        if !scope.is_empty() {
+            form.push(("scope", &scope));
+        }
+        let token = match sign_in.request_token(&form, None).await {
+            Ok(token) => token,
+            Err(error) => {
+                let what = match error {
+                    TokenError::Unreadable(_) => "parse error",
+                    _ => "failed",
+                };
+                error.second_look().map_err(|error| {
+                    anyhow!("Client credentials error: Token exchange {what}: {error}")
+                })?
+            }
+        };
+        let scopes = token.scopes().unwrap_or_default();
+        sign_in.save(token, scopes).await
+    }
+    .await
+    .context("authenticate MCP client credentials")
 }
 
-async fn base_manager(
-    server_name: &str,
-    server_url: &str,
+fn parse_server_url(url: &str) -> Result<Url> {
+    Url::parse(url)
+        .context("builder error")
+        .context("HTTP error: builder error")
+        .context("create MCP OAuth manager")
+}
+
+/// The scopes of the settings, or those that the server asked for, or all that its authorization
+/// server knows.
+fn choose_scopes(oauth: &OAuthConfig, discovery: &Discovery, metadata: &Metadata) -> Vec<String> {
+    let known = metadata.scopes_supported.as_deref().unwrap_or_default();
+    let mut scopes: Vec<String> = oauth
+        .scope
+        .iter()
+        .flat_map(|scope| scope.split_whitespace())
+        .map(str::to_string)
+        .collect();
+    if scopes.is_empty() {
+        scopes = discovery.scopes();
+    }
+    if scopes.is_empty() {
+        scopes = known.to_vec();
+    }
+    // Without it the authorization server may give no refresh token.
+    let offline = "offline_access".to_string();
+    if !scopes.is_empty() && known.contains(&offline) && !scopes.contains(&offline) {
+        scopes.push(offline);
+    }
+    scopes
+}
+
+/// The client of the settings, or the metadata document at the URL `document`, or a new client.
+async fn choose_client(
+    base: &Url,
+    metadata: &Metadata,
     oauth: &OAuthConfig,
-    credential_path: Option<PathBuf>,
-) -> Result<AuthorizationManager> {
-    crate::ensure_tls_crypto_provider();
-    let mut manager = AuthorizationManager::new(server_url)
-        .await
-        .context("create MCP OAuth manager")?;
-    manager.set_allow_missing_issuer(oauth.skip_issuer_metadata_validation);
-    let store = match credential_path {
-        Some(path) => FileCredentialStore::new(path, server_name, server_url),
-        None => FileCredentialStore::discover(server_name, server_url)?,
+    document: Option<&str>,
+    redirect_uri: &str,
+    scopes: &[String],
+) -> Result<ClientIdentity> {
+    let (id, secret) = if let Some(id) = &oauth.client_id {
+        (id.clone(), oauth.client_secret.clone())
+    } else if oauth.client_secret.is_some() {
+        bail!(
+            "Registration failed: client_secret was provided without a pre-registered client_id; pair with_client_secret with with_preregistered_client"
+        )
+    } else if let Some(document) = document {
+        if !is_document_url(document) {
+            bail!(
+                "Registration failed: client_metadata_url must be a valid HTTPS URL with a non-root pathname, got: {document}"
+            )
+        }
+        (document.to_string(), None)
+    } else {
+        let name = oauth.client_name.as_deref().unwrap_or("KISS MCP Client");
+        register(base, metadata, name, redirect_uri, scopes)
+            .await
+            .map_err(|error| anyhow!("Registration failed: Dynamic registration failed: {error}"))?
     };
-    manager.set_credential_store(store);
-    Ok(manager)
+    let methods = metadata.auth_methods().unwrap_or_default();
+    Ok(ClientIdentity {
+        id,
+        secret,
+        secret_in_body: methods.contains(&"client_secret_post")
+            && !methods.contains(&"client_secret_basic"),
+    })
+}
+
+/// Registers this program at the authorization server (RFC 7591), and answers its id and secret.
+async fn register(
+    base: &Url,
+    metadata: &Metadata,
+    name: &str,
+    redirect_uri: &str,
+    scopes: &[String],
+) -> Result<(String, Option<String>)> {
+    #[derive(Deserialize)]
+    struct Registration {
+        client_id: String,
+        client_secret: Option<String>,
+        /// A reply without it is not a registration.
+        #[serde(rename = "redirect_uris")]
+        _redirect_uris: Vec<String>,
+        #[serde(flatten)]
+        _more: serde_json::Map<String, serde_json::Value>,
+    }
+
+    let endpoint = metadata
+        .registration_endpoint
+        .as_deref()
+        .context("Registration failed: Dynamic client registration not supported")?;
+    metadata.check_code_flow()?;
+    let mut request = json!({
+        "client_name": name,
+        "redirect_uris": [redirect_uri],
+        "grant_types": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_method": "none",
+        "response_types": ["code"],
+    });
+    if !scopes.is_empty() {
+        request["scope"] = scopes.join(" ").into();
+    }
+    request["application_type"] = "native".into();
+    let headers = HeaderMap::from_iter([(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    )]);
+    let reply =
+        exchange::post_following(base, &Url::parse(endpoint)?, headers, request.to_string())
+            .await
+            .map_err(|error| anyhow!("Registration failed: HTTP request error: {error}"))?;
+    if !reply.status.is_success() {
+        bail!(
+            "Registration failed: HTTP {}: {}",
+            reply.status,
+            String::from_utf8_lossy(&reply.body)
+        )
+    }
+    let registration: Registration = serde_json::from_slice(&reply.body)
+        .map_err(|error| anyhow!("Registration failed: analyze response error: {error}"))?;
+    let secret = registration
+        .client_secret
+        .filter(|secret| !secret.is_empty());
+    Ok((registration.client_id, secret))
+}
+
+/// `N` random bytes as text.
+fn random_text<const N: usize>() -> String {
+    let mut bytes = [0_u8; N];
+    rand::fill(&mut bytes);
+    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// Fetch a configured RFC 8414 or OpenID Connect metadata document. It is
 /// trusted as configured, so its issuer is not compared with the server URL.
-async fn fetch_metadata(server_name: &str, url: &str) -> Result<AuthorizationMetadata> {
-    let response = crate::http_client()
+async fn fetch_metadata(server_name: &str, url: &str) -> Result<Metadata> {
+    let response = kiss_ai::stream::http_client()
         .get(url)
         .header("accept", "application/json")
         .timeout(std::time::Duration::from_secs(15))
@@ -325,25 +445,9 @@ async fn fetch_metadata(server_name: &str, url: &str) -> Result<AuthorizationMet
     })
 }
 
-pub async fn has_credentials(server_name: &str, server_url: &str) -> Result<bool> {
-    Ok(FileCredentialStore::discover(server_name, server_url)?
-        .load()
-        .await?
-        .is_some())
-}
-
-pub async fn logout(server_name: &str, server_url: &str) -> Result<bool> {
-    let store = FileCredentialStore::discover(server_name, server_url)?;
-    let existed = store.load().await?.is_some();
-    store.clear().await?;
-    Ok(existed)
-}
-
+/// Appends the user's own parameters. Those that belong to the login may not be replaced.
 fn add_authorization_params(url: &str, params: &BTreeMap<String, String>) -> Result<String> {
-    if params.is_empty() {
-        return Ok(url.to_string());
-    }
-    let reserved: BTreeSet<&str> = [
+    const OWNED: [&str; 8] = [
         "client_id",
         "redirect_uri",
         "response_type",
@@ -352,20 +456,16 @@ fn add_authorization_params(url: &str, params: &BTreeMap<String, String>) -> Res
         "code_challenge",
         "code_challenge_method",
         "resource",
-    ]
-    .into_iter()
-    .collect();
-    let mut parsed = url::Url::parse(url)?;
-    {
-        let mut query = parsed.query_pairs_mut();
-        for (key, value) in params {
-            if reserved.contains(key.as_str()) {
-                bail!("OAuth authorizationParams cannot replace flow-owned `{key}`")
-            }
-            query.append_pair(key, value);
-        }
+    ];
+    if params.is_empty() {
+        return Ok(url.to_string());
     }
-    Ok(parsed.into())
+    if let Some(key) = params.keys().find(|key| OWNED.contains(&key.as_str())) {
+        bail!("OAuth authorizationParams cannot replace flow-owned `{key}`")
+    }
+    let mut url = Url::parse(url)?;
+    url.query_pairs_mut().extend_pairs(params);
+    Ok(url.into())
 }
 
 #[cfg(test)]
@@ -412,7 +512,6 @@ mod tests {
     }
 
     async fn start_oauth_server() -> (String, CancellationToken) {
-        crate::ensure_tls_crypto_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let base = format!("http://{address}");

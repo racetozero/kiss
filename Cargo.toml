@@ -99,23 +99,6 @@ regex-automata = { version = "0.4", default-features = false, features = [
   "hybrid",
 ] }
 regex-syntax = "0.8"
-reqwest = { version = "0.13.2", default-features = false, features = [
-  "json",
-  "stream",
-  "charset",
-  "form",
-  "query",
-  "http2",
-  "rustls-no-provider",
-  "system-proxy",
-] }
-rmcp = { version = "3.12.1", default-features = false, features = [
-  "client",
-  "auth",
-  "transport-child-process",
-  "transport-streamable-http-client-reqwest",
-  "reqwest-tls-no-provider",
-] }
 rpassword = "7"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 webpki-root-certs = "1"
@@ -125,7 +108,6 @@ serde_json = { version = "1", features = ["preserve_order"] }
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
 self-replace = "1"
 sha2 = "0.11"
-sse-stream = "0.2"
 similar = "3"
 syntect = { version = "5", default-features = false }
 tempfile = "3"

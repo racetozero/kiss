@@ -220,7 +220,7 @@ async fn redirects_change_the_method_and_drop_secrets_for_another_origin() {
         request
     });
     let response = Client::default()
-        .post(url.as_str())
+        .post(url.replace("http://", "http://user:secret@"))
         .bearer_auth("secret")
         .body("data")
         .send()
@@ -230,7 +230,9 @@ async fn redirects_change_the_method_and_drop_secrets_for_another_origin() {
     assert_eq!(response.text().await.unwrap(), "there");
     let request = serve.await.unwrap();
     assert!(request.starts_with("GET /next HTTP/1.1\r\n"), "{request}");
-    assert!(!request.contains("secret") && !request.to_ascii_lowercase().contains("content-type"));
+    let request = request.to_ascii_lowercase();
+    assert!(!request.contains("secret") && !request.contains("content-type"));
+    assert!(request.contains(&format!("referer: {url}")), "{request}");
 }
 
 #[tokio::test]

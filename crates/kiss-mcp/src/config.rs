@@ -342,9 +342,7 @@ impl OAuthConfig {
                 "MCP server `{name}` has oauth.authServerMetadataUrl `{url}`. Use an https URL, or http only on localhost, 127.0.0.1, or [::1]"
             )
         }
-        let metadata_url = self.client_metadata_url.as_deref().map(|url| {
-            url::Url::parse(url).is_ok_and(|url| url.scheme() == "https" && url.path() != "/")
-        });
+        let metadata_url = self.client_metadata_url.as_deref().map(is_document_url);
         match self.client_registration {
             ClientRegistration::Cimd if self.client_id.is_some() || self.client_name.is_some() => {
                 bail!(
@@ -373,6 +371,11 @@ fn secure_url(value: &str) -> bool {
             || (url.scheme() == "http"
                 && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
     })
+}
+
+/// Whether `value` can be the URL of a Client ID Metadata Document.
+pub(crate) fn is_document_url(value: &str) -> bool {
+    url::Url::parse(value).is_ok_and(|url| url.scheme() == "https" && url.path() != "/")
 }
 
 fn secret_name(name: &str) -> bool {
@@ -939,5 +942,15 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn secret_query_parameters_are_hidden_in_a_shown_url() {
+        assert_eq!(
+            redact_url("https://u:p@h.example/mcp?key=s%20x&mode=a+b#f"),
+            "https://u:p@h.example/mcp?key=[REDACTED]&mode=a+b#f"
+        );
+        assert_eq!(redact_url("not a url"), "not a url");
+        assert_eq!(redact_url("https://h.example"), "https://h.example/");
     }
 }

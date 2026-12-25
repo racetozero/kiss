@@ -1,9 +1,24 @@
 //! First-class Model Context Protocol support for KISS.
+//!
+//! A server is a child process that speaks one JSON-RPC message per line (`stdio`), or an HTTP
+//! endpoint that answers each message with JSON or with a stream of events (`http`, `link`, `sse`).
+//! `message`, `handshake` and `results` hold the protocol without input or output, `client` connects
+//! callers with the task of a connection, and `manager` keeps one connection for each server.
 
+mod client;
 pub mod config;
+mod error;
+mod handshake;
+mod headers;
+mod http;
+mod link;
 pub mod manager;
+mod message;
 pub mod oauth;
-mod provider_auth;
+mod page_cache;
+mod results;
+mod sse;
+mod stdio;
 pub mod tool;
 
 pub use config::{
@@ -17,22 +32,5 @@ pub use manager::{
 pub use oauth::{
     PendingLogin, begin_login, finish_login, has_credentials, login_client_credentials, logout,
 };
+pub use results::{CallToolResult, ContentBlock, MediaContent, TextContent};
 pub use tool::McpTool;
-
-fn ensure_tls_crypto_provider() {
-    static INSTALL: std::sync::Once = std::sync::Once::new();
-    INSTALL.call_once(|| {
-        if rustls::crypto::CryptoProvider::get_default().is_none() {
-            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-        }
-    });
-}
-
-/// The HTTP client that `rmcp` drives.
-pub(crate) fn http_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
-        ensure_tls_crypto_provider();
-        reqwest::Client::new()
-    })
-}
