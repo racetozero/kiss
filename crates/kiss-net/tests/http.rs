@@ -299,8 +299,10 @@ async fn failures_have_the_words_of_the_earlier_client() {
         .await
         .unwrap_err();
     assert_eq!(
-        error.to_string(),
-        format!("error decoding response body for url ({url}/)")
+        causes(&error),
+        format!(
+            "error decoding response body for url ({url}/): error reading a body from connection: end of file before message length reached"
+        )
     );
     let started = Instant::now();
     let error = client
@@ -309,7 +311,7 @@ async fn failures_have_the_words_of_the_earlier_client() {
         .send()
         .await
         .unwrap_err();
-    assert!(error.is_timeout());
+    assert!(error.is_timeout() && !error.is_connect());
     assert!(started.elapsed() < Duration::from_secs(5));
     assert_eq!(
         causes(&error),
@@ -442,4 +444,15 @@ async fn many_requests_at_once_all_end_well() {
     for task in tasks {
         task.await.unwrap();
     }
+}
+
+/// macOS drops what goes to a loopback address that no interface has.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_timeout_without_a_connection_is_an_error_of_the_connection() {
+    let client = Client::builder()
+        .connect_timeout(Duration::from_millis(80))
+        .build();
+    let error = client.get("http://127.0.0.2:9/").send().await.unwrap_err();
+    assert!(error.is_timeout() && error.is_connect(), "{error:?}");
 }

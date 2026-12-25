@@ -6,7 +6,7 @@ Run it from any directory after the provider files change:
     python3 blood/ai/catalog.py
 
 The output holds every chat model in the order of the Rust registry: the files in the order that
-registry.rs names them, and in each file the API names and then the model keys in byte order. The
+build/catalog.rs names them, and in each file the API names and then the model keys in byte order. The
 ids, the names and the JSON of all models are three long strings with an array of offsets each, so
 the registry reads any of them without parsing the rest.
 """
@@ -51,10 +51,11 @@ def by_bytes(table: dict) -> list[str]:
 
 
 def load() -> list[dict]:
-    names = re.findall(r'include_str!\("\.\./data/providers/([\w.-]+)\.json"\)', (CRATE / "src/registry.rs").read_text())
+    files = (CRATE / "build/catalog.rs").read_text().split("pub const FILES")[1].split("];")[0]
+    names = re.findall(r'"([\w.-]+)"', files)
     on_disk = {path.stem for path in (CRATE / "data/providers").glob("*.json")}
     if set(names) != on_disk:
-        raise SystemExit(f"registry.rs and data/providers name different files: {sorted(on_disk ^ set(names))}")
+        raise SystemExit(f"build/catalog.rs and data/providers name different files: {sorted(on_disk ^ set(names))}")
     models: list[dict] = []
     places: dict[tuple[str, str], int] = {}
     for name in names:
