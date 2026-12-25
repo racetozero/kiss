@@ -21,6 +21,7 @@ native-tools = [
   "kiss-ai/native",
   "dep:base64",
   "dep:libc",
+  "dep:memchr",
   "dep:kiss-schema",
   "dep:similar",
   "dep:tempfile",
@@ -46,6 +47,7 @@ tokio-util = { version = "0.7", features = ["rt"] }
 
 base64 = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
+memchr = { workspace = true, optional = true }
 similar = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 

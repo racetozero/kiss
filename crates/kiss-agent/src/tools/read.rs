@@ -133,9 +133,33 @@ impl AgentTool for ReadTool {
 
         let start_display = start + 1;
         let requested_lines = limit.unwrap_or(DEFAULT_MAX_LINES + 1);
-        let mut reader = BufReader::new(file);
+        let mut reader = BufReader::with_capacity(64 * 1024, file);
         let mut line = Vec::new();
         let mut line_number = 0usize;
+        // Pass the lines before the first wanted one without a copy of each.
+        let mut is_inside_line = false;
+        while line_number < start {
+            let buffer = reader.fill_buf().await?;
+            if buffer.is_empty() {
+                line_number += usize::from(is_inside_line);
+                break;
+            }
+            if cancel.is_cancelled() {
+                anyhow::bail!("Read cancelled");
+            }
+            let left = start - line_number;
+            let ends = memchr::memchr_iter(b'\n', buffer);
+            let count = ends.clone().count();
+            let passed = if count < left {
+                line_number += count;
+                is_inside_line = buffer.last() != Some(&b'\n');
+                buffer.len()
+            } else {
+                line_number = start;
+                ends.take(left).last().map_or(0, |end| end + 1)
+            };
+            reader.consume(passed);
+        }
         let mut selected_lines = Vec::with_capacity(requested_lines.min(DEFAULT_MAX_LINES + 1));
         let mut selected_bytes = 0usize;
         let mut has_more = false;
@@ -151,9 +175,6 @@ impl AgentTool for ReadTool {
                 anyhow::bail!("Read cancelled");
             }
             line_number += 1;
-            if line_number <= start {
-                continue;
-            }
             if selected_lines.len() >= requested_lines
                 || selected_lines.len() > DEFAULT_MAX_LINES
                 || selected_bytes > DEFAULT_MAX_BYTES

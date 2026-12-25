@@ -151,7 +151,7 @@ async fn run_loop(
                         emit,
                     )
                 } else {
-                    execute_tool_batch(context, &tool_calls, config, cancel.clone(), emit).await
+                    execute_tool_batch(context, tool_calls, config, cancel.clone(), emit).await
                 };
                 has_more_tool_calls = !batch.terminate;
                 for result in batch.messages {
@@ -293,14 +293,14 @@ async fn stream_assistant(
     let mut added_partial = false;
 
     while let Some(event) = stream.next().await {
-        match &event {
+        match event {
             AssistantEvent::Start { partial } => {
                 context
                     .messages
                     .push(AgentMessage::Assistant(partial.clone()));
                 added_partial = true;
                 emit(AgentEvent::MessageStart {
-                    message: AgentMessage::Assistant(partial.clone()),
+                    message: AgentMessage::Assistant(partial),
                 });
             }
             AssistantEvent::Done { message, .. } | AssistantEvent::Error { message, .. } => {
@@ -318,11 +318,11 @@ async fn stream_assistant(
                 emit(AgentEvent::MessageEnd {
                     message: AgentMessage::Assistant(message.clone()),
                 });
-                return message.clone();
+                return message;
             }
             other => {
                 emit(AgentEvent::MessageUpdate {
-                    assistant_event: Box::new(other.clone()),
+                    assistant_event: Box::new(other),
                 });
             }
         }
@@ -352,6 +352,7 @@ struct ExecutedBatch {
 }
 
 struct FinalizedCall {
+    /// The call; its arguments can be missing.
     tool_call: ToolCall,
     /// The result, whose `is_error` says whether the call failed.
     result: ToolResult,
@@ -410,6 +411,7 @@ enum PreparedToolCall {
     Immediate(FinalizedCall),
     Run {
         tool: DynTool,
+        /// The call without its arguments.
         tool_call: ToolCall,
         args: Value,
     },
@@ -417,7 +419,7 @@ enum PreparedToolCall {
 
 async fn execute_tool_batch(
     context: &AgentContext,
-    tool_calls: &[ToolCall],
+    tool_calls: Vec<ToolCall>,
     config: &AgentLoopConfig,
     cancel: CancellationToken,
     emit: &EventSink,
@@ -438,16 +440,12 @@ async fn execute_tool_batch(
             args: tc.arguments.clone(),
         });
         let outcome = if cancel.is_cancelled() {
-            Err(Box::new(cancelled_tool_call(tc.clone())))
+            Err(Box::new(cancelled_tool_call(tc)))
         } else {
             prepare_tool_call(context, tc, config, &cancel).await
         };
         prepared.push(match outcome {
-            Ok((tool, args)) => PreparedToolCall::Run {
-                tool,
-                tool_call: tc.clone(),
-                args,
-            },
+            Ok(run) => run,
             Err(finalized) => PreparedToolCall::Immediate(*finalized),
         });
     }
@@ -569,10 +567,13 @@ fn cancelled_tool_call(tool_call: ToolCall) -> FinalizedCall {
 
 async fn prepare_tool_call(
     context: &AgentContext,
-    tc: &ToolCall,
+    mut tool_call: ToolCall,
     config: &AgentLoopConfig,
     cancel: &CancellationToken,
-) -> Result<(DynTool, Value), Box<FinalizedCall>> {
+) -> Result<PreparedToolCall, Box<FinalizedCall>> {
+    // Arguments can be large, so nothing copies them on the way to the tool.
+    let arguments = tool_call.arguments.take();
+    let tc = &tool_call;
     let error = |text: String, terminate: bool| {
         Box::new(FinalizedCall::failed(
             tc.clone(),
@@ -595,10 +596,7 @@ async fn prepare_tool_call(
         ));
     }
     let parameters = tool.parameters();
-    let args = crate::validate::coerce_arguments(
-        &parameters,
-        tool.prepare_arguments(tc.arguments.clone()),
-    );
+    let args = crate::validate::coerce_arguments(&parameters, tool.prepare_arguments(arguments));
     if let Err(msg) = validate_arguments(&parameters, &args) {
         return Err(error(msg, false));
     }
@@ -620,7 +618,11 @@ async fn prepare_tool_call(
     if cancel.is_cancelled() {
         return Err(error("Operation aborted".into(), false));
     }
-    Ok((tool.clone(), args))
+    Ok(PreparedToolCall::Run {
+        tool: tool.clone(),
+        tool_call,
+        args,
+    })
 }
 
 async fn run_and_finalize(
@@ -631,6 +633,7 @@ async fn run_and_finalize(
     cancel: CancellationToken,
     emit: &EventSink,
 ) -> FinalizedCall {
+    let args = Arc::new(args);
     let update_sink: ToolUpdateSink = {
         let emit = emit.clone();
         let id = tool_call.id.clone();
@@ -640,7 +643,7 @@ async fn run_and_finalize(
             emit(AgentEvent::ToolExecutionUpdate {
                 tool_call_id: id.clone(),
                 tool_name: name.clone(),
-                args: args.clone(),
+                args: Value::clone(&args),
                 partial,
             });
         })
@@ -649,7 +652,7 @@ async fn run_and_finalize(
     let executed = tool
         .execute(
             &tool_call.id,
-            args.clone(),
+            Value::clone(&args),
             cancel.clone(),
             Some(update_sink),
         )

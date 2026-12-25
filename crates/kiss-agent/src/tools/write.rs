@@ -35,12 +35,15 @@ impl AgentTool for WriteTool {
     async fn execute(
         &self,
         _id: &str,
-        args: Value,
+        mut args: Value,
         cancel: CancellationToken,
         _on_update: Option<ToolUpdateSink>,
     ) -> anyhow::Result<ToolResult> {
         let path = args["path"].as_str().unwrap_or_default().to_string();
-        let content = args["content"].as_str().unwrap_or_default().to_string();
+        let content = match args.get_mut("content").map(Value::take) {
+            Some(Value::String(content)) => content,
+            _ => String::new(),
+        };
         let absolute = resolve(&self.cwd, &path);
         let _guard = lock_path(&absolute).await;
         if cancel.is_cancelled() {

@@ -42,31 +42,30 @@ impl BashOutput {
         } else if self.spill_error.is_none() {
             self.prefix.extend_from_slice(bytes);
         }
-        let mut pending = std::mem::take(&mut self.pending_utf8);
-        pending.extend_from_slice(bytes);
-        let mut offset = 0;
-        while offset < pending.len() {
-            match std::str::from_utf8(&pending[offset..]) {
+        let joined = (!self.pending_utf8.is_empty()).then(|| {
+            let mut joined = std::mem::take(&mut self.pending_utf8);
+            joined.extend_from_slice(bytes);
+            joined
+        });
+        let mut rest = joined.as_deref().unwrap_or(bytes);
+        while !rest.is_empty() {
+            match std::str::from_utf8(rest) {
                 Ok(text) => {
                     self.record(text);
-                    offset = pending.len();
+                    break;
                 }
                 Err(error) => {
-                    let valid_end = offset + error.valid_up_to();
-                    self.record(std::str::from_utf8(&pending[offset..valid_end]).unwrap());
-                    offset = valid_end;
-                    match error.error_len() {
-                        Some(len) => {
-                            self.record("\u{fffd}");
-                            offset += len;
-                        }
-                        None => break,
-                    }
+                    let (valid, invalid) = rest.split_at(error.valid_up_to());
+                    self.record(std::str::from_utf8(valid).unwrap());
+                    let Some(len) = error.error_len() else {
+                        self.pending_utf8 = invalid.to_vec();
+                        break;
+                    };
+                    self.record("\u{fffd}");
+                    rest = &invalid[len..];
                 }
             }
         }
-        pending.drain(..offset);
-        self.pending_utf8 = pending;
         if self.spill.is_none()
             && self.spill_error.is_none()
             && (self.total_bytes + usize::from(!self.pending_utf8.is_empty()) * 3
@@ -108,34 +107,52 @@ impl BashOutput {
 
     fn record(&mut self, text: &str) {
         self.total_bytes += text.len();
-        self.newlines += text.bytes().filter(|&byte| byte == b'\n').count();
-        let mut lines = text.split('\n');
-        let first = lines.next().unwrap_or_default();
-        self.last_line_bytes += first.len();
-        self.last_line_text |= !first.trim().is_empty();
-        for line in lines {
-            if self.last_line_text {
-                self.text_line_bytes = self.last_line_bytes;
+        self.newlines += memchr::memchr_iter(b'\n', text.as_bytes()).count();
+        match text.split_once('\n') {
+            None => {
+                self.last_line_bytes += text.len();
+                self.last_line_text |= !text.trim().is_empty();
             }
-            self.last_line_bytes = line.len();
-            self.last_line_text = !line.trim().is_empty();
+            Some((first, rest)) => {
+                let mut lines = rest.rsplit('\n');
+                let last = lines.next().unwrap_or_default();
+                if let Some(line) = lines.find(|line| !line.trim().is_empty()) {
+                    self.text_line_bytes = line.len();
+                } else if self.last_line_text || !first.trim().is_empty() {
+                    self.text_line_bytes = self.last_line_bytes + first.len();
+                }
+                self.last_line_bytes = last.len();
+                self.last_line_text = !last.trim().is_empty();
+            }
         }
         self.tail.push_str(text);
-        if self.tail.len() > DEFAULT_MAX_BYTES + 1 {
-            let cut = self
-                .tail
-                .ceil_char_boundary(self.tail.len() - DEFAULT_MAX_BYTES - 1);
-            self.partial_first_line = self.tail.as_bytes()[cut - 1] != b'\n';
+        // Cut seldom, because each cut moves the text that stays.
+        if self.tail.len() > 4 * DEFAULT_MAX_BYTES {
+            let (tail, partial_first_line) = self.live_tail();
+            let cut = self.tail.len() - tail.len();
+            self.partial_first_line = partial_first_line;
             self.tail.drain(..cut);
         }
     }
 
+    /// The end of the output, and whether its first line lost its start.
+    fn live_tail(&self) -> (&str, bool) {
+        if self.tail.len() <= DEFAULT_MAX_BYTES + 1 {
+            return (&self.tail, self.partial_first_line);
+        }
+        let cut = self
+            .tail
+            .ceil_char_boundary(self.tail.len() - DEFAULT_MAX_BYTES - 1);
+        (&self.tail[cut..], self.tail.as_bytes()[cut - 1] != b'\n')
+    }
+
     fn truncation(&self) -> crate::tools::truncate::TruncationResult {
+        let (tail, partial_first_line) = self.live_tail();
         // The cut first line shows only when nothing but blank lines follow
         // it, as `truncate_tail` does with the full output.
-        let (text, keep_partial) = match self.tail.split_once('\n') {
-            Some((_, rest)) if self.partial_first_line && !rest.trim().is_empty() => (rest, false),
-            _ => (self.tail.as_str(), self.partial_first_line),
+        let (text, keep_partial) = match tail.split_once('\n') {
+            Some((_, rest)) if partial_first_line && !rest.trim().is_empty() => (rest, false),
+            _ => (tail, partial_first_line),
         };
         let mut result = truncate_tail(text, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
         result.total_lines = self.newlines + 1;
@@ -249,8 +266,9 @@ impl AgentTool for BashTool {
         let mut stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
         let mut output = BashOutput::default();
-        let mut stdout_buf = [0u8; 8192];
-        let mut stderr_buf = [0u8; 8192];
+        // As much as a pipe holds.
+        let mut stdout_buf = vec![0u8; 64 * 1024];
+        let mut stderr_buf = vec![0u8; 64 * 1024];
         let mut stdout_open = true;
         let mut stderr_open = true;
         let mut last_update = std::time::Instant::now() - UPDATE_THROTTLE;
@@ -433,7 +451,7 @@ mod tests {
             [vec![b'x'; 70_000], vec![0xf0, 0x9f, 0x99]].concat(),
         ];
         for bytes in cases {
-            for chunk_size in [1, 8192] {
+            for chunk_size in [1, 8192, 65536] {
                 let mut output = BashOutput::default();
                 for chunk in bytes.chunks(chunk_size) {
                     output.append(chunk);
@@ -445,7 +463,7 @@ mod tests {
                     DEFAULT_MAX_BYTES,
                 );
                 assert_eq!(output.truncation(), expected, "chunk size {chunk_size}");
-                assert!(output.tail.len() <= DEFAULT_MAX_BYTES + 1);
+                assert!(output.tail.len() <= 4 * DEFAULT_MAX_BYTES);
                 if expected.truncated {
                     let (_, path) = output.spill.take().unwrap();
                     assert_eq!(std::fs::read(&path).unwrap(), bytes);
