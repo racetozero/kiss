@@ -8,11 +8,13 @@
 
 #![forbid(unsafe_code)]
 
+mod everything;
 mod glob;
 mod parallel;
 mod rules;
 mod walk;
 
+pub use everything::list_everything;
 pub use glob::{Glob, GlobError, GlobOptions};
 pub use parallel::in_parallel;
 pub use rules::{GlobalRules, Rules, Verdict};

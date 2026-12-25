@@ -56,7 +56,6 @@ futures = "0.3"
 grep-matcher = "0.1"
 grep-regex = "0.1"
 http = "1"
-ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
 kiss-agent = { path = "crates/kiss-agent", version = "0.0.51" }

@@ -108,7 +108,7 @@ pub struct Walk {
 }
 
 /// The bytes of a path with `/` between the components, and with one at the end.
-fn slashed(path: &Path) -> Vec<u8> {
+pub(crate) fn slashed(path: &Path) -> Vec<u8> {
     let mut bytes = path.as_os_str().as_encoded_bytes().to_vec();
     if cfg!(windows) {
         for byte in &mut bytes {
@@ -387,7 +387,7 @@ fn read_if(exists: bool, directory: &Path, name: &str) -> Rules {
 }
 
 /// `.git/info/exclude`. In a linked worktree, `.git` is a file that names the real directory.
-fn read_exclude(directory: &Path) -> Rules {
+pub(crate) fn read_exclude(directory: &Path) -> Rules {
     let git = directory.join(".git");
     let Some(pointer) = read_small(&git) else {
         return Rules::read(&git.join("info/exclude"));

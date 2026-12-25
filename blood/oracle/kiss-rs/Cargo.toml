@@ -9,9 +9,9 @@ anstream = "1"
 base64 = "0.22"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 crossterm = "0.29"
-ignore = "0.4"
 kiss-ai = { package = "kiss-agent-ai", path = "../../../crates/kiss-ai" }
 kiss-coding = { path = "../../../crates/kiss-coding" }
+kiss-search = { path = "../../../crates/kiss-search" }
 kiss-tui = { path = "../../../crates/kiss-tui" }
 mimalloc = "0.1"
 serde_json = { version = "1", features = ["preserve_order"] }

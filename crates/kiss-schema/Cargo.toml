@@ -15,5 +15,3 @@ regex-automata.workspace = true
 regex-syntax.workspace = true
 serde_json.workspace = true
 
-[dev-dependencies]
-kiss-bench.workspace = true

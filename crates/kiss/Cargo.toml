@@ -27,7 +27,6 @@ jiff = { workspace = true, features = [
 crossterm.workspace = true
 dirs.workspace = true
 futures.workspace = true
-ignore.workspace = true
 image.workspace = true
 kiss-agent.workspace = true
 kiss-net.workspace = true
@@ -35,6 +34,7 @@ kiss-ai = { workspace = true, features = ["native"] }
 kiss-coding.workspace = true
 kiss-mcp.workspace = true
 kiss-sdk = { workspace = true, features = ["rpc"] }
+kiss-search.workspace = true
 kiss-tui.workspace = true
 kiss-webmcp.workspace = true
 libc.workspace = true

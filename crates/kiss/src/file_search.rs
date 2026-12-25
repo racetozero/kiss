@@ -1,5 +1,6 @@
 //! Cached, asynchronous file and directory search for editor `@` mentions.
 
+use kiss_search::GlobalRules;
 use kiss_tui::fuzzy::PreparedFuzzyQuery;
 use std::cmp::{Ordering, Reverse};
 use std::collections::{BinaryHeap, HashMap, VecDeque};
@@ -508,33 +509,25 @@ async fn wait_for_index(
 }
 
 fn build_index(root: &Path, cancellation: Option<&CancellationToken>) -> Option<FileIndex> {
-    let mut builder = ignore::WalkBuilder::new(root);
-    builder
-        .standard_filters(true)
-        .hidden(false)
-        .follow_links(false)
-        .filter_entry(|entry| entry.file_name() != ".git");
-
+    let is_cancelled = || cancellation.is_some_and(CancellationToken::is_cancelled);
+    if is_cancelled() {
+        return None;
+    }
     let mut entries = Vec::new();
     let mut limited = false;
-    for (walk_index, entry) in builder.build().filter_map(Result::ok).enumerate() {
-        if walk_index % 256 == 0 && cancellation.is_some_and(CancellationToken::is_cancelled) {
-            return None;
+    let mut cancelled = false;
+    kiss_search::list_everything(root, &GlobalRules::from_env(), |path, is_directory| {
+        limited = entries.len() == MAX_INDEX_ENTRIES;
+        cancelled = entries.len() % 256 == 0 && is_cancelled();
+        if limited || cancelled {
+            return false;
         }
-        let path = entry.path();
-        if path == root {
-            continue;
-        }
-        if entries.len() == MAX_INDEX_ENTRIES {
-            limited = true;
-            break;
-        }
-        let Some(relative) = path.strip_prefix(root).ok() else {
-            continue;
-        };
-        let relative = relative.to_string_lossy().replace('\\', "/");
-        let is_directory = entry.file_type().is_some_and(|kind| kind.is_dir());
-        entries.push(IndexedPath::new(relative, is_directory));
+        let path = String::from_utf8_lossy(path).replace('\\', "/");
+        entries.push(IndexedPath::new(path, is_directory));
+        true
+    });
+    if cancelled {
+        return None;
     }
     Some(FileIndex::new(entries, limited))
 }
