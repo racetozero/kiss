@@ -2687,6 +2687,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiss-schema"
+version = "0.0.51"
+dependencies = [
+ "kiss-bench",
+ "regex-automata",
+ "regex-syntax",
+ "serde_json",
+]
+
+[[package]]
 name = "kiss-tui"
 version = "0.0.51"
 dependencies = [
