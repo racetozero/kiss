@@ -44,6 +44,7 @@ native = [
   "dep:kiss-net",
   "dep:sha1",
   "dep:sha2",
+  "dep:thiserror",
   "dep:tokio-tungstenite",
   "dep:url",
   "dep:uuid",
@@ -63,9 +64,9 @@ serde_json.workspace = true
 # need channels. Native features above add the runtime facilities adapters use.
 tokio = { version = "1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }
-thiserror.workspace = true
 
 anyhow = { workspace = true, optional = true }
+thiserror = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 bytes = { version = "1", optional = true }
 crc32fast = { version = "1", optional = true }

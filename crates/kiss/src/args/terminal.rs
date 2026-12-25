@@ -67,10 +67,10 @@ fn has_styles(is_terminal: bool) -> bool {
     }
     // An old Windows console shows escape sequences as text.
     #[cfg(windows)]
-    if is_terminal && !crossterm::ansi_support::supports_ansi() {
-        return false;
-    }
-    true
+    let shows_colors = !is_terminal || crossterm::ansi_support::supports_ansi();
+    #[cfg(not(windows))]
+    let shows_colors = true;
+    shows_colors
 }
 
 /// The width of the terminal on standard output, error or input, else

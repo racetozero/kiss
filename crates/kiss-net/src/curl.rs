@@ -537,6 +537,7 @@ impl Transfer {
     }
 
     /// The number of the system's error behind a failed connection, or zero.
+    #[allow(clippy::unnecessary_cast)] // a C `long` has 32 bits on Windows only
     pub fn os_error(&self) -> i32 {
         self.number(option::INFO_OS_ERRNO) as i32
     }
