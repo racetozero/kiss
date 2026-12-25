@@ -5,7 +5,13 @@
     python3 oracle/diagrams/compare.py [GROUP...] [--seed N] [--count N] [--show N] [--fuzz]
 
 Run it in `blood/`. A group is `latex`, `width` or a diagram kind from `cases.py`; the default is
-every group. Every case goes to both programs. `--fuzz` damages the sources first; then only a crash
+every group. Every case goes to both programs. The variables RUST and NEW name other programs with
+the same input and output; the Rust crate that replaces both crates in kiss is compared so:
+
+    cargo build --release -p kiss-diagrams --example cases
+    NEW=../target/release/examples/cases python3 oracle/diagrams/compare.py
+
+`--fuzz` damages the sources first; then only a crash
 of the Blood program, or a result that differs from a Rust program that did not panic, counts.
 """
 
@@ -20,8 +26,8 @@ import sys
 
 import cases
 
-RUST = "oracle/rust-diagrams/target/release/diagrams-oracle"
-BLOOD = "build/diagrams-oracle"
+RUST = os.environ.get("RUST", "oracle/rust-diagrams/target/release/diagrams-oracle")
+BLOOD = os.environ.get("NEW", "build/diagrams-oracle")
 
 
 def run(program, records, limit=3600):

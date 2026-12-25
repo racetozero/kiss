@@ -1,4 +1,5 @@
-"""Writes `diagrams/golden_table.blood`: sources with what the Rust crates make of them, for `blood test`.
+"""Writes `diagrams/golden_table.blood` and `../crates/kiss-diagrams/src/golden.txt`: sources with what
+the Rust crates make of them, for the tests of both packages.
 
     python3 oracle/diagrams/golden.py
 
@@ -35,6 +36,8 @@ def main():
         f.write("/// Written by `oracle/diagrams/golden.py`; do not edit.\nnamespace diagrams\n\n")
         f.write(f"/// Sources and drawings at {WIDTH} columns.\npriv const GOLDEN: str = r###\"{text}\"###\n")
         f.write(f"\npriv const GOLDEN_COUNT: u64 = {len(out)}\n")
+    with open("../crates/kiss-diagrams/src/golden.txt", "w", encoding="utf-8") as f:
+        f.write(text + "\n")
     print(len(out), "cases,", len(text.encode()), "bytes")
 
 

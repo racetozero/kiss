@@ -1,0 +1,14 @@
+[package]
+name = "kiss-highlight"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Syntax highlighting of code blocks for the KISS terminal"
+
+[lints]
+workspace = true
+
+[dependencies]
+miniz_oxide.workspace = true
