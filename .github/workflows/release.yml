@@ -436,6 +436,9 @@ jobs:
           maturin-version: v1.15.0
           args: --release --out dist -i python${{ matrix.python }}
           manylinux: auto
+          # The build of OpenSSL needs Perl modules that the manylinux image lacks.
+          before-script-linux: |
+            if command -v yum > /dev/null; then yum install -y perl-core; fi
       - name: Check wheel ABI and free-threading
         working-directory: crates/kiss-py
         shell: bash
