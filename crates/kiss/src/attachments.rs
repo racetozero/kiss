@@ -130,7 +130,7 @@ pub(crate) enum ClipboardContent {
 /// only text when they paste, so an image paste reaches kiss as an empty
 /// paste or as Ctrl+V, and kiss reads the clipboard itself.
 pub(crate) fn read_clipboard() -> Result<ClipboardContent, String> {
-    let read = read_clipboard_with_arboard();
+    let read = read_system_clipboard();
     // Without the Wayland data-control protocol, arboard falls back to the
     // X11 clipboard, which may not hold what a Wayland app copied.
     // `wl-paste` from wl-clipboard reads the Wayland clipboard directly.
@@ -156,7 +156,22 @@ pub(crate) fn read_clipboard() -> Result<ClipboardContent, String> {
     ))
 }
 
-fn read_clipboard_with_arboard() -> Result<ClipboardContent, String> {
+#[cfg(target_os = "macos")]
+fn read_system_clipboard() -> Result<ClipboardContent, String> {
+    use crate::pasteboard::{Content, GENERAL, read};
+    match read(GENERAL)? {
+        Content::Files(files) => Ok(ClipboardContent::Files(files)),
+        Content::Png(png) => {
+            let pixels = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+                .map_err(|error| error.to_string())?;
+            fit_png(pixels.to_rgba8()).map(ClipboardContent::Image)
+        }
+        Content::Nothing => Ok(ClipboardContent::Nothing),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_system_clipboard() -> Result<ClipboardContent, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
     if let Ok(files) = clipboard.get().file_list()
         && !files.is_empty()

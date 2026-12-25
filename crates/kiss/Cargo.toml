@@ -16,7 +16,6 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-arboard.workspace = true
 base64.workspace = true
 sha2.workspace = true
 jiff = { workspace = true, features = [
@@ -55,6 +54,10 @@ xxhash-rust.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
+
+# macOS reads the clipboard in `pasteboard.rs`, because the crate would link AppKit.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+arboard.workspace = true
 
 [dev-dependencies]
 kiss-bench.workspace = true

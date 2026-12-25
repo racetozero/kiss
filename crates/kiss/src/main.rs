@@ -14,6 +14,8 @@ mod modes {
 }
 mod mcp_cli;
 mod notifications;
+#[cfg(target_os = "macos")]
+mod pasteboard;
 mod provider_cli;
 mod session_picker;
 mod session_sources;
