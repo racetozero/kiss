@@ -58,7 +58,11 @@ fn main() -> ExitCode {
         );
         return ExitCode::from(1);
     }
+    // The main thread draws, and heavy work has threads of its own. What is left for the workers is
+    // mostly waiting, and each of them keeps memory.
+    let workers = std::thread::available_parallelism().map_or(1, |cores| cores.get().min(2));
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
         .enable_all()
         .build()
         .expect("tokio runtime");

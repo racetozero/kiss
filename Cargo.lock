@@ -1221,6 +1221,7 @@ dependencies = [
  "kiss-bench",
  "kiss-schema",
  "libc",
+ "memchr",
  "serde",
  "serde_json",
  "similar",
