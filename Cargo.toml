@@ -9,6 +9,7 @@ members = [
   "crates/kiss-mcp",
   "crates/kiss-net",
   "crates/kiss-sdk",
+  "crates/kiss-search",
   "crates/kiss-tui",
   "crates/kiss-webmcp",
   "crates/kiss",
@@ -63,10 +64,8 @@ crossterm = { version = "0.29", features = ["event-stream"] }
 dirs = "7"
 fs2 = "0.4"
 futures = "0.3"
-globset = "0.4"
 grep-matcher = "0.1"
 grep-regex = "0.1"
-grep-searcher = "0.1"
 http = "1"
 ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
@@ -79,6 +78,7 @@ kiss-coding = { path = "crates/kiss-coding", version = "0.0.51" }
 kiss-mcp = { path = "crates/kiss-mcp", version = "0.0.51" }
 kiss-net = { path = "crates/kiss-net", version = "0.0.51" }
 kiss-sdk = { package = "kiss-agent-sdk", path = "crates/kiss-sdk", version = "0.0.51" }
+kiss-search = { path = "crates/kiss-search", version = "0.0.51" }
 kiss-tui = { path = "crates/kiss-tui" }
 kiss-workflow = { path = "crates/kiss-workflow", version = "0.0.51" }
 kiss-webmcp = { path = "crates/kiss-webmcp" }

@@ -1,34 +1,43 @@
 //! Grep tool: gitignore-aware content search using ripgrep's libraries
-//! in-process (ignore + grep-searcher), matching pi's grep tool surface.
+//! in-process, matching pi's grep tool surface.
+//!
+//! Files are searched in path order, several at a time, and the search stops at the first group of
+//! files that fills the limit. What comes out is what one pass over the files would give.
 
+use super::lines::LineSearch;
 use grep_matcher::Matcher;
 use grep_regex::RegexMatcherBuilder;
-use grep_searcher::SearcherBuilder;
-use grep_searcher::sinks::UTF8;
 use kiss_agent::tool::{AgentTool, ToolResult, ToolUpdateSink};
 use kiss_agent::tools::path::resolve;
 use kiss_agent::tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, GREP_MAX_LINE_LENGTH, truncate_head, truncate_line,
 };
+use kiss_search::{FileFilter, Files, Glob, GlobOptions, GlobalRules, Order, Walk, in_parallel};
 use serde_json::{Value, json};
+use std::fmt::Write as _;
+use std::fs::File;
 use std::path::PathBuf;
-use std::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_LIMIT: usize = 100;
-const PARALLEL_GREP_MIN_FILES: usize = 256;
-const MAX_GREP_WORKERS: usize = 4;
+/// How many threads open files at the same time. On macOS more of them wait for each other in the
+/// kernel: ten need twice the time and four times the processor of four.
+const WORKERS: usize = 4;
+const FILES_PER_STEP: usize = 16;
+/// The search stops at the first group of files that fills the limit.
+const FIRST_GROUP: usize = 256;
+const LAST_GROUP: usize = 4096;
 
-struct GrepRecord {
-    path: String,
+/// A line that the pattern found.
+struct Record {
+    /// The number of its file in the group.
+    file: usize,
     line_number: u64,
     text: String,
+    /// Whether the line matches with its line feed too. `foo$` finds `foo` but not `foo\n`; such a
+    /// line is printed with `-` and does not count.
     is_match: bool,
     was_truncated: bool,
-}
-
-struct GrepChunk {
-    records: Vec<GrepRecord>,
 }
 
 pub struct GrepTool {
@@ -123,9 +132,8 @@ fn run_grep(
         .build(pattern)
         .map_err(|e| anyhow::anyhow!("Invalid pattern: {e}"))?;
 
-    let glob_matcher = match glob {
+    let filter = match glob {
         Some(g) => {
-            let mut builder = globset::GlobSetBuilder::new();
             // Globs are relative to `path`; a leading `./` names that folder.
             let g = g.trim_start_matches("./");
             let normalized = if g.contains('/') {
@@ -133,116 +141,93 @@ fn run_grep(
             } else {
                 format!("**/{g}")
             };
-            builder.add(
-                globset::Glob::new(&normalized)
-                    .map_err(|e| anyhow::anyhow!("Invalid glob: {e}"))?,
-            );
-            Some(builder.build()?)
+            let glob = Glob::new(&normalized, GlobOptions::default())
+                .map_err(|e| anyhow::anyhow!("Invalid glob: {e}"))?;
+            Some(FileFilter {
+                glob,
+                or_full_path: true,
+            })
         }
         None => None,
     };
+    let is_cancelled = || cancel.is_cancelled();
+    let mut walk = Walk::new(search_path, filter, Order::Path, GlobalRules::from_env());
 
-    let paths = Mutex::new(Vec::new());
-    super::search_walker(search_path).build_parallel().run(|| {
-        let cancel = cancel.clone();
-        let paths = &paths;
-        let glob_matcher = &glob_matcher;
-        Box::new(move |entry| {
-            if cancel.is_cancelled() {
-                return ignore::WalkState::Quit;
-            }
-            let Ok(entry) = entry else {
-                return ignore::WalkState::Continue;
-            };
-            let path = entry.path();
-            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                return ignore::WalkState::Continue;
-            }
-            if let Some(glob_matcher) = glob_matcher {
-                let relative = path.trim_prefix(search_path);
-                if !glob_matcher.is_match(relative) && !glob_matcher.is_match(path) {
-                    return ignore::WalkState::Continue;
-                }
-            }
-            paths.lock().unwrap().push(path.to_path_buf());
-            ignore::WalkState::Continue
-        })
-    });
-
-    let mut paths = paths.into_inner().unwrap();
-    paths.sort_unstable();
-    let worker_count = if paths.len() >= PARALLEL_GREP_MIN_FILES {
-        std::thread::available_parallelism()
-            .map(usize::from)
-            .unwrap_or(1)
-            .min(MAX_GREP_WORKERS)
-            .min(paths.len())
-    } else {
-        1
-    };
-    let chunk_size = paths.len().div_ceil(worker_count.max(1));
-    let chunks = if worker_count <= 1 {
-        vec![search_grep_chunk(
-            &matcher,
-            &paths,
-            cwd,
-            context,
-            limit + 1,
-            &cancel,
-        )]
-    } else {
-        std::thread::scope(|scope| {
-            paths
-                .chunks(chunk_size)
-                .map(|paths| {
-                    scope.spawn(|| {
-                        search_grep_chunk(&matcher, paths, cwd, context, limit + 1, &cancel)
-                    })
-                })
-                .collect::<Vec<_>>()
-                .into_iter()
-                .map(|handle| handle.join().expect("grep worker panicked"))
-                .collect::<Vec<_>>()
-        })
-    };
-
-    let mut output_lines = Vec::new();
+    let mut output = String::new();
     let mut selected_matches = 0usize;
     let mut lines_truncated = false;
     // Only a match past the limit proves that the limit cut results off.
     let mut limit_reached = false;
-    let mut last_match: Option<(String, u64)> = None;
-    'chunks: for chunk in chunks {
-        for record in chunk.records {
+    let mut size = FIRST_GROUP;
+    let mut files = walk.next_files(size, is_cancelled);
+    while !files.is_empty() && !limit_reached && !cancel.is_cancelled() {
+        let steps: Vec<_> = (0..files.len()).step_by(FILES_PER_STEP).collect();
+        let search = || {
+            let start = || LineSearch::new(&matcher);
+            in_parallel(WORKERS, &steps, start, |search, from| {
+                let span = *from..(from + FILES_PER_STEP).min(files.len());
+                search_files(search, &files, span, limit + 1, &cancel)
+            })
+        };
+        let is_first = size == FIRST_GROUP;
+        size = (size * 4).min(LAST_GROUP);
+        // The walk goes on while the threads search, but not during the first group, because most
+        // searches end there.
+        let (found, next) = if is_first || walk.is_done() {
+            (search(), None)
+        } else {
+            std::thread::scope(|scope| {
+                let next = scope.spawn(|| walk.next_files(size, is_cancelled));
+                (
+                    search(),
+                    Some(next.join().expect("the walk does not panic")),
+                )
+            })
+        };
+        let mut last_match = None;
+        let mut shown = (usize::MAX, String::new());
+        for record in found.into_iter().flatten() {
             if record.is_match && selected_matches >= limit {
                 limit_reached = true;
-                break 'chunks;
+                break;
             }
             // After the last selected match, keep only its trailing context.
             if selected_matches >= limit
-                && last_match.as_ref().is_none_or(|(path, line)| {
-                    *path != record.path || record.line_number > line + context as u64
+                && last_match.is_none_or(|(file, line)| {
+                    file != record.file || record.line_number > line + context as u64
                 })
             {
                 continue;
             }
+            if shown.0 != record.file {
+                let path = files.path(record.file);
+                shown = (record.file, path.trim_prefix(cwd).display().to_string());
+            }
+            if !output.is_empty() {
+                output.push('\n');
+            }
             let separator = if record.is_match { ':' } else { '-' };
-            output_lines.push(format!(
+            let _ = write!(
+                output,
                 "{}{separator}{}{separator}{}",
-                record.path, record.line_number, record.text
-            ));
+                shown.1, record.line_number, record.text
+            );
             lines_truncated |= record.was_truncated;
             if record.is_match {
                 selected_matches += 1;
-                last_match = Some((record.path.clone(), record.line_number));
+                last_match = Some((record.file, record.line_number));
             }
         }
+        files = match next {
+            Some(files) => files,
+            None if limit_reached => break,
+            None => walk.next_files(size, is_cancelled),
+        };
     }
-    if output_lines.is_empty() {
+    if output.is_empty() {
         return Ok(ToolResult::text("No matches found"));
     }
-    let joined = output_lines.join("\n");
-    let truncation = truncate_head(&joined, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
+    let truncation = truncate_head(&output, DEFAULT_MAX_LINES, DEFAULT_MAX_BYTES);
     let mut output = truncation.content.clone();
     if limit_reached {
         output.push_str(&format!(
@@ -264,51 +249,40 @@ fn run_grep(
     })
 }
 
-fn search_grep_chunk(
-    matcher: &grep_regex::RegexMatcher,
-    paths: &[PathBuf],
-    cwd: &std::path::Path,
-    context: usize,
-    limit: usize,
+/// Searches some files of a group and stops after `wanted` matches.
+fn search_files(
+    search: &mut LineSearch,
+    files: &Files,
+    span: std::ops::Range<usize>,
+    wanted: usize,
     cancel: &CancellationToken,
-) -> GrepChunk {
+) -> Vec<Record> {
     let mut records = Vec::new();
-    let mut match_count = 0usize;
-    let mut searcher = SearcherBuilder::new()
-        .line_number(true)
-        .before_context(context)
-        .after_context(context)
-        .build();
-    for path in paths {
-        if cancel.is_cancelled() || match_count >= limit {
+    let mut matches = 0;
+    for file in span {
+        if cancel.is_cancelled() || matches >= wanted {
             break;
         }
-        let display_path = path.trim_prefix(cwd).display().to_string();
-        let _ = searcher.search_path(
-            matcher,
-            path,
-            UTF8(|line_number, line| {
-                if cancel.is_cancelled() || match_count >= limit {
-                    return Ok(false);
-                }
-                let is_match = matcher.is_match(line.as_bytes()).unwrap_or(false);
-                let (text, was_truncated) =
-                    truncate_line(line.trim_end_matches('\n'), GREP_MAX_LINE_LENGTH);
-                records.push(GrepRecord {
-                    path: display_path.clone(),
-                    line_number,
-                    text,
-                    is_match,
-                    was_truncated,
-                });
-                if is_match {
-                    match_count += 1;
-                }
-                Ok(match_count < limit)
-            }),
-        );
+        // A file that cannot be read counts as one without matches.
+        let Ok(open) = File::open(files.path(file)) else {
+            continue;
+        };
+        let _ = search.search(open, |matcher, line_number, line| {
+            let is_match = matcher.is_match(line.as_bytes()).unwrap_or(false);
+            let (text, was_truncated) =
+                truncate_line(line.trim_end_matches('\n'), GREP_MAX_LINE_LENGTH);
+            records.push(Record {
+                file,
+                line_number,
+                text,
+                is_match,
+                was_truncated,
+            });
+            matches += usize::from(is_match);
+            matches < wanted && !cancel.is_cancelled()
+        });
     }
-    GrepChunk { records }
+    records
 }
 
 #[cfg(test)]

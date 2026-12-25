@@ -3,6 +3,7 @@
 use kiss_agent::tool::{AgentTool, ToolResult, ToolUpdateSink};
 use kiss_agent::tools::path::resolve;
 use kiss_agent::tools::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncate_head};
+use kiss_search::{FileFilter, Glob, GlobOptions, GlobalRules, Order, Walk};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use tokio_util::sync::CancellationToken;
@@ -64,28 +65,16 @@ impl AgentTool for FindTool {
                 pattern = rest;
             }
             let normalized = if pattern.contains('/') { pattern.to_string() } else { format!("**/{pattern}") };
-            let glob = globset::GlobBuilder::new(&normalized)
-                .literal_separator(true)
-                .build()
-                .map_err(|e| anyhow::anyhow!("Invalid glob: {e}"))?
-                .compile_matcher();
-
-            let mut results: Vec<String> = Vec::new();
-            let walker = super::search_walker(&search_path).build();
-            for entry in walker {
-                // One result past the limit tells "exactly N" from "more than N".
-                if cancel.is_cancelled() || results.len() > limit {
-                    break;
-                }
-                let Ok(entry) = entry else { continue };
-                if !entry.file_type().is_some_and(|t| t.is_file()) {
-                    continue;
-                }
-                let rel = entry.path().trim_prefix(&search_path);
-                if glob.is_match(rel) {
-                    results.push(rel.display().to_string().replace('\\', "/"));
-                }
-            }
+            let glob = Glob::new(&normalized, GlobOptions { literal_separator: true, ..GlobOptions::default() })
+                .map_err(|e| anyhow::anyhow!("Invalid glob: {e}"))?;
+            let filter = FileFilter { glob, or_full_path: false };
+            // The results are the first files in the order of the file system.
+            let mut walk = Walk::new(&search_path, Some(filter), Order::FileSystem, GlobalRules::from_env());
+            // One result past the limit tells "exactly N" from "more than N".
+            let files = walk.next_files(limit.saturating_add(1), || cancel.is_cancelled());
+            let mut results: Vec<String> = (0..files.len().min(limit.saturating_add(1)))
+                .map(|at| files.path(at).trim_prefix(&search_path).display().to_string().replace('\\', "/"))
+                .collect();
             results.sort();
 
             if results.is_empty() {

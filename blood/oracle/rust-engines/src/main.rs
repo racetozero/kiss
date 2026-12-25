@@ -95,6 +95,23 @@ async fn answer(request: &Value) -> Value {
             "line": truncate_line(text("text"), number("bytes")),
             "size": format_size(number("size")),
         }),
+        // The globs of kiss itself, to compare with those of the crate.
+        "glob" if std::env::var_os("ENGINES_OWN").is_some() => {
+            let options = kiss_search::GlobOptions {
+                literal_separator: flag("literal"),
+                ..Default::default()
+            };
+            match kiss_search::Glob::new(text("glob"), options) {
+                Err(error) => json!({"error": error.to_string()}),
+                Ok(glob) => {
+                    let paths = request["paths"].as_array().unwrap().iter();
+                    let matches: Vec<bool> = paths
+                        .map(|path| glob.is_match(path.as_str().unwrap().as_bytes()))
+                        .collect();
+                    json!({"matches": matches})
+                }
+            }
+        }
         "glob" => {
             let built = globset::GlobBuilder::new(text("glob"))
                 .literal_separator(flag("literal"))
