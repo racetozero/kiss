@@ -58,7 +58,8 @@ const fn may(name: &'static str, kind: Kind) -> Member {
     }
 }
 
-static ROLE: Kind = OneOf(&["user", "assistant"]);
+static ROLES: [&str; 2] = ["user", "assistant"];
+static ROLE: Kind = OneOf(&ROLES);
 static TEXT: Kind = Text;
 static OBJECT: Kind = Object;
 static ICON: Kind = Struct(&[
@@ -127,10 +128,7 @@ static PROMPT: Kind = Struct(&[
     may("icons", List(&ICON)),
     may("_meta", Object),
 ]);
-static PROMPT_MESSAGE: Kind = Struct(&[
-    needs("role", OneOf(&["user", "assistant"])),
-    needs("content", Block),
-]);
+static PROMPT_MESSAGE: Kind = Struct(&[needs("role", OneOf(&ROLES)), needs("content", Block)]);
 static SKILL_MEMBERS: [Member; 4] = [
     needs("uri", Text),
     needs(
