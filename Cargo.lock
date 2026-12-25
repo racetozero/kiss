@@ -2587,6 +2587,7 @@ dependencies = [
  "crossterm_winapi",
  "kiss-bench",
  "mdwright-latex",
+ "memchr",
  "mermaid-text",
  "pulldown-cmark",
  "serde",

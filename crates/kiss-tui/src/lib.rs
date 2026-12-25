@@ -19,7 +19,7 @@ mod windows_console;
 
 pub use editor::{Editor, EditorImage, EditorSubmission, edit_single_line};
 pub use keybindings::{Action, Keybindings};
-pub use keys::{InputDecoder, InputEvent, Key, KeyEvent};
+pub use keys::{InputDecoder, InputEvent, Key, KeyEvent, PasteCollector};
 pub use markdown::{MarkdownRenderer, MermaidMode, StreamingMarkdownCache};
 pub use renderer::{CURSOR_MARKER, DiffRenderer, FrozenPrefix, FrozenRows};
 pub use select_list::{SelectItem, SelectList};

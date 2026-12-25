@@ -19,8 +19,8 @@ use kiss_coding::settings::{DecisionMode as _, MermaidRendering, QueueMode};
 use kiss_coding::workflows::workflow_trigger;
 use kiss_tui::{
     Action, DiffRenderer, Editor, EditorImage, EditorSubmission, InputDecoder, InputEvent, Key,
-    KeyEvent, Keybindings, MarkdownRenderer, MermaidMode, ProgramStatus, SelectItem, SelectList,
-    StreamingMarkdownCache, Terminal, Theme,
+    KeyEvent, Keybindings, MarkdownRenderer, MermaidMode, PasteCollector, ProgramStatus,
+    SelectItem, SelectList, StreamingMarkdownCache, Terminal, Theme,
 };
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
@@ -1823,16 +1823,13 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
     std::thread::spawn(move || {
         use std::io::Read;
         let mut stdin = std::io::stdin();
-        let mut buf = [0u8; 1024];
-        loop {
-            match stdin.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if stdin_tx.send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+        let mut buf = [0u8; 16 * 1024];
+        let mut collector = PasteCollector::default();
+        while let Ok(count @ 1..) = stdin.read(&mut buf) {
+            if let Some(bytes) = collector.push(&buf[..count])
+                && stdin_tx.send(bytes).is_err()
+            {
+                break;
             }
         }
     });
@@ -2194,6 +2191,13 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
         // quiet period. Only work restarts the wait, not a timer.
         let mut worked = false;
         let memory_release_due = memory_release_at.filter(|_| !render_is_active);
+        // Until a frame that is planned already, more text of an answer changes nothing on the
+        // screen, and waking for each piece costs more than drawing. The pieces wait in their
+        // channels, and only the keys and the window count.
+        let takes_events = !(dirty
+            && render_is_active
+            && !resize_state.pending()
+            && Instant::now() < next_render_at);
         tokio::select! {
             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(
                     memory_release_due.unwrap_or_else(Instant::now))),
@@ -2222,7 +2226,7 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
                     next_render_at = now;
                 }
             }
-            _ = ticker.tick(), if render_is_active => {
+            _ = ticker.tick(), if render_is_active && takes_events => {
                 app.spinner_frame += 1;
                 dirty = true;
             }
@@ -2234,7 +2238,7 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
                     dirty = true;
                 }
             }
-            Some(event) = event_rx.recv() => {
+            Some(event) = event_rx.recv(), if takes_events => {
                 worked = true;
                 handle_session_event(&mut app, event, &mut file_search, &session);
                 for _ in 1..MAX_READY_EVENTS_PER_TICK {
@@ -2243,7 +2247,7 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
                 }
                 dirty = true;
             }
-            Some(event) = command_rx.recv() => {
+            Some(event) = command_rx.recv(), if takes_events => {
                 worked = true;
                 handle_command_event(&mut app, event, &mut file_search, &session);
                 for _ in 1..MAX_READY_EVENTS_PER_TICK {
@@ -2252,7 +2256,7 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
                 }
                 dirty = true;
             }
-            Some(result) = file_search_rx.recv() => {
+            Some(result) = file_search_rx.recv(), if takes_events => {
                 worked = true;
                 apply_file_search_result(&mut app, result);
                 for _ in 1..MAX_READY_EVENTS_PER_TICK {

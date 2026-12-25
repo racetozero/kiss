@@ -15,6 +15,7 @@ anyhow.workspace = true
 base64.workspace = true
 crossterm.workspace = true
 mdwright-latex.workspace = true
+memchr.workspace = true
 mermaid-text.workspace = true
 pulldown-cmark.workspace = true
 serde.workspace = true

@@ -1,5 +1,6 @@
 //! Terminal key decoding and key-spec parsing ("ctrl+x", "alt+enter").
 
+use memchr::memmem;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -148,15 +149,48 @@ pub enum InputEvent {
     Focus(bool),
 }
 
+const PASTE_START: &[u8] = b"\x1b[200~";
+const PASTE_END: &[u8] = b"\x1b[201~";
+
+/// Holds the bytes of a paste back until its end is here, so that a long paste, which a terminal
+/// gives in many small parts, wakes the program once.
+#[derive(Debug, Default)]
+pub struct PasteCollector {
+    held: Vec<u8>,
+    in_paste: bool,
+}
+
+impl PasteCollector {
+    /// Everything to decode now, or `None` while a paste goes on.
+    pub fn push(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
+        let seen = self.held.len().saturating_sub(PASTE_END.len() - 1);
+        self.held.extend_from_slice(bytes);
+        if self.in_paste && memmem::find(&self.held[seen..], PASTE_END).is_none() {
+            return None;
+        }
+        self.in_paste = memmem::rfind(&self.held, PASTE_START)
+            .is_some_and(|start| memmem::find(&self.held[start..], PASTE_END).is_none());
+        (!self.in_paste).then(|| std::mem::take(&mut self.held))
+    }
+}
+
 impl InputDecoder {
     pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<InputEvent>) {
+        // Only the new part of an unfinished paste, and an end that began before it, can finish it.
+        let in_paste = self.buffer.starts_with(PASTE_START);
+        let seen = (self.buffer.len() + 1)
+            .saturating_sub(PASTE_END.len())
+            .max(PASTE_START.len());
         self.buffer.extend_from_slice(bytes);
-        while let Some((event, consumed)) = self.try_decode() {
-            self.buffer.drain(..consumed);
-            if let Some(event) = event {
-                out.push(event);
-            }
+        if in_paste && memmem::find(&self.buffer[seen..], PASTE_END).is_none() {
+            return;
         }
+        let mut at = 0;
+        while let Some((event, consumed)) = try_decode(&self.buffer[at..]) {
+            at += consumed;
+            out.extend(event);
+        }
+        self.buffer.drain(..at);
         if self.pending_escape().is_some() {
             self.escape_since
                 .get_or_insert_with(std::time::Instant::now);
@@ -197,361 +231,347 @@ impl InputDecoder {
             out.push(InputEvent::Key(key));
         }
     }
+}
 
-    /// Try to decode one event from the buffer head. Returns (event, bytes
-    /// consumed). None means incomplete input, wait for more bytes.
-    fn try_decode(&self) -> Option<(Option<InputEvent>, usize)> {
-        let buf = &self.buffer;
-        if buf.is_empty() {
-            return None;
+/// Try to decode one event from the buffer head. Returns (event, bytes
+/// consumed). None means incomplete input, wait for more bytes.
+fn try_decode(buf: &[u8]) -> Option<(Option<InputEvent>, usize)> {
+    if buf.is_empty() {
+        return None;
+    }
+    if buf[0] != 0x1b {
+        return decode_plain(buf);
+    }
+    // A lone ESC may be the first byte of a fragmented focus/key report.
+    // The input owner calls flush_escape after the disambiguation deadline.
+    if buf.len() == 1 {
+        return None;
+    }
+    match buf[1] {
+        b'[' => decode_csi(buf),
+        b'O' => {
+            if buf.len() < 3 {
+                return None;
+            }
+            // Some terminals put a modifier digit before the final
+            // byte, such as ESC O 5 P for Ctrl+F1.
+            let digits = buf[2..].iter().take_while(|b| b.is_ascii_digit()).count();
+            let &final_byte = buf.get(2 + digits)?;
+            let consumed = 3 + digits;
+            let mut event = KeyEvent::default();
+            if let Some(m) = std::str::from_utf8(&buf[2..2 + digits])
+                .ok()
+                .and_then(|digits| digits.parse::<u8>().ok())
+            {
+                let m = m.saturating_sub(1);
+                event.shift = m & 1 != 0;
+                event.alt = m & 2 != 0;
+                event.ctrl = m & 4 != 0;
+            }
+            event.key = match final_byte {
+                b'A' => Key::Up,
+                b'B' => Key::Down,
+                b'C' => Key::Right,
+                b'D' => Key::Left,
+                b'H' => Key::Home,
+                b'F' => Key::End,
+                b'P' => Key::F(1),
+                b'Q' => Key::F(2),
+                b'R' => Key::F(3),
+                b'S' => Key::F(4),
+                b'M' => Key::Enter,
+                // The keypad in application keypad mode, which another
+                // program can leave on.
+                b'p'..=b'y' => Key::Char(char::from(b'0' + final_byte - b'p')),
+                b'j' => Key::Char('*'),
+                b'k' => Key::Char('+'),
+                b'l' => Key::Char(','),
+                b'm' => Key::Char('-'),
+                b'n' => Key::Char('.'),
+                b'o' => Key::Char('/'),
+                b'X' => Key::Char('='),
+                _ => return Some((None, consumed)),
+            };
+            Some((Some(InputEvent::Key(event)), consumed))
         }
-        if buf[0] != 0x1b {
-            return self.decode_plain();
-        }
-        // A lone ESC may be the first byte of a fragmented focus/key report.
-        // The input owner calls flush_escape after the disambiguation deadline.
-        if buf.len() == 1 {
-            return None;
-        }
-        match buf[1] {
-            b'[' => self.decode_csi(),
-            b'O' => {
-                if buf.len() < 3 {
-                    return None;
+        // Alt+arrow from terminals that prefix the whole sequence with ESC,
+        // for example ESC ESC [D for Option+Left. Without this, `[D` would
+        // reach the editor as text.
+        0x1b if buf.len() > 2 && matches!(buf[2], b'[' | b'O') => {
+            let (event, consumed) = try_decode(&buf[1..])?;
+            let event = event.map(|e| match e {
+                InputEvent::Key(mut k) => {
+                    k.alt = true;
+                    InputEvent::Key(k)
                 }
-                // Some terminals put a modifier digit before the final
-                // byte, such as ESC O 5 P for Ctrl+F1.
-                let digits = buf[2..].iter().take_while(|b| b.is_ascii_digit()).count();
-                let &final_byte = buf.get(2 + digits)?;
-                let consumed = 3 + digits;
-                let mut event = KeyEvent::default();
-                if let Some(m) = std::str::from_utf8(&buf[2..2 + digits])
-                    .ok()
-                    .and_then(|digits| digits.parse::<u8>().ok())
-                {
-                    let m = m.saturating_sub(1);
-                    event.shift = m & 1 != 0;
-                    event.alt = m & 2 != 0;
-                    event.ctrl = m & 4 != 0;
+                other => other,
+            });
+            Some((event, consumed + 1))
+        }
+        // Two Escape presses in one read. The first is Escape, and the
+        // second waits in case a sequence follows it.
+        0x1b => Some((
+            Some(InputEvent::Key(KeyEvent {
+                key: Key::Escape,
+                ..Default::default()
+            })),
+            1,
+        )),
+        // Alt+key: ESC then a normal byte.
+        _ => {
+            let (event, consumed) = decode_plain(&buf[1..])?;
+            let event = event.map(|e| match e {
+                InputEvent::Key(mut k) => {
+                    k.alt = true;
+                    InputEvent::Key(k)
                 }
-                event.key = match final_byte {
-                    b'A' => Key::Up,
-                    b'B' => Key::Down,
-                    b'C' => Key::Right,
-                    b'D' => Key::Left,
-                    b'H' => Key::Home,
-                    b'F' => Key::End,
-                    b'P' => Key::F(1),
-                    b'Q' => Key::F(2),
-                    b'R' => Key::F(3),
-                    b'S' => Key::F(4),
-                    b'M' => Key::Enter,
-                    // The keypad in application keypad mode, which another
-                    // program can leave on.
-                    b'p'..=b'y' => Key::Char(char::from(b'0' + final_byte - b'p')),
-                    b'j' => Key::Char('*'),
-                    b'k' => Key::Char('+'),
-                    b'l' => Key::Char(','),
-                    b'm' => Key::Char('-'),
-                    b'n' => Key::Char('.'),
-                    b'o' => Key::Char('/'),
-                    b'X' => Key::Char('='),
-                    _ => return Some((None, consumed)),
-                };
-                Some((Some(InputEvent::Key(event)), consumed))
-            }
-            // Alt+arrow from terminals that prefix the whole sequence with ESC,
-            // for example ESC ESC [D for Option+Left. Without this, `[D` would
-            // reach the editor as text.
-            0x1b if buf.len() > 2 && matches!(buf[2], b'[' | b'O') => {
-                let inner = InputDecoder {
-                    buffer: buf[1..].to_vec(),
-                    escape_since: None,
-                };
-                let (event, consumed) = inner.try_decode()?;
-                let event = event.map(|e| match e {
-                    InputEvent::Key(mut k) => {
-                        k.alt = true;
-                        InputEvent::Key(k)
-                    }
-                    other => other,
-                });
-                Some((event, consumed + 1))
-            }
-            // Two Escape presses in one read. The first is Escape, and the
-            // second waits in case a sequence follows it.
-            0x1b => Some((
-                Some(InputEvent::Key(KeyEvent {
-                    key: Key::Escape,
-                    ..Default::default()
-                })),
-                1,
-            )),
-            // Alt+key: ESC then a normal byte.
-            _ => {
-                let (event, consumed) = self.decode_plain_at(1)?;
-                let event = event.map(|e| match e {
-                    InputEvent::Key(mut k) => {
-                        k.alt = true;
-                        InputEvent::Key(k)
-                    }
-                    other => other,
-                });
-                Some((event, consumed + 1))
-            }
+                other => other,
+            });
+            Some((event, consumed + 1))
         }
     }
+}
 
-    fn decode_plain(&self) -> Option<(Option<InputEvent>, usize)> {
-        self.decode_plain_at(0)
-    }
-
-    fn decode_plain_at(&self, start: usize) -> Option<(Option<InputEvent>, usize)> {
-        let buf = &self.buffer[start..];
-        let byte = *buf.first()?;
-        let event = match byte {
-            b'\r' => Some(InputEvent::Key(KeyEvent {
-                key: Key::Enter,
-                ..Default::default()
-            })),
-            // Some terminals send Shift+Enter as line feed instead of a
-            // modified Enter escape sequence. Keep carriage return as submit
-            // and treat line feed as the newline shortcut.
-            b'\n' => Some(InputEvent::Key(KeyEvent {
-                key: Key::Enter,
-                shift: true,
-                ..Default::default()
-            })),
-            b'\t' => Some(InputEvent::Key(KeyEvent {
-                key: Key::Tab,
-                ..Default::default()
-            })),
-            0x7f | 0x08 => Some(InputEvent::Key(KeyEvent {
-                key: Key::Backspace,
-                ..Default::default()
-            })),
-            0x01..=0x1a => {
-                let c = (byte - 1 + b'a') as char;
-                Some(InputEvent::Key(KeyEvent {
-                    key: Key::Char(c),
-                    ctrl: true,
-                    ..Default::default()
-                }))
-            }
-            // Ctrl+Space, Ctrl+\, Ctrl+], Ctrl+^, and Ctrl+_ without the
-            // Kitty keyboard protocol.
-            0x00 | 0x1c..=0x1f => Some(InputEvent::Key(KeyEvent {
-                key: Key::Char(match byte {
-                    0x00 => ' ',
-                    _ => (byte - 0x1c + b'\\') as char,
-                }),
+fn decode_plain(buf: &[u8]) -> Option<(Option<InputEvent>, usize)> {
+    let byte = *buf.first()?;
+    let event = match byte {
+        b'\r' => Some(InputEvent::Key(KeyEvent {
+            key: Key::Enter,
+            ..Default::default()
+        })),
+        // Some terminals send Shift+Enter as line feed instead of a
+        // modified Enter escape sequence. Keep carriage return as submit
+        // and treat line feed as the newline shortcut.
+        b'\n' => Some(InputEvent::Key(KeyEvent {
+            key: Key::Enter,
+            shift: true,
+            ..Default::default()
+        })),
+        b'\t' => Some(InputEvent::Key(KeyEvent {
+            key: Key::Tab,
+            ..Default::default()
+        })),
+        0x7f | 0x08 => Some(InputEvent::Key(KeyEvent {
+            key: Key::Backspace,
+            ..Default::default()
+        })),
+        0x01..=0x1a => {
+            let c = (byte - 1 + b'a') as char;
+            Some(InputEvent::Key(KeyEvent {
+                key: Key::Char(c),
                 ctrl: true,
                 ..Default::default()
-            })),
-            _ => {
-                // UTF-8 char. A byte that cannot start one, or a sequence that
-                // is not valid UTF-8, is dropped so later input still decodes.
-                let Some(len) = utf8_len(byte) else {
-                    return Some((None, 1));
-                };
-                // A byte that cannot continue the character ends it now; do
-                // not wait for more input behind it.
-                if buf[1..buf.len().min(len)]
-                    .iter()
-                    .any(|byte| byte & 0xc0 != 0x80)
-                {
-                    return Some((None, 1));
-                }
-                if buf.len() < len {
-                    return None;
-                }
-                let Some(c) = std::str::from_utf8(&buf[..len])
-                    .ok()
-                    .and_then(|s| s.chars().next())
-                else {
-                    return Some((None, 1));
-                };
-                // C1 control codes, such as U+0085, are not text.
-                if c.is_control() {
-                    return Some((None, len));
-                }
-                return Some((Some(InputEvent::Key(KeyEvent::char(c))), len));
+            }))
+        }
+        // Ctrl+Space, Ctrl+\, Ctrl+], Ctrl+^, and Ctrl+_ without the
+        // Kitty keyboard protocol.
+        0x00 | 0x1c..=0x1f => Some(InputEvent::Key(KeyEvent {
+            key: Key::Char(match byte {
+                0x00 => ' ',
+                _ => (byte - 0x1c + b'\\') as char,
+            }),
+            ctrl: true,
+            ..Default::default()
+        })),
+        _ => {
+            // UTF-8 char. A byte that cannot start one, or a sequence that
+            // is not valid UTF-8, is dropped so later input still decodes.
+            let Some(len) = utf8_len(byte) else {
+                return Some((None, 1));
+            };
+            // A byte that cannot continue the character ends it now; do
+            // not wait for more input behind it.
+            if buf[1..buf.len().min(len)]
+                .iter()
+                .any(|byte| byte & 0xc0 != 0x80)
+            {
+                return Some((None, 1));
             }
-        };
-        Some((event, 1))
+            if buf.len() < len {
+                return None;
+            }
+            let Some(c) = std::str::from_utf8(&buf[..len])
+                .ok()
+                .and_then(|s| s.chars().next())
+            else {
+                return Some((None, 1));
+            };
+            // C1 control codes, such as U+0085, are not text.
+            if c.is_control() {
+                return Some((None, len));
+            }
+            return Some((Some(InputEvent::Key(KeyEvent::char(c))), len));
+        }
+    };
+    Some((event, 1))
+}
+
+fn decode_csi(buf: &[u8]) -> Option<(Option<InputEvent>, usize)> {
+    // Find the final byte of the CSI sequence.
+    let mut end = 2;
+    while end < buf.len() {
+        let b = buf[end];
+        if (0x40..=0x7e).contains(&b) {
+            break;
+        }
+        end += 1;
+    }
+    if end >= buf.len() {
+        return None; // incomplete
+    }
+    let final_byte = buf[end];
+    let params: String = buf[2..end].iter().map(|&b| b as char).collect();
+    let consumed = end + 1;
+
+    if params.is_empty() && matches!(final_byte, b'I' | b'O') {
+        return Some((Some(InputEvent::Focus(final_byte == b'I')), consumed));
     }
 
-    fn decode_csi(&self) -> Option<(Option<InputEvent>, usize)> {
-        let buf = &self.buffer;
-        // Find the final byte of the CSI sequence.
-        let mut end = 2;
-        while end < buf.len() {
-            let b = buf[end];
-            if (0x40..=0x7e).contains(&b) {
-                break;
-            }
-            end += 1;
-        }
-        if end >= buf.len() {
-            return None; // incomplete
-        }
-        let final_byte = buf[end];
-        let params: String = buf[2..end].iter().map(|&b| b as char).collect();
-        let consumed = end + 1;
+    // Bracketed paste: ESC[200~ ... ESC[201~
+    if final_byte == b'~' && params == "200" {
+        let rest = &buf[consumed..];
+        let pos = memmem::find(rest, PASTE_END)?;
+        let text = String::from_utf8_lossy(&rest[..pos]).into_owned();
+        return Some((
+            Some(InputEvent::Paste(text)),
+            consumed + pos + PASTE_END.len(),
+        ));
+    }
 
-        if params.is_empty() && matches!(final_byte, b'I' | b'O') {
-            return Some((Some(InputEvent::Focus(final_byte == b'I')), consumed));
-        }
-
-        // Bracketed paste: ESC[200~ ... ESC[201~
-        if final_byte == b'~' && params == "200" {
-            let terminator = b"\x1b[201~";
-            let rest = &buf[consumed..];
-            let pos = rest
-                .windows(terminator.len())
-                .position(|w| w == terminator)?;
-            let text = String::from_utf8_lossy(&rest[..pos]).into_owned();
-            return Some((
-                Some(InputEvent::Paste(text)),
-                consumed + pos + terminator.len(),
-            ));
-        }
-
-        let mut event = KeyEvent::default();
-        let mut command = false;
-        // Modifier encoding: CSI 1;<mods> X or CSI <num>;<mods> ~
-        let parts: Vec<&str> = params.split(';').collect();
-        let modifier_parts = parts.get(1).map(|part| part.split(':').collect::<Vec<_>>());
-        let event_type = modifier_parts
-            .as_ref()
-            .and_then(|parts| parts.get(1))
-            .and_then(|event_type| event_type.parse::<u8>().ok());
-        if let Some(m) = modifier_parts
-            .as_ref()
-            .and_then(|parts| parts.first())
-            .and_then(|modifier| modifier.parse::<u8>().ok())
-        {
-            let m = m.saturating_sub(1);
-            event.shift = m & 1 != 0;
-            event.alt = m & 2 != 0;
-            event.ctrl = m & 4 != 0;
-            // Kitty reports macOS Command as Super (8).
-            command = m & 8 != 0;
-        }
-        event.key = match final_byte {
-            b'A' => Key::Up,
-            b'B' => Key::Down,
-            // Command+Left/Right go to the line start or end, as in macOS
-            // text fields.
-            b'C' if command => Key::End,
-            b'D' if command => Key::Home,
-            b'C' => Key::Right,
-            b'D' => Key::Left,
-            b'H' => Key::Home,
-            b'F' => Key::End,
-            b'Z' => Key::BackTab,
-            // F1-F4 with modifiers: CSI 1;<mods> P/Q/R/S
-            b'P' => Key::F(1),
-            b'Q' => Key::F(2),
-            b'R' => Key::F(3),
-            b'S' => Key::F(4),
-            b'~' if parts.first() == Some(&"27") => {
-                // xterm modifyOtherKeys: CSI 27;<mods>;<codepoint>~
-                match parts
-                    .get(2)
-                    .and_then(|p| p.parse::<u32>().ok())
-                    .and_then(char::from_u32)
-                {
-                    Some('\r') | Some('\n') => Key::Enter,
-                    Some('\t') if event.shift => {
-                        event.shift = false;
-                        Key::BackTab
-                    }
-                    Some('\t') => Key::Tab,
-                    Some('\x1b') => Key::Escape,
-                    // Shift+Backspace is CSI 27;2;127~.
-                    Some('\x7f') | Some('\x08') => Key::Backspace,
-                    // Other control codes (C0 and C1) are not text.
-                    Some(c) if c.is_control() => return Some((None, consumed)),
-                    Some(c) => Key::Char(c),
-                    None => return Some((None, consumed)),
+    let mut event = KeyEvent::default();
+    let mut command = false;
+    // Modifier encoding: CSI 1;<mods> X or CSI <num>;<mods> ~
+    let parts: Vec<&str> = params.split(';').collect();
+    let modifier_parts = parts.get(1).map(|part| part.split(':').collect::<Vec<_>>());
+    let event_type = modifier_parts
+        .as_ref()
+        .and_then(|parts| parts.get(1))
+        .and_then(|event_type| event_type.parse::<u8>().ok());
+    if let Some(m) = modifier_parts
+        .as_ref()
+        .and_then(|parts| parts.first())
+        .and_then(|modifier| modifier.parse::<u8>().ok())
+    {
+        let m = m.saturating_sub(1);
+        event.shift = m & 1 != 0;
+        event.alt = m & 2 != 0;
+        event.ctrl = m & 4 != 0;
+        // Kitty reports macOS Command as Super (8).
+        command = m & 8 != 0;
+    }
+    event.key = match final_byte {
+        b'A' => Key::Up,
+        b'B' => Key::Down,
+        // Command+Left/Right go to the line start or end, as in macOS
+        // text fields.
+        b'C' if command => Key::End,
+        b'D' if command => Key::Home,
+        b'C' => Key::Right,
+        b'D' => Key::Left,
+        b'H' => Key::Home,
+        b'F' => Key::End,
+        b'Z' => Key::BackTab,
+        // F1-F4 with modifiers: CSI 1;<mods> P/Q/R/S
+        b'P' => Key::F(1),
+        b'Q' => Key::F(2),
+        b'R' => Key::F(3),
+        b'S' => Key::F(4),
+        b'~' if parts.first() == Some(&"27") => {
+            // xterm modifyOtherKeys: CSI 27;<mods>;<codepoint>~
+            match parts
+                .get(2)
+                .and_then(|p| p.parse::<u32>().ok())
+                .and_then(char::from_u32)
+            {
+                Some('\r') | Some('\n') => Key::Enter,
+                Some('\t') if event.shift => {
+                    event.shift = false;
+                    Key::BackTab
                 }
+                Some('\t') => Key::Tab,
+                Some('\x1b') => Key::Escape,
+                // Shift+Backspace is CSI 27;2;127~.
+                Some('\x7f') | Some('\x08') => Key::Backspace,
+                // Other control codes (C0 and C1) are not text.
+                Some(c) if c.is_control() => return Some((None, consumed)),
+                Some(c) => Key::Char(c),
+                None => return Some((None, consumed)),
             }
-            b'~' => match parts.first().and_then(|p| p.parse::<u8>().ok()) {
-                Some(1) | Some(7) => Key::Home,
-                Some(3) => Key::Delete,
-                Some(4) | Some(8) => Key::End,
-                Some(5) => Key::PageUp,
-                Some(6) => Key::PageDown,
-                Some(number @ 11..=15) => Key::F(number - 10),
-                Some(number @ 17..=21) => Key::F(number - 11),
-                Some(number @ 23..=24) => Key::F(number - 12),
-                _ => return Some((None, consumed)),
-            },
-            b'u' => {
-                // Kitty keyboard protocol: codepoint;mods u
-                match parts
-                    .first()
-                    .and_then(|p| p.split(':').next())
-                    .and_then(|p| p.parse::<u32>().ok())
-                    .and_then(char::from_u32)
-                {
-                    Some('\t') if event.shift => {
-                        event.shift = false;
-                        Key::BackTab
-                    }
-                    Some('\t') => Key::Tab,
-                    Some('\r') | Some('\u{e046}') => Key::Enter,
-                    Some('\x1b') => Key::Escape,
-                    // Command+Backspace deletes to the line start, as the
-                    // Ctrl+U that Ghostty and iTerm2 send for it.
-                    Some('\x7f') if command => {
-                        event.ctrl = true;
-                        Key::Char('u')
-                    }
-                    // Modified Backspace, such as Option+Backspace (CSI 127;3u).
-                    Some('\x7f') => Key::Backspace,
-                    // Kitty reports F13-F35 as private-use code points.
-                    Some(c @ '\u{e020}'..='\u{e036}') => Key::F((c as u32 - 0xe020 + 13) as u8),
-                    // Kitty reports keypad keys as private-use code points
-                    // from KP_0 (57399) to KP_BEGIN (57427).
-                    Some(c @ '\u{e037}'..='\u{e040}') => {
-                        Key::Char(char::from(b'0' + (c as u32 - 0xe037) as u8))
-                    }
-                    Some('\u{e041}') => Key::Char('.'),
-                    Some('\u{e042}') => Key::Char('/'),
-                    Some('\u{e043}') => Key::Char('*'),
-                    Some('\u{e044}') => Key::Char('-'),
-                    Some('\u{e045}') => Key::Char('+'),
-                    Some('\u{e047}') => Key::Char('='),
-                    Some('\u{e048}') => Key::Char(','),
-                    Some('\u{e049}') => Key::Left,
-                    Some('\u{e04a}') => Key::Right,
-                    Some('\u{e04b}') => Key::Up,
-                    Some('\u{e04c}') => Key::Down,
-                    Some('\u{e04d}') => Key::PageUp,
-                    Some('\u{e04e}') => Key::PageDown,
-                    Some('\u{e04f}') => Key::Home,
-                    Some('\u{e050}') => Key::End,
-                    Some('\u{e052}') => Key::Delete,
-                    // Other functional keys, such as modifier keys, Insert,
-                    // and Begin, are private-use code points and not text.
-                    Some('\u{e000}'..='\u{f8ff}') => return Some((None, consumed)),
-                    // Other control codes (C0 and C1) are not text.
-                    Some(c) if c.is_control() => return Some((None, consumed)),
-                    Some(c) => Key::Char(c),
-                    None => return Some((None, consumed)),
-                }
-            }
+        }
+        b'~' => match parts.first().and_then(|p| p.parse::<u8>().ok()) {
+            Some(1) | Some(7) => Key::Home,
+            Some(3) => Key::Delete,
+            Some(4) | Some(8) => Key::End,
+            Some(5) => Key::PageUp,
+            Some(6) => Key::PageDown,
+            Some(number @ 11..=15) => Key::F(number - 10),
+            Some(number @ 17..=21) => Key::F(number - 11),
+            Some(number @ 23..=24) => Key::F(number - 12),
             _ => return Some((None, consumed)),
-        };
-        let input = match event_type {
-            Some(2) => InputEvent::KeyRepeat(event),
-            Some(3) => InputEvent::KeyRelease(event),
-            _ => InputEvent::Key(event),
-        };
-        Some((Some(input), consumed))
-    }
+        },
+        b'u' => {
+            // Kitty keyboard protocol: codepoint;mods u
+            match parts
+                .first()
+                .and_then(|p| p.split(':').next())
+                .and_then(|p| p.parse::<u32>().ok())
+                .and_then(char::from_u32)
+            {
+                Some('\t') if event.shift => {
+                    event.shift = false;
+                    Key::BackTab
+                }
+                Some('\t') => Key::Tab,
+                Some('\r') | Some('\u{e046}') => Key::Enter,
+                Some('\x1b') => Key::Escape,
+                // Command+Backspace deletes to the line start, as the
+                // Ctrl+U that Ghostty and iTerm2 send for it.
+                Some('\x7f') if command => {
+                    event.ctrl = true;
+                    Key::Char('u')
+                }
+                // Modified Backspace, such as Option+Backspace (CSI 127;3u).
+                Some('\x7f') => Key::Backspace,
+                // Kitty reports F13-F35 as private-use code points.
+                Some(c @ '\u{e020}'..='\u{e036}') => Key::F((c as u32 - 0xe020 + 13) as u8),
+                // Kitty reports keypad keys as private-use code points
+                // from KP_0 (57399) to KP_BEGIN (57427).
+                Some(c @ '\u{e037}'..='\u{e040}') => {
+                    Key::Char(char::from(b'0' + (c as u32 - 0xe037) as u8))
+                }
+                Some('\u{e041}') => Key::Char('.'),
+                Some('\u{e042}') => Key::Char('/'),
+                Some('\u{e043}') => Key::Char('*'),
+                Some('\u{e044}') => Key::Char('-'),
+                Some('\u{e045}') => Key::Char('+'),
+                Some('\u{e047}') => Key::Char('='),
+                Some('\u{e048}') => Key::Char(','),
+                Some('\u{e049}') => Key::Left,
+                Some('\u{e04a}') => Key::Right,
+                Some('\u{e04b}') => Key::Up,
+                Some('\u{e04c}') => Key::Down,
+                Some('\u{e04d}') => Key::PageUp,
+                Some('\u{e04e}') => Key::PageDown,
+                Some('\u{e04f}') => Key::Home,
+                Some('\u{e050}') => Key::End,
+                Some('\u{e052}') => Key::Delete,
+                // Other functional keys, such as modifier keys, Insert,
+                // and Begin, are private-use code points and not text.
+                Some('\u{e000}'..='\u{f8ff}') => return Some((None, consumed)),
+                // Other control codes (C0 and C1) are not text.
+                Some(c) if c.is_control() => return Some((None, consumed)),
+                Some(c) => Key::Char(c),
+                None => return Some((None, consumed)),
+            }
+        }
+        _ => return Some((None, consumed)),
+    };
+    let input = match event_type {
+        Some(2) => InputEvent::KeyRepeat(event),
+        Some(3) => InputEvent::KeyRelease(event),
+        _ => InputEvent::Key(event),
+    };
+    Some((Some(input), consumed))
 }
 
 fn utf8_len(first: u8) -> Option<usize> {
@@ -573,6 +593,33 @@ mod tests {
         let mut out = Vec::new();
         d.feed(bytes, &mut out);
         out
+    }
+
+    #[test]
+    fn a_paste_may_be_cut_anywhere_and_wakes_once() {
+        let text = "x\x1b[20\x1b[201".repeat(40);
+        let wire = format!("a\x1b[200~{text}\x1b[201~b\x1b[200~c\x1b[201~");
+        let expected = decode(wire.as_bytes());
+        assert_eq!(expected.len(), 4);
+        for size in 1..60 {
+            let (mut decoder, mut collector) = Default::default();
+            let mut events = Vec::new();
+            let mut direct = Vec::new();
+            let mut plain: InputDecoder = Default::default();
+            for part in wire.as_bytes().chunks(size) {
+                plain.feed(part, &mut direct);
+                if let Some(bytes) = PasteCollector::push(&mut collector, part) {
+                    InputDecoder::feed(&mut decoder, &bytes, &mut events);
+                }
+            }
+            assert_eq!(events, expected, "parts of {size}");
+            assert_eq!(direct, expected, "parts of {size}");
+        }
+        let mut collector = PasteCollector::default();
+        assert_eq!(collector.push(b"k").as_deref(), Some(&b"k"[..]));
+        assert_eq!(collector.push(b"\x1b[200~long"), None);
+        assert_eq!(collector.push(b"er\x1b[20"), None);
+        assert_eq!(collector.push(b"1~").map(|bytes| bytes.len()), Some(18));
     }
 
     #[test]
