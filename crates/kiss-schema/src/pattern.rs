@@ -492,6 +492,9 @@ mod tests {
             ),
             // Not JavaScript, so the classes are those of Rust.
             (r"(?i)^(?!a)\d$", "\u{663}", "yes"),
+            (r"^(?!b)a\Z", "a\n\n", "yes"),
+            (r"^(?!b)a\Z", "a\nb", "no"),
+            (r"^a\Z", "a", "refused"),
             (r"(?P<n>a)(?P=n)", "aa", "refused"),
             ("(?=a)a{x", "a{x", "yes"),
         ] {

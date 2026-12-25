@@ -179,6 +179,10 @@ impl<'a> Masker<'a> {
                 self.replace(length + 1, control_character(control).encode_utf8(&mut [0]));
             }
             'e' if !self.is_ecma => self.replace(length, "\x1B"),
+            // The end of the text, or a place with only line breaks after it.
+            'Z' if !self.is_ecma && self.depth == 0 => {
+                self.mark(length, Found::LookAround("(?="), r"(?:\n*\z)");
+            }
             'b' if !self.is_ecma && self.depth > 0 => self.replace(length, "\x08"),
             // Outside of a class these are assertions and references.
             'A' | 'B' | 'G' | 'K' | 'R' | 'k' | 'z' if !self.is_ecma && self.depth > 0 => {
