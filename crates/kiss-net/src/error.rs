@@ -58,6 +58,10 @@ impl Error {
             number => std::io::Error::from_raw_os_error(number).to_string(),
         };
         let (kind, cause) = match code {
+            // curl says "Resolving", "Connection" or "SSL connection" while there is no connection.
+            28 if !text.starts_with("Operation") => {
+                (Kind::Connect, "operation timed out".to_owned())
+            }
             28 => (Kind::Timeout, "operation timed out".to_owned()),
             5 | 6 => (
                 Kind::Connect,
@@ -68,7 +72,12 @@ impl Error {
                 format!("client error (Connect): tcp connect error: {}", system()),
             ),
             35 | 60 | 77 | 97 => (Kind::Connect, format!("client error (Connect): {text}")),
-            _ if after_head && matches!(code, 18 | 56) => (
+            18 if after_head => (
+                Kind::Body,
+                "error reading a body from connection: end of file before message length reached"
+                    .to_owned(),
+            ),
+            56 if after_head => (
                 Kind::Body,
                 format!("error reading a body from connection: {text}"),
             ),
@@ -93,6 +102,7 @@ impl Error {
         self.0.timeout
     }
 
+    /// Whether there never was a connection. A timeout on the way to one counts too.
     pub fn is_connect(&self) -> bool {
         self.0.kind == Kind::Connect
     }
