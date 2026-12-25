@@ -1616,6 +1616,14 @@ impl SessionManager {
 
     /// Latest session name on the active path.
     pub fn session_name(&self) -> Option<String> {
+        // The footer asks in every frame, and most sessions have no name.
+        if !self
+            .entries
+            .iter()
+            .any(|entry| entry.kind == EntryKind::SessionInfo)
+        {
+            return None;
+        }
         self.branch_indices(None)
             .into_iter()
             .rev()
