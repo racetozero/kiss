@@ -64,6 +64,24 @@ test "grep limit notice needs a match past the limit" {
     }
 }
 
+test "the walk keeps path order over more directories than it reads at once" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let files: Vec<(str, str)> = []
+        let want: Vec<str> = []
+        for i in 1000u64..1000 + 2 * LAST_AHEAD {
+            for name in ["d$i/a.rs", "d$i/b/c.rs", "d$i/d.rs", "d$i.rs"] {
+                files.push((name.clone(), "needle\n"))
+                want.push("$name:1:needle")
+            }
+        }
+        want.sort_unstable_by { a, b => a.replace("/", "\t").cmp(b.replace("/", "\t")) }
+        assert run(files, "grep", r#"{"pattern": "needle", "limit": 5000}"#) == std.text.join(want, "\n")
+        let found = [x[..x.len() - ":1:needle".len()].clone() for x in want]
+        found.sort_unstable()
+        assert run(files, "find", r#"{"pattern": "*.rs", "limit": 5000}"#) == std.text.join(found, "\n")
+    }
+}
+
 test "grep glob is relative to path and ignores a leading dot slash" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let files: Vec<(str, str)> = [("repo/migrations/main/a.js", "needle\n")]

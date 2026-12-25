@@ -28,16 +28,17 @@ pub fn find(request: FindRequest, global: GlobalRules, cancel: core.Cancel) -> A
     let glob = Glob.compile(from_root(request.pattern), GlobOptions { literal_separator: true }) catch {
         e => fail SearchError { message: "Invalid glob: ${e.message}" }
     }
-    let tree = walk(request.path, .Some(FileFilter { glob: move glob, or_full_path: false }), global, cancel)
+    let files = Walk.start(request.path, .Some(FileFilter { glob: move glob, or_full_path: false }), false)
     let found: Vec<str> = []
-    if tree.is_file() {
+    if files.is_file() {
         found.push("")
     } else {
         // One result past the limit tells "exactly N" from "more than N".
+        let wanted = request.limit.saturating_add(1)
         let cut = request.path.len() + if request.path.ends_with("/") { 0 } else { 1 }
-        for f in tree.files(false, request.limit.saturating_add(1)) {
-            let path = tree.path_of(f)
-            found.push(text_of(path.view_of()[cut..]).replace("\\", "/"))
+        let more = files.next(wanted, global, cancel)
+        for i in 0..std.num.min(more.len(), wanted) {
+            found.push(text_of(more.path(i).view_of()[cut..]).replace("\\", "/"))
         }
     }
     found.sort_unstable()

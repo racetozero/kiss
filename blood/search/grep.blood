@@ -69,7 +69,7 @@ priv struct Record {
     was_cut: bool
 }
 
-/// Files `from..to` of the sorted list.
+/// Files `from..to` of a group.
 @derive(Copy)
 priv struct Span {
     from: u64
@@ -80,7 +80,10 @@ priv const FILES_PER_STEP: u64 = 16
 priv const FIRST_GROUP: u64 = 256
 priv const LAST_GROUP: u64 = 4096
 /// How much of a file is searched at once.
-priv const READ_AHEAD: u64 = 1 << 20
+priv const READ_AHEAD: u64 = 1 << 18
+/// How many threads open files at the same time, as in the Rust tool. On macOS more of them wait for
+/// each other in the kernel: ten need twice the time and four times the processor of four.
+priv const WORKERS: u64 = 4
 
 /// Whether anything is at `path`, through links.
 priv fn is_there(path: str) -> bool needs { std.os.Libc } { (try std.os.stat_bytes(path)).is_ok() }
@@ -100,25 +103,24 @@ pub fn grep(request: GrepRequest, global: GlobalRules, cancel: core.Cancel) -> A
         }
         filter = .Some(FileFilter { glob: move glob, or_full_path: true })
     }
-    let tree = walk(request.path, move filter, global, cancel)
-    let files = tree.files(true, std.u64.MAX)
-    let names = Names { tree: move tree, files: move files, root: request.path.clone(), cwd: request.cwd.clone() }
+    let files = Walk.start(request.path, move filter, true)
 
     // One match more than the limit shows that the limit cut something off.
     let wanted = request.limit.wrapping_add(1)
     let report = Report.new(request.limit, request.context)
-    let count: u64 = if names.tree.is_file() { 1 } else { names.files.len() }
     let from: u64 = 0
-    let group = FIRST_GROUP
-    while from < count && !report.is_full && wanted > 0 && !cancel.is_cancelled() {
-        let end = std.num.min(from + group, count)
-        let found = std.tasks.for_n_bounded((end - from + FILES_PER_STEP - 1) / FILES_PER_STEP, WORKERS) { step =>
-            let first = from + step * FILES_PER_STEP
-            search_files(names, Span { from: first, to: std.num.min(first + FILES_PER_STEP, end) }, re, wanted)
+    let size = FIRST_GROUP
+    while !report.is_full && wanted > 0 && !cancel.is_cancelled() {
+        let group = Group { files: files.next(size, global, cancel), from }
+        let count = group.files.len()
+        if count == 0 { break }
+        let found = std.tasks.for_n_bounded((count + FILES_PER_STEP - 1) / FILES_PER_STEP, WORKERS) { step =>
+            let first = step * FILES_PER_STEP
+            search_files(group, Span { from: first, to: std.num.min(first + FILES_PER_STEP, count) }, re, wanted)
         }
-        from = end
-        for records in found { report.add(names, records) }
-        group = std.num.min(group * 4, LAST_GROUP)
+        from += count
+        for records in found { report.add(group, request.cwd, records) }
+        size = std.num.min(size * 4, LAST_GROUP)
     }
     report.finish()
 }
@@ -130,34 +132,22 @@ priv fn from_root(glob: str) -> str {
     if text.contains("/") { text.to_owned() } else { "**/$text" }
 }
 
-/// The files to search and how their paths are printed.
-priv struct Names {
-    tree: Tree
-    files: Vec<FileRef>
-    root: str
-    /// Paths below this directory are shown relative to it.
-    cwd: str
+/// Files to search together, of which the first is number `from` of all.
+priv struct Group {
+    files: Files
+    from: u64
 }
 
-priv fn Names.path(n: Names, i: u64) -> Vec<u8> {
-    if n.tree.is_file() { std.bytes.of_str(n.root) } else { n.tree.path_of(n.files[i]) }
-}
-
-priv fn Names.shown(n: Names, i: u64) -> str {
-    let path = n.path(i)
-    text_of(path.view_of()[prefix_length(path, n.cwd)..])
-}
-
-priv fn search_files(names: Names, span: Span, re: rx.Regex, wanted: u64) -> Vec<Record> needs { std.os.Libc } {
+priv fn search_files(group: Group, span: Span, re: rx.Regex, wanted: u64) -> Vec<Record> needs { std.os.Libc } {
     let out: Vec<Record> = []
     let matcher = re.matcher()
     let data = std.bytes.Bytes.new()
     let left = wanted
     for i in span.from..span.to {
         if left == 0 { break }
-        let fd = std.os.open_bytes(names.path(i), std.os.O_RDONLY, 0) catch { std.os.Errno { .. } => continue }
+        let fd = std.os.open_bytes(group.files.path(i), std.os.O_RDONLY, 0) catch { std.os.Errno { .. } => continue }
         defer std.os.close_quiet(move fd)
-        search_file(fd, i.to_u32(), re, mut matcher, mut data, mut left, mut out)
+        search_file(fd, (group.from + i).to_u32(), re, mut matcher, mut data, mut left, mut out)
     }
     out
 }
@@ -281,7 +271,8 @@ priv fn Report.new(limit: u64, context: u64) -> Report {
     }
 }
 
-priv fn Report.add(mut r: Report, names: Names, records: Vec<Record>) {
+/// Paths below `cwd` are shown relative to it.
+priv fn Report.add(mut r: Report, group: Group, cwd: str, records: Vec<Record>) {
     for x in records {
         if r.is_full { return }
         if r.matches >= r.limit {
@@ -294,7 +285,8 @@ priv fn Report.add(mut r: Report, names: Names, records: Vec<Record>) {
         }
         if r.file != .Some(x.file) {
             r.file = .Some(x.file)
-            r.path = names.shown(x.file.to_u64())
+            let path = group.files.path(x.file.to_u64() - group.from)
+            r.path = text_of(path.view_of()[prefix_length(path, cwd)..])
         }
         if !r.is_empty { r.out.push_byte('\n') }
         r.is_empty = false
