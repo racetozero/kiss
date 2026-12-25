@@ -2130,6 +2130,7 @@ version = "0.0.51"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "dirs",
  "futures",
  "globset",
@@ -2146,7 +2147,6 @@ dependencies = [
  "regex",
  "reqwest",
  "serde",
- "serde-saphyr",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -2160,6 +2160,7 @@ name = "kiss-oracle"
 version = "0.0.51"
 dependencies = [
  "anstream",
+ "base64 0.22.1",
  "clap",
  "crossterm",
  "ignore",
@@ -2168,6 +2169,8 @@ dependencies = [
  "kiss-tui",
  "mimalloc",
  "rustix",
+ "serde",
+ "serde-saphyr",
  "tokio",
  "tokio-util",
 ]

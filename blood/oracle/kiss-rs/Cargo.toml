@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anstream = "1"
+base64 = "0.22"
 clap = { version = "4", features = ["derive", "wrap_help"] }
 crossterm = "0.29"
 ignore = "0.4"
@@ -12,6 +13,8 @@ kiss-ai = { package = "kiss-agent-ai", path = "../../../crates/kiss-ai" }
 kiss-coding = { path = "../../../crates/kiss-coding" }
 kiss-tui = { path = "../../../crates/kiss-tui" }
 mimalloc = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
 rustix = { version = "1", features = ["stdio", "termios"] }
 tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"

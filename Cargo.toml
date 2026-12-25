@@ -119,7 +119,6 @@ webpki-root-certs = "1"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
-serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
 self-replace = "1"
 sha2 = "0.11"
 sse-stream = "0.2"

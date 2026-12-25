@@ -5,6 +5,9 @@
 //! cases of `oracle/cli/cases.py`:
 //!
 //!     python3 ../cli/cases.py 200000 1 | kiss-oracle check-args
+//!
+//! `check-frontmatter COUNT SEED` compares the YAML reader for skills and prompt templates with the
+//! crate serde-saphyr on random headers.
 #![allow(dead_code)]
 
 /// The directory of the sources, so that the modules find their files as in kiss.
@@ -12,8 +15,13 @@
 mod kiss {
     pub mod args;
 }
+#[path = "../../../../crates/kiss-coding/src"]
+mod coding {
+    pub mod frontmatter;
+}
 mod clap_args;
 mod files;
+mod headers;
 #[path = "../../../../crates/kiss/src/args/style.rs"]
 mod style;
 
@@ -30,13 +38,16 @@ fn main() {
     match argv.first().map(String::as_str) {
         Some("args") => print_args(),
         Some("check-args") => check_args(),
+        Some("check-frontmatter") => {
+            headers::check(argv[1].parse().unwrap(), argv[2].parse().unwrap())
+        }
         Some("walk") => files::walk(&argv[1]),
         Some("search") => files::search(&argv[1]),
         Some("query") => files::queries(),
         Some("bench") => files::bench(argv[1].parse().unwrap()),
         Some("walk-bench") => files::walk_bench(&argv[1]),
         _ => panic!(
-            "use: kiss-oracle args | check-args | walk ROOT | search ROOT | query | bench COUNT | walk-bench ROOT"
+            "use: kiss-oracle args | check-args | check-frontmatter COUNT SEED | walk ROOT | search ROOT | query | bench COUNT | walk-bench ROOT"
         ),
     }
 }

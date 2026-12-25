@@ -11,6 +11,7 @@ mod context_file;
 pub mod context_files;
 pub mod decision;
 pub mod export;
+mod frontmatter;
 pub mod iterative;
 pub mod model_choice;
 pub mod prompts;
