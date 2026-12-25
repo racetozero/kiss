@@ -24,7 +24,6 @@ portable = []
 native = [
   "portable",
   "dep:anyhow",
-  "dep:aws-lc-rs",
   "dep:base64",
   "dep:bytes",
   "dep:crc32fast",
@@ -36,6 +35,7 @@ native = [
   "dep:image",
   "dep:jiff",
   "dep:memchr",
+  "dep:p256",
   "dep:percent-encoding",
   "dep:prost",
   "dep:prost-types",
@@ -66,7 +66,6 @@ tokio-util = { version = "0.7", features = ["rt"] }
 thiserror.workspace = true
 
 anyhow = { workspace = true, optional = true }
-aws-lc-rs = { workspace = true, optional = true }
 base64 = { workspace = true, optional = true }
 bytes = { version = "1", optional = true }
 crc32fast = { version = "1", optional = true }
@@ -77,6 +76,7 @@ hmac = { version = "0.13", optional = true }
 http = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 memchr = { workspace = true, optional = true }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"], optional = true }
 percent-encoding = { version = "2", optional = true }
 prost = { workspace = true, optional = true }
 prost-types = { workspace = true, optional = true }
@@ -97,6 +97,7 @@ xxhash-rust = { workspace = true, optional = true }
 js-sys = "0.3"
 
 [dev-dependencies]
+aws-lc-rs.workspace = true
 h2 = "0.4"
 kiss-bench.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }

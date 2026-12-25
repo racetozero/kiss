@@ -6,11 +6,10 @@
 
 use super::OAuthCredential;
 use anyhow::{Context as _, Result, bail};
-use aws_lc_rs::encoding::AsBigEndian as _;
-use aws_lc_rs::rand::SystemRandom;
-use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use p256::ecdsa::signature::Signer as _;
+use p256::ecdsa::{Signature, SigningKey};
 use rand::RngCore as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -68,33 +67,39 @@ pub struct DpopKey {
 }
 
 impl DpopKey {
-    fn generate() -> Result<Self> {
-        let pair = EcdsaKeyPair::generate(&ECDSA_P256_SHA256_FIXED_SIGNING)
-            .map_err(|_| anyhow::anyhow!("could not create the Google sign-in DPoP key"))?;
+    fn generate() -> Self {
+        let key = loop {
+            let mut secret = [0_u8; 32];
+            rand::rng().fill_bytes(&mut secret);
+            // Nearly every number of this length is a key.
+            if let Ok(key) = SigningKey::from_slice(&secret) {
+                break key;
+            }
+        };
+        Self::of(&key)
+    }
+
+    fn of(key: &SigningKey) -> Self {
         // Uncompressed SEC1 point: 0x04 || x || y.
-        let point = pair.public_key().as_ref();
-        let private = pair
-            .private_key()
-            .as_be_bytes()
-            .map_err(|_| anyhow::anyhow!("could not export the Google sign-in DPoP key"))?;
-        Ok(Self {
+        let point = key.verifying_key().to_sec1_point(false);
+        let point = point.as_bytes();
+        Self {
             kty: "EC".into(),
             crv: "P-256".into(),
             x: URL_SAFE_NO_PAD.encode(&point[1..33]),
             y: URL_SAFE_NO_PAD.encode(&point[33..65]),
-            d: URL_SAFE_NO_PAD.encode(private.as_ref()),
-        })
+            d: URL_SAFE_NO_PAD.encode(key.to_bytes()),
+        }
     }
 
-    fn key_pair(&self) -> Result<EcdsaKeyPair> {
-        let decode = |value: &str| URL_SAFE_NO_PAD.decode(value).ok();
-        let (Some(x), Some(y), Some(d)) = (decode(&self.x), decode(&self.y), decode(&self.d))
-        else {
-            bail!(SIGN_IN_AGAIN)
-        };
-        let point = [&[4_u8][..], &x, &y].concat();
-        EcdsaKeyPair::from_private_key_and_public_key(&ECDSA_P256_SHA256_FIXED_SIGNING, &d, &point)
-            .map_err(|_| anyhow::anyhow!(SIGN_IN_AGAIN))
+    /// The stored key, if its public half belongs to it.
+    fn signing_key(&self) -> Result<SigningKey> {
+        URL_SAFE_NO_PAD
+            .decode(&self.d)
+            .ok()
+            .and_then(|secret| SigningKey::from_slice(&secret).ok())
+            .filter(|key| Self::of(key) == *self)
+            .context(SIGN_IN_AGAIN)
     }
 
     /// A DPoP proof for a POST to `token_url`. The signature is raw R||S, the
@@ -114,13 +119,10 @@ impl DpopKey {
             URL_SAFE_NO_PAD.encode(header.to_string()),
             URL_SAFE_NO_PAD.encode(payload.to_string())
         );
-        let signature = self
-            .key_pair()?
-            .sign(&SystemRandom::new(), input.as_bytes())
-            .map_err(|_| anyhow::anyhow!("could not sign the Google sign-in DPoP proof"))?;
+        let signature: Signature = self.signing_key()?.sign(input.as_bytes());
         Ok(format!(
             "{input}.{}",
-            URL_SAFE_NO_PAD.encode(signature.as_ref())
+            URL_SAFE_NO_PAD.encode(signature.to_bytes())
         ))
     }
 }
@@ -170,7 +172,7 @@ pub fn start_authorization(
         verifier,
         state,
         nonce,
-        dpop_key: DpopKey::generate()?,
+        dpop_key: DpopKey::generate(),
     })
 }
 
@@ -526,7 +528,7 @@ mod tests {
 
     #[test]
     fn dpop_proof_verifies_with_the_public_jwk_after_a_reload() {
-        let key = DpopKey::generate().unwrap();
+        let key = DpopKey::generate();
         let stored: DpopKey = serde_json::from_str(&serde_json::to_string(&key).unwrap()).unwrap();
         let proof = stored
             .proof(
@@ -565,6 +567,16 @@ mod tests {
         UnparsedPublicKey::new(&ECDSA_P256_SHA256_FIXED, point)
             .verify(format!("{}.{}", parts[0], parts[1]).as_bytes(), &signature)
             .unwrap();
+    }
+
+    #[test]
+    fn a_key_with_the_public_half_of_another_asks_to_sign_in_again() {
+        let mixed = DpopKey {
+            d: DpopKey::generate().d,
+            ..DpopKey::generate()
+        };
+        let error = mixed.proof("u", "j", None, 1).unwrap_err();
+        assert_eq!(error.to_string(), SIGN_IN_AGAIN);
     }
 
     #[test]
@@ -722,7 +734,7 @@ mod tests {
             token_url,
             ..Default::default()
         };
-        let credential = signed_in(DpopKey::generate().unwrap());
+        let credential = signed_in(DpopKey::generate());
         let refreshed = refresh(&credential, &config).await.unwrap();
         assert_eq!(refreshed.access, "new");
         assert_eq!(refreshed.refresh, "refresh-token");
@@ -751,7 +763,7 @@ mod tests {
             token_url,
             ..Default::default()
         };
-        refresh(&signed_in(DpopKey::generate().unwrap()), &config)
+        refresh(&signed_in(DpopKey::generate()), &config)
             .await
             .unwrap();
         let seen = seen.lock().unwrap();
@@ -767,7 +779,7 @@ mod tests {
             token_url,
             ..Default::default()
         };
-        let error = refresh(&signed_in(DpopKey::generate().unwrap()), &config)
+        let error = refresh(&signed_in(DpopKey::generate()), &config)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("kiss login google-ai-ultra"));
