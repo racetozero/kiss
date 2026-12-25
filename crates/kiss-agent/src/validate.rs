@@ -7,9 +7,7 @@ use serde_json::Value;
 #[cfg(feature = "native-tools")]
 pub fn validate_arguments(schema: &Value, args: &Value) -> Result<(), String> {
     // Most calls pass, and most tool schemas are plain. The full validator
-    // first checks each schema against the JSON Schema meta-schema, which
-    // takes about 10 ms on first use and then keeps several megabytes for
-    // the life of the process.
+    // compiles the schema first, which costs more than this look at both.
     if certainly_valid(schema, args) {
         return Ok(());
     }
@@ -18,25 +16,17 @@ pub fn validate_arguments(schema: &Value, args: &Value) -> Result<(), String> {
 
 #[cfg(feature = "native-tools")]
 fn validate_with_full_vocabulary(schema: &Value, args: &Value) -> Result<(), String> {
-    let validator = match jsonschema::validator_for(schema) {
-        Ok(v) => v,
+    let Ok(validator) = kiss_schema::Validator::new(schema) else {
         // A broken schema is a bug in the tool, not the model's fault;
         // let the call through rather than hard-failing the turn.
-        Err(_) => return Ok(()),
+        return Ok(());
     };
-    let errors: Vec<String> = validator
-        .iter_errors(args)
-        .map(|e| {
-            let path = e.instance_path().to_string();
-            if path.is_empty() {
-                e.to_string()
-            } else {
-                format!("{path}: {e}")
-            }
-        })
-        .take(5)
-        .collect();
-    finish(errors)
+    let errors = validator.errors(args, 5);
+    let errors = errors.iter().map(|error| match error.path() {
+        "" => error.to_string(),
+        path => format!("{path}: {error}"),
+    });
+    finish(errors.collect())
 }
 
 /// True when `value` satisfies `schema` and that can be shown with a few

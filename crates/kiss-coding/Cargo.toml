@@ -18,11 +18,11 @@ dirs.workspace = true
 futures.workspace = true
 grep-matcher.workspace = true
 grep-regex.workspace = true
-jsonschema.workspace = true
 kiss-agent.workspace = true
 kiss-net.workspace = true
 kiss-ai = { workspace = true, features = ["native"] }
 kiss-search.workspace = true
+kiss-schema.workspace = true
 kiss-workflow.workspace = true
 memchr.workspace = true
 rand.workspace = true

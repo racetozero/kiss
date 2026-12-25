@@ -986,6 +986,7 @@ dependencies = [
  "jsonschema",
  "kiss-agent",
  "kiss-coding",
+ "kiss-schema",
  "kiss-search",
  "serde_json",
  "similar",
@@ -1754,8 +1755,8 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "futures",
- "jsonschema",
  "kiss-agent-ai",
+ "kiss-schema",
  "libc",
  "serde",
  "serde_json",
@@ -1815,10 +1816,10 @@ dependencies = [
  "grep-matcher",
  "grep-regex",
  "jiff",
- "jsonschema",
  "kiss-agent",
  "kiss-agent-ai",
  "kiss-net",
+ "kiss-schema",
  "kiss-search",
  "kiss-workflow",
  "memchr",
@@ -1850,6 +1851,15 @@ dependencies = [
  "tokio",
  "url",
  "webpki-root-certs",
+]
+
+[[package]]
+name = "kiss-schema"
+version = "0.0.51"
+dependencies = [
+ "regex-automata",
+ "regex-syntax",
+ "serde_json",
 ]
 
 [[package]]
