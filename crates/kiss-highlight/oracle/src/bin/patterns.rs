@@ -72,14 +72,20 @@ fn with_this_crate(regexes: &mut Regexes, regex: u32, line: &str) -> Vec<Match> 
             let places = regexes.matcher.places().chunks(2);
             let groups = 0..places.len();
             let place = |(from, to)| (from as usize, to as usize);
-            groups.map(|group| regexes.matcher.group(group).map(place)).collect()
+            groups
+                .map(|group| regexes.matcher.group(group).map(place))
+                .collect()
         })
     })
 }
 
 fn main() {
     let mut patterns = BTreeSet::new();
-    for context in load().syntaxes.iter().flat_map(|syntax| syntax.contexts().contexts) {
+    for context in load()
+        .syntaxes
+        .iter()
+        .flat_map(|syntax| syntax.contexts().contexts)
+    {
         for pattern in context.patterns {
             if let Pattern::Match(m) = pattern {
                 patterns.insert(m.regex);

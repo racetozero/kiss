@@ -237,8 +237,8 @@ fn main() {
                 .collect();
             let languages: Vec<String> = load().syntaxes.into_iter().map(|s| s.name).collect();
             report.run(count, |report, highlighter, number| {
-                let mut random =
-                    Random((seed << 40 | number as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+                let case = (seed << 40) + number as u64 + 1;
+                let mut random = Random(case.wrapping_mul(0x9e37_79b9_7f4a_7c15));
                 let sample = damaged(&mut random, &samples, &languages);
                 report.check(highlighter, &format!("case {number}"), &sample);
             });
