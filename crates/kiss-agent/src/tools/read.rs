@@ -133,7 +133,7 @@ impl AgentTool for ReadTool {
 
         let start_display = start + 1;
         let requested_lines = limit.unwrap_or(DEFAULT_MAX_LINES + 1);
-        let mut reader = BufReader::with_capacity(64 * 1024, file);
+        let mut reader = BufReader::with_capacity(256 * 1024, file);
         let mut line = Vec::new();
         let mut line_number = 0usize;
         // Pass the lines before the first wanted one without a copy of each.

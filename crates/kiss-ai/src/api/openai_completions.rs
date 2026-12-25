@@ -118,6 +118,8 @@ pub async fn stream(model: &Model, context: &Context, options: &StreamOptions, s
         .post(&url)
         .header("content-type", "application/json")
         .json(&body);
+    // It holds the whole conversation once more, and the answer can take minutes.
+    drop(body);
     // Azure Foundry takes an API key in `api-key`; Entra ID tokens use bearer auth.
     request = if model.provider == "azure" && !credential.is_bearer() {
         request.header("api-key", &api_key)

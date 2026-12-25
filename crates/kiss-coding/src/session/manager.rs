@@ -778,13 +778,16 @@ impl SessionManager {
     /// leaf, so a request that ends during a turn or a tree navigation cannot
     /// change the conversation path.
     fn append_entries(&mut self, entries: Vec<SessionEntry>) -> Result<()> {
-        let mut lines = String::new();
+        let mut lines = Vec::new();
         let mut lengths = Vec::with_capacity(entries.len());
-        for entry in &entries {
-            let line = serde_json::to_string(&entry)?;
-            lengths.push(line.len());
-            lines.push_str(&line);
-            lines.push('\n');
+        // A session without a file needs no lines.
+        if self.file.is_some() {
+            for entry in &entries {
+                let start = lines.len();
+                serde_json::to_writer(&mut lines, entry)?;
+                lengths.push(lines.len() - start);
+                lines.push(b'\n');
+            }
         }
         let first = self.entries.len();
         let compacted = entries
@@ -1215,7 +1218,7 @@ impl SessionManager {
 
     /// Append `lines` to the session file. Returns the offset of the first
     /// line, or `None` for a session in memory.
-    fn append_lines(&mut self, lines: &str) -> Result<Option<u64>> {
+    fn append_lines(&mut self, lines: &[u8]) -> Result<Option<u64>> {
         if self.file.is_none() {
             return Ok(None);
         }
@@ -1258,7 +1261,7 @@ impl SessionManager {
             .append_file
             .as_mut()
             .expect("a persisted session has an append file");
-        file.write_all(lines.as_bytes())?;
+        file.write_all(lines)?;
         file.flush()?;
         file.sync_data()?;
         // Another process can append to the same file, so the offset comes

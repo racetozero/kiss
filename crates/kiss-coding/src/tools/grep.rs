@@ -11,11 +11,12 @@ use kiss_agent::tools::path::resolve;
 use kiss_agent::tools::truncate::{
     DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, GREP_MAX_LINE_LENGTH, truncate_head, truncate_line,
 };
-use kiss_search::{FileFilter, Files, Glob, GlobOptions, GlobalRules, Order, Walk, in_parallel};
+use kiss_search::{FileFilter, Files, Glob, GlobOptions, GlobalRules, Order, Team, Walk};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_LIMIT: usize = 100;
@@ -26,6 +27,12 @@ const FILES_PER_STEP: usize = 16;
 /// The search stops at the first group of files that fills the limit.
 const FIRST_GROUP: usize = 256;
 const LAST_GROUP: usize = 4096;
+
+/// Some files of a group.
+struct Part {
+    files: Arc<Files>,
+    span: std::ops::Range<usize>,
+}
 
 /// A line that the pattern found.
 struct Record {
@@ -154,19 +161,25 @@ fn run_grep(
     let mut lines_truncated = false;
     // Only a match past the limit proves that the limit cut results off.
     let mut limit_reached = false;
+    let start = {
+        let cancel = cancel.clone();
+        move || {
+            let mut search = LineSearch::new(&pattern);
+            let cancel = cancel.clone();
+            move |part: &Part| search_files(&mut search, part, limit + 1, &cancel)
+        }
+    };
+    let mut searchers = Team::new(WORKERS, start);
     let mut size = FIRST_GROUP;
-    let mut files = walk.next_files(size, is_cancelled);
+    let mut files = Arc::new(walk.next_files(size, is_cancelled));
     while !files.is_empty() && !limit_reached && !cancel.is_cancelled() {
-        let steps: Vec<_> = (0..files.len()).step_by(FILES_PER_STEP).collect();
-        let search = || {
-            let start = || LineSearch::new(&pattern);
-            in_parallel(WORKERS, &steps, start, |search, from| {
-                let span = *from..(from + FILES_PER_STEP).min(files.len());
-                search_files(search, &files, span, limit + 1, &cancel)
-            })
+        let part = |from| Part {
+            files: files.clone(),
+            span: from..(from + FILES_PER_STEP).min(files.len()),
         };
+        let parts = (0..files.len()).step_by(FILES_PER_STEP).map(part).collect();
         size = (size * 4).min(LAST_GROUP);
-        let found = search();
+        let (_, found) = searchers.run(parts);
         let mut last_match = None;
         let mut shown = (usize::MAX, String::new());
         for record in found.into_iter().flatten() {
@@ -202,7 +215,7 @@ fn run_grep(
             }
         }
         if !limit_reached {
-            files = walk.next_files(size, is_cancelled);
+            files = Arc::new(walk.next_files(size, is_cancelled));
         }
     }
     if output.is_empty() {
@@ -230,22 +243,21 @@ fn run_grep(
     })
 }
 
-/// Searches some files of a group and stops after `wanted` matches.
+/// Searches some files and stops after `wanted` matches.
 fn search_files(
     search: &mut LineSearch,
-    files: &Files,
-    span: std::ops::Range<usize>,
+    part: &Part,
     wanted: usize,
     cancel: &CancellationToken,
 ) -> Vec<Record> {
     let mut records = Vec::new();
     let mut matches = 0;
-    for file in span {
+    for file in part.span.clone() {
         if cancel.is_cancelled() || matches >= wanted {
             break;
         }
         // A file that cannot be read counts as one without matches.
-        let Ok(open) = File::open(files.path(file)) else {
+        let Ok(open) = File::open(part.files.path(file)) else {
             continue;
         };
         let _ = search.search(open, |matcher, line_number, line| {

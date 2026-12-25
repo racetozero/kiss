@@ -132,14 +132,42 @@ uuid = { version = "1", features = ["v4"] }
 xxhash-rust = { version = "0.8", features = ["xxh3", "xxh64"] }
 
 [profile.release]
+# Most of kiss waits for a server or a key, so it is built for size: 10 MB in place of 15. The
+# packages below draw and search, and there the time counts.
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "abort"
 
-# Opening a long session highlights all of its code blocks, so speed counts here also when the
-# rest of the program is built for size.
+[profile.release.package.aho-corasick]
+opt-level = 3
+
 [profile.release.package.kiss-highlight]
+opt-level = 3
+
+[profile.release.package.kiss-search]
+opt-level = 3
+
+[profile.release.package.kiss-tui]
+opt-level = 3
+
+[profile.release.package.lz4_flex]
+opt-level = 3
+
+[profile.release.package.memchr]
+opt-level = 3
+
+[profile.release.package.pulldown-cmark]
+opt-level = 3
+
+[profile.release.package.regex-automata]
+opt-level = 3
+
+[profile.release.package.serde_json]
+opt-level = 3
+
+[profile.release.package.unicode-width]
 opt-level = 3
 
 # The profile that 'dist' will build with

@@ -35,6 +35,8 @@ pub async fn stream(model: &Model, context: &Context, options: &StreamOptions, s
         .post(&url)
         .header("content-type", "application/json")
         .json(&body);
+    // It holds the whole conversation once more, and the answer can take minutes.
+    drop(body);
     if priority_header(model, options).is_some() {
         request = request.header("X-Vertex-AI-LLM-Shared-Request-Type", "priority");
     }

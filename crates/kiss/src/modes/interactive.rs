@@ -2207,7 +2207,7 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
                     memory_release_due.unwrap_or_else(Instant::now))),
                 if memory_release_due.is_some() => {
                 memory_release_at = None;
-                crate::release_idle_memory();
+                crate::memory::release_idle();
             }
             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(notification_at)),
                 if notification_deadline.is_some() => { dirty = true; }

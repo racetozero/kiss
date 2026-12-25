@@ -6,8 +6,9 @@
 //! whole.
 
 use crate::glob::Glob;
-use crate::parallel::in_parallel;
+use crate::names::Names;
 use crate::rules::{GlobalRules, Rules, Verdict, read_small, without_line_end};
+use crate::team::Team;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -53,7 +54,13 @@ struct Pending {
 /// Files of one directory that follow each other.
 struct Run {
     directory: Arc<Path>,
-    names: Vec<OsString>,
+    names: Names,
+}
+
+/// A directory, or the files between two of them.
+enum Part {
+    Directory(Arc<Path>),
+    Files(Names),
 }
 
 enum Step {
@@ -64,7 +71,7 @@ enum Step {
 /// What a directory holds after the rules, in the order of the walk.
 #[derive(Default)]
 struct Listing {
-    entries: Vec<(OsString, bool)>,
+    parts: Vec<Part>,
     rules: Option<DirectoryRules>,
 }
 
@@ -101,7 +108,7 @@ struct Plan {
 
 /// A walk that is under way.
 pub struct Walk {
-    plan: Plan,
+    readers: Team<Pending, Listing>,
     /// What is left, the next one last.
     left: Vec<Step>,
     ahead: usize,
@@ -126,39 +133,48 @@ pub(crate) fn slashed(path: &Path) -> Vec<u8> {
 impl Walk {
     /// Starts a walk of `root`, a directory or a single file.
     pub fn new(root: &Path, filter: Option<FileFilter>, order: Order, global: GlobalRules) -> Self {
-        let mut walk = Self {
-            plan: Plan {
-                global,
-                filter,
-                order,
-                root_len: 0,
-                above: Vec::new(),
-            },
-            left: Vec::new(),
-            ahead: FIRST_AHEAD,
+        let mut left = Vec::new();
+        let mut plan = Plan {
+            global,
+            filter,
+            order,
+            root_len: 0,
+            above: Vec::new(),
         };
-        let Ok(about) = root.metadata() else {
-            return walk;
-        };
-        if !about.is_dir() {
-            let bytes = root.as_os_str().as_encoded_bytes();
-            let is_wanted = |filter: &FileFilter| filter.keeps(bytes, bytes.len());
-            if about.is_file() && walk.plan.filter.as_ref().is_none_or(is_wanted) {
-                walk.left.push(Step::Files(Run {
-                    directory: root.into(),
-                    names: vec![OsString::new()],
+        match root.metadata() {
+            Ok(about) if about.is_dir() => {
+                let resolved = root.canonicalize().unwrap_or_default();
+                plan.root_len = slashed(root).len();
+                plan.above = slashed(&resolved);
+                left.push(Step::Directory(Pending {
+                    path: root.into(),
+                    scope: scopes_above(&resolved),
                 }));
             }
-            return walk;
+            Ok(about) if about.is_file() => {
+                let bytes = root.as_os_str().as_encoded_bytes();
+                let is_wanted = |filter: &FileFilter| filter.keeps(bytes, bytes.len());
+                if plan.filter.as_ref().is_none_or(is_wanted) {
+                    let mut names = Names::default();
+                    names.push(OsStr::new(""));
+                    left.push(Step::Files(Run {
+                        directory: root.into(),
+                        names,
+                    }));
+                }
+            }
+            _ => {}
         }
-        let resolved = root.canonicalize().unwrap_or_default();
-        walk.plan.root_len = slashed(root).len();
-        walk.plan.above = slashed(&resolved);
-        walk.left.push(Step::Directory(Pending {
-            path: root.into(),
-            scope: scopes_above(&resolved),
-        }));
-        walk
+        let plan = Arc::new(plan);
+        let start = move || {
+            let plan = plan.clone();
+            move |pending: &Pending| plan.read(pending)
+        };
+        Self {
+            readers: Team::new(WALKERS, start),
+            left,
+            ahead: FIRST_AHEAD,
+        }
     }
 
     /// Whether no files are left.
@@ -199,12 +215,7 @@ impl Walk {
             });
         }
         self.ahead = (self.ahead * 2).min(LAST_AHEAD);
-        let mut listings = in_parallel(
-            WALKERS,
-            &directories,
-            || (),
-            |(), pending| self.plan.read(pending),
-        );
+        let (mut directories, mut listings) = self.readers.run(directories);
         while let Some(step) = passed.pop() {
             match step {
                 Some(files) => self.left.push(files),
@@ -227,25 +238,17 @@ impl Walk {
                 is_above: false,
             }));
         }
-        let from = self.left.len();
-        for (name, is_directory) in listing.entries {
-            if is_directory {
-                self.left.push(Step::Directory(Pending {
-                    path: path.join(name).into(),
+        self.left
+            .extend(listing.parts.into_iter().rev().map(|part| match part {
+                Part::Directory(path) => Step::Directory(Pending {
+                    path,
                     scope: scope.clone(),
-                }));
-            } else if self.left.len() > from
-                && let Some(Step::Files(run)) = self.left.last_mut()
-            {
-                run.names.push(name);
-            } else {
-                self.left.push(Step::Files(Run {
+                }),
+                Part::Files(names) => Step::Files(Run {
                     directory: path.clone(),
-                    names: vec![name],
-                }));
-            }
-        }
-        self.left[from..].reverse();
+                    names,
+                }),
+            }));
     }
 }
 
@@ -309,8 +312,20 @@ impl Plan {
         if self.order == Order::Path {
             entries.sort_unstable();
         }
+        let mut parts = Vec::new();
+        for (name, is_directory) in entries {
+            if is_directory {
+                parts.push(Part::Directory(pending.path.join(name).into()));
+            } else if let Some(Part::Files(names)) = parts.last_mut() {
+                names.push(&name);
+            } else {
+                let mut names = Names::default();
+                names.push(&name);
+                parts.push(Part::Files(names));
+            }
+        }
         Listing {
-            entries,
+            parts,
             rules: (!rules.is_empty()).then_some(rules),
         }
     }
@@ -441,7 +456,7 @@ impl Files {
     pub fn path(&self, at: usize) -> PathBuf {
         let (run, name) = self.places[at];
         let run = &self.runs[run as usize];
-        let name: &OsStr = &run.names[name as usize];
+        let name = run.names.get(name as usize);
         if name.is_empty() {
             run.directory.to_path_buf()
         } else {

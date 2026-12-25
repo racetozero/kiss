@@ -10,12 +10,13 @@
 
 mod everything;
 mod glob;
-mod parallel;
+mod names;
 mod rules;
+mod team;
 mod walk;
 
 pub use everything::list_everything;
 pub use glob::{Glob, GlobError, GlobOptions};
-pub use parallel::in_parallel;
 pub use rules::{GlobalRules, Rules, Verdict};
+pub use team::Team;
 pub use walk::{FileFilter, Files, Order, Walk};

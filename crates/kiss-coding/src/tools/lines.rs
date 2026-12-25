@@ -11,7 +11,9 @@ use std::io::{self, Read as _};
 
 const READ: usize = 64 * 1024;
 /// How much of a file is searched at once, so that a long line or a large file costs few steps.
-const WINDOW: usize = 256 * 1024;
+const WINDOW: usize = 128 * 1024;
+/// Room for a window, the read that passes its end, and the start of a line from before it.
+const BUFFER: usize = WINDOW + 2 * READ;
 
 /// A pattern for the lines of files.
 pub(super) struct LinePattern {
@@ -51,7 +53,7 @@ impl LineSearch {
                 matcher: pattern.matcher.clone(),
                 finder: pattern.finder.clone(),
             },
-            data: Vec::new(),
+            data: vec![0; BUFFER],
         }
     }
 
@@ -64,6 +66,9 @@ impl LineSearch {
     ) -> io::Result<()> {
         let mut data = std::mem::take(&mut self.data);
         let result = self.search_with(&mut data, &mut file, &mut found);
+        // A few files have lines of megabytes. The next files do without so much memory.
+        data.truncate(BUFFER);
+        data.shrink_to(BUFFER);
         self.data = data;
         result
     }

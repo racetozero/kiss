@@ -17,6 +17,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
+#[allow(dead_code)]
+#[path = "../../../../crates/kiss/src/pasteboard.rs"]
+mod pasteboard;
 #[path = "../../../../crates/kiss/src/attachments.rs"]
 mod attachments;
 #[path = "../../../../crates/kiss/src/job_ui.rs"]

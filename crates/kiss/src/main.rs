@@ -13,6 +13,7 @@ mod modes {
     pub mod rpc;
 }
 mod mcp_cli;
+mod memory;
 mod notifications;
 #[cfg(target_os = "macos")]
 mod pasteboard;
@@ -30,12 +31,6 @@ use args::{Args, Command};
 use kiss_ai::auth::{LoginMethod, login_methods};
 use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
-
-// mimalloc was faster than the system allocator and jemalloc in the release
-// benchmarks. The Python and Node modules set it too. The library crates do
-// not, so that Rust programs that embed the SDK choose their own allocator.
-#[global_allocator]
-static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 // KISS returns from `main` instead of calling `std::process::exit`. On
 // windows-msvc `std::process::exit` calls `ExitProcess`, which skips the C
@@ -73,19 +68,6 @@ fn main() -> ExitCode {
     // Do not wait for detached background work, the same as the earlier exit.
     runtime.shutdown_background();
     exit_code(code)
-}
-
-// mimalloc returns freed memory to the operating system only when the
-// program allocates or frees again later. An idle session does neither, so
-// it kept several megabytes that it no longer used. Interactive mode calls
-// this a short time after activity stops.
-pub(crate) fn release_idle_memory() {
-    unsafe extern "C" {
-        // From the mimalloc library that the `mimalloc` crate links.
-        fn mi_collect(force: bool);
-    }
-    // SAFETY: `mi_collect` may be called from any thread at any time.
-    unsafe { mi_collect(true) }
 }
 
 fn exit_code(code: i32) -> ExitCode {

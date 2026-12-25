@@ -41,6 +41,8 @@ pub async fn stream(model: &Model, context: &Context, options: &StreamOptions, s
         .header("accept", "text/event-stream")
         .header("content-type", "application/json")
         .json(&body);
+    // It holds the whole conversation once more, and the answer can take minutes.
+    drop(body);
     for (name, value) in &model.headers {
         request = request.header(name, value);
     }

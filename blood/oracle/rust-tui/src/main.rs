@@ -496,7 +496,7 @@ fn markdown(out: &mut String, case: &[Vec<u8>]) {
         let lines = cache.render(&renderer, &source[..end], width, MermaidMode::Streaming);
         // A digest keeps the output small; the full render above shows where a change is.
         let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-        for line in &lines {
+        for line in lines {
             for byte in line.bytes().chain([b'\n']) {
                 hash = (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3);
             }
