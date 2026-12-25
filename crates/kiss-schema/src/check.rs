@@ -1,6 +1,6 @@
 //! Whether a schema is one: it satisfies the meta-schema of its draft.
 
-use crate::compile::{Compiled, compile_meta};
+use crate::compile::{Compiled, TYPES, compile_meta};
 use crate::document::Draft;
 use crate::number::is_unique;
 use crate::{SchemaError, ecma, uri};
@@ -89,129 +89,208 @@ fn is_plainly_sound(schema: &Value, draft: Draft) -> bool {
     // Only the older drafts check the formats in their meta-schemas.
     let is_reference = |text: &str| !draft.is_legacy() || uri::is_uri_reference(text, false);
     let is_pattern = |text: &str| !draft.is_legacy() || ecma::is_pattern(text);
-    keywords.iter().all(|(keyword, value)| match value {
-        Value::String(text) => match keyword.as_str() {
-            "type" => is_type(value),
-            "pattern" => is_pattern(text),
-            "$ref" => is_reference(text),
-            "$id" => !text.contains('#') && is_reference(text),
-            "$schema" => draft != Draft::Unknown && Draft::of_uri(text) == draft,
-            "title" | "description" | "$comment" | "format" | "default" | "const" => true,
-            keyword => !is_keyword(keyword),
-        },
-        Value::Number(number) => match keyword.as_str() {
-            "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties"
-            | "maxProperties" | "minContains" | "maxContains" => number.is_u64(),
-            "minimum" | "maximum" | "default" | "const" => true,
-            "exclusiveMinimum" | "exclusiveMaximum" => draft > Draft::Draft4,
-            "multipleOf" => number.as_f64().is_some_and(|number| number > 0.0),
-            keyword => !is_keyword(keyword),
-        },
-        Value::Bool(_) => match keyword.as_str() {
-            "uniqueItems"
-            | "default"
-            | "const"
-            | "readOnly"
-            | "writeOnly"
-            | "deprecated"
-            | "additionalProperties" => true,
-            "items" | "not" | "contains" | "propertyNames" | "if" | "then" | "else" => {
-                draft > Draft::Draft4
+    keywords.iter().all(|(keyword, value)| {
+        let text = value.as_str();
+        let items = value.as_array();
+        let members = value.as_object();
+        match keyword.as_str() {
+            "title" | "description" | "$comment" | "format" => text.is_some(),
+            "type" => {
+                is_type(value)
+                    || items.is_some_and(|items| {
+                        !items.is_empty() && items.iter().all(is_type) && is_unique(items)
+                    })
             }
-            keyword => !is_keyword(keyword),
-        },
-        Value::Array(items) => match keyword.as_str() {
-            "type" => !items.is_empty() && items.iter().all(is_type) && is_unique(items),
-            "enum" => !items.is_empty() && (!draft.is_legacy() || is_unique(items)),
-            "required" => {
-                !items.is_empty() && items.iter().all(Value::is_string) && is_unique(items)
-            }
-            "allOf" | "anyOf" | "oneOf" => !items.is_empty() && items.iter().all(is_sound),
-            "examples" | "default" | "const" => true,
-            keyword => !is_keyword(keyword),
-        },
-        Value::Object(members) => match keyword.as_str() {
             "properties" | "$defs" | "definitions" | "dependentSchemas" => {
-                members.values().all(is_sound)
+                members.is_some_and(|members| members.values().all(is_sound))
             }
-            "patternProperties" => {
+            "patternProperties" => members.is_some_and(|members| {
                 members.keys().all(|name| is_pattern(name)) && members.values().all(is_sound)
+            }),
+            "additionalProperties" => value.is_boolean() || is_sound(value),
+            "items" | "not" | "contains" | "propertyNames" | "if" | "then" | "else" => {
+                is_sound(value)
             }
-            "items"
-            | "additionalProperties"
-            | "not"
-            | "contains"
-            | "propertyNames"
-            | "if"
-            | "then"
-            | "else" => is_sound(value),
-            "default" | "const" => true,
-            keyword => !is_keyword(keyword),
-        },
-        Value::Null => matches!(keyword.as_str(), "default" | "const") || !is_keyword(keyword),
-    })
-}
-
-fn is_type(value: &Value) -> bool {
-    let name = value.as_str();
-    name.is_some_and(|name| crate::compile::TYPES.contains(&name))
-}
-
-/// Whether some draft gives `keyword` a meaning, so that its meta-schema says what it may be.
-fn is_keyword(keyword: &str) -> bool {
-    matches!(
-        keyword,
-        "type"
-            | "pattern"
-            | "title"
-            | "description"
-            | "format"
-            | "default"
-            | "const"
-            | "enum"
-            | "examples"
-            | "required"
-            | "properties"
-            | "definitions"
-            | "patternProperties"
-            | "additionalProperties"
-            | "propertyNames"
-            | "items"
-            | "additionalItems"
+            "allOf" | "anyOf" | "oneOf" => {
+                items.is_some_and(|items| !items.is_empty() && items.iter().all(is_sound))
+            }
+            "required" => items.is_some_and(|items| {
+                (draft > Draft::Draft4 || !items.is_empty())
+                    && items.iter().all(Value::is_string)
+                    && is_unique(items)
+            }),
+            "enum" => items
+                .is_some_and(|items| !draft.is_legacy() || !items.is_empty() && is_unique(items)),
+            "const" | "default" => true,
+            "examples" => items.is_some(),
+            "minLength" | "maxLength" | "minItems" | "maxItems" | "minProperties"
+            | "maxProperties" | "minContains" | "maxContains" => value.is_u64(),
+            "minimum" | "maximum" => value.is_number(),
+            "exclusiveMinimum" | "exclusiveMaximum" => value.is_number() && draft > Draft::Draft4,
+            "multipleOf" => value.as_f64().is_some_and(|number| number > 0.0),
+            "uniqueItems" | "readOnly" | "writeOnly" | "deprecated" => value.is_boolean(),
+            "pattern" => text.is_some_and(is_pattern),
+            "$ref" => text.is_some_and(is_reference),
+            "$id" => text.is_some_and(|text| !text.contains('#') && is_reference(text)),
+            "$schema" => {
+                draft != Draft::Unknown && text.is_some_and(|text| Draft::of_uri(text) == draft)
+            }
+            // The rest is rare, so the meta-schema decides.
+            "additionalItems"
             | "prefixItems"
-            | "contains"
-            | "minContains"
-            | "maxContains"
-            | "allOf"
-            | "anyOf"
-            | "oneOf"
-            | "not"
-            | "if"
-            | "then"
-            | "else"
             | "dependencies"
-            | "dependentSchemas"
             | "dependentRequired"
-            | "minLength"
-            | "maxLength"
-            | "minItems"
-            | "maxItems"
-            | "minProperties"
-            | "maxProperties"
-            | "minimum"
-            | "maximum"
-            | "exclusiveMinimum"
-            | "exclusiveMaximum"
-            | "multipleOf"
-            | "uniqueItems"
-            | "readOnly"
-            | "writeOnly"
-            | "deprecated"
             | "contentEncoding"
             | "contentMediaType"
             | "contentSchema"
             | "unevaluatedItems"
             | "unevaluatedProperties"
-            | "id"
-    ) || keyword.starts_with('$')
+            | "id" => false,
+            // Words that no draft knows can say anything.
+            keyword => !keyword.starts_with('$'),
+        }
+    })
+}
+
+fn is_type(value: &Value) -> bool {
+    let name = value.as_str();
+    name.is_some_and(|name| TYPES.contains(&name))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// If a tool schema gains a keyword that this look does not know, add the keyword there or
+    /// accept the cost of the meta-schema on purpose.
+    #[test]
+    fn common_schemas_need_no_meta_schema() {
+        for schema in [
+            json!({"type": "object", "properties": {}, "required": []}),
+            json!({"$schema": "http://json-schema.org/draft-07/schema#", "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "x", "minLength": 1, "pattern": "^/"},
+                    "kind": {"anyOf": [{"$ref": "#/definitions/k"}, {"type": "null"}], "default": null}
+                },
+                "definitions": {"k": {"enum": ["a", "b"], "title": "K"}},
+                "additionalProperties": false, "x-order": 3}),
+        ] {
+            assert!(
+                is_plainly_sound(&schema, Draft::Draft202012.of(&schema)),
+                "{schema}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_look_accepts_nothing_that_the_meta_schema_refuses() {
+        let drafts = [
+            Draft::Draft4,
+            Draft::Draft6,
+            Draft::Draft7,
+            Draft::Draft201909,
+            Draft::Draft202012,
+        ];
+        let values = [
+            json!(null),
+            json!(true),
+            json!(-1),
+            json!(0),
+            json!(1.5),
+            json!(""),
+            json!("("),
+            json!("a b#"),
+            json!("null"),
+            json!([]),
+            json!(["a", "a"]),
+            json!(["null", "array"]),
+            json!([{}]),
+            json!([true]),
+            json!({}),
+            json!({"a": {}}),
+            json!({"(": true}),
+            json!({"a": 5}),
+            json!({"type": 5}),
+        ];
+        let known = [
+            "title",
+            "description",
+            "$comment",
+            "format",
+            "type",
+            "properties",
+            "$defs",
+            "definitions",
+            "dependentSchemas",
+            "patternProperties",
+            "additionalProperties",
+            "items",
+            "not",
+            "contains",
+            "propertyNames",
+            "if",
+            "then",
+            "else",
+            "allOf",
+            "anyOf",
+            "oneOf",
+            "required",
+            "enum",
+            "const",
+            "default",
+            "examples",
+            "minLength",
+            "maxLength",
+            "minItems",
+            "maxItems",
+            "minProperties",
+            "maxProperties",
+            "minContains",
+            "maxContains",
+            "minimum",
+            "maximum",
+            "exclusiveMinimum",
+            "exclusiveMaximum",
+            "multipleOf",
+            "uniqueItems",
+            "readOnly",
+            "writeOnly",
+            "deprecated",
+            "pattern",
+            "$ref",
+            "$id",
+            "$schema",
+            "$anchor",
+            "additionalItems",
+            "prefixItems",
+            "dependencies",
+            "dependentRequired",
+            "id",
+            "contentEncoding",
+            "contentMediaType",
+            "contentSchema",
+            "unevaluatedItems",
+            "unevaluatedProperties",
+            "$vocabulary",
+            "$dynamicRef",
+            "$dynamicAnchor",
+            "x-own",
+        ];
+        let mut accepted = 0;
+        for draft in drafts {
+            for (keyword, value) in known
+                .iter()
+                .flat_map(|k| values.iter().map(move |v| (k, v)))
+            {
+                let schema = json!({ *keyword: value });
+                if is_plainly_sound(&schema, draft) {
+                    accepted += 1;
+                    let error = meta(draft).unwrap().error(&schema);
+                    assert_eq!(error, None, "{schema} in {draft:?}");
+                }
+            }
+        }
+        assert!(accepted > 800, "only {accepted} accepted");
+    }
 }

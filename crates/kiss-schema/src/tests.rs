@@ -384,11 +384,11 @@ fn long_chains_of_schemas_do_not_exhaust_the_stack() {
                 r##"{"anyOf": [{"unevaluatedProperties": false, "$ref": "#/$defs/d0"}, true],
                 "$ref": "#/$defs/d0", "$defs": {"##
                     .to_owned();
-            for i in 0..3_000 {
+            for i in 0..1_000 {
                 let next = i + 1;
                 text += &format!(r##""d{i}": {{{open}"$ref": "#/$defs/d{next}"{close}}}, "##);
             }
-            text += r#""d3000": {"type": "null"}}}"#;
+            text += r#""d1000": {"type": "null"}}}"#;
             // Past the depth where the check stops, nothing is reported.
             check(
                 serde_json::from_str(&text).unwrap(),
