@@ -11,6 +11,8 @@ pub mod auth;
 #[cfg(feature = "native")]
 mod aws;
 #[cfg(feature = "native")]
+mod catalog;
+#[cfg(feature = "native")]
 pub mod config_file;
 #[cfg(feature = "native")]
 mod environment;

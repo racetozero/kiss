@@ -1,62 +1,18 @@
 //! Model catalog: built-in entries plus a `~/.kiss/agent/models.json`
 //! overlay for custom providers (Ollama, vLLM, proxies, ...).
+//!
+//! A built-in model is only its place in [`crate::catalog`] until a caller needs more than its
+//! provider, ID and name. Then [`Entry::model`] parses that one model.
 
+use crate::catalog;
 use crate::model::{Model, ModelCost, OpenAICompat, PromptCache};
 use crate::types::ThinkingLevel;
 use anyhow::{Context as _, Result};
+use memchr::memmem::Finder;
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
-
-/// Generated model data verified against `@earendil-works/pi-ai` 1.8.0.
-const BUILTIN_PROVIDER_CATALOGS: &[&str] = &[
-    include_str!("../data/providers/amazon-bedrock.json"),
-    include_str!("../data/providers/ant-ling.json"),
-    include_str!("../data/providers/anthropic.json"),
-    include_str!("../data/providers/azure.json"),
-    include_str!("../data/providers/baseten.json"),
-    include_str!("../data/providers/cerebras.json"),
-    include_str!("../data/providers/cloudflare-ai-gateway.json"),
-    include_str!("../data/providers/cloudflare-workers-ai.json"),
-    include_str!("../data/providers/cursor.json"),
-    include_str!("../data/providers/databricks-unity-gateway.json"),
-    include_str!("../data/providers/deepseek.json"),
-    include_str!("../data/providers/fireworks.json"),
-    include_str!("../data/providers/github-copilot.json"),
-    include_str!("../data/providers/google-ai-ultra.json"),
-    include_str!("../data/providers/google-vertex.json"),
-    include_str!("../data/providers/google.json"),
-    include_str!("../data/providers/groq.json"),
-    include_str!("../data/providers/huggingface.json"),
-    include_str!("../data/providers/kimi-coding.json"),
-    include_str!("../data/providers/meta.json"),
-    include_str!("../data/providers/minimax-cn.json"),
-    include_str!("../data/providers/minimax.json"),
-    include_str!("../data/providers/mistral.json"),
-    include_str!("../data/providers/moonshotai-cn.json"),
-    include_str!("../data/providers/moonshotai.json"),
-    include_str!("../data/providers/nvidia.json"),
-    include_str!("../data/providers/openai-codex.json"),
-    include_str!("../data/providers/openai.json"),
-    include_str!("../data/providers/opencode-go.json"),
-    include_str!("../data/providers/opencode.json"),
-    include_str!("../data/providers/openrouter.json"),
-    include_str!("../data/providers/qwen-token-plan-cn.json"),
-    include_str!("../data/providers/qwen-token-plan-individual.json"),
-    include_str!("../data/providers/qwen-token-plan-individual-cn.json"),
-    include_str!("../data/providers/qwen-token-plan.json"),
-    include_str!("../data/providers/radius.json"),
-    include_str!("../data/providers/snowflake-cortex.json"),
-    include_str!("../data/providers/together.json"),
-    include_str!("../data/providers/vercel-ai-gateway.json"),
-    include_str!("../data/providers/xai.json"),
-    include_str!("../data/providers/xiaomi-token-plan-ams.json"),
-    include_str!("../data/providers/xiaomi-token-plan-cn.json"),
-    include_str!("../data/providers/xiaomi-token-plan-sgp.json"),
-    include_str!("../data/providers/xiaomi.json"),
-    include_str!("../data/providers/zai-coding-cn.json"),
-    include_str!("../data/providers/zai.json"),
-];
+use std::sync::OnceLock;
 
 /// Provider IDs that Pi renamed, with their current IDs. KISS still accepts
 /// the old IDs in commands, settings, `models.json`, and saved logins.
@@ -244,97 +200,6 @@ struct CatalogModel {
     headers: BTreeMap<String, String>,
 }
 
-/// One entry of a generated provider file: a model and its operation.
-/// The operation is the entry's `type`, which `Model` does not have.
-struct CatalogEntry {
-    /// False for an image or classifier entry.
-    is_chat: bool,
-    model: Model,
-}
-
-impl<'de> Deserialize<'de> for CatalogEntry {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        use serde::de::{DeserializeSeed, MapAccess, Visitor};
-        use std::borrow::Cow;
-
-        struct Key;
-        impl<'de> Visitor<'de> for Key {
-            type Value = Cow<'de, str>;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a field name")
-            }
-            fn visit_borrowed_str<E>(self, key: &'de str) -> Result<Self::Value, E> {
-                Ok(Cow::Borrowed(key))
-            }
-            fn visit_str<E>(self, key: &str) -> Result<Self::Value, E> {
-                Ok(Cow::Owned(key.to_owned()))
-            }
-        }
-        impl<'de> DeserializeSeed<'de> for Key {
-            type Value = Cow<'de, str>;
-            fn deserialize<D: serde::Deserializer<'de>>(
-                self,
-                deserializer: D,
-            ) -> Result<Self::Value, D::Error> {
-                deserializer.deserialize_str(self)
-            }
-        }
-
-        /// Gives `Model` every field of the entry except `type`.
-        struct WithoutType<'a, A> {
-            map: A,
-            kind: &'a mut Option<String>,
-        }
-        impl<'de, A: MapAccess<'de>> MapAccess<'de> for WithoutType<'_, A> {
-            type Error = A::Error;
-            fn next_key_seed<K: DeserializeSeed<'de>>(
-                &mut self,
-                seed: K,
-            ) -> Result<Option<K::Value>, A::Error> {
-                loop {
-                    let Some(key) = self.map.next_key_seed(Key)? else {
-                        return Ok(None);
-                    };
-                    if key == "type" {
-                        *self.kind = Some(self.map.next_value()?);
-                        continue;
-                    }
-                    let key = serde::de::value::CowStrDeserializer::new(key);
-                    return seed.deserialize(key).map(Some);
-                }
-            }
-            fn next_value_seed<V: DeserializeSeed<'de>>(
-                &mut self,
-                seed: V,
-            ) -> Result<V::Value, A::Error> {
-                self.map.next_value_seed(seed)
-            }
-        }
-
-        struct Entry;
-        impl<'de> Visitor<'de> for Entry {
-            type Value = CatalogEntry;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a catalog entry")
-            }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<CatalogEntry, A::Error> {
-                let mut kind = None;
-                let fields = WithoutType {
-                    map,
-                    kind: &mut kind,
-                };
-                let model =
-                    Model::deserialize(serde::de::value::MapAccessDeserializer::new(fields))?;
-                Ok(CatalogEntry {
-                    is_chat: kind.is_none_or(|kind| kind == "chat"),
-                    model,
-                })
-            }
-        }
-        deserializer.deserialize_map(Entry)
-    }
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RadiusGatewayConfig {
@@ -367,20 +232,78 @@ struct DatabricksModelService {
     name: String,
 }
 
+/// Where a model is.
+#[derive(Debug, Clone, Copy)]
+enum Row {
+    /// In [`crate::catalog`], with the index of its provider there.
+    Builtin { at: u16, provider: u8 },
+    /// In [`Registry::own`].
+    Own(usize),
+}
+
 #[derive(Debug, Clone)]
 pub struct Registry {
-    models: Vec<Model>,
-    /// The position in `models` of each provider and model ID, keyed by the
-    /// hash of the pair. The names are in `models` already, so the index
-    /// does not keep a second copy of them.
-    model_indices: HashMap<u64, usize>,
-    index_hasher: std::hash::RandomState,
+    /// In the order of the registry, which decides between equal matches.
+    rows: Vec<Row>,
+    /// The models that are not built in.
+    own: Vec<Model>,
+    /// The built-in providers with a part of their base URLs that the
+    /// environment fills, and what it is.
+    filled: Vec<(&'static str, &'static str, String)>,
+    /// Every model, for [`Registry::all`]. Each change empties it.
+    all: OnceLock<Vec<Model>>,
     manually_configured_providers: BTreeSet<String>,
     /// Placeholder API keys declared in models.json (e.g. "ollama").
     pub declared_keys: BTreeMap<String, String>,
     auth_providers: BTreeMap<String, String>,
     /// What `load` could not read and ignored, for the caller to show.
     pub problems: Vec<String>,
+}
+
+/// A model of the registry, without the cost of parsing it.
+#[derive(Clone, Copy)]
+pub struct Entry<'a> {
+    registry: &'a Registry,
+    row: Row,
+}
+
+impl<'a> Entry<'a> {
+    pub fn provider(self) -> &'a str {
+        match self.row {
+            Row::Builtin { provider, .. } => catalog::PROVIDERS[usize::from(provider)].0,
+            Row::Own(at) => &self.registry.own[at].provider,
+        }
+    }
+
+    pub fn id(self) -> &'a str {
+        match self.row {
+            Row::Builtin { at, .. } => catalog::id(at.into()),
+            Row::Own(at) => &self.registry.own[at].id,
+        }
+    }
+
+    /// Empty when the model has none.
+    pub fn name(self) -> &'a str {
+        match self.row {
+            Row::Builtin { at, .. } => catalog::name(at.into()),
+            Row::Own(at) => &self.registry.own[at].name,
+        }
+    }
+
+    pub fn model(self) -> Model {
+        match self.row {
+            Row::Own(at) => self.registry.own[at].clone(),
+            Row::Builtin { at, .. } => {
+                let mut model = catalog::model(at.into());
+                for (provider, placeholder, value) in &self.registry.filled {
+                    if *provider == self.provider() {
+                        model.base_url = model.base_url.replace(placeholder, value);
+                    }
+                }
+                model
+            }
+        }
+    }
 }
 
 impl Registry {
@@ -406,17 +329,38 @@ impl Registry {
     }
 
     pub fn from_builtin() -> Registry {
-        let mut r = Registry {
-            models: Vec::new(),
-            model_indices: HashMap::new(),
-            index_hasher: Default::default(),
+        let mut rows = Vec::with_capacity(catalog::PROVIDERS.last().map_or(0, |last| last.1));
+        for (provider, (_, end)) in (0..).zip(catalog::PROVIDERS) {
+            rows.extend((rows.len()..*end).map(|at| Row::Builtin {
+                at: at as u16,
+                provider,
+            }));
+        }
+        let filled = catalog::HOLES
+            .iter()
+            .filter_map(|(provider, placeholder)| {
+                let variable = match *placeholder {
+                    "{location}" => "GOOGLE_CLOUD_LOCATION",
+                    name => name.trim_matches(['{', '}']),
+                };
+                let value = crate::auth::provider_env(provider, variable)?;
+                Some((
+                    *provider,
+                    *placeholder,
+                    value.trim_end_matches('/').to_owned(),
+                ))
+            })
+            .collect();
+        Registry {
+            rows,
+            own: Vec::new(),
+            filled,
+            all: OnceLock::new(),
             manually_configured_providers: BTreeSet::new(),
             declared_keys: BTreeMap::new(),
             auth_providers: BTreeMap::new(),
             problems: Vec::new(),
-        };
-        r.merge_builtins();
-        r
+        }
     }
 
     /// The providers whose model list comes from the signed-in account, so
@@ -676,105 +620,41 @@ impl Registry {
         }
     }
 
-    fn merge_builtins(&mut self) {
-        for catalog in BUILTIN_PROVIDER_CATALOGS {
-            self.merge_generated_catalog(catalog)
-                .expect("embedded Pi provider catalog must parse");
-        }
+    /// Every model without parsing it, in the order of the registry.
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = Entry<'_>> {
+        self.rows.iter().map(|&row| Entry {
+            registry: self,
+            row,
+        })
     }
 
-    fn merge_generated_catalog(&mut self, text: &str) -> Result<()> {
-        // Read each model straight from the text. A generic JSON tree of the
-        // whole file takes longer to build than the models, and leaves freed
-        // memory scattered between them. The direct reader fails on an
-        // entry that is not a chat model and does not have a model's shape,
-        // so such a file goes through the generic tree instead.
-        if let Ok(catalog) =
-            serde_json::from_str::<BTreeMap<String, BTreeMap<String, CatalogEntry>>>(text)
-        {
-            for models in catalog.into_values() {
-                for entry in models.into_values() {
-                    if entry.is_chat {
-                        self.merge_generated_model(entry.model);
-                    }
-                }
-            }
-            return Ok(());
-        }
-        let catalog: BTreeMap<String, BTreeMap<String, serde_json::Value>> =
-            serde_json::from_str(text).context("parse generated Pi model catalog")?;
-        for models in catalog.into_values() {
-            for (key, value) in models {
-                // Pi v0.99 uses operation-prefixed keys. Keep image and
-                // classifier entries out of the chat model registry.
-                if value
-                    .get("type")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|kind| kind != "chat")
-                {
-                    continue;
-                }
-                let model: Model = serde_json::from_value(value)
-                    .with_context(|| format!("parse chat model {key}"))?;
-                self.merge_generated_model(model);
-            }
-        }
-        Ok(())
-    }
-
-    fn merge_generated_model(&mut self, mut model: Model) {
-        // Mistral models also support its OpenAI-compatible chat API.
-        // The native Conversations API is not needed by this harness.
-        if model.api == "mistral-conversations" {
-            model.api = "openai-completions".into();
-            model.base_url = "https://api.mistral.ai/v1".into();
-            if !model.thinking_level_map.is_empty() {
-                model
-                    .compat
-                    .get_or_insert_default()
-                    .supports_reasoning_effort = Some(true);
-            }
-        }
-        expand_environment_placeholders(&model.provider, &mut model.base_url);
-        self.upsert(model);
-    }
-
-    fn index_key(&self, provider: &str, id: &str) -> u64 {
-        use std::hash::BuildHasher as _;
-        self.index_hasher.hash_one((provider, id))
-    }
-
+    /// Adds a model, or replaces the one with the same provider and ID in its place.
     fn upsert(&mut self, model: Model) {
-        let key = self.index_key(&model.provider, &model.id);
-        let same = |other: &Model| other.provider == model.provider && other.id == model.id;
-        match self.model_indices.get(&key) {
-            Some(&index) if same(&self.models[index]) => self.models[index] = model,
-            // Two different models have one hash. The index keeps the first;
-            // the other is found by a scan.
-            Some(_) => match self.models.iter().position(same) {
-                Some(index) => self.models[index] = model,
-                None => self.models.push(model),
-            },
-            None => {
-                self.model_indices.insert(key, self.models.len());
-                self.models.push(model);
+        let known = self
+            .entries()
+            .position(|entry| entry.provider() == model.provider && entry.id() == model.id);
+        self.all.take();
+        let row = Row::Own(self.own.len());
+        match known.map(|at| &mut self.rows[at]) {
+            Some(Row::Own(at)) => {
+                self.own[*at] = model;
+                return;
             }
+            Some(known) => *known = row,
+            None => self.rows.push(row),
         }
+        self.own.push(model);
     }
 
     fn retain_provider_models(&mut self, provider: &str, model_ids: &[String]) {
-        let model_ids = model_ids
-            .iter()
-            .map(String::as_str)
-            .collect::<std::collections::HashSet<_>>();
-        self.models
-            .retain(|model| model.provider != provider || model_ids.contains(model.id.as_str()));
-        self.model_indices.clear();
-        for (index, model) in self.models.iter().enumerate() {
-            let key = self.index_key(&model.provider, &model.id);
-            // On a shared hash the index keeps the first model, as `upsert` does.
-            self.model_indices.entry(key).or_insert(index);
-        }
+        let model_ids: HashSet<&str> = model_ids.iter().map(String::as_str).collect();
+        let rows = self
+            .entries()
+            .filter(|entry| entry.provider() != provider || model_ids.contains(entry.id()))
+            .map(|entry| entry.row)
+            .collect();
+        self.rows = rows;
+        self.all.take();
     }
 
     fn merge_catalog(&mut self, text: &str) -> Result<()> {
@@ -828,32 +708,38 @@ impl Registry {
         Ok(())
     }
 
+    /// Every model. The first call parses the whole catalog, so use
+    /// [`Registry::entries`] where a provider, an ID or a name is enough.
     pub fn all(&self) -> &[Model] {
-        &self.models
+        self.all
+            .get_or_init(|| self.entries().map(|entry| entry.model()).collect())
     }
 
     /// Models from providers that the user configured or can authenticate.
     /// The index is the model's position in `all()`.
     pub fn available_models(&self) -> Vec<(usize, &Model)> {
-        let authenticated: BTreeSet<String> = self
-            .models
-            .iter()
-            .map(|model| self.credential_provider(&model.provider))
-            .collect::<BTreeSet<_>>()
+        let all = self.all();
+        self.available_entries()
             .into_iter()
-            .filter(|provider| self.signed_in(provider))
-            .map(str::to_owned)
-            .collect();
-        self.available_models_for(&authenticated)
+            .map(|(index, _)| (index, &all[index]))
+            .collect()
     }
 
-    fn available_models_for(&self, authenticated: &BTreeSet<String>) -> Vec<(usize, &Model)> {
-        self.models
-            .iter()
+    /// [`Registry::available_models`] without parsing them.
+    pub fn available_entries(&self) -> Vec<(usize, Entry<'_>)> {
+        self.available_entries_where(|provider| self.signed_in(provider))
+    }
+
+    fn available_entries_where(&self, signed_in: impl Fn(&str) -> bool) -> Vec<(usize, Entry<'_>)> {
+        let mut known: BTreeMap<&str, bool> = BTreeMap::new();
+        self.entries()
             .enumerate()
-            .filter(|(_, model)| {
-                self.manually_configured_providers.contains(&model.provider)
-                    || authenticated.contains(self.credential_provider(&model.provider))
+            .filter(|(_, entry)| {
+                *known.entry(entry.provider()).or_insert_with(|| {
+                    self.manually_configured_providers
+                        .contains(entry.provider())
+                        || signed_in(entry.provider())
+                })
             })
             .collect()
     }
@@ -868,10 +754,9 @@ impl Registry {
         preferred
             .and_then(|id| self.resolve(id, Some(provider)).map(|(model, _)| model))
             .or_else(|| {
-                self.all()
-                    .iter()
-                    .find(|model| model.provider == provider)
-                    .cloned()
+                self.entries()
+                    .find(|entry| entry.provider() == provider)
+                    .map(|entry| entry.model())
             })
     }
 
@@ -902,19 +787,17 @@ impl Registry {
         // A model ID can contain another provider's name (for example
         // Together's moonshotai/Kimi-K3). Resolve exact scoped IDs first.
         if let Some(provider) = provider
-            && let Some(model) = self
-                .models
-                .iter()
-                .find(|model| model.provider == provider && model.id == pattern)
+            && let Some(entry) = self
+                .entries()
+                .find(|entry| entry.provider() == provider && entry.id() == pattern)
         {
-            return Some((model.clone(), thinking));
+            return Some((entry.model(), thinking));
         }
         // Provider IDs can contain `/`, such as URL-derived llama.cpp IDs, so
         // the longest known provider prefix wins.
         let (provider, pattern) = self
-            .models
-            .iter()
-            .map(|m| m.provider.as_str())
+            .entries()
+            .map(|entry| entry.provider())
             .chain(RENAMED_PROVIDER_IDS.iter().map(|(old, _)| *old))
             .filter(|p| {
                 pattern.as_bytes().get(p.len()) == Some(&b'/')
@@ -926,132 +809,106 @@ impl Registry {
             .map_or((provider, pattern), |p| {
                 (Some(canonical_provider_id(p)), &pattern[p.len() + 1..])
             });
-        let candidates: Vec<&Model> = self
-            .models
-            .iter()
-            .filter(|m| provider.is_none_or(|p| m.provider == p))
-            .collect();
-        let exact: Vec<&&Model> = candidates.iter().filter(|m| m.id == pattern).collect();
+        let candidates = || {
+            self.entries()
+                .filter(|entry| provider.is_none_or(|provider| entry.provider() == provider))
+        };
         // Several providers can offer one ID. Catalog order must not choose a
         // provider the user cannot authenticate.
-        let exact = if exact.len() > 1 {
-            exact
-                .iter()
-                .find(|m| self.signed_in(&m.provider))
-                .or(exact.first())
-                .copied()
-        } else {
-            exact.first().copied()
-        };
-        let found = exact
-            .or_else(|| {
+        let exact: Vec<Entry> = candidates().filter(|entry| entry.id() == pattern).collect();
+        let found = match exact.as_slice() {
+            [] => {
                 let lower = pattern.to_lowercase();
-                candidates.iter().find(|m| {
-                    m.id.to_lowercase().contains(&lower) || m.name.to_lowercase().contains(&lower)
-                })
-            })
-            .map(|m| (*m).clone());
-        found.map(|m| (m, thinking))
+                candidates().find(|entry| {
+                    entry.id().to_lowercase().contains(&lower)
+                        || entry.name().to_lowercase().contains(&lower)
+                })?
+            }
+            [only] => *only,
+            [first, ..] => *exact
+                .iter()
+                .find(|entry| self.signed_in(entry.provider()))
+                .unwrap_or(first),
+        };
+        Some((found.model(), thinking))
     }
 
     /// Match models against comma-separated glob-ish patterns (`claude-*`).
     pub fn match_patterns(&self, patterns: &[String]) -> Vec<Model> {
-        // Prepare each pattern once and lower each model name once. Thirty
-        // patterns against the whole catalog are about 110,000 comparisons
-        // at each start. Lowering both sides and setting up a substring
-        // search inside each comparison took about 10 ms.
-        let patterns: Vec<LoweredPattern> = patterns
-            .iter()
-            .map(|pattern| match pattern.trim().split_once('/') {
-                Some((provider, rest)) => format!("{}/{rest}", canonical_provider_id(provider)),
-                None => pattern.trim().to_owned(),
-            })
-            .map(|pattern| LoweredPattern::new(&pattern))
-            .collect();
         if patterns.is_empty() {
             return Vec::new();
         }
-        let mut out = Vec::new();
-        let mut scoped = String::new();
-        for m in &self.models {
-            let id = m.id.to_lowercase();
-            scoped.clear();
-            scoped.push_str(&m.provider);
-            scoped.push('/');
-            scoped.push_str(&m.id);
-            let scoped = scoped.to_lowercase();
-            if patterns
-                .iter()
-                .any(|pattern| pattern.matches(&id) || pattern.matches(&scoped))
-            {
-                out.push(m.clone());
+        // `provider/id` of every model in lower case, one line each, and where
+        // each line starts. Most patterns have no `*`, and one search through
+        // this text finds all their models. Thirty patterns against each of
+        // 1,800 names are 110,000 comparisons at each start.
+        let mut names = String::with_capacity(48 * self.rows.len());
+        let mut starts = Vec::with_capacity(self.rows.len() + 1);
+        for entry in self.entries() {
+            let start = names.len();
+            starts.push(start);
+            names.extend([entry.provider(), "/", entry.id()]);
+            if names[start..].is_ascii() {
+                names[start..].make_ascii_lowercase();
+            } else {
+                let lower = names.split_off(start).to_lowercase();
+                names.push_str(&lower);
             }
+            names.push('\n');
         }
-        out
-    }
-}
-
-/// A simple `*` glob that ignores case, prepared for many comparisons.
-struct LoweredPattern {
-    /// The text between the `*` characters, in lower case.
-    parts: Vec<(String, memchr::memmem::Finder<'static>)>,
-}
-
-impl LoweredPattern {
-    fn new(pattern: &str) -> Self {
-        Self {
-            parts: pattern
-                .to_lowercase()
-                .split('*')
-                .map(|part| {
-                    let finder = memchr::memmem::Finder::new(part).into_owned();
-                    (part.to_owned(), finder)
-                })
-                .collect(),
-        }
-    }
-
-    /// `value` must be in lower case.
-    fn matches(&self, value: &str) -> bool {
-        let value = value.as_bytes();
-        if let [(_, whole)] = self.parts.as_slice() {
-            return whole.find(value).is_some();
-        }
-        let mut pos = 0usize;
-        for (i, (part, finder)) in self.parts.iter().enumerate() {
-            if part.is_empty() {
+        starts.push(names.len());
+        let names = names.as_bytes();
+        let mut matched = vec![false; self.rows.len()];
+        for pattern in patterns {
+            let pattern = match pattern.trim().split_once('/') {
+                Some((provider, rest)) => format!("{}/{rest}", canonical_provider_id(provider)),
+                None => pattern.trim().to_owned(),
+            }
+            .to_lowercase();
+            let parts: Vec<Finder> = pattern.split('*').map(Finder::new).collect();
+            if let [part] = parts.as_slice() {
+                // The ID ends its line, so a part of the ID is a part of the line.
+                let mut from = 0;
+                while from < names.len()
+                    && let Some(found) = part.find(&names[from..])
+                {
+                    let row = starts.partition_point(|start| *start <= from + found) - 1;
+                    matched[row] = true;
+                    from = starts[row + 1];
+                }
                 continue;
             }
-            match finder.find(&value[pos..]) {
-                Some(found) => {
-                    if i == 0 && found != 0 {
-                        return false;
-                    }
-                    pos += found + part.len();
-                }
-                None => return false,
+            for (row, entry) in self.entries().enumerate() {
+                let line = &names[starts[row]..starts[row + 1] - 1];
+                matched[row] = matched[row]
+                    || glob_matches(&parts, line)
+                    || glob_matches(&parts, entry.id().to_lowercase().as_bytes());
             }
         }
-        self.parts
-            .last()
-            .is_none_or(|(last, _)| value.ends_with(last.as_bytes()))
+        self.entries()
+            .zip(matched)
+            .filter(|(_, matched)| *matched)
+            .map(|(entry, _)| entry.model())
+            .collect()
     }
 }
 
-fn expand_environment_placeholders(provider: &str, value: &mut String) {
-    for (placeholder, variable) in [
-        ("{CLOUDFLARE_ACCOUNT_ID}", "CLOUDFLARE_ACCOUNT_ID"),
-        ("{CLOUDFLARE_GATEWAY_ID}", "CLOUDFLARE_GATEWAY_ID"),
-        ("{DATABRICKS_HOST}", "DATABRICKS_HOST"),
-        ("{SNOWFLAKE_CORTEX_BASE_URL}", "SNOWFLAKE_CORTEX_BASE_URL"),
-        ("{location}", "GOOGLE_CLOUD_LOCATION"),
-    ] {
-        if value.contains(placeholder)
-            && let Some(replacement) = crate::auth::provider_env(provider, variable)
-        {
-            *value = value.replace(placeholder, replacement.trim_end_matches('/'));
-        }
+/// Whether `value` has `parts` in their order, the first at its start and the
+/// last at its end. The parts are the texts between the `*` characters.
+fn glob_matches(parts: &[Finder], value: &[u8]) -> bool {
+    let [first, inner @ .., last] = parts else {
+        return false;
+    };
+    let Some(mut rest) = value.strip_prefix(first.needle()) else {
+        return false;
+    };
+    for part in inner {
+        let Some(found) = part.find(rest) else {
+            return false;
+        };
+        rest = &rest[found + part.needle().len()..];
     }
+    rest.ends_with(last.needle())
 }
 
 fn split_thinking_suffix(pattern: &str) -> (&str, Option<ThinkingLevel>) {
@@ -1069,68 +926,59 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
 
-    /// The catalog parser reads each model from its own text. This test
-    /// reads the same files through a generic JSON tree, as the parser did
-    /// before, and expects the same models in the same order.
     #[test]
-    fn the_catalog_parser_matches_a_generic_json_parse() {
-        let mut expected = Registry {
-            models: Vec::new(),
-            model_indices: HashMap::new(),
-            index_hasher: Default::default(),
-            manually_configured_providers: BTreeSet::new(),
-            declared_keys: BTreeMap::new(),
-            auth_providers: BTreeMap::new(),
-            problems: Vec::new(),
+    fn entries_say_what_the_models_say_and_a_change_reaches_all_of_them() {
+        let mut registry = Registry::from_builtin();
+        registry.upsert(Model {
+            name: "Own".into(),
+            ..registry.all()[7].clone()
+        });
+        assert_eq!(registry.all()[7].name, "Own");
+        assert_eq!(registry.entries().len(), registry.all().len());
+        for (entry, model) in registry.entries().zip(registry.all()) {
+            assert_eq!(
+                (entry.provider(), entry.id(), entry.name()),
+                (&*model.provider, &*model.id, &*model.name)
+            );
+        }
+    }
+
+    #[test]
+    fn placeholders_of_a_base_url_come_from_the_environment() {
+        let mut registry = Registry::from_builtin();
+        let host = ("databricks-unity-gateway", "{DATABRICKS_HOST}");
+        assert!(catalog::HOLES.contains(&host));
+        registry.filled = vec![(host.0, host.1, "https://w.example".into())];
+        let (model, _) = registry
+            .resolve("databricks-unity-gateway/system.ai.glm-5-2", None)
+            .unwrap();
+        assert_eq!(model.base_url, "https://w.example/ai-gateway/codex/v1");
+    }
+
+    #[test]
+    fn an_overlay_replaces_a_builtin_model_in_its_place() {
+        let mut registry = Registry::from_builtin();
+        let place = |registry: &Registry| {
+            registry.entries().position(|entry| {
+                (entry.provider(), entry.id()) == ("anthropic", "claude-opus-5-5")
+            })
         };
-        for text in BUILTIN_PROVIDER_CATALOGS {
-            let catalog: BTreeMap<String, BTreeMap<String, serde_json::Value>> =
-                serde_json::from_str(text).unwrap();
-            for models in catalog.into_values() {
-                for value in models.into_values() {
-                    if value
-                        .get("type")
-                        .and_then(serde_json::Value::as_str)
-                        .is_some_and(|kind| kind != "chat")
-                    {
-                        continue;
-                    }
-                    let mut model: Model = serde_json::from_value(value).unwrap();
-                    if model.api == "mistral-conversations" {
-                        model.api = "openai-completions".into();
-                        model.base_url = "https://api.mistral.ai/v1".into();
-                        if !model.thinking_level_map.is_empty() {
-                            model
-                                .compat
-                                .get_or_insert_default()
-                                .supports_reasoning_effort = Some(true);
-                        }
-                    }
-                    expand_environment_placeholders(&model.provider, &mut model.base_url);
-                    expected.upsert(model);
-                }
-            }
+        let (count, at) = (registry.entries().len(), place(&registry));
+        for _ in 0..2 {
+            registry
+                .merge_catalog(r#"{"providers":{"anthropic":{"baseUrl":"http://proxy","api":"anthropic-messages","models":[{"id":"claude-opus-5-5"}]}}}"#)
+                .unwrap();
         }
-        // Every built-in file must take the direct reader. If one stops,
-        // start-up is slower: give the new entry a model's shape.
-        for text in BUILTIN_PROVIDER_CATALOGS {
-            let direct =
-                serde_json::from_str::<BTreeMap<String, BTreeMap<String, CatalogEntry>>>(text);
-            assert!(direct.is_ok(), "{:?}", direct.err());
-        }
-        let registry = Registry::from_builtin();
-        assert_eq!(registry.all().len(), expected.all().len());
-        for (index, (actual, expected)) in registry.all().iter().zip(expected.all()).enumerate() {
-            assert_eq!(actual, expected, "model {index}");
-        }
-        assert_eq!(registry.model_indices.len(), registry.all().len());
+        assert_eq!((registry.entries().len(), place(&registry)), (count, at));
+        let (model, _) = registry.resolve("anthropic/claude-opus-5-5", None).unwrap();
+        assert_eq!(model.base_url, "http://proxy");
     }
 
     #[test]
     #[ignore = "release-mode performance benchmark"]
     fn benchmark_performance_registry_load() {
         kiss_bench::measure("registry_builtin", 15, 5, "builtin_catalog", || {
-            Registry::from_builtin().all().len()
+            Registry::from_builtin().rows.len()
         });
     }
 
@@ -1412,52 +1260,6 @@ mod tests {
     }
 
     #[test]
-    fn generated_catalog_keeps_chat_models_and_skips_other_operations() {
-        let mut registry = Registry::from_builtin();
-        let count = registry.all().len();
-        registry
-            .merge_generated_catalog(
-                r#"{"api": {
-            "classifier:classify": {"type":"classifier","id":"classify"},
-            "image:paint": {"type":"image","id":"paint"},
-            "unknown:future": {"type":"future","id":"future"}
-        }}"#,
-            )
-            .unwrap();
-        assert_eq!(registry.all().len(), count);
-        // Non-chat entries need not have the fields of a chat model.
-        assert!(
-            registry
-                .all()
-                .iter()
-                .all(|model| model.api != "typesafe-system-one")
-        );
-    }
-
-    #[test]
-    fn a_file_with_an_entry_of_another_shape_still_loads_its_chat_models() {
-        let mut registry = Registry::from_builtin();
-        let count = registry.all().len();
-        // The image entry has no `api`, and its `type` is not its first key.
-        registry
-            .merge_generated_catalog(
-                r#"{"openai-completions": {
-            "chat:new": {"id":"new","type":"chat","api":"openai-completions","provider":"test","baseUrl":"https://example.test"},
-            "chat:plain": {"id":"plain","api":"openai-completions","provider":"test","baseUrl":"https://example.test"},
-            "image:paint": {"id":"paint","type":"image"}
-        }}"#,
-            )
-            .unwrap();
-        assert_eq!(registry.all().len(), count + 2);
-        assert!(registry.resolve("test/new", None).is_some());
-        assert!(registry.resolve("test/plain", None).is_some());
-        let error = registry
-            .merge_generated_catalog(r#"{"api": {"chat:broken": {"type":"chat","id":"broken"}}}"#)
-            .unwrap_err();
-        assert!(format!("{error:#}").starts_with("parse chat model chat:broken"));
-    }
-
-    #[test]
     fn deepseek_flash_is_in_the_catalog() {
         let registry = Registry::from_builtin();
         let (model, _) = registry
@@ -1667,18 +1469,13 @@ mod tests {
                 r#"{"providers":{"local":{"baseUrl":"http://localhost","api":"openai-completions","models":[{"id":"local-model"}]}}}"#,
             )
             .unwrap();
-        let available = registry.available_models_for(&BTreeSet::from(["openai".into()]));
-        assert!(
+        let available = registry.available_entries_where(|provider| provider == "openai");
+        let has = |provider| {
             available
                 .iter()
-                .any(|(_, model)| model.provider == "openai")
-        );
-        assert!(available.iter().any(|(_, model)| model.provider == "local"));
-        assert!(
-            !available
-                .iter()
-                .any(|(_, model)| model.provider == "anthropic")
-        );
+                .any(|(_, entry)| entry.provider() == provider)
+        };
+        assert!(has("openai") && has("local") && !has("anthropic"));
     }
 
     #[test]

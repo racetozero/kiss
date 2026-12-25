@@ -96,6 +96,9 @@ xxhash-rust = { workspace = true, optional = true }
 [target.'cfg(all(target_arch = "wasm32", not(any(target_os = "emscripten", target_os = "wasi"))))'.dependencies]
 js-sys = "0.3"
 
+[build-dependencies]
+serde_json.workspace = true
+
 [dev-dependencies]
 aws-lc-rs.workspace = true
 h2 = "0.4"

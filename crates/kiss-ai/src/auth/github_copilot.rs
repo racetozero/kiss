@@ -261,10 +261,9 @@ async fn sync_account_models(
         anyhow::bail!("Copilot models request failed (HTTP {status})");
     }
     let known_ids = crate::Registry::from_builtin()
-        .all()
-        .iter()
-        .filter(|model| model.provider == "github-copilot")
-        .map(|model| model.id.clone())
+        .entries()
+        .filter(|entry| entry.provider() == "github-copilot")
+        .map(|entry| entry.id().to_owned())
         .collect();
     let (mut available, policies) = parse_model_catalog(
         &body,
