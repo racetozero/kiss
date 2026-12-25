@@ -272,6 +272,9 @@ impl Link {
         let mut events = Some(events);
         let mut close_by = None;
         self.listen();
+        // The stream goes out before the first request, because a server may use it for messages
+        // that belong to that request.
+        tokio::task::yield_now().await;
         loop {
             if self.must_renew() && events.is_some() {
                 self.renew().await;
