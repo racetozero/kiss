@@ -1,23 +1,11 @@
 //! Native Agent Client Protocol server over standard input and output.
 
+mod schema;
+mod wire;
+
 use crate::args::Args;
-use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, CloseSessionRequest, CloseSessionResponse, ContentBlock,
-    ContentChunk, DeleteSessionRequest, DeleteSessionResponse, Diff, EmbeddedResourceResource,
-    Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
-    ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, McpCapabilities, McpServer,
-    NewSessionRequest, NewSessionResponse, PromptCapabilities, PromptRequest, PromptResponse,
-    ResumeSessionRequest, ResumeSessionResponse, SessionCapabilities, SessionCloseCapabilities,
-    SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-    SessionDeleteCapabilities, SessionId, SessionInfo, SessionListCapabilities,
-    SessionNotification, SessionResumeCapabilities, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, StopReason, TextContent, ToolCall, ToolCallContent,
-    ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
-};
-use agent_client_protocol::v1::{ConnectionTo, Responder};
-use agent_client_protocol::{Agent, Client, ConnectTo, Stdio};
 use anyhow::Result;
+use futures::stream::{FuturesUnordered, StreamExt as _};
 use kiss_agent::{AgentEvent, AgentMessage, ToolResult};
 use kiss_ai::{
     AssistantEvent, ContentBlock as KissContentBlock, ThinkingLevel, UserContent, UserMessage,
@@ -25,11 +13,20 @@ use kiss_ai::{
 use kiss_coding::session::manager::SessionManager;
 use kiss_coding::session_runner::{AgentSession, SessionEvent};
 use kiss_sdk::{SessionOptions, SessionSource};
-use serde_json::Value;
+use schema::{
+    CancelNotification, CloseSessionRequest, Content, ContentBlock, DeleteSessionRequest, Diff,
+    EmbeddedResourceResource, ListSessionsRequest, LoadSessionRequest, McpServer,
+    NewSessionRequest, PromptRequest, ResumeSessionRequest, SessionConfigOptionValue, SessionInfo,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason, ToolCallContent,
+    ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind,
+};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
+use wire::{Client, Error, Message};
 
 enum AcpEvent {
     Session(SessionEvent),
@@ -95,7 +92,7 @@ impl Drop for ActiveSession {
 #[derive(Clone)]
 struct KissAcpAgent {
     options: SessionOptions,
-    sessions: Arc<Mutex<HashMap<SessionId, Arc<ActiveSession>>>>,
+    sessions: Arc<Mutex<HashMap<String, Arc<ActiveSession>>>>,
 }
 
 impl KissAcpAgent {
@@ -106,16 +103,13 @@ impl KissAcpAgent {
         }
     }
 
-    fn session(&self, id: &SessionId) -> Result<Arc<ActiveSession>, agent_client_protocol::Error> {
+    fn session(&self, id: &str) -> Result<Arc<ActiveSession>, Error> {
         self.sessions
             .lock()
             .expect("ACP session map poisoned")
             .get(id)
             .cloned()
-            .ok_or_else(|| {
-                agent_client_protocol::Error::invalid_params()
-                    .data(format!("unknown session: {id}"))
-            })
+            .ok_or_else(|| Error::invalid_params(format!("unknown session: {id}")))
     }
 
     fn build_session(
@@ -123,10 +117,11 @@ impl KissAcpAgent {
         cwd: PathBuf,
         source: SessionSource,
         mcp_servers: Vec<McpServer>,
-    ) -> Result<(SessionId, Arc<ActiveSession>), agent_client_protocol::Error> {
+    ) -> Result<(String, Arc<ActiveSession>), Error> {
         if !cwd.is_absolute() {
-            return Err(agent_client_protocol::Error::invalid_params()
-                .data("session cwd must be an absolute path"));
+            return Err(Error::invalid_params(
+                "session cwd must be an absolute path",
+            ));
         }
         let (sender, receiver) = mpsc::unbounded_channel();
         let snapshot_cwd = cwd.clone();
@@ -153,16 +148,14 @@ impl KissAcpAgent {
         options.cwd = cwd.clone();
         options.session = source;
         options.mcp_servers = acp_mcp_servers(mcp_servers)?;
-        let built = options.build(sink).map_err(internal_error)?;
-        let id = SessionId::new(
-            built
-                .session
-                .manager
-                .lock()
-                .expect("session manager poisoned")
-                .session_id()
-                .to_string(),
-        );
+        let built = options.build(sink).map_err(Error::internal)?;
+        let id = built
+            .session
+            .manager
+            .lock()
+            .expect("session manager poisoned")
+            .session_id()
+            .to_string();
         let session = Arc::new(ActiveSession {
             agent: built.session,
             cwd,
@@ -179,10 +172,10 @@ impl KissAcpAgent {
 
     fn open_session(
         &self,
-        id: &SessionId,
+        id: &str,
         cwd: PathBuf,
         mcp_servers: Vec<McpServer>,
-    ) -> Result<Arc<ActiveSession>, agent_client_protocol::Error> {
+    ) -> Result<Arc<ActiveSession>, Error> {
         if let Ok(session) = self.session(id) {
             return Ok(session);
         }
@@ -190,7 +183,7 @@ impl KissAcpAgent {
         // opened and appended to either.
         if self.options.session == SessionSource::InMemory {
             return Err(
-                agent_client_protocol::Error::from(agent_client_protocol::v1::schema::Error::resource_not_found(Some(id.to_string()))).data(
+                Error::resource_not_found(id).data(
                     format!(
                         "session {id} cannot be loaded because kiss acp runs with --no-session, which saves and opens no session files. Restart kiss acp without --no-session to load saved sessions."
                     ),
@@ -200,23 +193,17 @@ impl KissAcpAgent {
         let reference = id.to_string();
         // ACP names sessions by exact id, never by path or prefix.
         let path = SessionManager::list_all(&self.options.sessions_directory())
-            .map_err(internal_error)?
+            .map_err(Error::internal)?
             .into_iter()
             .find(|listing| listing.id == reference)
             .map(|listing| listing.path)
-            .ok_or_else(|| {
-                agent_client_protocol::Error::from(
-                    agent_client_protocol::v1::schema::Error::resource_not_found(Some(
-                        reference.clone(),
-                    )),
-                )
-            })?;
+            .ok_or_else(|| Error::resource_not_found(id))?;
         let stored_cwd = SessionManager::open(&path)
-            .map_err(internal_error)?
+            .map_err(Error::internal)?
             .cwd()
             .to_path_buf();
         if stored_cwd != cwd {
-            return Err(agent_client_protocol::Error::invalid_params().data(format!(
+            return Err(Error::invalid_params(format!(
                 "session {id} belongs to {}, not {}",
                 stored_cwd.display(),
                 cwd.display()
@@ -224,44 +211,42 @@ impl KissAcpAgent {
         }
         let (opened_id, session) =
             self.build_session(cwd, SessionSource::Open(path), mcp_servers)?;
-        if &opened_id != id {
-            return Err(agent_client_protocol::Error::invalid_params()
-                .data(format!("session id {id} resolved to {opened_id}")));
+        if opened_id != id {
+            return Err(Error::invalid_params(format!(
+                "session id {id} resolved to {opened_id}"
+            )));
         }
         Ok(session)
     }
 
-    fn list_sessions(
-        &self,
-        request: ListSessionsRequest,
-    ) -> Result<ListSessionsResponse, agent_client_protocol::Error> {
+    fn list_sessions(&self, request: ListSessionsRequest) -> Result<Value, Error> {
         const PAGE_SIZE: usize = 100;
 
         if self.options.session == SessionSource::InMemory {
-            return Err(agent_client_protocol::Error::method_not_found());
+            return Err(Error::method_not_found());
         }
         if request.cwd.as_ref().is_some_and(|cwd| !cwd.is_absolute()) {
-            return Err(agent_client_protocol::Error::invalid_params()
-                .data("session list cwd must be an absolute path"));
+            return Err(Error::invalid_params(
+                "session list cwd must be an absolute path",
+            ));
         }
         let directory = self.options.sessions_directory();
         let listings = match request.cwd.as_deref() {
             Some(cwd) => SessionManager::list(cwd, &directory),
             None => SessionManager::list_all(&directory),
         }
-        .map_err(internal_error)?;
+        .map_err(Error::internal)?;
         let mut sessions = listings
             .into_iter()
             .filter_map(|listing| {
                 let cwd = PathBuf::from(listing.cwd);
-                cwd.is_absolute().then(|| {
-                    SessionInfo::new(listing.id, cwd)
-                        .title(listing.name.or(listing.first_message))
-                        .updated_at(
-                            jiff::Timestamp::try_from(listing.modified)
-                                .ok()
-                                .map(|time| format!("{time:.0}")),
-                        )
+                cwd.is_absolute().then(|| SessionInfo {
+                    session_id: listing.id,
+                    cwd,
+                    title: listing.name.or(listing.first_message),
+                    updated_at: jiff::Timestamp::try_from(listing.modified)
+                        .ok()
+                        .map(|time| format!("{time:.0}")),
                 })
             })
             .collect::<Vec<_>>();
@@ -276,32 +261,35 @@ impl KissAcpAgent {
             {
                 continue;
             }
-            sessions.insert(0, SessionInfo::new(id.clone(), session.cwd.clone()));
+            let unsaved = SessionInfo {
+                session_id: id.clone(),
+                cwd: session.cwd.clone(),
+                title: None,
+                updated_at: None,
+            };
+            sessions.insert(0, unsaved);
         }
         let offset = request
             .cursor
             .as_deref()
             .map(|cursor| cursor.strip_prefix("kiss:").unwrap_or("").parse::<usize>())
             .transpose()
-            .map_err(|_| {
-                agent_client_protocol::Error::invalid_params().data("invalid session list cursor")
-            })?
+            .map_err(|_| Error::invalid_params("invalid session list cursor"))?
             .unwrap_or(0);
         if offset > sessions.len() {
-            return Err(agent_client_protocol::Error::invalid_params()
-                .data("session list cursor is out of range"));
+            return Err(Error::invalid_params("session list cursor is out of range"));
         }
         let end = offset.saturating_add(PAGE_SIZE).min(sessions.len());
-        let next = (end < sessions.len()).then(|| format!("kiss:{end}"));
-        Ok(
-            ListSessionsResponse::new(sessions.into_iter().skip(offset).take(PAGE_SIZE).collect())
-                .next_cursor(next),
-        )
+        let mut response = json!({ "sessions": sessions[offset..end] });
+        if end < sessions.len() {
+            response["nextCursor"] = format!("kiss:{end}").into();
+        }
+        Ok(response)
     }
 
-    fn delete_session(&self, id: &SessionId) -> Result<(), agent_client_protocol::Error> {
+    fn delete_session(&self, id: &str) -> Result<(), Error> {
         if self.options.session == SessionSource::InMemory {
-            return Err(agent_client_protocol::Error::method_not_found());
+            return Err(Error::method_not_found());
         }
         let active = {
             let mut sessions = self.sessions.lock().expect("ACP session map poisoned");
@@ -309,8 +297,9 @@ impl KissAcpAgent {
                 .get(id)
                 .is_some_and(|session| session.agent.is_running())
             {
-                return Err(agent_client_protocol::Error::invalid_params()
-                    .data("cancel or close the active prompt before deleting its session"));
+                return Err(Error::invalid_params(
+                    "cancel or close the active prompt before deleting its session",
+                ));
             }
             let session = sessions.remove(id);
             if let Some(session) = &session {
@@ -324,35 +313,33 @@ impl KissAcpAgent {
         drop(active);
 
         let path = SessionManager::list_all(&self.options.sessions_directory())
-            .map_err(internal_error)?
+            .map_err(Error::internal)?
             .into_iter()
-            .find(|listing| listing.id == id.to_string())
+            .find(|listing| listing.id == id)
             .map(|listing| listing.path);
         if let Some(path) = path
             && let Err(error) = std::fs::remove_file(path)
             && error.kind() != std::io::ErrorKind::NotFound
         {
-            return Err(internal_error(error));
+            return Err(Error::internal(error));
         }
         Ok(())
     }
 
-    fn set_config_option(
-        &self,
-        request: SetSessionConfigOptionRequest,
-    ) -> Result<SetSessionConfigOptionResponse, agent_client_protocol::Error> {
+    fn set_config_option(&self, request: SetSessionConfigOptionRequest) -> Result<Value, Error> {
         let session = self.session(&request.session_id)?;
         if session.agent.is_running() {
-            return Err(agent_client_protocol::Error::invalid_params()
-                .data("session configuration cannot change during a prompt"));
+            return Err(Error::invalid_params(
+                "session configuration cannot change during a prompt",
+            ));
         }
-        let value = request.value.as_value_id().ok_or_else(|| {
-            agent_client_protocol::Error::invalid_params()
-                .data("KISS ACP session options require a selected value")
-        })?;
-        match request.config_id.to_string().as_str() {
+        let SessionConfigOptionValue::ValueId { value } = request.value else {
+            return Err(Error::invalid_params(
+                "KISS ACP session options require a selected value",
+            ));
+        };
+        match request.config_id.as_str() {
             "model" => {
-                let value = value.to_string();
                 let current = session.agent.model();
                 let model = session
                     .agent
@@ -364,16 +351,13 @@ impl KissAcpAgent {
                     .cloned()
                     .or_else(|| (model_value(&current) == value).then_some(current))
                     .ok_or_else(|| {
-                        agent_client_protocol::Error::invalid_params()
-                            .data(format!("unknown or unavailable model: {value}"))
+                        Error::invalid_params(format!("unknown or unavailable model: {value}"))
                     })?;
                 session.agent.set_model(model);
             }
             "thought_level" => {
-                let value = value.to_string();
                 let level = ThinkingLevel::parse(&value).ok_or_else(|| {
-                    agent_client_protocol::Error::invalid_params()
-                        .data(format!("unknown thinking level: {value}"))
+                    Error::invalid_params(format!("unknown thinking level: {value}"))
                 })?;
                 if !session
                     .agent
@@ -381,282 +365,256 @@ impl KissAcpAgent {
                     .supported_thinking_levels()
                     .contains(&level)
                 {
-                    return Err(agent_client_protocol::Error::invalid_params()
-                        .data(format!("thinking level is not supported: {value}")));
+                    return Err(Error::invalid_params(format!(
+                        "thinking level is not supported: {value}"
+                    )));
                 }
                 session.agent.set_thinking_level(level);
             }
             other => {
-                return Err(agent_client_protocol::Error::invalid_params()
-                    .data(format!("unknown session configuration option: {other}")));
+                return Err(Error::invalid_params(format!(
+                    "unknown session configuration option: {other}"
+                )));
             }
         }
-        Ok(SetSessionConfigOptionResponse::new(session_config_options(
-            &session.agent,
-        )))
+        Ok(json!({ "configOptions": session_config_options(&session.agent) }))
     }
 
-    fn initialize(
-        &self,
-        request: InitializeRequest,
-        responder: Responder<InitializeResponse>,
-    ) -> agent_client_protocol::Result<()> {
-        let mut session_capabilities = SessionCapabilities::new()
-            .resume(SessionResumeCapabilities::new())
-            .close(SessionCloseCapabilities::new());
-        if self.options.session != SessionSource::InMemory {
-            session_capabilities = session_capabilities
-                .list(SessionListCapabilities::new())
-                .delete(SessionDeleteCapabilities::new());
+    /// Answers `initialize`. KISS speaks version 1 with every client.
+    fn initialize(&self, params: &Value) -> Result<Value, Error> {
+        let version = params.get("protocolVersion").and_then(Value::as_u64);
+        if version.is_none_or(|version| version > u16::MAX.into()) {
+            return Err(Error::invalid_params(
+                "initialize.protocolVersion must be a valid ACP protocol version",
+            ));
         }
-        let capabilities = AgentCapabilities::new()
-            .load_session(self.options.session != SessionSource::InMemory)
-            .prompt_capabilities(PromptCapabilities::new().image(true).embedded_context(true))
-            .mcp_capabilities(McpCapabilities::new().http(true))
-            .session_capabilities(session_capabilities);
-        responder.respond(
-            InitializeResponse::new(negotiated_protocol_version(request.protocol_version))
-                .agent_capabilities(capabilities)
-                .agent_info(Implementation::new("kiss", env!("CARGO_PKG_VERSION")).title("KISS")),
-        )
+        let is_saved = self.options.session != SessionSource::InMemory;
+        let session_capabilities = if is_saved {
+            json!({ "list": {}, "delete": {}, "resume": {}, "close": {} })
+        } else {
+            json!({ "resume": {}, "close": {} })
+        };
+        Ok(json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": is_saved,
+                "promptCapabilities": { "image": true, "audio": false, "embeddedContext": true },
+                "mcpCapabilities": { "http": true, "sse": false },
+                "sessionCapabilities": session_capabilities,
+                "auth": {},
+            },
+            "authMethods": [],
+            "agentInfo": {
+                "name": "kiss",
+                "title": "KISS",
+                "version": env!("CARGO_PKG_VERSION"),
+            },
+        }))
     }
 
-    async fn prompt(
-        &self,
-        request: PromptRequest,
-        responder: Responder<PromptResponse>,
-        connection: ConnectionTo<Client>,
-    ) -> agent_client_protocol::Result<()> {
-        let session = match self.session(&request.session_id) {
-            Ok(session) => session,
-            Err(error) => return responder.respond_with_error(error),
-        };
-        let message = match prompt_message(request.prompt) {
-            Ok(message) => message,
-            Err(error) => return responder.respond_with_error(error),
-        };
-        let session_id = request.session_id;
+    /// Answers every request except `initialize` and `session/prompt`.
+    fn answer(&self, method: &str, params: Value, client: &Client) -> Result<Value, Error> {
+        match method {
+            "session/new" => {
+                let request: NewSessionRequest = wire::params(params)?;
+                let source = if self.options.session == SessionSource::InMemory {
+                    SessionSource::InMemory
+                } else {
+                    SessionSource::Create
+                };
+                let (id, session) = self.build_session(request.cwd, source, request.mcp_servers)?;
+                let options = session_config_options(&session.agent);
+                Ok(json!({ "sessionId": id, "configOptions": options }))
+            }
+            "session/load" => {
+                let request: LoadSessionRequest = wire::params(params)?;
+                let id = &request.session_id;
+                let session = self.open_session(id, request.cwd, request.mcp_servers)?;
+                replay_history(id, &session.agent, client);
+                Ok(json!({ "configOptions": session_config_options(&session.agent) }))
+            }
+            "session/resume" => {
+                let request: ResumeSessionRequest = wire::params(params)?;
+                let session =
+                    self.open_session(&request.session_id, request.cwd, request.mcp_servers)?;
+                Ok(json!({ "configOptions": session_config_options(&session.agent) }))
+            }
+            "session/list" => {
+                let request: Option<ListSessionsRequest> = wire::params(params)?;
+                self.list_sessions(request.unwrap_or_default())
+            }
+            "session/delete" => {
+                let request: DeleteSessionRequest = wire::params(params)?;
+                self.delete_session(&request.session_id)?;
+                Ok(json!({}))
+            }
+            "session/set_config_option" => self.set_config_option(wire::params(params)?),
+            "session/close" => {
+                let request: CloseSessionRequest = wire::params(params)?;
+                let mut sessions = self.sessions.lock().expect("ACP session map poisoned");
+                if let Some(session) = sessions.remove(&request.session_id) {
+                    session.close();
+                    session.agent.abort();
+                }
+                Ok(json!({}))
+            }
+            _ => Err(Error::method_not_found().data(method)),
+        }
+    }
+
+    /// Reads a prompt and finds its session.
+    fn accept_prompt(&self, params: Value) -> Result<Turn, Error> {
+        let request: PromptRequest = wire::params(params)?;
+        let session = self.session(&request.session_id)?;
+        let message = prompt_message(request.prompt)?;
         // A new prompt request is not covered by an earlier cancel.
         session.take_cancel();
-        connection.clone().spawn(async move {
-            let _guard = session.prompt.lock().await;
-            match session.take_cancel() {
-                AcpLifecycle::Closed => {
-                    return responder.respond_with_error(agent_client_protocol::Error::from(
-                        agent_client_protocol::v1::schema::Error::resource_not_found(Some(
-                            session_id.to_string(),
-                        )),
-                    ));
-                }
-                AcpLifecycle::CancelRequested => {
-                    return responder.respond(PromptResponse::new(StopReason::Cancelled));
-                }
-                AcpLifecycle::Open => {}
-            }
-            let mut receiver = session.events.lock().await;
-            while receiver.try_recv().is_ok() {}
-            let mode = session.agent.prompt_mode_for(&message.content.as_text());
-            let run = session
-                .agent
-                .prompt_with_mode(vec![AgentMessage::User(message)], mode);
-            tokio::pin!(run);
-            let mut stop_reason = StopReason::EndTurn;
-            let mut prompt_error = None;
-            let mut snapshots = HashMap::new();
-            loop {
-                tokio::select! {
-                    () = &mut run => {
-                        while let Ok(event) = receiver.try_recv() {
-                            forward_event(
-                                event,
-                                &session_id,
-                                &session.cwd,
-                                &connection,
-                                &mut snapshots,
-                                &mut stop_reason,
-                                &mut prompt_error,
-                            )?;
-                        }
+        Ok(Turn {
+            session,
+            session_id: request.session_id,
+            message,
+        })
+    }
+
+    /// Serves a client until the input ends. Prompts that still run then stop
+    /// without an answer.
+    async fn serve(
+        self,
+        input: impl AsyncRead + Unpin,
+        output: impl AsyncWrite + Unpin + Send + 'static,
+    ) -> Result<(), Error> {
+        let (client, lines) = Client::new();
+        let mut writer = tokio::spawn(wire::write(lines, output));
+        let mut input = BufReader::new(input);
+        let mut line = Vec::new();
+        let mut is_initialized = false;
+        // They are polled in the order in which they came, so that the prompts
+        // of a session run in that order.
+        let mut prompts = FuturesUnordered::new();
+        loop {
+            tokio::select! {
+                read = input.read_until(b'\n', &mut line) => {
+                    // The last line may have no end.
+                    if read.map_err(Error::internal)? == 0 && line.is_empty() {
                         break;
                     }
-                    event = receiver.recv() => {
-                        let Some(event) = event else { break };
-                        forward_event(
-                            event,
-                            &session_id,
-                            &session.cwd,
-                            &connection,
-                            &mut snapshots,
-                            &mut stop_reason,
-                            &mut prompt_error,
-                        )?;
+                }
+                // The output failed. `client` keeps it open otherwise.
+                written = &mut writer => {
+                    return written.map_err(Error::internal)?.map_err(Error::internal);
+                }
+                Some(()) = prompts.next() => continue,
+            }
+            if line.ends_with(b"\n") {
+                line.pop();
+                line.pop_if(|byte| *byte == b'\r');
+            }
+            let message = wire::read(&String::from_utf8_lossy(&line));
+            line.clear();
+            match message {
+                Ok(Some(Message::Request { id, method, params })) => {
+                    let result = match method.as_str() {
+                        "initialize" => {
+                            let result = self.initialize(&params);
+                            is_initialized |= result.is_ok();
+                            result
+                        }
+                        _ if !is_initialized => Err(Error::invalid_request().data(format!(
+                            "ACP initialization must complete before `{method}` can be used"
+                        ))),
+                        "session/prompt" => match self.accept_prompt(params) {
+                            Ok(turn) => {
+                                let client = client.clone();
+                                prompts.push(async move {
+                                    client.answer(&id, turn.run(&client).await);
+                                });
+                                continue;
+                            }
+                            Err(error) => Err(error),
+                        },
+                        _ => self.answer(&method, params, &client),
+                    };
+                    client.answer(&id, result);
+                }
+                Ok(Some(Message::Notification { method, params })) => {
+                    if method == "session/cancel"
+                        && let Ok(CancelNotification { session_id, .. }) = wire::params(params)
+                        && let Ok(session) = self.session(&session_id)
+                    {
+                        session.request_cancel();
+                        session.agent.abort();
                     }
                 }
+                Ok(None) => {}
+                Err(error) => client.answer(&Value::Null, Err(error)),
             }
-            let (used, size) = session.agent.context_usage();
-            send_update(
-                &connection,
-                &session_id,
-                SessionUpdate::UsageUpdate(UsageUpdate::new(used, size)),
-            )?;
-            match prompt_error {
-                Some(error) => responder.respond_with_error(internal_error(error)),
-                None => responder.respond(PromptResponse::new(stop_reason)),
-            }
-        })
+        }
+        drop(prompts);
+        drop(client);
+        writer
+            .await
+            .map_err(Error::internal)?
+            .map_err(Error::internal)
     }
 }
 
-impl ConnectTo<Client> for KissAcpAgent {
-    async fn connect_to(self, client: impl ConnectTo<Agent>) -> agent_client_protocol::Result<()> {
-        Agent
-            .v1()
-            .name("kiss")
-            .on_receive_request(
-                {
-                    let agent = self.clone();
-                    async move |request: InitializeRequest, responder, _connection| {
-                        agent.initialize(request, responder)
+/// A prompt that was accepted.
+struct Turn {
+    session: Arc<ActiveSession>,
+    session_id: String,
+    message: UserMessage,
+}
+
+impl Turn {
+    /// Runs the prompt when those before it are done.
+    async fn run(self, client: &Client) -> Result<Value, Error> {
+        let Self {
+            session,
+            session_id,
+            message,
+        } = self;
+        let _guard = session.prompt.lock().await;
+        match session.take_cancel() {
+            AcpLifecycle::Closed => return Err(Error::resource_not_found(&session_id)),
+            AcpLifecycle::CancelRequested => {
+                return Ok(json!({ "stopReason": StopReason::Cancelled }));
+            }
+            AcpLifecycle::Open => {}
+        }
+        let mut receiver = session.events.lock().await;
+        while receiver.try_recv().is_ok() {}
+        let mode = session.agent.prompt_mode_for(&message.content.as_text());
+        let run = session
+            .agent
+            .prompt_with_mode(vec![AgentMessage::User(message)], mode);
+        tokio::pin!(run);
+        let mut report = Report {
+            client,
+            session_id: &session_id,
+            cwd: &session.cwd,
+            snapshots: HashMap::new(),
+            outcome: Ok(StopReason::EndTurn),
+        };
+        loop {
+            tokio::select! {
+                () = &mut run => {
+                    while let Ok(event) = receiver.try_recv() {
+                        report.forward(event);
                     }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_request(
-                {
-                    let agent = self.clone();
-                    async move |request: NewSessionRequest, responder, _connection| match agent
-                        .build_session(
-                            request.cwd,
-                            if agent.options.session == SessionSource::InMemory {
-                                SessionSource::InMemory
-                            } else {
-                                SessionSource::Create
-                            },
-                            request.mcp_servers,
-                        ) {
-                        Ok((id, session)) => responder.respond(
-                            NewSessionResponse::new(id)
-                                .config_options(session_config_options(&session.agent)),
-                        ),
-                        Err(error) => responder.respond_with_error(error),
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_request(
-                {
-                    let agent = self.clone();
-                    async move |request: LoadSessionRequest, responder, connection| {
-                        let session = match agent.open_session(
-                            &request.session_id,
-                            request.cwd,
-                            request.mcp_servers,
-                        ) {
-                            Ok(session) => session,
-                            Err(error) => return responder.respond_with_error(error),
-                        };
-                        replay_history(&request.session_id, &session.agent, &connection)?;
-                        responder.respond(
-                            LoadSessionResponse::new()
-                                .config_options(session_config_options(&session.agent)),
-                        )
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_request(
-                {
-                    let agent = self.clone();
-                    async move |request: ResumeSessionRequest, responder, _connection| match agent
-                        .open_session(&request.session_id, request.cwd, request.mcp_servers)
-                    {
-                        Ok(session) => responder.respond(
-                            ResumeSessionResponse::new()
-                                .config_options(session_config_options(&session.agent)),
-                        ),
-                        Err(error) => responder.respond_with_error(error),
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_request(
-                {
-                    let agent = self.clone();
-                    async move |request: ListSessionsRequest, responder, _connection| match agent
-                        .list_sessions(request)
-                    {
-                        Ok(response) => responder.respond(response),
-                        Err(error) => responder.respond_with_error(error),
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_request(
-                {
-                    let agent = self.clone();
-                    async move |request: DeleteSessionRequest, responder, _connection| match agent
-                        .delete_session(&request.session_id)
-                    {
-                        Ok(()) => responder.respond(DeleteSessionResponse::new()),
-                        Err(error) => responder.respond_with_error(error),
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_request(
-                {
-                    let agent = self.clone();
-                    async move |request: SetSessionConfigOptionRequest, responder, _connection| {
-                        match agent.set_config_option(request) {
-                            Ok(response) => responder.respond(response),
-                            Err(error) => responder.respond_with_error(error),
-                        }
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_request(
-                {
-                    let agent = self.clone();
-                    async move |request: CloseSessionRequest, responder, _connection| {
-                        if let Some(session) = agent
-                            .sessions
-                            .lock()
-                            .expect("ACP session map poisoned")
-                            .remove(&request.session_id)
-                        {
-                            session.close();
-                            session.agent.abort();
-                        }
-                        responder.respond(CloseSessionResponse::new())
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_request(
-                {
-                    let agent = self.clone();
-                    async move |request: PromptRequest, responder, connection| {
-                        agent.prompt(request, responder, connection).await
-                    }
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
-            .on_receive_notification(
-                {
-                    let agent = self;
-                    async move |notification: CancelNotification, _connection| {
-                        if let Ok(session) = agent.session(&notification.session_id) {
-                            session.request_cancel();
-                            session.agent.abort();
-                        }
-                        Ok(())
-                    }
-                },
-                agent_client_protocol::on_receive_notification!(),
-            )
-            .connect_to(client)
-            .await
+                    break;
+                }
+                event = receiver.recv() => {
+                    let Some(event) = event else { break };
+                    report.forward(event);
+                }
+            }
+        }
+        let (used, size) = session.agent.context_usage();
+        report.send(SessionUpdate::UsageUpdate { used, size });
+        match report.outcome {
+            Ok(reason) => Ok(json!({ "stopReason": reason })),
+            Err(error) => Err(Error::internal(error)),
+        }
     }
 }
 
@@ -670,55 +628,49 @@ pub async fn run(args: &Args) -> Result<i32> {
         ..args.clone()
     };
     let options = super::rpc::options_from_args(&args)?;
-    KissAcpAgent::new(options).connect_to(Stdio::new()).await?;
+    KissAcpAgent::new(options)
+        .serve(tokio::io::stdin(), tokio::io::stdout())
+        .await?;
     Ok(0)
 }
 
-fn prompt_message(prompt: Vec<ContentBlock>) -> Result<UserMessage, agent_client_protocol::Error> {
+fn prompt_message(prompt: Vec<ContentBlock>) -> Result<UserMessage, Error> {
     let mut content = Vec::with_capacity(prompt.len());
     for block in prompt {
-        match block {
-            ContentBlock::Text(text) => content.push(KissContentBlock::text(text.text)),
-            ContentBlock::Image(image) => content.push(KissContentBlock::Image {
+        content.push(match block {
+            ContentBlock::Text(text) => KissContentBlock::text(text.text),
+            ContentBlock::Image(image) => KissContentBlock::Image {
                 data: image.data,
                 mime_type: image.mime_type,
-            }),
-            ContentBlock::ResourceLink(resource) => content.push(KissContentBlock::text(format!(
-                "<resource name=\"{}\" uri=\"{}\" />",
-                resource.name, resource.uri
-            ))),
-            ContentBlock::Resource(resource) => match resource.resource {
-                EmbeddedResourceResource::TextResourceContents(resource) => {
-                    content.push(KissContentBlock::text(format!(
-                        "<resource uri=\"{}\">\n{}\n</resource>",
-                        resource.uri, resource.text
-                    )));
-                }
-                EmbeddedResourceResource::BlobResourceContents(resource) => {
-                    content.push(KissContentBlock::text(format!(
-                        "<resource uri=\"{}\" mime_type=\"{}\" encoding=\"base64\">\n{}\n</resource>",
-                        resource.uri,
-                        resource.mime_type.as_deref().unwrap_or("application/octet-stream"),
-                        resource.blob
-                    )));
-                }
-                _ => {
-                    return Err(agent_client_protocol::Error::invalid_params()
-                        .data("unsupported embedded resource type"));
-                }
             },
+            ContentBlock::ResourceLink(link) => KissContentBlock::text(format!(
+                "<resource name=\"{}\" uri=\"{}\" />",
+                link.name, link.uri
+            )),
+            ContentBlock::Resource(embedded) => KissContentBlock::text(match embedded.resource {
+                EmbeddedResourceResource::Text(resource) => format!(
+                    "<resource uri=\"{}\">\n{}\n</resource>",
+                    resource.uri, resource.text
+                ),
+                EmbeddedResourceResource::Blob(resource) => format!(
+                    "<resource uri=\"{}\" mime_type=\"{}\" encoding=\"base64\">\n{}\n</resource>",
+                    resource.uri,
+                    resource
+                        .mime_type
+                        .as_deref()
+                        .unwrap_or("application/octet-stream"),
+                    resource.blob
+                ),
+            }),
             ContentBlock::Audio(_) => {
-                return Err(agent_client_protocol::Error::invalid_params()
-                    .data("KISS does not advertise ACP audio prompt support"));
+                return Err(Error::invalid_params(
+                    "KISS does not advertise ACP audio prompt support",
+                ));
             }
-            _ => {
-                return Err(agent_client_protocol::Error::invalid_params()
-                    .data("unsupported prompt content type"));
-            }
-        }
+        });
     }
     if content.is_empty() {
-        return Err(agent_client_protocol::Error::invalid_params().data("prompt is empty"));
+        return Err(Error::invalid_params("prompt is empty"));
     }
     Ok(UserMessage {
         content: UserContent::Blocks(content),
@@ -726,88 +678,81 @@ fn prompt_message(prompt: Vec<ContentBlock>) -> Result<UserMessage, agent_client
     })
 }
 
-fn negotiated_protocol_version(client_version: ProtocolVersion) -> ProtocolVersion {
-    if client_version == ProtocolVersion::V1 {
-        client_version
-    } else {
-        ProtocolVersion::LATEST
-    }
-}
-
 fn model_value(model: &kiss_ai::Model) -> String {
     format!("{}/{}", model.provider, model.id)
 }
 
-fn session_config_options(session: &AgentSession) -> Vec<SessionConfigOption> {
+/// The options that a client can change: the model, and the thinking level of
+/// a model that has any.
+fn session_config_options(session: &AgentSession) -> Value {
     let current_model = session.model();
     let current_value = model_value(&current_model);
-    let mut model_options = session
+    let mut models: Vec<Value> = session
         .registry
         .available_models()
         .into_iter()
-        .map(|(_, model)| SessionConfigSelectOption::new(model_value(model), model.display_name()))
-        .collect::<Vec<_>>();
-    if !model_options
+        .map(|(_, model)| json!({ "value": model_value(model), "name": model.display_name() }))
+        .collect();
+    if !models
         .iter()
-        .any(|option| option.value.to_string() == current_value)
+        .any(|option| option["value"] == *current_value)
     {
-        model_options.insert(
-            0,
-            SessionConfigSelectOption::new(current_value.clone(), current_model.display_name()),
-        );
+        let current = json!({ "value": current_value, "name": current_model.display_name() });
+        models.insert(0, current);
     }
-    let mut options = vec![
-        SessionConfigOption::select("model", "Model", current_value, model_options)
-            .category(SessionConfigOptionCategory::Model),
-    ];
+    let mut options = vec![json!({
+        "id": "model",
+        "name": "Model",
+        "category": "model",
+        "type": "select",
+        "currentValue": current_value,
+        "options": models,
+    })];
     if current_model.reasoning {
-        options.push(
-            SessionConfigOption::select(
-                "thought_level",
-                "Thinking level",
-                session.thinking_level().as_str(),
-                current_model
-                    .supported_thinking_levels()
-                    .into_iter()
-                    .map(|level| SessionConfigSelectOption::new(level.as_str(), level.as_str()))
-                    .collect::<Vec<_>>(),
-            )
-            .category(SessionConfigOptionCategory::ThoughtLevel),
-        );
+        let levels: Vec<Value> = current_model
+            .supported_thinking_levels()
+            .into_iter()
+            .map(|level| json!({ "value": level.as_str(), "name": level.as_str() }))
+            .collect();
+        options.push(json!({
+            "id": "thought_level",
+            "name": "Thinking level",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": session.thinking_level().as_str(),
+            "options": levels,
+        }));
     }
-    options
+    options.into()
 }
 
 fn acp_mcp_servers(
     servers: Vec<McpServer>,
-) -> Result<BTreeMap<String, kiss_mcp::ServerEntry>, agent_client_protocol::Error> {
+) -> Result<BTreeMap<String, kiss_mcp::ServerEntry>, Error> {
     let mut result = BTreeMap::new();
     for server in servers {
         let (name, entry) = match server {
             McpServer::Stdio(server) => {
                 if !server.command.is_absolute() {
-                    return Err(agent_client_protocol::Error::invalid_params().data(format!(
+                    return Err(Error::invalid_params(format!(
                         "MCP command must be absolute: {}",
                         server.command.display()
                     )));
                 }
-                (
-                    server.name,
-                    kiss_mcp::ServerEntry {
-                        command: Some(server.command.display().to_string()),
-                        args: server.args,
-                        env: server
-                            .env
-                            .into_iter()
-                            .map(|variable| (variable.name, variable.value))
-                            .collect(),
-                        ..Default::default()
-                    },
-                )
+                let entry = kiss_mcp::ServerEntry {
+                    command: Some(server.command.display().to_string()),
+                    args: server.args,
+                    env: server
+                        .env
+                        .into_iter()
+                        .map(|variable| (variable.name, variable.value))
+                        .collect(),
+                    ..Default::default()
+                };
+                (server.name, entry)
             }
-            McpServer::Http(server) => (
-                server.name,
-                kiss_mcp::ServerEntry {
+            McpServer::Http(server) => {
+                let entry = kiss_mcp::ServerEntry {
                     url: Some(server.url),
                     headers: server
                         .headers
@@ -815,192 +760,175 @@ fn acp_mcp_servers(
                         .map(|header| (header.name, header.value))
                         .collect(),
                     ..Default::default()
-                },
-            ),
-            McpServer::Sse(server) => {
-                return Err(agent_client_protocol::Error::invalid_params()
-                    .data(format!("SSE MCP server '{}' is not supported", server.name)));
+                };
+                (server.name, entry)
             }
-            _ => {
-                return Err(agent_client_protocol::Error::invalid_params()
-                    .data("unsupported MCP server transport"));
+            McpServer::Sse(server) => {
+                return Err(Error::invalid_params(format!(
+                    "SSE MCP server '{}' is not supported",
+                    server.name
+                )));
             }
         };
-        entry.validate(&name).map_err(internal_error)?;
+        entry.validate(&name).map_err(Error::internal)?;
         if result.insert(name.clone(), entry).is_some() {
-            return Err(agent_client_protocol::Error::invalid_params()
-                .data(format!("duplicate MCP server name: {name}")));
+            return Err(Error::invalid_params(format!(
+                "duplicate MCP server name: {name}"
+            )));
         }
     }
     Ok(result)
 }
 
-fn replay_history(
-    session_id: &SessionId,
-    session: &AgentSession,
-    connection: &ConnectionTo<Client>,
-) -> agent_client_protocol::Result<()> {
+fn replay_history(session_id: &str, session: &AgentSession, client: &Client) {
     let messages = session
         .manager
         .lock()
         .expect("session manager poisoned")
         .build_session_context()
         .messages;
-    for message in messages {
+    let send = |update| send_update(client, session_id, update);
+    for message in &messages {
         match message {
-            AgentMessage::User(user) => {
-                let blocks = match &user.content {
-                    UserContent::Text(text) => vec![KissContentBlock::text(text)],
-                    UserContent::Blocks(blocks) => blocks.clone(),
-                };
-                for block in &blocks {
-                    if let Some(content) = output_content(block) {
-                        send_update(
-                            connection,
-                            session_id,
-                            SessionUpdate::UserMessageChunk(ContentChunk::new(content)),
-                        )?;
+            AgentMessage::User(user) => match &user.content {
+                UserContent::Text(text) => send(SessionUpdate::UserMessageChunk {
+                    content: Content::Text { text },
+                }),
+                UserContent::Blocks(blocks) => {
+                    for content in blocks.iter().filter_map(output_content) {
+                        send(SessionUpdate::UserMessageChunk { content });
                     }
                 }
-            }
+            },
             AgentMessage::Assistant(assistant) => {
                 for block in &assistant.content {
                     if let Some(content) = output_content(block) {
                         // Replay reasoning the way the live stream sends it.
-                        let chunk = ContentChunk::new(content);
-                        let update = if matches!(block, KissContentBlock::Thinking { .. }) {
-                            SessionUpdate::AgentThoughtChunk(chunk)
+                        send(if matches!(block, KissContentBlock::Thinking { .. }) {
+                            SessionUpdate::AgentThoughtChunk { content }
                         } else {
-                            SessionUpdate::AgentMessageChunk(chunk)
-                        };
-                        send_update(connection, session_id, update)?;
+                            SessionUpdate::AgentMessageChunk { content }
+                        });
                     }
                 }
             }
             _ => {}
         }
     }
-    Ok(())
 }
 
-fn forward_event(
-    event: AcpEvent,
-    session_id: &SessionId,
-    cwd: &Path,
-    connection: &ConnectionTo<Client>,
-    snapshots: &mut HashMap<String, (PathBuf, Option<String>)>,
-    stop_reason: &mut StopReason,
-    prompt_error: &mut Option<String>,
-) -> agent_client_protocol::Result<()> {
-    let AcpEvent::Session(event) = event else {
-        if let AcpEvent::MutationSnapshot { id, path, old_text } = event {
-            snapshots.insert(id, (path, old_text));
-        }
-        return Ok(());
-    };
-    let SessionEvent::Agent(event) = event else {
-        return Ok(());
-    };
-    match event.as_ref() {
-        AgentEvent::MessageUpdate {
-            assistant_event, ..
-        } => match assistant_event.as_ref() {
-            AssistantEvent::TextDelta { delta, .. } => send_update(
-                connection,
-                session_id,
-                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-                    TextContent::new(delta),
-                ))),
-            ),
-            AssistantEvent::ThinkingDelta { delta, .. } => send_update(
-                connection,
-                session_id,
-                SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(
-                    TextContent::new(delta),
-                ))),
-            ),
-            AssistantEvent::ToolCallStart { tool_call, .. } => send_update(
-                connection,
-                session_id,
-                SessionUpdate::ToolCall(
-                    ToolCall::new(tool_call.id.clone(), tool_title(&tool_call.name))
-                        .kind(tool_kind(&tool_call.name)),
-                ),
-            ),
-            _ => Ok(()),
-        },
-        AgentEvent::MessageEnd {
-            message: AgentMessage::Assistant(message),
-        } => {
+fn send_update(client: &Client, session_id: &str, update: SessionUpdate) {
+    client.notify("session/update", SessionNotification { session_id, update });
+}
+
+/// Tells the client what happens during a prompt.
+struct Report<'a> {
+    client: &'a Client,
+    session_id: &'a str,
+    cwd: &'a Path,
+    /// The files that a tool is about to change, by the id of its call, with
+    /// their old text.
+    snapshots: HashMap<String, (PathBuf, Option<String>)>,
+    /// Why the prompt ended.
+    outcome: Result<StopReason, String>,
+}
+
+impl Report<'_> {
+    fn send(&self, update: SessionUpdate) {
+        send_update(self.client, self.session_id, update);
+    }
+
+    fn forward(&mut self, event: AcpEvent) {
+        let event = match event {
+            AcpEvent::MutationSnapshot { id, path, old_text } => {
+                self.snapshots.insert(id, (path, old_text));
+                return;
+            }
+            AcpEvent::Session(SessionEvent::Agent(event)) => event,
+            AcpEvent::Session(_) => return,
+        };
+        match event.as_ref() {
+            AgentEvent::MessageUpdate {
+                assistant_event, ..
+            } => match assistant_event.as_ref() {
+                AssistantEvent::TextDelta { delta, .. } => {
+                    self.send(SessionUpdate::AgentMessageChunk {
+                        content: Content::Text { text: delta },
+                    });
+                }
+                AssistantEvent::ThinkingDelta { delta, .. } => {
+                    self.send(SessionUpdate::AgentThoughtChunk {
+                        content: Content::Text { text: delta },
+                    });
+                }
+                AssistantEvent::ToolCallStart { tool_call, .. } => {
+                    self.send(SessionUpdate::ToolCall {
+                        tool_call_id: &tool_call.id,
+                        title: tool_title(&tool_call.name),
+                        kind: tool_kind(&tool_call.name),
+                    });
+                }
+                _ => {}
+            },
             // The last assistant message decides the outcome, so a failed
             // attempt that a retry then answered is not an error.
-            match prompt_stop_reason(message.stop_reason, message.error_message.as_deref()) {
-                Ok(reason) => {
-                    *stop_reason = reason;
-                    *prompt_error = None;
-                }
-                Err(error) => *prompt_error = Some(error),
+            AgentEvent::MessageEnd {
+                message: AgentMessage::Assistant(message),
+            } => {
+                let error = message.error_message.as_deref();
+                self.outcome = prompt_stop_reason(message.stop_reason, error);
             }
-            Ok(())
+            AgentEvent::ToolExecutionStart {
+                tool_call_id,
+                tool_name,
+                args,
+            } => self.send(SessionUpdate::ToolCallUpdate(ToolCallUpdate {
+                tool_call_id,
+                status: Some(ToolCallStatus::InProgress),
+                kind: Some(tool_kind(tool_name)),
+                locations: Some(tool_locations(args, self.cwd)),
+                raw_input: Some(args),
+                ..Default::default()
+            })),
+            AgentEvent::ToolExecutionUpdate {
+                tool_call_id,
+                partial,
+                ..
+            } => self.send(SessionUpdate::ToolCallUpdate(ToolCallUpdate {
+                tool_call_id,
+                content: Some(tool_content(partial, None)),
+                raw_output: Some(&partial.details),
+                ..Default::default()
+            })),
+            AgentEvent::ToolExecutionEnd {
+                tool_call_id,
+                result,
+                is_error,
+                ..
+            } => {
+                let snapshot = self.snapshots.remove(tool_call_id);
+                let diff = snapshot.and_then(|(path, old_text)| {
+                    let new_text = std::fs::read_to_string(&path).ok()?;
+                    Some(Diff {
+                        path,
+                        old_text,
+                        new_text,
+                    })
+                });
+                self.send(SessionUpdate::ToolCallUpdate(ToolCallUpdate {
+                    tool_call_id,
+                    status: Some(if *is_error {
+                        ToolCallStatus::Failed
+                    } else {
+                        ToolCallStatus::Completed
+                    }),
+                    content: Some(tool_content(result, diff)),
+                    raw_output: Some(&result.details),
+                    ..Default::default()
+                }));
+            }
+            _ => {}
         }
-        AgentEvent::ToolExecutionStart {
-            tool_call_id,
-            tool_name,
-            args,
-        } => send_update(
-            connection,
-            session_id,
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                tool_call_id.clone(),
-                ToolCallUpdateFields::new()
-                    .status(ToolCallStatus::InProgress)
-                    .kind(tool_kind(tool_name))
-                    .locations(tool_locations(args, cwd))
-                    .raw_input(args.clone()),
-            )),
-        ),
-        AgentEvent::ToolExecutionUpdate {
-            tool_call_id,
-            partial,
-            ..
-        } => send_update(
-            connection,
-            session_id,
-            SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                tool_call_id.clone(),
-                ToolCallUpdateFields::new()
-                    .content(tool_content(partial, None))
-                    .raw_output(partial.details.clone()),
-            )),
-        ),
-        AgentEvent::ToolExecutionEnd {
-            tool_call_id,
-            result,
-            is_error,
-            ..
-        } => {
-            let diff = snapshots.remove(tool_call_id).and_then(|(path, old_text)| {
-                std::fs::read_to_string(&path)
-                    .ok()
-                    .map(|new_text| Diff::new(path, new_text).old_text(old_text))
-            });
-            send_update(
-                connection,
-                session_id,
-                SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
-                    tool_call_id.clone(),
-                    ToolCallUpdateFields::new()
-                        .status(if *is_error {
-                            ToolCallStatus::Failed
-                        } else {
-                            ToolCallStatus::Completed
-                        })
-                        .content(tool_content(result, diff))
-                        .raw_output(result.details.clone()),
-                )),
-            )
-        }
-        _ => Ok(()),
     }
 }
 
@@ -1016,37 +944,29 @@ fn prompt_stop_reason(
     }
 }
 
-fn send_update(
-    connection: &ConnectionTo<Client>,
-    session_id: &SessionId,
-    update: SessionUpdate,
-) -> agent_client_protocol::Result<()> {
-    connection.send_notification(SessionNotification::new(session_id.clone(), update))
-}
-
-fn output_content(block: &KissContentBlock) -> Option<ContentBlock> {
+fn output_content(block: &KissContentBlock) -> Option<Content<'_>> {
     match block {
         KissContentBlock::Text { text, .. } | KissContentBlock::Thinking { thinking: text, .. } => {
-            Some(ContentBlock::Text(TextContent::new(text)))
+            Some(Content::Text { text })
         }
-        KissContentBlock::Image { data, mime_type } => Some(ContentBlock::Image(
-            agent_client_protocol::v1::schema::ImageContent::new(data, mime_type),
-        )),
+        KissContentBlock::Image { data, mime_type } => Some(Content::Image { data, mime_type }),
         KissContentBlock::ToolCall(_) => None,
     }
 }
 
-fn tool_content(result: &ToolResult, diff: Option<Diff>) -> Vec<ToolCallContent> {
+fn tool_content(result: &ToolResult, diff: Option<Diff>) -> Vec<ToolCallContent<'_>> {
     let mut content: Vec<ToolCallContent> = result
         .content
         .iter()
         .filter_map(output_content)
-        .map(ToolCallContent::from)
+        .map(|content| ToolCallContent::Content { content })
         .collect();
     if let Some(diff) = diff {
-        content.push(diff.into());
+        content.push(ToolCallContent::Diff(diff));
     } else if let Some(patch) = result.details.get("diff").and_then(Value::as_str) {
-        content.push(ContentBlock::Text(TextContent::new(patch)).into());
+        content.push(ToolCallContent::Content {
+            content: Content::Text { text: patch },
+        });
     }
     content
 }
@@ -1062,7 +982,7 @@ fn tool_kind(name: &str) -> ToolKind {
     }
 }
 
-fn tool_title(name: &str) -> String {
+fn tool_title(name: &str) -> &str {
     match name {
         "read" => "Read file",
         "write" => "Write file",
@@ -1074,7 +994,6 @@ fn tool_title(name: &str) -> String {
         "mcp" => "Use MCP server",
         other => other,
     }
-    .to_string()
 }
 
 fn tool_path(args: &Value, cwd: &Path) -> Option<PathBuf> {
@@ -1087,48 +1006,121 @@ fn tool_path(args: &Value, cwd: &Path) -> Option<PathBuf> {
 
 fn tool_locations(args: &Value, cwd: &Path) -> Vec<ToolCallLocation> {
     tool_path(args, cwd)
-        .map(ToolCallLocation::new)
+        .map(|path| ToolCallLocation { path })
         .into_iter()
         .collect()
-}
-
-fn internal_error(error: impl std::fmt::Display) -> agent_client_protocol::Error {
-    agent_client_protocol::Error::internal_error().data(error.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::Client;
-    use agent_client_protocol::v1::SessionMessage;
-    use agent_client_protocol::v1::schema::{
-        BlobResourceContents, DeleteSessionRequest, EmbeddedResource, ImageContent,
-        InitializeRequest, ListSessionsRequest, ResourceLink, SessionConfigKind,
-        SetSessionConfigOptionRequest, TextResourceContents,
-    };
     use kiss_sdk::mock::{MockProvider, MockScript, MockTurn};
-    use serde_json::json;
+    use tokio::io::{AsyncWriteExt as _, DuplexStream, Lines, ReadHalf, WriteHalf};
+
+    /// The other side of the connection: an editor that asks and listens.
+    struct Editor {
+        input: WriteHalf<DuplexStream>,
+        output: Lines<BufReader<ReadHalf<DuplexStream>>>,
+        asked: u64,
+        /// The parameters of the updates so far.
+        updates: Vec<Value>,
+    }
+
+    impl Editor {
+        async fn connect(agent: KissAcpAgent) -> Self {
+            let (editor, server) = tokio::io::duplex(1 << 20);
+            let (input, output) = tokio::io::split(server);
+            tokio::spawn(agent.serve(input, output));
+            let (output, input) = tokio::io::split(editor);
+            Self {
+                input,
+                output: BufReader::new(output).lines(),
+                asked: 0,
+                updates: Vec::new(),
+            }
+        }
+
+        async fn send(&mut self, message: Value) {
+            let line = format!("{message}\n");
+            self.input.write_all(line.as_bytes()).await.unwrap();
+        }
+
+        async fn start(&mut self, method: &str, params: Value) -> u64 {
+            self.asked += 1;
+            let id = self.asked;
+            self.send(json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}))
+                .await;
+            id
+        }
+
+        /// Waits for the answer to a request: its result or its error.
+        async fn answer(&mut self, id: u64) -> Result<Value, Value> {
+            let limit = std::time::Duration::from_secs(20);
+            loop {
+                let line = tokio::time::timeout(limit, self.output.next_line()).await;
+                let line = line.expect("an answer in time").unwrap().unwrap();
+                let mut message: Value = serde_json::from_str(&line).unwrap();
+                if message["method"] == "session/update" {
+                    self.updates.push(message["params"]["update"].take());
+                } else if message["id"] == id {
+                    return match message.get_mut("error") {
+                        Some(error) => Err(error.take()),
+                        None => Ok(message["result"].take()),
+                    };
+                }
+            }
+        }
+
+        async fn ask(&mut self, method: &str, params: Value) -> Result<Value, Value> {
+            let id = self.start(method, params).await;
+            self.answer(id).await
+        }
+
+        /// Starts a session. The answer is its id.
+        async fn open(&mut self, cwd: &Path) -> String {
+            self.ask("initialize", json!({"protocolVersion": 1}))
+                .await
+                .unwrap();
+            let params = json!({"cwd": cwd, "mcpServers": []});
+            let session = self.ask("session/new", params).await.unwrap();
+            session["sessionId"].as_str().unwrap().to_owned()
+        }
+
+        fn text(&self) -> String {
+            let chunks = self.updates.iter();
+            let texts = chunks.filter(|update| update["sessionUpdate"] == "agent_message_chunk");
+            texts
+                .filter_map(|update| update["content"]["text"].as_str())
+                .collect()
+        }
+    }
+
+    fn prompt(session: &str, text: &str) -> Value {
+        json!({"sessionId": session, "prompt": [{"type": "text", "text": text}]})
+    }
+
+    fn agent(provider: &MockProvider, session: SessionSource, directory: &Path) -> KissAcpAgent {
+        KissAcpAgent::new(SessionOptions {
+            model: Some("mock/mock-1".into()),
+            models_file: Some(provider.catalog_path()),
+            settings: Some(kiss_coding::Settings::default()),
+            session,
+            session_dir: Some(directory.join("sessions")),
+            no_context_files: true,
+            ..Default::default()
+        })
+    }
 
     #[test]
     fn prompt_keeps_images_and_embeds_resources() {
-        let message = prompt_message(vec![
-            ContentBlock::Text(TextContent::new("inspect")),
-            ContentBlock::Image(ImageContent::new("aGVsbG8=", "image/png")),
-            ContentBlock::ResourceLink(ResourceLink::new("main", "file:///work/main.rs")),
-            ContentBlock::Resource(EmbeddedResource::new(
-                EmbeddedResourceResource::TextResourceContents(TextResourceContents::new(
-                    "fn main() {}",
-                    "file:///work/main.rs",
-                )),
-            )),
-            ContentBlock::Resource(EmbeddedResource::new(
-                EmbeddedResourceResource::BlobResourceContents(BlobResourceContents::new(
-                    "AAE=",
-                    "file:///work/data.bin",
-                )),
-            )),
-        ])
-        .unwrap();
+        let prompt = serde_json::from_value(json!([
+            {"type": "text", "text": "inspect"},
+            {"type": "image", "data": "aGVsbG8=", "mimeType": "image/png"},
+            {"type": "resource_link", "name": "main", "uri": "file:///work/main.rs"},
+            {"type": "resource", "resource": {"text": "fn main() {}", "uri": "file:///work/main.rs"}},
+            {"type": "resource", "resource": {"blob": "AAE=", "uri": "file:///work/data.bin"}},
+        ]));
+        let message = prompt_message(prompt.unwrap()).unwrap();
         let UserContent::Blocks(blocks) = &message.content else {
             panic!("typed prompt blocks");
         };
@@ -1157,11 +1149,21 @@ mod tests {
             details: json!({"diff": "fallback patch"}),
             ..Default::default()
         };
-        let content = tool_content(
-            &result,
-            Some(Diff::new("/work/main.rs", "new").old_text("old")),
-        );
+        let diff = Diff {
+            path: "/work/main.rs".into(),
+            old_text: Some("old".into()),
+            new_text: "new".into(),
+        };
+        let content = tool_content(&result, Some(diff));
         assert!(matches!(content[1], ToolCallContent::Diff(_)));
+        assert!(matches!(
+            tool_content(&result, None)[1],
+            ToolCallContent::Content {
+                content: Content::Text {
+                    text: "fallback patch"
+                }
+            }
+        ));
     }
 
     #[test]
@@ -1177,106 +1179,93 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_protocol_versions_negotiate_to_stable_v1() {
-        assert_eq!(
-            negotiated_protocol_version(ProtocolVersion::V0),
-            ProtocolVersion::V1
-        );
-        assert_eq!(
-            negotiated_protocol_version(ProtocolVersion::V1),
-            ProtocolVersion::V1
-        );
+    fn every_protocol_version_negotiates_to_stable_v1() {
+        let agent = KissAcpAgent::new(SessionOptions::default());
+        for version in [0, 1, 2, 65_535] {
+            let answer = agent.initialize(&json!({ "protocolVersion": version }));
+            assert_eq!(answer.unwrap()["protocolVersion"], 1);
+        }
+        for params in [
+            json!(null),
+            json!({}),
+            json!({"protocolVersion": "1"}),
+            json!({"protocolVersion": 65_536}),
+        ] {
+            assert_eq!(agent.initialize(&params).unwrap_err().code, -32602);
+        }
     }
 
     #[test]
     fn mcp_declarations_map_without_losing_environment_or_headers() {
         let command = std::env::current_exe().unwrap();
-        let servers = acp_mcp_servers(vec![McpServer::Stdio(
-            agent_client_protocol::v1::schema::McpServerStdio::new("local", command.clone())
-                .args(vec!["serve".into()])
-                .env(vec![agent_client_protocol::v1::schema::EnvVariable::new(
-                    "TOKEN", "value",
-                )]),
-        )])
-        .unwrap();
+        let servers = json!([
+            {
+                "name": "local",
+                "command": command,
+                "args": ["serve"],
+                "env": [{"name": "TOKEN", "value": "value"}],
+            },
+            {
+                "type": "http",
+                "name": "remote",
+                "url": "https://mcp.example.com",
+                "headers": [{"name": "X-Key", "value": "1"}],
+            },
+        ]);
+        let servers = acp_mcp_servers(serde_json::from_value(servers).unwrap()).unwrap();
         let server = &servers["local"];
         assert_eq!(server.command.as_deref(), command.to_str());
         assert_eq!(server.args, ["serve"]);
         assert_eq!(server.env["TOKEN"], "value");
+        assert_eq!(servers["remote"].headers["X-Key"], "1");
     }
 
     #[test]
     fn mcp_declarations_reject_relative_commands_and_duplicate_names() {
-        let relative = McpServer::Stdio(agent_client_protocol::v1::schema::McpServerStdio::new(
-            "local", "tool",
-        ));
-        assert_eq!(
-            acp_mcp_servers(vec![relative]).unwrap_err().data,
-            Some(json!("MCP command must be absolute: tool"))
-        );
-
-        let command = std::env::current_exe().unwrap();
-        let server = || {
-            McpServer::Stdio(agent_client_protocol::v1::schema::McpServerStdio::new(
-                "local",
-                command.clone(),
-            ))
+        let declare = |command: &Path, count| {
+            let server = json!({"name": "local", "command": command, "args": [], "env": null});
+            let servers = Value::Array(vec![server; count]);
+            acp_mcp_servers(serde_json::from_value(servers).unwrap())
         };
         assert_eq!(
-            acp_mcp_servers(vec![server(), server()]).unwrap_err().data,
+            declare(Path::new("tool"), 1).unwrap_err().data,
+            Some(json!("MCP command must be absolute: tool"))
+        );
+        assert_eq!(
+            declare(&std::env::current_exe().unwrap(), 2)
+                .unwrap_err()
+                .data,
             Some(json!("duplicate MCP server name: local"))
         );
     }
 
     #[tokio::test]
-    async fn official_client_streams_a_native_kiss_prompt() {
+    async fn a_client_streams_a_native_kiss_prompt() {
         let directory = tempfile::tempdir().unwrap();
         let provider = MockProvider::start(directory.path(), MockScript::text("hello from ACP"))
             .await
             .unwrap();
-        let agent = KissAcpAgent::new(SessionOptions {
-            model: Some("mock/mock-1".into()),
-            models_file: Some(provider.catalog_path()),
-            settings: Some(kiss_coding::Settings::default()),
-            session: SessionSource::InMemory,
-            no_context_files: true,
-            ..Default::default()
-        });
-        let cwd = directory.path().to_path_buf();
+        let agent = agent(&provider, SessionSource::InMemory, directory.path());
+        let mut editor = Editor::connect(agent).await;
 
-        let run = Client.v1().connect_with(agent, async move |connection| {
-            let initialized = connection
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            assert!(!initialized.agent_capabilities.load_session);
-            assert!(initialized.agent_capabilities.prompt_capabilities.image);
-            assert!(
-                initialized
-                    .agent_capabilities
-                    .session_capabilities
-                    .list
-                    .is_none()
-            );
-            assert!(
-                connection
-                    .send_request(ListSessionsRequest::new())
-                    .block_task()
-                    .await
-                    .is_err()
-            );
+        let early = editor.ask("session/list", json!({})).await.unwrap_err();
+        assert_eq!(early["code"], -32600);
+        let initialized = editor
+            .ask("initialize", json!({"protocolVersion": 1}))
+            .await;
+        let capabilities = &initialized.unwrap()["agentCapabilities"];
+        assert_eq!(capabilities["loadSession"], false);
+        assert_eq!(capabilities["promptCapabilities"]["image"], true);
+        assert!(capabilities["sessionCapabilities"].get("list").is_none());
+        let unlisted = editor.ask("session/list", json!({})).await.unwrap_err();
+        assert_eq!(unlisted["message"], "Method not found");
 
-            let mut session = connection
-                .build_session(cwd)
-                .block_task()
-                .start_session()
-                .await?
-                .session;
-            session.send_prompt("say hello")?;
-            assert_eq!(session.read_to_string().await?, "hello from ACP");
-            Ok(())
-        });
-        run.await.unwrap();
+        let session = editor.open(directory.path()).await;
+        let answer = editor
+            .ask("session/prompt", prompt(&session, "say hello"))
+            .await;
+        assert_eq!(answer.unwrap()["stopReason"], "end_turn");
+        assert_eq!(editor.text(), "hello from ACP");
     }
 
     #[tokio::test]
@@ -1285,52 +1274,24 @@ mod tests {
         let provider = MockProvider::start(directory.path(), MockScript::text("must not run"))
             .await
             .unwrap();
-        let agent = KissAcpAgent::new(SessionOptions {
-            model: Some("mock/mock-1".into()),
-            models_file: Some(provider.catalog_path()),
-            settings: Some(kiss_coding::Settings::default()),
-            session: SessionSource::InMemory,
-            no_context_files: true,
-            ..Default::default()
-        });
+        let agent = agent(&provider, SessionSource::InMemory, directory.path());
         let probe = agent.clone();
-        let cwd = directory.path().to_path_buf();
+        let mut editor = Editor::connect(agent).await;
 
-        let run = Client.v1().connect_with(agent, async move |connection| {
-            connection
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let mut session = connection
-                .build_session(cwd)
-                .block_task()
-                .start_session()
-                .await?
-                .session;
-            let active = probe.session(session.session_id())?;
-            let guard = active.prompt.lock().await;
-            session.send_prompt("do not start")?;
-            connection
-                .send_request(CloseSessionRequest::new(session.session_id().clone()))
-                .block_task()
-                .await?;
-            drop(guard);
-            loop {
-                if let SessionMessage::PromptResponse(response) = session.read_update().await? {
-                    let error = response.expect_err("a closed session ran its queued prompt");
-                    assert_eq!(
-                        error.code,
-                        agent_client_protocol::ErrorCode::RESOURCE_NOT_FOUND
-                    );
-                    break;
-                }
-            }
-            Ok(())
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(10), run)
+        let session = editor.open(directory.path()).await;
+        let active = probe.session(&session).unwrap();
+        let guard = active.prompt.lock().await;
+        let queued = editor
+            .start("session/prompt", prompt(&session, "do not start"))
+            .await;
+        editor
+            .ask("session/close", json!({"sessionId": session}))
             .await
-            .unwrap()
             .unwrap();
+        drop(guard);
+        let error = editor.answer(queued).await;
+        let error = error.expect_err("a closed session ran its queued prompt");
+        assert_eq!(error["code"], -32002);
         assert!(provider.requests().is_empty());
     }
 
@@ -1340,269 +1301,134 @@ mod tests {
         let provider = MockProvider::start(directory.path(), MockScript::text("must not run"))
             .await
             .unwrap();
-        let agent = KissAcpAgent::new(SessionOptions {
-            model: Some("mock/mock-1".into()),
-            models_file: Some(provider.catalog_path()),
-            settings: Some(kiss_coding::Settings::default()),
-            session: SessionSource::InMemory,
-            no_context_files: true,
-            ..Default::default()
-        });
+        let agent = agent(&provider, SessionSource::InMemory, directory.path());
         let probe = agent.clone();
-        let cwd = directory.path().to_path_buf();
+        let mut editor = Editor::connect(agent).await;
 
-        let run = Client.v1().connect_with(agent, async move |connection| {
-            connection
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let mut session = connection
-                .build_session(cwd)
-                .block_task()
-                .start_session()
-                .await?
-                .session;
-            let active = probe.session(session.session_id())?;
-            let guard = active.prompt.lock().await;
-            session.send_prompt("do not start")?;
-            session
-                .connection()
-                .send_notification(CancelNotification::new(session.session_id().clone()))?;
-            drop(guard);
-            loop {
-                if let SessionMessage::PromptResponse(response) = session.read_update().await? {
-                    assert_eq!(response?.stop_reason, StopReason::Cancelled);
-                    break;
-                }
-            }
-            Ok(())
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(10), run)
-            .await
-            .expect("queued ACP cancellation timed out")
-            .unwrap();
+        let session = editor.open(directory.path()).await;
+        let active = probe.session(&session).unwrap();
+        let guard = active.prompt.lock().await;
+        let queued = editor
+            .start("session/prompt", prompt(&session, "do not start"))
+            .await;
+        let params = json!({"sessionId": session});
+        editor
+            .send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": params}))
+            .await;
+        // Its answer comes after the notification was read.
+        editor.ask("session/set_mode", json!({})).await.unwrap_err();
+        drop(guard);
+        assert_eq!(
+            editor.answer(queued).await.unwrap()["stopReason"],
+            "cancelled"
+        );
         assert!(provider.requests().is_empty());
     }
 
     #[tokio::test]
     async fn cancellation_returns_the_acp_cancelled_stop_reason() {
         let directory = tempfile::tempdir().unwrap();
-        let provider = MockProvider::start(
-            directory.path(),
-            MockScript {
-                turns: vec![
-                    vec![MockTurn::ToolCall {
-                        id: "slow".into(),
-                        name: "bash".into(),
-                        arguments: json!({"command": "sleep 5"}),
-                    }],
-                    vec![MockTurn::Text("should not finish".into())],
-                ],
-            },
-        )
-        .await
-        .unwrap();
-        let agent = KissAcpAgent::new(SessionOptions {
-            model: Some("mock/mock-1".into()),
-            models_file: Some(provider.catalog_path()),
-            settings: Some(kiss_coding::Settings::default()),
-            session: SessionSource::InMemory,
-            no_context_files: true,
-            ..Default::default()
-        });
-        let cwd = directory.path().to_path_buf();
+        let script = MockScript {
+            turns: vec![
+                vec![MockTurn::ToolCall {
+                    id: "slow".into(),
+                    name: "bash".into(),
+                    arguments: json!({"command": "sleep 5"}),
+                }],
+                vec![MockTurn::Text("should not finish".into())],
+            ],
+        };
+        let provider = MockProvider::start(directory.path(), script).await.unwrap();
+        let agent = agent(&provider, SessionSource::InMemory, directory.path());
+        let mut editor = Editor::connect(agent).await;
 
-        let run = Client.v1().connect_with(agent, async move |connection| {
-            connection
-                .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                .block_task()
-                .await?;
-            let mut session = connection
-                .build_session(cwd)
-                .block_task()
-                .start_session()
-                .await?
-                .session;
-            session.send_prompt("run slowly")?;
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            session
-                .connection()
-                .send_notification(CancelNotification::new(session.session_id().clone()))?;
-            loop {
-                if let SessionMessage::PromptResponse(response) = session.read_update().await? {
-                    assert_eq!(response?.stop_reason, StopReason::Cancelled);
-                    break;
-                }
-            }
-            Ok(())
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(10), run)
-            .await
-            .expect("ACP cancellation timed out")
-            .unwrap();
+        let session = editor.open(directory.path()).await;
+        let running = editor
+            .start("session/prompt", prompt(&session, "run slowly"))
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let params = json!({"sessionId": session});
+        editor
+            .send(json!({"jsonrpc": "2.0", "method": "session/cancel", "params": params}))
+            .await;
+        let answer = editor.answer(running).await.unwrap();
+        assert_eq!(answer["stopReason"], "cancelled");
+        assert_eq!(editor.text(), "");
     }
 
     #[tokio::test]
     async fn load_reopens_persistent_history_and_replays_it() {
         let directory = tempfile::tempdir().unwrap();
-        let provider = MockProvider::start(directory.path(), MockScript::text("persisted answer"))
+        let cwd = directory.path();
+        let provider = MockProvider::start(cwd, MockScript::text("persisted answer"))
             .await
             .unwrap();
-        let agent = KissAcpAgent::new(SessionOptions {
-            model: Some("mock/mock-1".into()),
-            models_file: Some(provider.catalog_path()),
-            settings: Some(kiss_coding::Settings::default()),
-            session: SessionSource::Create,
-            session_dir: Some(directory.path().join("sessions")),
-            no_context_files: true,
-            ..Default::default()
-        });
-        let cwd = directory.path().to_path_buf();
-        let replayed: Arc<Mutex<Vec<SessionUpdate>>> = Default::default();
-        let sink = replayed.clone();
+        let agent = agent(&provider, SessionSource::Create, cwd);
+        let mut editor = Editor::connect(agent).await;
 
-        Client
-            .v1()
-            .on_receive_notification(
-                async move |notification: SessionNotification, _connection| {
-                    sink.lock().unwrap().push(notification.update);
-                    Ok(())
-                },
-                agent_client_protocol::on_receive_notification!(),
-            )
-            .connect_with(agent, async move |connection| {
-                connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let created = connection
-                    .send_request(NewSessionRequest::new(&cwd))
-                    .block_task()
-                    .await?;
-                let listed = connection
-                    .send_request(ListSessionsRequest::new().cwd(&cwd))
-                    .block_task()
-                    .await?;
-                assert_eq!(listed.sessions.len(), 1);
-                assert_eq!(listed.sessions[0].session_id, created.session_id);
-                connection
-                    .send_request(PromptRequest::new(
-                        created.session_id.clone(),
-                        vec![ContentBlock::Text(TextContent::new("persist this"))],
-                    ))
-                    .block_task()
-                    .await?;
-                connection
-                    .send_request(CloseSessionRequest::new(created.session_id.clone()))
-                    .block_task()
-                    .await?;
-                replayed.lock().unwrap().clear();
-
-                connection
-                    .send_request(LoadSessionRequest::new(created.session_id, cwd))
-                    .block_task()
-                    .await?;
-                let updates = replayed.lock().unwrap();
-                assert!(
-                    updates
-                        .iter()
-                        .any(|update| matches!(update, SessionUpdate::UserMessageChunk(_)))
-                );
-                assert!(
-                    updates
-                        .iter()
-                        .any(|update| matches!(update, SessionUpdate::AgentMessageChunk(_)))
-                );
-                Ok(())
-            })
+        let session = editor.open(cwd).await;
+        let listed = editor.ask("session/list", json!({"cwd": cwd})).await;
+        let listed = &listed.unwrap()["sessions"];
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["sessionId"], *session);
+        editor
+            .ask("session/prompt", prompt(&session, "persist this"))
             .await
             .unwrap();
+        editor
+            .ask("session/close", json!({"sessionId": session}))
+            .await
+            .unwrap();
+        editor.updates.clear();
+
+        let params = json!({"sessionId": session, "cwd": cwd, "mcpServers": []});
+        editor.ask("session/load", params).await.unwrap();
+        assert!(
+            editor
+                .updates
+                .iter()
+                .any(|update| update["sessionUpdate"] == "user_message_chunk")
+        );
+        assert_eq!(editor.text(), "persisted answer");
     }
 
     #[tokio::test]
     async fn stable_session_list_and_delete_manage_persistent_history() {
         let directory = tempfile::tempdir().unwrap();
-        let provider = MockProvider::start(directory.path(), MockScript::text("listed answer"))
+        let cwd = directory.path();
+        let provider = MockProvider::start(cwd, MockScript::text("listed answer"))
             .await
             .unwrap();
-        let agent = KissAcpAgent::new(SessionOptions {
-            model: Some("mock/mock-1".into()),
-            models_file: Some(provider.catalog_path()),
-            settings: Some(kiss_coding::Settings::default()),
-            session: SessionSource::Create,
-            session_dir: Some(directory.path().join("sessions")),
-            no_context_files: true,
-            ..Default::default()
-        });
-        let cwd = directory.path().to_path_buf();
+        let agent = agent(&provider, SessionSource::Create, cwd);
+        let mut editor = Editor::connect(agent).await;
 
-        Client
-            .v1()
-            .connect_with(agent, async move |connection| {
-                let initialized = connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                assert!(
-                    initialized
-                        .agent_capabilities
-                        .session_capabilities
-                        .list
-                        .is_some()
-                );
-                assert!(
-                    initialized
-                        .agent_capabilities
-                        .session_capabilities
-                        .delete
-                        .is_some()
-                );
+        let initialized = editor
+            .ask("initialize", json!({"protocolVersion": 1}))
+            .await;
+        let capabilities = &initialized.unwrap()["agentCapabilities"]["sessionCapabilities"];
+        assert_eq!(capabilities["list"], json!({}));
+        assert_eq!(capabilities["delete"], json!({}));
 
-                let created = connection
-                    .send_request(NewSessionRequest::new(&cwd))
-                    .block_task()
-                    .await?;
-                connection
-                    .send_request(PromptRequest::new(
-                        created.session_id.clone(),
-                        vec![ContentBlock::Text(TextContent::new("list this session"))],
-                    ))
-                    .block_task()
-                    .await?;
-                connection
-                    .send_request(CloseSessionRequest::new(created.session_id.clone()))
-                    .block_task()
-                    .await?;
-
-                let listed = connection
-                    .send_request(ListSessionsRequest::new().cwd(cwd))
-                    .block_task()
-                    .await?;
-                assert_eq!(listed.sessions.len(), 1);
-                assert_eq!(listed.sessions[0].session_id, created.session_id);
-                assert_eq!(
-                    listed.sessions[0].title.as_deref(),
-                    Some("list this session")
-                );
-                assert!(listed.sessions[0].updated_at.is_some());
-
-                connection
-                    .send_request(DeleteSessionRequest::new(created.session_id.clone()))
-                    .block_task()
-                    .await?;
-                connection
-                    .send_request(DeleteSessionRequest::new(created.session_id))
-                    .block_task()
-                    .await?;
-                let listed = connection
-                    .send_request(ListSessionsRequest::new())
-                    .block_task()
-                    .await?;
-                assert!(listed.sessions.is_empty());
-                Ok(())
-            })
+        let session = editor.open(cwd).await;
+        editor
+            .ask("session/prompt", prompt(&session, "list this session"))
             .await
             .unwrap();
+        let named = json!({"sessionId": session});
+        editor.ask("session/close", named.clone()).await.unwrap();
+
+        let listed = editor.ask("session/list", json!({"cwd": cwd})).await;
+        let listed = &listed.unwrap()["sessions"];
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        assert_eq!(listed[0]["sessionId"], *session);
+        assert_eq!(listed[0]["title"], "list this session");
+        assert!(listed[0]["updatedAt"].is_string());
+
+        editor.ask("session/delete", named.clone()).await.unwrap();
+        editor.ask("session/delete", named).await.unwrap();
+        // The parameters can be left out.
+        let listed = editor.ask("session/list", Value::Null).await.unwrap();
+        assert_eq!(listed, json!({"sessions": []}));
     }
 
     #[tokio::test]
@@ -1614,95 +1440,33 @@ mod tests {
         let mut catalog: Value =
             serde_json::from_str(&std::fs::read_to_string(provider.catalog_path()).unwrap())
                 .unwrap();
-        catalog["providers"]["mock"]["models"] = json!([
-            {
-                "id": "mock-1",
-                "name": "Mock 1",
-                "reasoning": true,
-                "contextWindow": 128000,
-                "maxTokens": 4096
-            },
-            {
-                "id": "mock-2",
-                "name": "Mock 2",
-                "reasoning": true,
-                "contextWindow": 128000,
-                "maxTokens": 4096
-            }
-        ]);
-        std::fs::write(provider.catalog_path(), catalog.to_string()).unwrap();
-        let agent = KissAcpAgent::new(SessionOptions {
-            model: Some("mock/mock-1".into()),
-            models_file: Some(provider.catalog_path()),
-            settings: Some(kiss_coding::Settings::default()),
-            session: SessionSource::InMemory,
-            no_context_files: true,
-            ..Default::default()
-        });
-        let probe = agent.clone();
-        let cwd = directory.path().to_path_buf();
-
-        Client
-            .v1()
-            .connect_with(agent, async move |connection| {
-                connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let created = connection
-                    .send_request(NewSessionRequest::new(cwd))
-                    .block_task()
-                    .await?;
-                assert_eq!(created.config_options.as_ref().map(Vec::len), Some(2));
-
-                let configured = connection
-                    .send_request(SetSessionConfigOptionRequest::new(
-                        created.session_id.clone(),
-                        "model",
-                        "mock/mock-2",
-                    ))
-                    .block_task()
-                    .await?;
-                let model = configured
-                    .config_options
-                    .iter()
-                    .find(|option| option.id.to_string() == "model")
-                    .unwrap();
-                let SessionConfigKind::Select(model) = &model.kind else {
-                    panic!("model is a select option");
-                };
-                assert_eq!(model.current_value.to_string(), "mock/mock-2");
-
-                let configured = connection
-                    .send_request(SetSessionConfigOptionRequest::new(
-                        created.session_id,
-                        "thought_level",
-                        "high",
-                    ))
-                    .block_task()
-                    .await?;
-                let thinking = configured
-                    .config_options
-                    .iter()
-                    .find(|option| option.id.to_string() == "thought_level")
-                    .unwrap();
-                let SessionConfigKind::Select(thinking) = &thinking.kind else {
-                    panic!("thinking level is a select option");
-                };
-                assert_eq!(thinking.current_value.to_string(), "high");
-                Ok(())
+        catalog["providers"]["mock"]["models"] = ["mock-1", "mock-2"]
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "name": id,
+                    "reasoning": true,
+                    "contextWindow": 128000,
+                    "maxTokens": 4096
+                })
             })
-            .await
-            .unwrap();
+            .into_iter()
+            .collect();
+        std::fs::write(provider.catalog_path(), catalog.to_string()).unwrap();
+        let agent = agent(&provider, SessionSource::InMemory, directory.path());
+        let probe = agent.clone();
+        let mut editor = Editor::connect(agent).await;
 
-        let session = probe
-            .sessions
-            .lock()
-            .unwrap()
-            .values()
-            .next()
-            .unwrap()
-            .clone();
+        let session = editor.open(directory.path()).await;
+        for (index, option, value) in [(0, "model", "mock/mock-2"), (1, "thought_level", "high")] {
+            let params = json!({"sessionId": session, "configId": option, "value": value});
+            let configured = editor.ask("session/set_config_option", params).await;
+            let options = &configured.unwrap()["configOptions"];
+            assert_eq!(options.as_array().unwrap().len(), 2);
+            assert_eq!(options[index]["id"], option);
+            assert_eq!(options[index]["currentValue"], value);
+        }
+        let session = probe.session(&session).unwrap();
         assert_eq!(session.agent.model().id, "mock-2");
         assert_eq!(session.agent.thinking_level(), ThinkingLevel::High);
     }
@@ -1710,108 +1474,63 @@ mod tests {
     #[tokio::test]
     async fn tool_execution_streams_status_location_and_structured_diff() {
         let directory = tempfile::tempdir().unwrap();
-        let provider = MockProvider::start(
-            directory.path(),
-            MockScript {
-                turns: vec![
-                    vec![MockTurn::ToolCall {
-                        id: "write-1".into(),
-                        name: "write".into(),
-                        arguments: json!({"path": "created.txt", "content": "from ACP\n"}),
-                    }],
-                    vec![MockTurn::Text("done".into())],
-                ],
-            },
-        )
-        .await
-        .unwrap();
-        let agent = KissAcpAgent::new(SessionOptions {
-            model: Some("mock/mock-1".into()),
-            models_file: Some(provider.catalog_path()),
-            settings: Some(kiss_coding::Settings::default()),
-            session: SessionSource::InMemory,
-            no_context_files: true,
-            ..Default::default()
-        });
-        let cwd = directory.path().to_path_buf();
-        let updates: Arc<Mutex<Vec<SessionUpdate>>> = Default::default();
-        let sink = updates.clone();
+        let cwd = directory.path();
+        let script = MockScript {
+            turns: vec![
+                vec![MockTurn::ToolCall {
+                    id: "write-1".into(),
+                    name: "write".into(),
+                    arguments: json!({"path": "created.txt", "content": "from ACP\n"}),
+                }],
+                vec![MockTurn::Text("done".into())],
+            ],
+        };
+        let provider = MockProvider::start(cwd, script).await.unwrap();
+        let agent = agent(&provider, SessionSource::InMemory, cwd);
+        let mut editor = Editor::connect(agent).await;
 
-        Client
-            .v1()
-            .on_receive_notification(
-                async move |notification: SessionNotification, _connection| {
-                    sink.lock().unwrap().push(notification.update);
-                    Ok(())
-                },
-                agent_client_protocol::on_receive_notification!(),
-            )
-            .connect_with(agent, async move |connection| {
-                connection
-                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                    .block_task()
-                    .await?;
-                let created = connection
-                    .send_request(NewSessionRequest::new(&cwd))
-                    .block_task()
-                    .await?;
-                connection
-                    .send_request(PromptRequest::new(
-                        created.session_id,
-                        vec![ContentBlock::Text(TextContent::new("write a file"))],
-                    ))
-                    .block_task()
-                    .await?;
-
-                assert_eq!(
-                    std::fs::read_to_string(cwd.join("created.txt")).unwrap(),
-                    "from ACP\n"
-                );
-                let updates = updates.lock().unwrap();
-                assert!(updates.iter().any(|update| {
-                    matches!(update, SessionUpdate::ToolCall(call) if call.tool_call_id.0.as_ref() == "write-1")
-                }));
-                assert!(updates.iter().any(|update| {
-                    matches!(
-                        update,
-                        SessionUpdate::ToolCallUpdate(update)
-                            if update.fields.status == Some(ToolCallStatus::InProgress)
-                                && update.fields.locations.as_ref().is_some_and(|locations| locations.iter().any(|location| location.path == cwd.join("created.txt")))
-                    )
-                }));
-                assert!(updates.iter().any(|update| {
-                    matches!(
-                        update,
-                        SessionUpdate::ToolCallUpdate(update)
-                            if update.fields.status == Some(ToolCallStatus::Completed)
-                                && update.fields.content.as_ref().is_some_and(|content| content.iter().any(|item| matches!(item, ToolCallContent::Diff(_))))
-                    )
-                }));
-                assert!(updates.iter().any(|update| {
-                    matches!(
-                        update,
-                        SessionUpdate::UsageUpdate(usage)
-                            if usage.used > 0 && usage.size == 128_000
-                    )
-                }));
-                Ok(())
-            })
+        let session = editor.open(cwd).await;
+        editor
+            .ask("session/prompt", prompt(&session, "write a file"))
             .await
             .unwrap();
+        let file = cwd.join("created.txt");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "from ACP\n");
+        let about_call: Vec<&Value> = editor
+            .updates
+            .iter()
+            .filter(|update| update["toolCallId"] == "write-1")
+            .collect();
+        assert_eq!(about_call[0]["sessionUpdate"], "tool_call");
+        assert_eq!(about_call[0]["title"], "Write file");
+        assert!(about_call.iter().any(|update| {
+            update["status"] == "in_progress" && update["locations"] == json!([{ "path": file }])
+        }));
+        assert!(about_call.iter().any(|update| {
+            update["status"] == "completed"
+                && update["content"]
+                    .as_array()
+                    .is_some_and(|content| content.iter().any(|item| item["type"] == "diff"))
+        }));
+        assert!(editor.updates.iter().any(|update| {
+            update["sessionUpdate"] == "usage_update"
+                && update["used"].as_u64() > Some(0)
+                && update["size"] == 128_000
+        }));
     }
 
     #[test]
     #[ignore = "performance benchmark"]
     fn acp_translation() {
+        let (client, _lines) = Client::new();
         kiss_bench::measure(
             "acp_text_delta_translation",
             20,
             100_000,
             "one delta. No prior-delta copy",
             || {
-                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
-                    TextContent::new("delta"),
-                )))
+                let content = Content::Text { text: "delta" };
+                send_update(&client, "id", SessionUpdate::AgentMessageChunk { content });
             },
         );
     }

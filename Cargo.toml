@@ -43,7 +43,6 @@ catalog_package = "@earendil-works/pi-ai@1.11.0"
 [workspace.dependencies]
 anyhow = "1"
 arboard = { version = "3.7", features = ["wayland-data-control"] }
-agent-client-protocol = { version = "5.6.1", features = ["stdio"] }
 async-trait = "0.1"
 azure_core = { version = "1.1", default-features = false, features = ["reqwest", "tokio"] }
 azure_identity = { version = "1.0", default-features = false, features = ["tokio"] }

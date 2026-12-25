@@ -7,7 +7,8 @@
 //!     python3 ../cli/cases.py 200000 1 | kiss-oracle check-args
 //!
 //! `check-frontmatter COUNT SEED` compares the YAML reader for skills and prompt templates with the
-//! crate serde-saphyr on random headers.
+//! crate serde-saphyr on random headers. `check-acp COUNT SEED` compares how the ACP server reads
+//! lines and parameters with the crate agent-client-protocol.
 #![allow(dead_code)]
 
 /// The directory of the sources, so that the modules find their files as in kiss.
@@ -19,7 +20,13 @@ mod kiss {
 mod coding {
     pub mod frontmatter;
 }
+#[path = "../../../../crates/kiss/src/modes/acp"]
+mod acp {
+    pub mod schema;
+    pub mod wire;
+}
 mod clap_args;
+mod editor;
 mod files;
 mod headers;
 #[path = "../../../../crates/kiss/src/args/style.rs"]
@@ -38,16 +45,18 @@ fn main() {
     match argv.first().map(String::as_str) {
         Some("args") => print_args(),
         Some("check-args") => check_args(),
+        Some("bench-args") => bench_args(),
         Some("check-frontmatter") => {
             headers::check(argv[1].parse().unwrap(), argv[2].parse().unwrap())
         }
+        Some("check-acp") => editor::check(argv[1].parse().unwrap(), argv[2].parse().unwrap()),
         Some("walk") => files::walk(&argv[1]),
         Some("search") => files::search(&argv[1]),
         Some("query") => files::queries(),
         Some("bench") => files::bench(argv[1].parse().unwrap()),
         Some("walk-bench") => files::walk_bench(&argv[1]),
         _ => panic!(
-            "use: kiss-oracle args | check-args | check-frontmatter COUNT SEED | walk ROOT | search ROOT | query | bench COUNT | walk-bench ROOT"
+            "use: kiss-oracle args | check-args | bench-args | check-frontmatter COUNT SEED | check-acp COUNT SEED | walk ROOT | search ROOT | query | bench COUNT | walk-bench ROOT"
         ),
     }
 }
@@ -120,6 +129,22 @@ fn print_args() {
         out.extend_from_slice(answer(&case).as_bytes());
     }
     std::io::stdout().write_all(&out).unwrap();
+}
+
+/// The time that both parsers take for usual command lines.
+fn bench_args() {
+    for line in ["", "--version", "-p hello", "--model anthropic/claude --thinking high -c fix the tests"] {
+        let argv = || std::iter::once("kiss").chain(line.split_whitespace());
+        let time = |parse: &dyn Fn()| {
+            let rounds = 2_000;
+            let start = std::time::Instant::now();
+            (0..rounds).for_each(|_| parse());
+            start.elapsed().as_nanos() / rounds
+        };
+        let clap = time(&|| drop(std::hint::black_box(clap_args::Args::try_parse_cli(argv()))));
+        let kiss = time(&|| drop(std::hint::black_box(args::Args::try_parse_cli(argv()))));
+        println!("kiss {line}: clap {clap} ns, kiss {kiss} ns");
+    }
 }
 
 fn check_args() {
