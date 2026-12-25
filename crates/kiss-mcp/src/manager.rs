@@ -1,37 +1,32 @@
 //! Lazy MCP server lifecycle and metadata cache.
 
+use crate::client::{Client, Peer};
 use crate::config::{AuthMode, LoadedConfig, ServerEntry};
-use crate::oauth;
+use crate::error::{CallError, HandshakeError};
+use crate::handshake::Lifecycle;
+use crate::http::Endpoint;
+use crate::link;
+use crate::message::STATELESS_VERSION;
+use crate::oauth::SignIn;
+use crate::results::{CallToolResult, ResultKind};
+use crate::stdio::Server;
 use anyhow::{Context as _, Result, anyhow, bail};
-use rmcp::model::{
-    CallToolRequestParams, CallToolResponse, ClientConfig, GetPromptRequestParams, JsonObject,
-    ProtocolVersion, ReadResourceRequestParams,
-};
-use rmcp::service::{ClientInitializeError, RunningService};
-use rmcp::transport::auth::AuthClient;
-use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
-use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
-use rmcp::{ClientLifecycleMode, ClientServiceExt as _, RoleClient};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sha2::{Digest as _, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 const CACHE_VERSION: u32 = 1;
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
-/// The `protocol` value for the MCP revision without the `initialize` handshake.
-const STATELESS_PROTOCOL: &str = "2026-07-28";
 /// Bounds `server/discover` after a rejected `initialize`, so that a legacy
 /// server that ignores the request does not hold up the error.
 const DISCOVER_AFTER_REJECTION: Duration = Duration::from_secs(10);
-
-type Client = RunningService<RoleClient, ClientConfig>;
 
 /// The tools a list or search found. A server that could not answer is
 /// named in `unavailable` with the reason, so one broken server does not
@@ -70,6 +65,7 @@ pub struct CachedPrompt {
     pub name: String,
     pub title: Option<String>,
     pub description: Option<String>,
+    #[serde(default)]
     pub arguments: Value,
 }
 
@@ -182,7 +178,7 @@ impl Runtime {
         let Self::Connected { client, .. } = std::mem::replace(self, Self::Disconnected) else {
             unreachable!("the connection was checked while exclusively borrowed");
         };
-        let _ = client.cancel().await;
+        client.cancel().await;
         true
     }
 
@@ -398,12 +394,8 @@ impl McpManager {
         tool_name: &str,
         arguments: Value,
         cancel: &CancellationToken,
-    ) -> Result<rmcp::model::CallToolResult> {
-        let arguments = match arguments {
-            Value::Object(arguments) => arguments,
-            Value::Null => JsonObject::new(),
-            _ => bail!("MCP tool arguments must be a JSON object"),
-        };
+    ) -> Result<CallToolResult> {
+        let params = named_with_arguments("tool", tool_name, arguments)?;
         if let Some(server) = self.inner.config.config.mcp_servers.get(server_name)
             && !tool_is_enabled(server, tool_name)
         {
@@ -411,15 +403,14 @@ impl McpManager {
                 "MCP tool `{server_name}/{tool_name}` is turned off by this server's includeTools or excludeTools setting. Call a tool that `list` shows, or change that setting in the MCP configuration."
             )
         }
-        let params = CallToolRequestParams::new(tool_name.to_string()).with_arguments(arguments);
         match self
             .request(server_name, "MCP tool call", cancel, |peer| async move {
-                peer.call_tool_once(params).await
+                peer.call_tool(params).await
             })
             .await?
         {
-            CallToolResponse::Complete(result) => Ok(result),
-            CallToolResponse::InputRequired(_) => bail!(
+            (ResultKind::Call, result) => Ok(serde_json::from_value(result)?),
+            (ResultKind::InputRequired, _) => bail!(
                 "MCP tool `{server_name}/{tool_name}` asked KISS for more input (MCP 2026-07-28 elicitation, sampling, or roots), which KISS does not support. Call the tool with arguments that need no input, or use a client that supports input requests"
             ),
             _ => bail!(
@@ -438,19 +429,13 @@ impl McpManager {
                 server_name,
                 "MCP resource list",
                 cancel,
-                |peer| async move { peer.list_all_resources().await },
+                |peer| async move {
+                    peer.list("resources/list", "resources", ResultKind::Resources)
+                        .await
+                },
             )
             .await?;
-        let resources = listed
-            .into_iter()
-            .map(|resource| CachedResource {
-                server: server_name.to_string(),
-                uri: resource.uri,
-                name: resource.name,
-                description: resource.description,
-                mime_type: resource.mime_type,
-            })
-            .collect::<Vec<_>>();
+        let resources: Vec<CachedResource> = of_server(server_name, listed)?;
         self.update_cache(server_name, |cache| cache.resources = resources.clone())
             .await;
         Ok(resources)
@@ -462,16 +447,13 @@ impl McpManager {
         uri: &str,
         cancel: &CancellationToken,
     ) -> Result<Value> {
-        let params = ReadResourceRequestParams::new(uri);
-        let result = self
-            .request(
-                server_name,
-                "MCP resource read",
-                cancel,
-                |peer| async move { peer.read_resource(params).await },
-            )
-            .await?;
-        Ok(serde_json::to_value(result)?)
+        self.request(
+            server_name,
+            "MCP resource read",
+            cancel,
+            |peer| async move { peer.read_resource(uri).await },
+        )
+        .await
     }
 
     pub async fn list_prompts(
@@ -481,19 +463,11 @@ impl McpManager {
     ) -> Result<Vec<CachedPrompt>> {
         let listed = self
             .request(server_name, "MCP prompt list", cancel, |peer| async move {
-                peer.list_all_prompts().await
+                peer.list("prompts/list", "prompts", ResultKind::Prompts)
+                    .await
             })
             .await?;
-        let prompts = listed
-            .into_iter()
-            .map(|prompt| CachedPrompt {
-                server: server_name.to_string(),
-                name: prompt.name,
-                title: prompt.title,
-                description: prompt.description,
-                arguments: serde_json::to_value(prompt.arguments).unwrap_or(Value::Null),
-            })
-            .collect::<Vec<_>>();
+        let prompts: Vec<CachedPrompt> = of_server(server_name, listed)?;
         self.update_cache(server_name, |cache| cache.prompts = prompts.clone())
             .await;
         Ok(prompts)
@@ -506,21 +480,14 @@ impl McpManager {
         arguments: Value,
         cancel: &CancellationToken,
     ) -> Result<Value> {
-        let arguments = match arguments {
-            Value::Object(arguments) => arguments,
-            Value::Null => JsonObject::new(),
-            _ => bail!("MCP prompt arguments must be a JSON object"),
-        };
-        let params = GetPromptRequestParams::new(prompt_name).with_arguments(arguments);
-        let result = self
-            .request(
-                server_name,
-                "MCP prompt request",
-                cancel,
-                |peer| async move { peer.get_prompt(params).await },
-            )
-            .await?;
-        Ok(serde_json::to_value(result)?)
+        let params = named_with_arguments("prompt", prompt_name, arguments)?;
+        self.request(
+            server_name,
+            "MCP prompt request",
+            cancel,
+            |peer| async move { peer.get_prompt(params).await },
+        )
+        .await
     }
 
     pub async fn disconnect(&self, server_name: &str) -> Result<bool> {
@@ -542,21 +509,12 @@ impl McpManager {
     ) -> Result<Vec<CachedTool>> {
         let listed = self
             .request(server_name, "MCP tool list", cancel, |peer| async move {
-                peer.list_all_tools().await
+                peer.list("tools/list", "tools", ResultKind::Tools).await
             })
             .await?;
         let server = &self.inner.config.config.mcp_servers[server_name];
-        let tools = listed
-            .into_iter()
-            .filter(|tool| tool_is_enabled(server, tool.name.as_ref()))
-            .map(|tool| CachedTool {
-                server: server_name.to_string(),
-                name: tool.name.into_owned(),
-                title: tool.title,
-                description: tool.description.map(|value| value.into_owned()),
-                input_schema: Value::Object((*tool.input_schema).clone()),
-            })
-            .collect::<Vec<_>>();
+        let mut tools: Vec<CachedTool> = of_server(server_name, listed)?;
+        tools.retain(|tool| tool_is_enabled(server, &tool.name));
         self.update_cache(server_name, |cache| cache.tools = tools.clone())
             .await;
         Ok(tools)
@@ -564,23 +522,22 @@ impl McpManager {
 
     /// Send one request to a server: connect if needed, wait under the
     /// server's timeout and `cancel`, then restart its idle timer.
-    async fn request<T, E, F>(
+    async fn request<T, F>(
         &self,
         server_name: &str,
         label: &str,
         cancel: &CancellationToken,
-        call: impl FnOnce(rmcp::Peer<RoleClient>) -> F,
+        call: impl FnOnce(Peer) -> F,
     ) -> Result<T>
     where
-        F: std::future::Future<Output = std::result::Result<T, E>>,
-        E: std::error::Error + Send + Sync + 'static,
+        F: Future<Output = Result<T, CallError>>,
     {
+        let runtime = self.runtime(server_name)?;
         let server = &self.inner.config.config.mcp_servers[server_name];
         let hide_secrets = |error: anyhow::Error| anyhow!(redact(server, &format!("{error:#}")));
-        let runtime = self.runtime(server_name)?;
         // Hold the server's lock only to connect and to count the call, so
         // calls to one server run in parallel and status never waits on one.
-        let (peer, _in_flight) = {
+        let connect = async {
             let mut guard = runtime.lock().await;
             self.ensure_connected(server_name, &mut guard)
                 .await
@@ -588,10 +545,16 @@ impl McpManager {
             let Runtime::Connected { client, usage } = &*guard else {
                 bail!("MCP client is not connected");
             };
-            (
+            Ok((
                 client.peer().clone(),
                 InFlight::start(usage.clone(), self, server_name),
-            )
+            ))
+        };
+        // A server that never answers the handshake has no time limit, but it
+        // does not hold up a caller that stops.
+        let (peer, _in_flight) = tokio::select! {
+            _ = cancel.cancelled() => bail!("{label} cancelled"),
+            connected = connect => connected?,
         };
         wait_request(call(peer), self.timeout(server_name), cancel, label)
             .await
@@ -736,8 +699,8 @@ async fn connect(
     server: &ServerEntry,
     credential_path: Option<PathBuf>,
 ) -> Result<Client> {
-    if server.protocol.as_deref() == Some(STATELESS_PROTOCOL) {
-        return open(server_name, server, credential_path, stateless_lifecycle())
+    if server.protocol.as_deref() == Some(STATELESS_VERSION) {
+        return open(server_name, server, credential_path, Lifecycle::Discover)
             .await?
             .with_context(|| {
                 format!(
@@ -749,20 +712,17 @@ async fn connect(
         server_name,
         server,
         credential_path.clone(),
-        ClientLifecycleMode::Initialize,
+        Lifecycle::Initialize,
     )
     .await?
     {
         Ok(client) => return Ok(client),
-        Err(
-            error @ (ClientInitializeError::JsonRpcError(_)
-            | ClientInitializeError::UncorrelatedErrorResponse { .. }),
-        ) => error,
+        Err(error) if error.is_rejection() => error,
         Err(error) => return Err(error.into()),
     };
     let discovered = tokio::time::timeout(
         DISCOVER_AFTER_REJECTION,
-        open(server_name, server, credential_path, stateless_lifecycle()),
+        open(server_name, server, credential_path, Lifecycle::Discover),
     )
     .await;
     let discover_error = match discovered {
@@ -776,222 +736,87 @@ async fn connect(
     )
 }
 
-fn stateless_lifecycle() -> ClientLifecycleMode {
-    ClientLifecycleMode::Discover {
-        preferred_versions: vec![ProtocolVersion::V_2026_07_28],
-    }
-}
-
-/// Sends SIGTERM to a stdio server's process group once the server exited.
-/// rmcp only waits for a server that is gone, and helpers it started (a
-/// wrapper's server, a helper with pipes of its own) would keep running.
-#[cfg(unix)]
-#[derive(Debug)]
-struct EndGroupOnExit;
-
-#[cfg(unix)]
-impl process_wrap::tokio::CommandWrapper for EndGroupOnExit {
-    fn wrap_child(
-        &mut self,
-        child: Box<dyn process_wrap::tokio::ChildWrapper>,
-        _core: &process_wrap::tokio::CommandWrap,
-    ) -> std::io::Result<Box<dyn process_wrap::tokio::ChildWrapper>> {
-        Ok(Box::new(EndGroupOnExitChild(child)))
-    }
-}
-
-#[cfg(unix)]
-#[derive(Debug)]
-struct EndGroupOnExitChild(Box<dyn process_wrap::tokio::ChildWrapper>);
-
-#[cfg(unix)]
-impl process_wrap::tokio::ChildWrapper for EndGroupOnExitChild {
-    fn inner(&self) -> &dyn process_wrap::tokio::ChildWrapper {
-        self.0.as_ref()
-    }
-
-    fn inner_mut(&mut self) -> &mut dyn process_wrap::tokio::ChildWrapper {
-        self.0.as_mut()
-    }
-
-    fn into_inner(self: Box<Self>) -> Box<dyn process_wrap::tokio::ChildWrapper> {
-        self.0
-    }
-
-    fn wait(
-        &mut self,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<Output = std::io::Result<std::process::ExitStatus>> + Send + '_,
-        >,
-    > {
-        Box::pin(async {
-            let status = self.0.wait().await?;
-            // ESRCH when no helper is left.
-            let _ = self.0.signal(libc::SIGTERM);
-            Ok(status)
-        })
-    }
-}
-
 /// Start the server's transport and run `lifecycle` on it. The outer error is
 /// a transport that did not start; the inner one is a failed handshake.
 async fn open(
     server_name: &str,
     server: &ServerEntry,
     credential_path: Option<PathBuf>,
-    lifecycle: ClientLifecycleMode,
-) -> Result<Result<Client, ClientInitializeError>> {
-    // rmcp otherwise sends 2026-07-28 in `initialize`, which servers of both
-    // revisions answer with the stateless one.
-    let config =
-        ClientConfig::default().with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE);
-    if let Some(command) = &server.command {
-        let command = expand_env(command);
-        let cwd = server
-            .cwd
-            .as_deref()
-            .map(|value| kiss_ai::paths::expand_home(&expand_env(value)));
-        #[cfg(windows)]
-        let command = {
-            let path = server
-                .env
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
-                .map(|(_, value)| std::ffi::OsString::from(expand_env(value)))
-                .or_else(|| std::env::var_os("PATH"));
-            // Rust only supplies .exe automatically. Resolve .cmd launchers as well.
-            let search_cwd = std::path::absolute(cwd.as_deref().unwrap_or(Path::new(".")))?;
-            which::which_in(&command, path, search_cwd).unwrap_or_else(|_| PathBuf::from(command))
-        };
-        let mut process = Command::new(command);
-        process.args(server.args.iter().map(|value| expand_env(value)));
-        process.envs(
-            server
-                .env
-                .iter()
-                .map(|(key, value)| (key, expand_env(value))),
-        );
-        if let Some(cwd) = cwd {
-            process.current_dir(cwd);
-        }
-        // Its own process group (a job object on Windows), so the end of the
-        // server also ends its helpers and wrapped servers, even when it
-        // exited on its own.
-        let mut process = process_wrap::tokio::CommandWrap::from(process);
-        #[cfg(unix)]
-        process
-            .wrap(process_wrap::tokio::ProcessGroup::leader())
-            .wrap(EndGroupOnExit);
-        #[cfg(windows)]
-        process
-            .wrap(process_wrap::tokio::KillOnDrop)
-            .wrap(process_wrap::tokio::JobObject);
-        let transport = TokioChildProcess::new(process)
-            .with_context(|| format!("start MCP server `{server_name}`"))?;
-        return Ok(config.serve_with_lifecycle(transport, lifecycle).await);
+    lifecycle: Lifecycle,
+) -> Result<Result<Client, HandshakeError>> {
+    if server.command.is_some() {
+        let process =
+            Server::start(server).with_context(|| format!("start MCP server `{server_name}`"))?;
+        return Ok(process.connect(lifecycle).await);
     }
-
-    crate::ensure_tls_crypto_provider();
-    let url = expand_env(server.url.as_deref().context("MCP URL is missing")?);
-    let transport_config = http_transport_config(server, &url)?;
+    let mut endpoint = Endpoint::new(server)?;
     if server.auth_mode() == Some(AuthMode::OAuth) {
-        let oauth_config = server.oauth.clone().unwrap_or_default();
-        let mut manager =
-            oauth::new_manager(server_name, &url, &oauth_config, credential_path).await?;
-        if !manager.initialize_from_store().await? {
-            bail!(
-                "MCP server `{server_name}` needs OAuth login. Run `kiss mcp login {server_name}`"
-            )
-        }
-        let client = AuthClient::new(crate::http_client().clone(), manager);
-        let transport = StreamableHttpClientTransport::with_client(client, transport_config);
-        return Ok(config.serve_with_lifecycle(transport, lifecycle).await);
+        let oauth = server.oauth.clone().unwrap_or_default();
+        let login = SignIn::restore(server_name, endpoint.url(), &oauth, credential_path)
+            .await?
+            .with_context(|| {
+                format!(
+                    "MCP server `{server_name}` needs OAuth login. Run `kiss mcp login {server_name}`"
+                )
+            })?;
+        endpoint = endpoint.with_login(login);
     }
-
-    if let Some(provider) = server.auth_provider() {
-        let client = crate::provider_auth::ProviderTokenClient::new(provider);
-        let transport = StreamableHttpClientTransport::with_client(client, transport_config);
-        return Ok(config.serve_with_lifecycle(transport, lifecycle).await);
-    }
-
-    let transport =
-        StreamableHttpClientTransport::with_client(crate::http_client().clone(), transport_config);
-    Ok(config.serve_with_lifecycle(transport, lifecycle).await)
+    Ok(link::connect(endpoint, lifecycle).await)
 }
 
+/// Ask a server whether it wants a sign-in. The answer is the header in which
+/// it says so.
 pub async fn probe_oauth_challenge(server: &ServerEntry) -> Result<Option<String>> {
-    crate::ensure_tls_crypto_provider();
-    let url = expand_env(server.url.as_deref().context("MCP URL is missing")?);
-    let transport = StreamableHttpClientTransport::with_client(
-        crate::http_client().clone(),
-        http_transport_config(server, &url)?,
-    );
-    let lifecycle = if server.protocol.as_deref() == Some(STATELESS_PROTOCOL) {
-        stateless_lifecycle()
+    let lifecycle = if server.protocol.as_deref() == Some(STATELESS_VERSION) {
+        Lifecycle::Discover
     } else {
-        ClientLifecycleMode::Initialize
+        Lifecycle::Initialize
     };
-    let config =
-        ClientConfig::default().with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE);
-    match config.serve_with_lifecycle(transport, lifecycle).await {
+    match link::connect(Endpoint::new(server)?, lifecycle).await {
         Ok(client) => {
-            let _ = client.cancel().await;
+            client.cancel().await;
             Ok(None)
         }
         // The server answered without asking for a sign-in.
-        Err(
-            ClientInitializeError::JsonRpcError(_)
-            | ClientInitializeError::UncorrelatedErrorResponse { .. },
-        ) => Ok(None),
-        Err(error) => match error.auth_challenge() {
+        Err(error) if error.is_rejection() => Ok(None),
+        Err(error) => match error.challenge() {
             Some(challenge) => Ok(Some(challenge.to_string())),
             None => Err(error.into()),
         },
     }
 }
 
-fn http_transport_config(
-    server: &ServerEntry,
-    url: &str,
-) -> Result<StreamableHttpClientTransportConfig> {
-    let mut headers = HashMap::new();
-    for (name, value) in &server.headers {
-        headers.insert(
-            http::HeaderName::try_from(name)?,
-            http::HeaderValue::try_from(expand_env(value))?,
-        );
-    }
-    let mut config = StreamableHttpClientTransportConfig::with_uri(url)
-        .custom_headers(headers)
-        .reinit_on_expired_session(true);
-    if server.auth_mode() == Some(AuthMode::Bearer) {
-        let token = server
-            .bearer_token
-            .as_ref()
-            .map(|value| expand_env(value))
-            .or_else(|| {
-                server
-                    .bearer_token_env
-                    .as_ref()
-                    .and_then(|name| std::env::var(name).ok())
-            })
-            .context("MCP bearer token is not configured")?;
-        config = config.auth_header(token);
-    }
-    Ok(config)
+/// The items of a list as the cache keeps them.
+fn of_server<T: DeserializeOwned>(server_name: &str, listed: Vec<Value>) -> Result<Vec<T>> {
+    listed
+        .into_iter()
+        .map(|mut item| {
+            item["server"] = server_name.into();
+            Ok(serde_json::from_value(item)?)
+        })
+        .collect()
 }
 
-async fn wait_request<F, T, E>(
-    future: F,
+/// The parameters that name a tool or a prompt. `arguments` is an object, or
+/// `null` for none.
+fn named_with_arguments(what: &str, name: &str, arguments: Value) -> Result<Map<String, Value>> {
+    let arguments = match arguments {
+        Value::Null => Map::new().into(),
+        Value::Object(_) => arguments,
+        _ => bail!("MCP {what} arguments must be a JSON object"),
+    };
+    Ok(Map::from_iter([
+        ("name".to_string(), name.into()),
+        ("arguments".to_string(), arguments),
+    ]))
+}
+
+async fn wait_request<T>(
+    future: impl Future<Output = Result<T, CallError>>,
     timeout: Duration,
     cancel: &CancellationToken,
     label: &str,
-) -> Result<T>
-where
-    F: std::future::Future<Output = std::result::Result<T, E>>,
-    E: std::error::Error + Send + Sync + 'static,
-{
+) -> Result<T> {
     tokio::select! {
         _ = cancel.cancelled() => bail!("{label} cancelled"),
         result = tokio::time::timeout(timeout, future) => {
@@ -1042,7 +867,9 @@ fn redact(server: &ServerEntry, text: &str) -> String {
         })
 }
 
-fn expand_env(value: &str) -> String {
+/// `value` with each `${NAME}` replaced by that environment variable, or by
+/// nothing when it is not set.
+pub(crate) fn expand_env(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
     let mut rest = value;
     while let Some(start) = rest.find("${") {
@@ -1496,6 +1323,129 @@ done
         manager.disconnect_all().await;
     }
 
+    /// Runs `kill -0` in place of a system call, so that the test needs no `unsafe`.
+    #[cfg(unix)]
+    async fn ends_soon(pid: &str) -> bool {
+        for _ in 0..250 {
+            let status = tokio::process::Command::new("kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .await;
+            if !status.unwrap().success() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[tokio::test]
+    async fn a_stopped_call_and_a_late_answer_end_with_a_notice_to_the_server() {
+        let temp = tempfile::tempdir().unwrap();
+        // The fixture answers everything but the tool `hang`.
+        let script = r#"
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$1"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"stdio-test","version":"1.0.0"}}}\n' "$id"
+      ;;
+    *'"name":"hang"'*) ;;
+    *'"method":"tools/call"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"hi"}],"isError":false}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+        let log = temp.path().join("messages.log");
+        let log_arg = log.display().to_string().replace('\\', "/");
+        let server = ServerEntry {
+            request_timeout_ms: Some(400),
+            ..stdio_server(&temp, script, &[&log_arg])
+        };
+        let manager =
+            McpManager::with_paths(loaded(&temp, server), temp.path().join("cache.json"), None);
+        let call = async |tool: &str, cancel: &CancellationToken| match manager
+            .call_tool("demo", tool, Value::Null, cancel)
+            .await
+        {
+            Ok(result) => result.content[0].as_text().unwrap().text.clone(),
+            Err(error) => error.to_string(),
+        };
+        let never = CancellationToken::new();
+        assert_eq!(call("echo", &never).await, "hi");
+        let stop = CancellationToken::new();
+        let trigger = stop.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            trigger.cancel();
+        });
+        assert_eq!(call("hang", &stop).await, "MCP tool call cancelled");
+        let notice = r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2,"reason":"request abandoned by the caller"}}"#;
+        let told = async {
+            while !std::fs::read_to_string(&log).unwrap().contains(notice) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), told)
+            .await
+            .unwrap();
+        assert_eq!(
+            call("hang", &never).await,
+            "MCP tool call timed out after 400 ms: deadline has elapsed"
+        );
+        assert_eq!(call("echo", &never).await, "hi");
+        manager.disconnect_all().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_server_that_never_answers_does_not_hold_up_a_stopped_caller_and_is_killed() {
+        let temp = tempfile::tempdir().unwrap();
+        // Neither the server nor its helper ends when it is asked to.
+        let script = r#"trap '' TERM; (trap '' TERM; exec sleep 300) & echo "$$ $!" > "$1.new"; mv "$1.new" "$1"; while :; do sleep 300; done"#;
+        let pids = temp.path().join("pids");
+        let server = stdio_server(&temp, script, &[pids.to_str().unwrap()]);
+        let manager =
+            McpManager::with_paths(loaded(&temp, server), temp.path().join("cache.json"), None);
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let started = pids.clone();
+        tokio::spawn(async move {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            trigger.cancel();
+        });
+        let call = manager.call_tool("demo", "echo", Value::Null, &cancel);
+        let error = tokio::time::timeout(Duration::from_secs(5), call)
+            .await
+            .expect("the caller stops at once")
+            .unwrap_err();
+        assert_eq!(error.to_string(), "MCP tool call cancelled");
+        for pid in std::fs::read_to_string(&pids).unwrap().split_whitespace() {
+            assert!(ends_soon(pid).await, "process {pid} is still running");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_not_configured_is_an_error() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = McpManager::with_paths(
+            loaded(&temp, ServerEntry::default()),
+            temp.path().join("cache.json"),
+            None,
+        );
+        let cancel = CancellationToken::new();
+        let error = manager.describe_tool("other", "x", &cancel).await;
+        assert_eq!(
+            error.unwrap_err().to_string(),
+            "MCP server `other` is not configured"
+        );
+    }
+
     #[tokio::test]
     async fn stdio_fixture_lists_and_calls_a_tool() {
         let temp = tempfile::tempdir().unwrap();
@@ -1896,6 +1846,7 @@ done
     fn environment_and_home_expansion_are_explicit() {
         unsafe { std::env::set_var("KISS_MCP_TEST_VALUE", "value") };
         assert_eq!(expand_env("a-${KISS_MCP_TEST_VALUE}-b"), "a-value-b");
+        assert_eq!(expand_env("${KISS_MCP_TEST_MISSING}x${open"), "x${open");
         assert!(kiss_ai::paths::expand_home("~/work").ends_with("work"));
     }
 }

@@ -1,10 +1,10 @@
 //! One compact agent tool that proxies all configured MCP servers.
 
 use crate::manager::McpManager;
+use crate::results::ContentBlock as McpContent;
 use anyhow::{Context as _, Result, bail};
 use kiss_agent::tool::{AgentTool, ExecutionMode, ToolResult, ToolUpdateSink};
 use kiss_ai::ContentBlock as KissContent;
-use rmcp::model::ContentBlock as McpContent;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -222,16 +222,23 @@ fn convert_content(content: Vec<McpContent>) -> Result<Vec<KissContent>> {
                 audio.mime_type,
                 audio.data.len()
             ))),
-            McpContent::Resource(resource) => converted.push(KissContent::text(limit_text(
-                serde_json::to_string_pretty(&resource)?,
-            ))),
-            McpContent::ResourceLink(resource) => converted.push(KissContent::text(format!(
-                "MCP resource: {} ({})",
-                resource.name, resource.uri
-            ))),
-            other => converted.push(KissContent::text(limit_text(serde_json::to_string_pretty(
-                &other,
-            )?))),
+            McpContent::Resource(mut resource) => {
+                // The model reads this text, so show the number as the server
+                // wrote it, without the digits that `f32` adds.
+                if let Some(priority) = resource
+                    .get_mut("annotations")
+                    .and_then(|annotations| annotations.get_mut("priority"))
+                    && let Some(number) = priority.as_f64()
+                {
+                    *priority = serde_json::from_str(&format!("{:?}", number as f32))?;
+                }
+                converted.push(KissContent::text(limit_text(serde_json::to_string_pretty(
+                    &resource,
+                )?)));
+            }
+            McpContent::ResourceLink { uri, name } => {
+                converted.push(KissContent::text(format!("MCP resource: {name} ({uri})")));
+            }
         }
     }
     if converted.is_empty() {
@@ -254,6 +261,37 @@ mod tests {
         let limited = limit_text(text);
         assert!(limited.is_char_boundary(limited.len()));
         assert!(limited.contains("truncated"));
+    }
+
+    #[test]
+    fn blocks_become_text_and_images() {
+        let (_, result) = crate::results::read(json!({"content": [
+            {"type": "image", "data": "not an image", "mimeType": "image/x"},
+            {"type": "audio", "data": "AAAA", "mimeType": "audio/wav"},
+            {"type": "resource_link", "uri": "file:///a", "name": "a"},
+            {"type": "resource", "resource": {"text": "t", "uri": "x:y"}, "annotations": {"priority": 0.8}},
+        ]}));
+        let result: crate::CallToolResult = serde_json::from_value(result).unwrap();
+        let mut blocks = convert_content(result.content).unwrap();
+        assert!(matches!(
+            blocks.remove(0),
+            KissContent::Image { data, mime_type } if data == "not an image" && mime_type == "image/x"
+        ));
+        let texts: Vec<&str> = blocks
+            .iter()
+            .map(|block| match block {
+                KissContent::Text { text, .. } => text.as_str(),
+                other => panic!("expected a text, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "[MCP audio content: audio/wav; 4 base64 bytes]",
+                "MCP resource: a (file:///a)",
+                "{\n  \"resource\": {\n    \"uri\": \"x:y\",\n    \"text\": \"t\"\n  },\n  \"annotations\": {\n    \"priority\": 0.8\n  }\n}",
+            ]
+        );
     }
 
     #[test]
