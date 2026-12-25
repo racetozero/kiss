@@ -1847,15 +1847,6 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
         out.flush()?;
     }
 
-    // The first request reads the operating system's trusted root
-    // certificates, which takes about 100 ms on macOS. A startup message
-    // sends a request at once, so read them now. Otherwise read them when
-    // the user starts to type a prompt, so a session that sends no request
-    // stays small.
-    let mut certificates_requested = !args.messages.is_empty();
-    if certificates_requested {
-        kiss_ai::stream::preload_root_certificates();
-    }
     let startup_args = args.clone();
     let mut startup_task =
         tokio::spawn(async move { build_startup(&startup_args, true, sink).await });
@@ -1906,10 +1897,6 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
                             return Ok(0);
                         }
                     }
-                }
-                if !certificates_requested && draft_is_a_prompt(&provisional_editor) {
-                    certificates_requested = true;
-                    kiss_ai::stream::preload_root_certificates();
                 }
                 startup_dirty = true;
             }
@@ -2137,6 +2124,7 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
     let mut memory_release_at = Some(Instant::now() + IDLE_MEMORY_RELEASE_DELAY);
     let mut dirty = true;
     let mut next_render_at = Instant::now();
+    let mut connected = false;
     let (file_search_tx, mut file_search_rx) = mpsc::unbounded_channel::<FileSearchResult>();
     let mut file_search = FileSearchService::new(file_search_tx);
     file_search.warm(session.manager.lock().unwrap().cwd().to_path_buf());
@@ -2293,9 +2281,10 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
                         Flow::Quit => break 'main,
                     }
                 }
-                if !certificates_requested && draft_is_a_prompt(&app.editor) {
-                    certificates_requested = true;
-                    kiss_ai::stream::preload_root_certificates();
+                // A request will probably follow, so open its connection now.
+                if !connected && draft_is_a_prompt(&app.editor) {
+                    connected = true;
+                    kiss_ai::stream::open_connection(&session.model());
                 }
                 worked = true;
                 dirty = true;
@@ -8222,7 +8211,7 @@ async fn llama_request(
     url: &str,
     key: Option<&str>,
     path: &str,
-    method: reqwest::Method,
+    method: kiss_net::Method,
     body: Option<serde_json::Value>,
     cancel: &CancellationToken,
 ) -> Result<serde_json::Value> {
@@ -8266,7 +8255,7 @@ fn start_llama_list(app: &mut App, command_tx: &mpsc::UnboundedSender<CommandEve
             &url,
             key.as_deref(),
             "/models",
-            reqwest::Method::GET,
+            kiss_net::Method::GET,
             None,
             &cancel,
         )
@@ -8303,7 +8292,7 @@ fn start_llama_action(
             &url,
             key.as_deref(),
             &format!("/models/{action}"),
-            reqwest::Method::POST,
+            kiss_net::Method::POST,
             Some(serde_json::json!({ "model": model.id })),
             &cancel,
         )
@@ -9268,7 +9257,7 @@ async fn share_session_async(
         let gateway =
             std::env::var("RADIUS_GATEWAY").unwrap_or_else(|_| "https://radius.pi.dev".into());
         let mut url =
-            reqwest::Url::parse(&format!("{}/v1/artifacts", gateway.trim_end_matches('/')))?;
+            kiss_net::Url::parse(&format!("{}/v1/artifacts", gateway.trim_end_matches('/')))?;
         url.query_pairs_mut()
             .append_pair("visibility", "organization")
             .append_pair("title", "Kiss session");
@@ -9938,7 +9927,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_draft_for_the_model_requests_the_root_certificates() {
+    fn only_a_draft_for_the_model_opens_a_connection() {
         let mut editor = Editor::new(Theme::dark());
         for (text, expected) in [
             ("", false),

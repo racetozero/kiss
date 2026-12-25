@@ -1,0 +1,35 @@
+[package]
+name = "kiss-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "HTTP client of the kiss coding harness, over libcurl"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+bytes = "1"
+futures-core = "0.3"
+http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_urlencoded = "0.7"
+tokio = { version = "1", features = ["net", "time", "io-util"] }
+url.workspace = true
+webpki-root-certs.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+# macOS has libcurl, and `curl.rs` loads it with the first request. Other systems may have none or
+# an old one, so there it is a part of the program.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+curl-sys = { version = "0.4", features = ["static-curl", "static-ssl", "http2"] }
+
+[dev-dependencies]
+libc.workspace = true
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "io-util", "sync"] }

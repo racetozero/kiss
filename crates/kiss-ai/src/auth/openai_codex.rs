@@ -141,9 +141,9 @@ fn authorization_url(config: &OAuthConfig, state: &str, challenge: &str) -> Resu
 }
 
 async fn cancellable_send(
-    request: reqwest::RequestBuilder,
+    request: kiss_net::RequestBuilder,
     cancel: &CancellationToken,
-) -> Result<reqwest::Response> {
+) -> Result<kiss_net::Response> {
     tokio::select! {
         response = request.send() => Ok(response?),
         _ = cancel.cancelled() => anyhow::bail!("login cancelled"),
@@ -192,7 +192,7 @@ fn credential_from_token(token: TokenResponse, client_id: Option<&str>) -> Resul
 }
 
 async fn read_token_response(
-    response: reqwest::Response,
+    response: kiss_net::Response,
     operation: &str,
 ) -> Result<TokenResponse> {
     let status = response.status();

@@ -80,7 +80,7 @@ pub struct DeviceAuthorization {
 
 #[derive(Debug)]
 struct OAuthResponseError {
-    status: reqwest::StatusCode,
+    status: kiss_net::StatusCode,
     code: Option<String>,
     detail: String,
 }
@@ -107,8 +107,8 @@ async fn token_request(
             .post(config.endpoint("/v1/oauth/token"))
             .header("accept", "application/json")
             .form(fields)
-            .send() => response.map_err(|error| OAuthResponseError { status: reqwest::StatusCode::INTERNAL_SERVER_ERROR, code: None, detail: error.to_string() })?,
-        _ = cancel.cancelled() => return Err(OAuthResponseError { status: reqwest::StatusCode::REQUEST_TIMEOUT, code: None, detail: "login cancelled".into() }),
+            .send() => response.map_err(|error| OAuthResponseError { status: kiss_net::StatusCode::INTERNAL_SERVER_ERROR, code: None, detail: error.to_string() })?,
+        _ = cancel.cancelled() => return Err(OAuthResponseError { status: kiss_net::StatusCode::REQUEST_TIMEOUT, code: None, detail: "login cancelled".into() }),
     };
     let status = response.status();
     let body = response.json::<Value>().await.unwrap_or_default();

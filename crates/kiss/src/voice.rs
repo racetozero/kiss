@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
 use futures::{SinkExt, StreamExt};
+use kiss_net::{HeaderValue, StatusCode};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -10,7 +11,10 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdout};
 use tokio::sync::mpsc;
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, http::HeaderValue};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::{
+    Message, client::IntoClientRequest, handshake::derive_accept_key, protocol::Role,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -363,13 +367,7 @@ fn finish_message(backend: Backend) -> Message {
     }
 }
 
-async fn connect(
-    backend: Backend,
-    language: &str,
-) -> Result<
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
-> {
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+async fn connect(backend: Backend, language: &str) -> Result<WebSocketStream<kiss_net::Upgraded>> {
     let url = match backend {
         Backend::Deepgram => {
             let mut url = url::Url::parse("wss://api.deepgram.com/v1/listen")?;
@@ -403,7 +401,7 @@ async fn connect(
         Backend::Local => unreachable!(),
     };
     let key = std::env::var(backend.key().unwrap())?;
-    let mut request = url.into_client_request()?;
+    let mut request = url.as_str().into_client_request()?;
     let (header, value) = match backend {
         Backend::Deepgram => ("Authorization", format!("Token {key}")),
         Backend::Elevenlabs => ("xi-api-key", key),
@@ -412,35 +410,26 @@ async fn connect(
     request
         .headers_mut()
         .insert(header, HeaderValue::from_str(&value)?);
-    // Trust the same root certificates as provider requests: the operating
-    // system's, or the bundled ones when the system has none.
-    let mut roots = rustls::RootCertStore::empty();
-    roots.add_parsable_certificates(
-        kiss_ai::stream::root_certificates()
-            .certificates
-            .iter()
-            .cloned(),
-    );
-    let tls = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::aws_lc_rs::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()?
-    .with_root_certificates(roots)
-    .with_no_client_auth();
-    let (socket, _) = tokio::time::timeout(
-        Duration::from_secs(10),
-        tokio_tungstenite::connect_async_tls_with_config(
-            request,
-            None,
-            false,
-            Some(tokio_tungstenite::Connector::Rustls(std::sync::Arc::new(
-                tls,
-            ))),
-        ),
-    )
-    .await
-    .context("speech service connection timed out")??;
-    Ok(socket)
+    let accept = derive_accept_key(request.headers()["sec-websocket-key"].as_bytes());
+    // The connection takes the proxy and the root certificates of every other request.
+    let connect = async {
+        let response = kiss_ai::stream::http_client()
+            .get(url.replacen("wss", "https", 1))
+            .headers(request.headers().clone())
+            .send()
+            .await?;
+        if response.status() != StatusCode::SWITCHING_PROTOCOLS {
+            bail!("HTTP error: {}", response.status());
+        }
+        if response.headers().get("sec-websocket-accept") != Some(&HeaderValue::from_str(&accept)?)
+        {
+            bail!("the speech service did not accept the WebSocket key");
+        }
+        Ok(WebSocketStream::from_raw_socket(response.upgrade().await?, Role::Client, None).await)
+    };
+    tokio::time::timeout(Duration::from_secs(10), connect)
+        .await
+        .context("speech service connection timed out")?
 }
 
 fn microphone() -> Result<(Child, ChildStdout)> {

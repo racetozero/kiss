@@ -7,6 +7,7 @@ members = [
   "crates/kiss-agent",
   "crates/kiss-coding",
   "crates/kiss-mcp",
+  "crates/kiss-net",
   "crates/kiss-sdk",
   "crates/kiss-tui",
   "crates/kiss-webmcp",
@@ -76,6 +77,7 @@ kiss-ai = { package = "kiss-agent-ai", path = "crates/kiss-ai", version = "0.0.5
 kiss-bench = { path = "crates/kiss-bench", version = "0.0.51" }
 kiss-coding = { path = "crates/kiss-coding", version = "0.0.51" }
 kiss-mcp = { path = "crates/kiss-mcp", version = "0.0.51" }
+kiss-net = { path = "crates/kiss-net", version = "0.0.51" }
 kiss-sdk = { package = "kiss-agent-sdk", path = "crates/kiss-sdk", version = "0.0.51" }
 kiss-tui = { path = "crates/kiss-tui" }
 kiss-workflow = { path = "crates/kiss-workflow", version = "0.0.51" }
@@ -114,7 +116,6 @@ rmcp = { version = "3.12.1", default-features = false, features = [
 ] }
 rpassword = "7"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
-rustls-native-certs = "0.8"
 webpki-root-certs = "1"
 semver = { version = "1", features = ["serde"] }
 serde = { version = "1", features = ["derive"] }

@@ -904,7 +904,7 @@ async fn open(
                 "MCP server `{server_name}` needs OAuth login. Run `kiss mcp login {server_name}`"
             )
         }
-        let client = AuthClient::new(kiss_ai::stream::http_client().clone(), manager);
+        let client = AuthClient::new(crate::http_client().clone(), manager);
         let transport = StreamableHttpClientTransport::with_client(client, transport_config);
         return Ok(config.serve_with_lifecycle(transport, lifecycle).await);
     }
@@ -915,10 +915,8 @@ async fn open(
         return Ok(config.serve_with_lifecycle(transport, lifecycle).await);
     }
 
-    let transport = StreamableHttpClientTransport::with_client(
-        kiss_ai::stream::http_client().clone(),
-        transport_config,
-    );
+    let transport =
+        StreamableHttpClientTransport::with_client(crate::http_client().clone(), transport_config);
     Ok(config.serve_with_lifecycle(transport, lifecycle).await)
 }
 
@@ -926,7 +924,7 @@ pub async fn probe_oauth_challenge(server: &ServerEntry) -> Result<Option<String
     crate::ensure_tls_crypto_provider();
     let url = expand_env(server.url.as_deref().context("MCP URL is missing")?);
     let transport = StreamableHttpClientTransport::with_client(
-        kiss_ai::stream::http_client().clone(),
+        crate::http_client().clone(),
         http_transport_config(server, &url)?,
     );
     let lifecycle = if server.protocol.as_deref() == Some(STATELESS_PROTOCOL) {

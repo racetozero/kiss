@@ -85,7 +85,7 @@ fn update_command_argv(template: &[String], latest: &Version) -> Vec<String> {
 }
 
 async fn run_custom_update(template: &[String], output: CommandOutput) -> Result<String> {
-    let client = http_client()?;
+    let client = http_client();
     let current = current_version()?;
     let latest = fetch_latest_version(&client).await?;
     if latest <= current {
@@ -134,7 +134,7 @@ async fn run_custom_update(template: &[String], output: CommandOutput) -> Result
 }
 
 async fn run_release_update() -> Result<String> {
-    let client = http_client()?;
+    let client = http_client();
     let current = current_version()?;
     let latest = fetch_latest_version(&client).await?;
 
@@ -196,26 +196,14 @@ fn parse_release_tag(tag: &str) -> Result<Version> {
         .with_context(|| format!("latest GitHub release has invalid tag `{tag}`"))
 }
 
-fn http_client() -> Result<reqwest::Client> {
-    ensure_tls_crypto_provider()?;
-    kiss_ai::stream::http_client_builder()
+fn http_client() -> kiss_net::Client {
+    kiss_net::Client::builder()
         .timeout(StdDuration::from_secs(10))
         .user_agent(concat!("kiss/", env!("CARGO_PKG_VERSION")))
         .build()
-        .context("build the GitHub update client")
 }
 
-fn ensure_tls_crypto_provider() -> Result<()> {
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    }
-    if rustls::crypto::CryptoProvider::get_default().is_none() {
-        anyhow::bail!("install the Rustls crypto provider");
-    }
-    Ok(())
-}
-
-async fn fetch_latest_version(client: &reqwest::Client) -> Result<Version> {
+async fn fetch_latest_version(client: &kiss_net::Client) -> Result<Version> {
     let release = client
         .get(GITHUB_LATEST_RELEASE_URL)
         .header("Accept", "application/vnd.github+json")
@@ -232,7 +220,7 @@ async fn fetch_latest_version(client: &reqwest::Client) -> Result<Version> {
 }
 
 async fn download_installer(
-    client: &reqwest::Client,
+    client: &kiss_net::Client,
     version: &Version,
 ) -> Result<tempfile::TempPath> {
     let url = installer_url(version);
@@ -382,7 +370,7 @@ fn newer_cached_version(cache: Option<&VersionCache>, current: &Version) -> Opti
 }
 
 async fn refresh_cache(path: &Path) -> Result<()> {
-    let client = http_client()?;
+    let client = http_client();
     let latest_version = fetch_latest_version(&client).await?;
     let cache = VersionCache {
         latest_version,
@@ -433,12 +421,6 @@ mod tests {
     async fn debug_update_stops_before_network_or_replacement() {
         let error = run(CommandOutput::Captured).await.unwrap_err();
         assert!(error.to_string().contains("not available in debug builds"));
-    }
-
-    #[test]
-    fn builds_the_update_http_client() {
-        http_client().unwrap();
-        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
     }
 
     #[test]

@@ -1236,6 +1236,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "curl-sys"
+version = "0.4.91+curl-8.22.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd39579123e45bf762716bb893d43886ed1cabe6289455be29a4f1d4e37afb06"
+dependencies = [
+ "cc",
+ "libc",
+ "libnghttp2-sys",
+ "libz-sys",
+ "openssl-sys",
+ "pkg-config",
+ "vcpkg",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "darling"
 version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2512,14 +2528,13 @@ dependencies = [
  "kiss-bench",
  "kiss-coding",
  "kiss-mcp",
+ "kiss-net",
  "kiss-tui",
  "kiss-webmcp",
  "libc",
  "lz4_flex",
  "mimalloc",
- "reqwest",
  "rpassword",
- "rustls",
  "self-replace",
  "semver",
  "serde",
@@ -2577,15 +2592,14 @@ dependencies = [
  "jiff 1.1.0",
  "js-sys",
  "kiss-bench",
+ "kiss-net",
  "memchr",
  "prost",
  "prost-types",
  "rand 0.9.5",
  "rcgen",
  "regex",
- "reqwest",
  "rustls",
- "rustls-native-certs",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -2597,7 +2611,6 @@ dependencies = [
  "tokio-util",
  "url",
  "uuid",
- "webpki-root-certs",
  "xxhash-rust",
 ]
 
@@ -2645,10 +2658,10 @@ dependencies = [
  "kiss-agent",
  "kiss-agent-ai",
  "kiss-bench",
+ "kiss-net",
  "kiss-workflow",
  "rand 0.9.5",
  "regex",
- "reqwest",
  "serde",
  "serde-saphyr",
  "serde_json",
@@ -2687,6 +2700,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "kiss-net"
+version = "0.0.51"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "curl-sys",
+ "futures-core",
+ "http",
+ "libc",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "tokio",
+ "url",
+ "webpki-root-certs",
+]
+
+[[package]]
 name = "kiss-tui"
 version = "0.0.51"
 dependencies = [
@@ -2716,7 +2747,7 @@ dependencies = [
  "futures",
  "kiss-agent",
  "kiss-agent-ai",
- "reqwest",
+ "kiss-net",
  "serde",
  "serde_json",
  "tokio",
@@ -2760,12 +2791,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "libnghttp2-sys"
+version = "0.1.13+1.68.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "492e00167f1418c15648144f42bbfc63099806ecee9bf8d09a6353d6b4856b3c"
+dependencies = [
+ "cc",
+ "libc",
+]
+
+[[package]]
 name = "libredox"
 version = "0.1.25"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61ff90caf6077a803a240f62fdbe88645a890bbca49ef8174c3cb0404362171d"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "libz-sys"
+version = "1.1.33"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
+dependencies = [
+ "cc",
+ "libc",
+ "pkg-config",
+ "vcpkg",
 ]
 
 [[package]]
@@ -3162,6 +3215,28 @@ name = "openssl-probe"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
+
+[[package]]
+name = "openssl-src"
+version = "400.1.0+4.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beb32669a3bd9a4c093f25e7a91a39e6ccc8cf66f60e5acc3c6e1dbd5140ee0e"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "openssl-sys"
+version = "0.9.119"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22848cd05d6e4ca75458b03a9723dfec6c9d8827032e53a0d1dc32f2a6e06608"
+dependencies = [
+ "cc",
+ "libc",
+ "openssl-src",
+ "pkg-config",
+ "vcpkg",
+]
 
 [[package]]
 name = "option-ext"
@@ -4825,6 +4900,12 @@ dependencies = [
  "outref",
  "vsimd",
 ]
+
+[[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version_check"

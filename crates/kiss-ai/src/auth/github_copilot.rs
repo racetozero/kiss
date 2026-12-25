@@ -51,7 +51,7 @@ async fn post_form(
     url: &str,
     fields: &[(&str, &str)],
     cancel: &CancellationToken,
-) -> Result<(reqwest::StatusCode, Value)> {
+) -> Result<(kiss_net::StatusCode, Value)> {
     let response = tokio::select! {
         response = crate::stream::http_client()
             .post(url)
@@ -228,7 +228,7 @@ fn parse_model_catalog(
     Ok((available, policies))
 }
 
-fn copilot_request_headers(request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+fn copilot_request_headers(request: kiss_net::RequestBuilder) -> kiss_net::RequestBuilder {
     request
         .header("accept", "application/json")
         .header("user-agent", "GitHubCopilotChat/0.35.0")
@@ -303,7 +303,7 @@ async fn enable_account_model(
             ).send() => response?,
             _ = cancel.cancelled() => anyhow::bail!("login cancelled"),
         };
-        if response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS {
+        if response.status() != kiss_net::StatusCode::TOO_MANY_REQUESTS {
             return Ok(Some(response.status().is_success()));
         }
         if retry == 2 {

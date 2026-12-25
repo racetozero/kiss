@@ -39,7 +39,7 @@ async fn post_form(
     url: &str,
     fields: &[(&str, &str)],
     cancel: &CancellationToken,
-) -> Result<(reqwest::StatusCode, Value)> {
+) -> Result<(kiss_net::StatusCode, Value)> {
     let response = tokio::select! {
         response = crate::stream::http_client().post(url).header("accept", "application/json").form(fields).send() => response?,
         _ = cancel.cancelled() => anyhow::bail!("login cancelled"),

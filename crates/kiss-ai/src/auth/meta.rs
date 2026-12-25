@@ -36,7 +36,7 @@ pub struct DeviceAuthorization {
     pub expires_in: Duration,
 }
 
-async fn response_json(response: reqwest::Response) -> (reqwest::StatusCode, Value) {
+async fn response_json(response: kiss_net::Response) -> (kiss_net::StatusCode, Value) {
     let status = response.status();
     let body = response.json().await.unwrap_or(Value::Null);
     (status, body)

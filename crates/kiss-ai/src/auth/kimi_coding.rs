@@ -43,7 +43,7 @@ async fn post_form(
     url: &str,
     fields: &[(&str, &str)],
     cancel: &CancellationToken,
-) -> Result<(reqwest::StatusCode, Value)> {
+) -> Result<(kiss_net::StatusCode, Value)> {
     let response = tokio::select! {
         response = crate::stream::http_client().post(url).header("accept", "application/json").form(fields).send() => response?,
         _ = cancel.cancelled() => anyhow::bail!("login cancelled"),
@@ -170,13 +170,13 @@ pub async fn refresh(
         if status.is_success() {
             return credential(&body);
         }
-        if status == reqwest::StatusCode::UNAUTHORIZED
-            || status == reqwest::StatusCode::FORBIDDEN
+        if status == kiss_net::StatusCode::UNAUTHORIZED
+            || status == kiss_net::StatusCode::FORBIDDEN
             || body["error"] == "invalid_grant"
         {
             anyhow::bail!("Kimi Code token refresh is unauthorized");
         }
-        if status != reqwest::StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
+        if status != kiss_net::StatusCode::TOO_MANY_REQUESTS && !status.is_server_error() {
             anyhow::bail!("Kimi Code token refresh failed (HTTP {status})");
         }
     }

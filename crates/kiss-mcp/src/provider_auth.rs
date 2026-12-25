@@ -24,7 +24,7 @@ pub(crate) struct ProviderTokenClient {
 impl ProviderTokenClient {
     pub(crate) fn new(provider: &str) -> Self {
         Self {
-            inner: kiss_ai::stream::http_client().clone(),
+            inner: crate::http_client().clone(),
             provider: provider.into(),
         }
     }

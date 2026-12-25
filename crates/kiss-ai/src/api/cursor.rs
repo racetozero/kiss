@@ -280,7 +280,7 @@ async fn run(
                 .map(|bytes| (Ok::<_, std::io::Error>(wire::frame_bytes(&bytes)), receiver))
         });
         let request = cursor_request(&format!("{base_url}{RUN_PATH}"), token, true, transport)
-            .body(reqwest::Body::wrap_stream(body_stream));
+            .body(kiss_net::Body::wrap_stream(body_stream));
         (request, Either::Right(std::future::pending::<Result<()>>()))
     };
     tokio::pin!(uploads);
@@ -737,17 +737,17 @@ fn cursor_request(
     token: &str,
     streaming: bool,
     transport: CursorTransport,
-) -> reqwest::RequestBuilder {
-    static HTTP1: OnceLock<reqwest::Client> = OnceLock::new();
-    static NEGOTIATED: OnceLock<reqwest::Client> = OnceLock::new();
+) -> kiss_net::RequestBuilder {
+    static HTTP1: OnceLock<kiss_net::Client> = OnceLock::new();
+    static NEGOTIATED: OnceLock<kiss_net::Client> = OnceLock::new();
     let slot = if transport == CursorTransport::Http1 {
         &HTTP1
     } else {
         &NEGOTIATED
     };
     let client = slot.get_or_init(|| {
-        let builder = crate::stream::http_client_builder()
-            .redirect(reqwest::redirect::Policy::none())
+        let builder = kiss_net::Client::builder()
+            .redirects(0)
             .connect_timeout(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(90));
         let builder = if transport == CursorTransport::Http1 {
@@ -755,7 +755,7 @@ fn cursor_request(
         } else {
             builder
         };
-        builder.build().expect("Cursor HTTP client")
+        builder.build()
     });
     let request = client.post(url);
     // Hyper rejects an H1 connection before sending an H2-only request.

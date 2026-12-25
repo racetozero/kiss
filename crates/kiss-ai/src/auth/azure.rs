@@ -3,7 +3,7 @@
 use crate::ResolvedCredential;
 use anyhow::Result;
 use azure_core::credentials::{AccessToken, TokenCredential};
-use azure_core::http::{ClientMethodOptions, ClientOptions, Transport};
+use azure_core::http::{ClientMethodOptions, ClientOptions};
 use azure_core::time::{self, OffsetDateTime};
 use azure_identity::{
     AzureCliCredential, ClientAssertion, ClientAssertionCredential,
@@ -112,9 +112,6 @@ async fn request_token() -> Result<AccessToken> {
     // Azure requests use the KISS client, which trusts only the operating
     // system's root certificates, as all other provider requests do.
     let client_options = || ClientOptions {
-        transport: Some(Transport::new(Arc::new(
-            crate::stream::http_client().clone(),
-        ))),
         ..ClientOptions::default()
     };
     let mut failures = Vec::new();

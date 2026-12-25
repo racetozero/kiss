@@ -328,13 +328,9 @@ impl DecisionClient {
     }
 }
 
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        kiss_ai::stream::http_client_builder()
-            .build()
-            .expect("reqwest client")
-    })
+fn http_client() -> &'static kiss_net::Client {
+    static CLIENT: OnceLock<kiss_net::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| kiss_net::Client::builder().build())
 }
 
 fn collect_interactions(messages: &[AgentMessage], pinned_start: usize) -> Vec<Interaction> {

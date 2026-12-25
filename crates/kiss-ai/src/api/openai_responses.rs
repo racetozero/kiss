@@ -26,7 +26,7 @@ const WEBSOCKET_IDLE_TTL: Duration = Duration::from_secs(5 * 60);
 // requests open a new socket after 45 minutes, so long responses can finish.
 const WEBSOCKET_MAX_AGE: Duration = Duration::from_secs(45 * 60);
 
-type ResponsesSocket = WebSocketStream<reqwest::Upgraded>;
+type ResponsesSocket = WebSocketStream<kiss_net::Upgraded>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResponsesProvider {
@@ -509,14 +509,13 @@ async fn connect_websocket(
         "http"
     })
     .map_err(|_| WebSocketFailure::protocol("cannot make Responses HTTP upgrade URL"))?;
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    static CLIENT: OnceLock<kiss_net::Client> = OnceLock::new();
     let client = CLIENT.get_or_init(|| {
-        crate::stream::http_client_builder()
+        kiss_net::Client::builder()
             .http1_only()
-            .redirect(reqwest::redirect::Policy::none())
+            .redirects(0)
             .connect_timeout(WEBSOCKET_CONNECT_TIMEOUT)
             .build()
-            .expect("Responses WebSocket HTTP client")
     });
     let connect = async {
         let response = client

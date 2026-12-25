@@ -47,7 +47,7 @@ pub(crate) fn with_causes(error: &(dyn std::error::Error + 'static)) -> String {
 /// Read a failed HTTP response into `HTTP <status>: <body>`. A 429 also
 /// carries the provider's reset hint as ` (retry-after: Ns)` so account
 /// failover can record when the rate-limited account becomes usable again.
-pub(crate) async fn http_error(response: reqwest::Response) -> String {
+pub(crate) async fn http_error(response: kiss_net::Response) -> String {
     let status = response.status();
     let hint = (status.as_u16() == 429)
         .then(|| retry_after_seconds(response.headers()))
@@ -78,7 +78,7 @@ pub fn mentions_status(error: &str, code: u16) -> bool {
         || compact.contains(&format!("\"code\":{code}"))
 }
 
-fn retry_after_seconds(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+fn retry_after_seconds(headers: &kiss_net::HeaderMap) -> Option<u64> {
     let header = |name: &str| {
         headers
             .get(name)
@@ -592,11 +592,11 @@ pub fn provider_base_url(model: &Model, api_key: &str) -> String {
 }
 
 pub fn apply_provider_headers(
-    mut request: reqwest::RequestBuilder,
+    mut request: kiss_net::RequestBuilder,
     model: &Model,
     context: &Context,
     options: &crate::StreamOptions,
-) -> reqwest::RequestBuilder {
+) -> kiss_net::RequestBuilder {
     if let Some(session_id) = options.session_id.as_deref() {
         if matches!(model.provider.as_str(), "opencode" | "opencode-go") {
             request = request.header("x-opencode-session", session_id);
@@ -685,7 +685,7 @@ mod provider_header_tests {
 
     #[test]
     fn rate_limit_reset_headers_become_retry_hints() {
-        let mut headers = reqwest::header::HeaderMap::new();
+        let mut headers = kiss_net::HeaderMap::new();
         assert_eq!(retry_after_seconds(&headers), None);
         headers.insert("retry-after", "42".parse().unwrap());
         assert_eq!(retry_after_seconds(&headers), Some(42));

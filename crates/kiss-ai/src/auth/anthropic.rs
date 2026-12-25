@@ -129,9 +129,9 @@ fn parse_authorization_input(input: &str) -> Result<(String, Option<String>)> {
 }
 
 async fn cancellable_send(
-    request: reqwest::RequestBuilder,
+    request: kiss_net::RequestBuilder,
     cancel: &CancellationToken,
-) -> Result<reqwest::Response> {
+) -> Result<kiss_net::Response> {
     tokio::select! {
         response = request.send() => Ok(response?),
         _ = cancel.cancelled() => anyhow::bail!("login cancelled"),
@@ -429,7 +429,7 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), kiss_net::StatusCode::BAD_REQUEST);
         let error = tokio::time::timeout(Duration::from_secs(2), login)
             .await
             .unwrap()

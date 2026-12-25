@@ -91,7 +91,7 @@ pub async fn login_browser(
                 continue;
             }
         };
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
+        if response.status() == kiss_net::StatusCode::NOT_FOUND {
             failures = 0;
             continue;
         }

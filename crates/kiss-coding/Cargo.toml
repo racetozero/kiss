@@ -23,11 +23,11 @@ grep-searcher.workspace = true
 ignore.workspace = true
 jsonschema.workspace = true
 kiss-agent.workspace = true
+kiss-net.workspace = true
 kiss-ai = { workspace = true, features = ["native"] }
 kiss-workflow.workspace = true
 rand.workspace = true
 regex.workspace = true
-reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 serde-saphyr.workspace = true

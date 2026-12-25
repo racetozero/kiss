@@ -144,7 +144,7 @@ pub async fn stream(model: &Model, context: &Context, options: &StreamOptions, s
     // when the endpoint cannot use threads.
     if let (Some(session), Some(Ok(rejected))) = (thread_session, &response)
         && thread.is_some()
-        && rejected.status() == reqwest::StatusCode::BAD_REQUEST
+        && rejected.status() == kiss_net::StatusCode::BAD_REQUEST
     {
         let Some(Ok(rejected)) = response.take() else {
             unreachable!("the response was checked above");
@@ -877,7 +877,6 @@ mod tests {
     #[tokio::test]
     async fn federated_token_uses_bearer_auth_and_the_oauth_beta() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        crate::stream::ensure_tls_crypto_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -921,7 +920,6 @@ mod tests {
     #[tokio::test]
     async fn message_threads_continue_and_resend_a_rejected_continue_as_a_new_thread() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        crate::stream::ensure_tls_crypto_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let reply = |id: &str| {

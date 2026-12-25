@@ -176,7 +176,6 @@ mod tests {
 
     #[tokio::test]
     async fn exchange_posts_the_identity_token_and_reads_the_access_token() {
-        crate::stream::ensure_tls_crypto_provider();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {

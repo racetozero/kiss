@@ -27,3 +27,12 @@ fn ensure_tls_crypto_provider() {
         }
     });
 }
+
+/// The HTTP client that `rmcp` drives.
+pub(crate) fn http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        ensure_tls_crypto_provider();
+        reqwest::Client::new()
+    })
+}

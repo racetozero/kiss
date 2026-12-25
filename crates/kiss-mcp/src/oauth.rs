@@ -303,7 +303,7 @@ async fn base_manager(
 /// Fetch a configured RFC 8414 or OpenID Connect metadata document. It is
 /// trusted as configured, so its issuer is not compared with the server URL.
 async fn fetch_metadata(server_name: &str, url: &str) -> Result<AuthorizationMetadata> {
-    let response = kiss_ai::stream::http_client()
+    let response = crate::http_client()
         .get(url)
         .header("accept", "application/json")
         .timeout(std::time::Duration::from_secs(15))
