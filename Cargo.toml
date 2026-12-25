@@ -71,7 +71,6 @@ http = "1"
 ignore = "0.4"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
-jsonschema = { version = "0.64", default-features = false }
 kiss-agent = { path = "crates/kiss-agent", version = "0.0.51" }
 kiss-ai = { package = "kiss-agent-ai", path = "crates/kiss-ai", version = "0.0.51", default-features = false }
 kiss-bench = { path = "crates/kiss-bench", version = "0.0.51" }

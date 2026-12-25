@@ -3,6 +3,7 @@
 use crate::child_turn;
 use crate::session_runner::AgentSession;
 use crate::subagents::ForkTurns;
+use kiss_schema::Validator;
 use kiss_workflow::{AgentId, AgentOutcome, AgentRequest, AgentRunner};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -142,14 +143,14 @@ fn parse_structured(text: &str, schema: &Value) -> Result<Value, String> {
     let candidate = strip_code_fence(text.trim());
     let value: Value = serde_json::from_str(candidate)
         .map_err(|error| format!("the agent's answer was not valid JSON: {error}"))?;
-    let validator = jsonschema::validator_for(schema)
+    let validator = Validator::new(schema)
         .map_err(|error| format!("the schema in this script is not valid: {error}"))?;
-    if let Err(error) = validator.validate(&value) {
-        return Err(format!(
+    match validator.error(&value) {
+        Some(error) => Err(format!(
             "the agent's answer did not match the requested schema: {error}"
-        ));
+        )),
+        None => Ok(value),
     }
-    Ok(value)
 }
 
 /// Remove a Markdown code fence, which models add even when asked not to.

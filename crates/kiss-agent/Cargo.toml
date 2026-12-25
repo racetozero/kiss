@@ -21,7 +21,7 @@ native-tools = [
   "kiss-ai/native",
   "dep:base64",
   "dep:libc",
-  "dep:jsonschema",
+  "dep:kiss-schema",
   "dep:similar",
   "dep:tempfile",
   "tokio/rt",
@@ -35,8 +35,8 @@ native-tools = [
 anyhow.workspace = true
 async-trait.workspace = true
 futures.workspace = true
-jsonschema = { workspace = true, optional = true }
 kiss-ai.workspace = true
+kiss-schema = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 # Portable code needs synchronization only. Native tool features add runtime,
