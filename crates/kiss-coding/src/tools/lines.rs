@@ -4,7 +4,7 @@
 //! each thread, so that threads do not wait for the state of a shared one.
 
 use grep_matcher::{LineMatchKind, Matcher as _};
-use grep_regex::RegexMatcher;
+use grep_regex::{RegexMatcher, RegexMatcherBuilder};
 use memchr::{memchr, memchr_iter, memrchr};
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -13,21 +13,44 @@ const READ: usize = 64 * 1024;
 /// How much of a file is searched at once, so that a long line or a large file costs few steps.
 const WINDOW: usize = 256 * 1024;
 
+/// A pattern for the lines of files.
+pub(super) struct LinePattern {
+    /// Decides whether a line matches.
+    matcher: RegexMatcher,
+    /// Finds the next line that can match in a text of many lines. A pattern with an anchor for the
+    /// start or the end of the text has none, because each line is a text of its own.
+    finder: Option<RegexMatcher>,
+}
+
+impl LinePattern {
+    pub fn new(pattern: &str, ignore_case: bool, literal: bool) -> Result<Self, grep_regex::Error> {
+        let mut builder = RegexMatcherBuilder::new();
+        builder.case_insensitive(ignore_case).fixed_strings(literal);
+        let matcher = builder.build(pattern)?;
+        let has_anchor = !literal
+            && regex_syntax::parse(pattern)
+                .map_or(true, |hir| hir.properties().look_set().contains_anchor());
+        // This one never crosses a line end, so it can look for the rarest text in the pattern.
+        let finder = (!has_anchor)
+            .then(|| builder.line_terminator(Some(b'\n')).build(pattern).ok())
+            .flatten();
+        Ok(Self { matcher, finder })
+    }
+}
+
 /// Searches one file after the other.
 pub(super) struct LineSearch {
-    matcher: RegexMatcher,
-    /// Whether no match can hold a line feed, so that a whole window can be searched at once.
-    is_free: bool,
+    pattern: LinePattern,
     data: Vec<u8>,
 }
 
 impl LineSearch {
-    pub fn new(matcher: &RegexMatcher) -> Self {
+    pub fn new(pattern: &LinePattern) -> Self {
         Self {
-            matcher: matcher.clone(),
-            is_free: matcher
-                .non_matching_bytes()
-                .is_some_and(|bytes| bytes.contains(b'\n')),
+            pattern: LinePattern {
+                matcher: pattern.matcher.clone(),
+                finder: pattern.finder.clone(),
+            },
             data: Vec::new(),
         }
     }
@@ -85,7 +108,7 @@ impl LineSearch {
                 let Ok(text) = std::str::from_utf8(&whole[line]) else {
                     return Ok(());
                 };
-                if !found(&self.matcher, number, text) {
+                if !found(&self.pattern.matcher, number, text) {
                     return Ok(());
                 }
             }
@@ -101,16 +124,13 @@ impl LineSearch {
     /// The next matching line that starts at `at` or later.
     fn next_line(&self, text: &[u8], mut at: usize) -> Option<std::ops::Range<usize>> {
         while at < text.len() {
-            // A line end inside the text of a match would be wrong, so such a pattern sees one line
-            // at a time.
-            let (hit, is_sure) = if self.is_free {
-                match self.matcher.find_candidate_line(&text[at..]) {
+            let (hit, is_sure) = match &self.pattern.finder {
+                Some(finder) => match finder.find_candidate_line(&text[at..]) {
                     Ok(Some(LineMatchKind::Confirmed(hit))) => (at + hit, true),
                     Ok(Some(LineMatchKind::Candidate(hit))) => (at + hit, false),
                     _ => return None,
-                }
-            } else {
-                (at, false)
+                },
+                None => (at, false),
             };
             let start = memrchr(b'\n', &text[..hit]).map_or(0, |feed| feed + 1);
             if start == text.len() {
@@ -119,7 +139,7 @@ impl LineSearch {
             let end = memchr(b'\n', &text[hit..]).map_or(text.len(), |feed| hit + feed + 1);
             let line = &text[start..end];
             let line = line.strip_suffix(b"\n").unwrap_or(line);
-            if is_sure || self.matcher.is_match(line).unwrap_or(false) {
+            if is_sure || self.pattern.matcher.is_match(line).unwrap_or(false) {
                 return Some(start..end);
             }
             at = end;
@@ -174,7 +194,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("file");
         std::fs::write(&path, text).unwrap();
-        let mut search = LineSearch::new(&RegexMatcher::new(pattern).unwrap());
+        let mut search = LineSearch::new(&LinePattern::new(pattern, false, false).unwrap());
         let mut all = Vec::new();
         let file = File::open(path).unwrap();
         search
@@ -212,10 +232,12 @@ mod tests {
     }
 
     #[test]
-    fn a_pattern_that_can_match_a_line_feed_sees_one_line_at_a_time() {
+    fn every_line_is_a_text_of_its_own() {
         assert_eq!(lines(b"a\nb\n", r"a\sb"), []);
         assert_eq!(lines(b"\na b\n", r"^$"), [(1, "\n".to_owned())]);
         assert_eq!(lines(b"x a\n", r"a$"), [(1, "x a\n".to_owned())]);
+        assert_eq!(lines(b"x\nab a\n", r"\ba\s*\b"), [(2, "ab a\n".to_owned())]);
+        assert_eq!(lines(b"a\n\nb\n", r"[^x]*"), lines(b"a\n\nb\n", r"^"));
     }
 
     #[test]

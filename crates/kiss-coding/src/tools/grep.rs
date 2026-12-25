@@ -4,9 +4,8 @@
 //! Files are searched in path order, several at a time, and the search stops at the first group of
 //! files that fills the limit. What comes out is what one pass over the files would give.
 
-use super::lines::LineSearch;
+use super::lines::{LinePattern, LineSearch};
 use grep_matcher::Matcher;
-use grep_regex::RegexMatcherBuilder;
 use kiss_agent::tool::{AgentTool, ToolResult, ToolUpdateSink};
 use kiss_agent::tools::path::resolve;
 use kiss_agent::tools::truncate::{
@@ -126,10 +125,7 @@ fn run_grep(
     if !search_path.exists() {
         anyhow::bail!("Path not found: {}", search_path.display());
     }
-    let matcher = RegexMatcherBuilder::new()
-        .case_insensitive(ignore_case)
-        .fixed_strings(literal)
-        .build(pattern)
+    let pattern = LinePattern::new(pattern, ignore_case, literal)
         .map_err(|e| anyhow::anyhow!("Invalid pattern: {e}"))?;
 
     let filter = match glob {
@@ -163,27 +159,14 @@ fn run_grep(
     while !files.is_empty() && !limit_reached && !cancel.is_cancelled() {
         let steps: Vec<_> = (0..files.len()).step_by(FILES_PER_STEP).collect();
         let search = || {
-            let start = || LineSearch::new(&matcher);
+            let start = || LineSearch::new(&pattern);
             in_parallel(WORKERS, &steps, start, |search, from| {
                 let span = *from..(from + FILES_PER_STEP).min(files.len());
                 search_files(search, &files, span, limit + 1, &cancel)
             })
         };
-        let is_first = size == FIRST_GROUP;
         size = (size * 4).min(LAST_GROUP);
-        // The walk goes on while the threads search, but not during the first group, because most
-        // searches end there.
-        let (found, next) = if is_first || walk.is_done() {
-            (search(), None)
-        } else {
-            std::thread::scope(|scope| {
-                let next = scope.spawn(|| walk.next_files(size, is_cancelled));
-                (
-                    search(),
-                    Some(next.join().expect("the walk does not panic")),
-                )
-            })
-        };
+        let found = search();
         let mut last_match = None;
         let mut shown = (usize::MAX, String::new());
         for record in found.into_iter().flatten() {
@@ -218,11 +201,9 @@ fn run_grep(
                 last_match = Some((record.file, record.line_number));
             }
         }
-        files = match next {
-            Some(files) => files,
-            None if limit_reached => break,
-            None => walk.next_files(size, is_cancelled),
-        };
+        if !limit_reached {
+            files = walk.next_files(size, is_cancelled);
+        }
     }
     if output.is_empty() {
         return Ok(ToolResult::text("No matches found"));

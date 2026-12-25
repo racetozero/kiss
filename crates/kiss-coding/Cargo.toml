@@ -19,6 +19,7 @@ dirs.workspace = true
 futures.workspace = true
 grep-matcher.workspace = true
 grep-regex.workspace = true
+regex-syntax.workspace = true
 kiss-agent.workspace = true
 kiss-net.workspace = true
 kiss-ai = { workspace = true, features = ["native"] }
