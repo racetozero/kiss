@@ -7,7 +7,7 @@ use kiss_diagrams::{math_block, math_line, mermaid};
 use kiss_highlight::Highlighter;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 const MAX_LINK_BYTES: usize = 2 * 1024;
 const MIN_TABLE_COLUMN_WIDTH: usize = 3;
@@ -30,10 +30,19 @@ pub struct MarkdownRenderer {
     pub code_indent: String,
 }
 
+/// The rows of a document that grows, as an answer that is still coming in.
 #[derive(Default)]
 pub struct StreamingMarkdownCache {
+    /// The start of the document whose rows are final.
     stable_source: String,
-    stable_lines: Vec<String>,
+    /// The rows of `stable_source`, then those of the rest.
+    rows: Vec<Arc<str>>,
+    stable_rows: usize,
+    /// The start of the line of a complete top-level block. No text from there on changes the
+    /// blocks before it, so only the blocks after it are read again.
+    boundary: usize,
+    /// The end of the blocks before `boundary`, with the white space after them.
+    before_boundary: usize,
     width: usize,
     mermaid_mode: MermaidMode,
 }
@@ -43,6 +52,11 @@ impl StreamingMarkdownCache {
         *self = Self::default();
     }
 
+    /// The rows of the last call of [`Self::render`].
+    pub fn rows(&self) -> &[Arc<str>] {
+        &self.rows
+    }
+
     /// Render a growing Markdown document and reuse complete top-level blocks.
     pub fn render(
         &mut self,
@@ -50,35 +64,103 @@ impl StreamingMarkdownCache {
         markdown: &str,
         width: usize,
         mermaid_mode: MermaidMode,
-    ) -> Vec<String> {
-        let stable_end = stable_prefix_len(markdown);
-        let appended = markdown.trim_prefix(self.stable_source.as_str());
-        if contains_link_reference_definition(appended) {
+    ) -> &[Arc<str>] {
+        let appended = markdown.strip_prefix(self.stable_source.as_str());
+        if appended.is_none() {
+            self.boundary = 0;
+            self.before_boundary = 0;
+        }
+        if contains_link_reference_definition(appended.unwrap_or(markdown)) {
+            // A definition can change every block, so nothing is final.
             self.clear();
-            return renderer.render_with_state(markdown, width, true, mermaid_mode);
+            self.append(renderer.render_with_state(markdown, width, true, mermaid_mode));
+            return &self.rows;
         }
-        let can_extend = self.width == width
-            && self.mermaid_mode == mermaid_mode
-            && stable_end >= self.stable_source.len()
-            && markdown.starts_with(&self.stable_source);
-
-        if !can_extend {
+        let stable_end = self.stable_prefix_len(markdown);
+        self.rows.truncate(self.stable_rows);
+        if appended.is_none()
+            || self.width != width
+            || self.mermaid_mode != mermaid_mode
+            || stable_end < self.stable_source.len()
+        {
             self.stable_source.clear();
-            self.stable_lines.clear();
+            self.rows.clear();
         }
-        if stable_end > self.stable_source.len() {
-            let segment = &markdown[self.stable_source.len()..stable_end];
-            let segment_lines = renderer.render_with_state(segment, width, true, mermaid_mode);
-            append_markdown_block(&mut self.stable_lines, segment_lines);
+        let segment = &markdown[self.stable_source.len()..stable_end];
+        if !segment.is_empty() {
+            self.append(renderer.render_with_state(segment, width, true, mermaid_mode));
             self.stable_source.push_str(segment);
         }
+        self.stable_rows = self.rows.len();
         self.width = width;
         self.mermaid_mode = mermaid_mode;
+        self.append(renderer.render_with_state(&markdown[stable_end..], width, true, mermaid_mode));
+        &self.rows
+    }
 
-        let tail = renderer.render_with_state(&markdown[stable_end..], width, true, mermaid_mode);
-        let mut lines = self.stable_lines.clone();
-        append_markdown_block(&mut lines, tail);
-        lines
+    /// Adds the rows of a block after a blank row.
+    fn append(&mut self, block: Vec<String>) {
+        if !self.rows.is_empty() && !block.is_empty() {
+            self.rows.push(Arc::from(""));
+        }
+        self.rows.extend(block.into_iter().map(Arc::from));
+    }
+
+    /// The end of the last top-level block that a blank line follows, with the white space after it.
+    /// `markdown` starts with the text of the last call up to `boundary`.
+    fn stable_prefix_len(&mut self, markdown: &str) -> usize {
+        let base = self.boundary;
+        let bytes = markdown.as_bytes();
+        let mut stable_end = self.before_boundary;
+        let mut depth = 0usize;
+        // The stable end of the block before the current one, if it has one. Indented code goes on
+        // over blank lines, so text after it can still change it.
+        let mut previous = None;
+        let mut boundary = None;
+        let mut is_indented_code = false;
+        for (event, range) in
+            Parser::new_ext(&markdown[base..], MARKDOWN_OPTIONS).into_offset_iter()
+        {
+            let (start, end) = (base + range.start, base + range.end);
+            match event {
+                Event::Start(tag) => {
+                    if depth == 0 {
+                        is_indented_code = matches!(tag, Tag::CodeBlock(CodeBlockKind::Indented));
+                        boundary = previous.filter(|previous_end| start <= *previous_end).map(
+                            |previous_end| {
+                                let line = markdown[..start].rfind('\n').map_or(0, |at| at + 1);
+                                (line, previous_end)
+                            },
+                        );
+                    }
+                    depth += 1;
+                }
+                Event::End(_) => {
+                    depth = depth.saturating_sub(1);
+                    if depth > 0 {
+                        continue;
+                    }
+                    previous = None;
+                    let before = bytes[..end].iter().rev().take_while(|byte| **byte == b'\n');
+                    let after = bytes[end..]
+                        .iter()
+                        .take_while(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'));
+                    let line_feeds =
+                        before.count() + after.clone().filter(|byte| **byte == b'\n').count();
+                    if line_feeds >= 2 {
+                        stable_end = end + after.count();
+                        previous = (!is_indented_code).then_some(stable_end);
+                        if let Some((line, end)) = boundary {
+                            self.boundary = line;
+                            self.before_boundary = end;
+                        }
+                    }
+                }
+                _ if depth == 0 => previous = None,
+                _ => {}
+            }
+        }
+        stable_end
     }
 }
 
@@ -92,13 +174,6 @@ fn contains_link_reference_definition(markdown: &str) -> bool {
                 .and_then(|rest| rest.find("]:").map(|end| &rest[..end]))
                 .is_some_and(|label| !label.is_empty())
     })
-}
-
-fn append_markdown_block(lines: &mut Vec<String>, mut block: Vec<String>) {
-    if !lines.is_empty() && !block.is_empty() {
-        lines.push(String::new());
-    }
-    lines.append(&mut block);
 }
 
 /// The Markdown dialect kiss renders. Block boundaries must be found with
@@ -132,41 +207,6 @@ fn escape_currency_dollars(markdown: &str) -> Cow<'_, str> {
         };
         source.to_mut().insert(opener, '\\');
     }
-}
-
-fn stable_prefix_len(markdown: &str) -> usize {
-    let parser = Parser::new_ext(markdown, MARKDOWN_OPTIONS);
-    let mut depth = 0usize;
-    let mut stable_end = 0usize;
-    for (event, range) in parser.into_offset_iter() {
-        match event {
-            Event::Start(_) => depth += 1,
-            Event::End(_) => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    let mut start = range.end;
-                    while start > 0 && markdown.as_bytes()[start - 1] == b'\n' {
-                        start -= 1;
-                    }
-                    let mut end = range.end;
-                    while end < markdown.len()
-                        && matches!(markdown.as_bytes()[end], b' ' | b'\t' | b'\r' | b'\n')
-                    {
-                        end += 1;
-                    }
-                    let newlines = markdown[start..end]
-                        .bytes()
-                        .filter(|byte| *byte == b'\n')
-                        .count();
-                    if newlines >= 2 {
-                        stable_end = end;
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    stable_end
 }
 
 impl MarkdownRenderer {
@@ -1582,6 +1622,114 @@ mod tests {
         );
     }
 
+    fn strings(rows: &[Arc<str>]) -> Vec<String> {
+        rows.iter().map(|row| row.to_string()).collect()
+    }
+
+    /// [`StreamingMarkdownCache::stable_prefix_len`] without memory.
+    fn whole_stable_prefix_len(markdown: &str) -> usize {
+        let parser = Parser::new_ext(markdown, MARKDOWN_OPTIONS);
+        let mut depth = 0usize;
+        let mut stable_end = 0usize;
+        for (event, range) in parser.into_offset_iter() {
+            match event {
+                Event::Start(_) => depth += 1,
+                Event::End(_) => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let mut start = range.end;
+                        while start > 0 && markdown.as_bytes()[start - 1] == b'\n' {
+                            start -= 1;
+                        }
+                        let mut end = range.end;
+                        while end < markdown.len()
+                            && matches!(markdown.as_bytes()[end], b' ' | b'\t' | b'\r' | b'\n')
+                        {
+                            end += 1;
+                        }
+                        let newlines = markdown[start..end]
+                            .bytes()
+                            .filter(|byte| *byte == b'\n')
+                            .count();
+                        if newlines >= 2 {
+                            stable_end = end;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        stable_end
+    }
+
+    #[test]
+    fn a_growing_document_has_the_same_stable_prefix_as_a_whole_one() {
+        const PARTS: &[&str] = &[
+            "word",
+            " ",
+            "  ",
+            "    ",
+            "\n",
+            "\n",
+            "\n\n",
+            "\n\n",
+            "- ",
+            "* ",
+            "1. ",
+            "2) ",
+            "> ",
+            "# ",
+            "```",
+            "```rust\n",
+            "~~~\n",
+            "---",
+            "***",
+            "===",
+            "| a | b |\n|---|---|\n",
+            "| 1 |",
+            "\t",
+            "<div>",
+            "</div>",
+            "<!--",
+            "-->",
+            "$$",
+            "$x$",
+            "`",
+            "**",
+            "\r\n",
+            "[a](b)",
+            "\\",
+            "é",
+            "&amp;",
+            "<pre>",
+            "</pre>",
+            "+",
+            "\n    code\n",
+            "\n- item\n",
+            "\n\n  next",
+        ];
+        let runs = std::env::var("KISS_GROWING_RUNS").map_or(400, |runs| runs.parse().unwrap());
+        let mut state = 1u64;
+        let mut next = |limit: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % limit
+        };
+        for _ in 0..runs {
+            let mut cache = StreamingMarkdownCache::default();
+            let mut text = String::new();
+            for _ in 0..next(60) {
+                text.push_str(PARTS[next(PARTS.len())]);
+                assert_eq!(
+                    cache.stable_prefix_len(&text),
+                    whole_stable_prefix_len(&text),
+                    "{text:?}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn incremental_markdown_matches_full_streaming_render() {
         let renderer = MarkdownRenderer::new(Theme::dark());
@@ -1592,7 +1740,7 @@ mod tests {
             .map(|(index, character)| index + character.len_utf8())
         {
             assert_eq!(
-                cache.render(&renderer, &markdown[..end], 80, MermaidMode::Off),
+                strings(cache.render(&renderer, &markdown[..end], 80, MermaidMode::Off)),
                 renderer.render_with_state(&markdown[..end], 80, true, MermaidMode::Off),
                 "prefix ending at byte {end}"
             );
@@ -1608,7 +1756,7 @@ mod tests {
         let complete = format!("{initial}[guide]: https://example.com/guide\n");
 
         assert_eq!(
-            cache.render(&renderer, &complete, 80, MermaidMode::Off),
+            strings(cache.render(&renderer, &complete, 80, MermaidMode::Off)),
             renderer.render_with_state(&complete, 80, true, MermaidMode::Off)
         );
     }

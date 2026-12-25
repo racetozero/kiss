@@ -106,6 +106,11 @@ impl DiffRenderer {
         self.base + self.previous.len()
     }
 
+    /// The rows of the terminal in the previous frame; 0 before the first.
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
     /// Logical rows above the visible viewport. A differential update never
     /// writes them; a change there replays the whole frame.
     pub fn rows_above_viewport(&self) -> usize {
@@ -132,12 +137,6 @@ impl DiffRenderer {
     /// to the caller's frozen prefix of the previous frame.
     pub fn held_from(&self) -> usize {
         self.base
-    }
-
-    /// Whether the next frame, with frozen rows of `epoch`, is written from its first row. Rows that
-    /// no frame had yet can then be among the frozen ones.
-    pub fn replays(&self, epoch: u64) -> bool {
-        self.line_count() == 0 || (self.base > 0 && self.epoch != Some(epoch))
     }
 
     /// Whether the previous frame, at `width`, wrote `line` at logical `row`
@@ -208,16 +207,17 @@ impl DiffRenderer {
         let frozen_rows = frozen.as_ref().map(|prefix| prefix.rows);
         let frozen_len = frozen_rows.map_or(0, |rows| rows.len());
         let epoch = frozen.as_ref().map(|prefix| prefix.epoch);
-        // Line the stored rows up with the first unfrozen row of the new frame.
-        let mut aligned = (frozen_len == 0 && self.base == 0) || epoch == self.epoch;
-        if aligned && frozen_len >= self.base {
-            let leaving = frozen_len - self.base;
-            if leaving <= self.previous.len() {
-                self.release_rows(frozen_len);
-            } else {
-                aligned = false;
-            }
-        } else if aligned {
+        let previous_len = self.line_count();
+        // Line the stored rows up with the first unfrozen row of the new frame. A renderer that
+        // holds the whole previous frame compares every row itself.
+        let mut aligned = self.base == 0 || epoch == self.epoch;
+        let mut passed = None;
+        if aligned
+            && frozen_len > self.base
+            && let Some(frozen) = frozen_rows
+        {
+            passed = self.pass_frozen(frozen);
+        } else if aligned && frozen_len < self.base {
             // The caller thawed unchanged rows, so the new frame holds them again.
             let returning = self.base - frozen_len;
             if returning <= new_lines.len() {
@@ -246,7 +246,7 @@ impl DiffRenderer {
                 .as_ref()
                 .and_then(|old| old.source.get(row))
                 .is_some_and(|old| same_row(old, source));
-            !unchanged && display_width(source) > width
+            !unchanged && source.len() > width && display_width(source) > width
         }) {
             let wrapped: Vec<String> = new_lines
                 .iter()
@@ -294,15 +294,18 @@ impl DiffRenderer {
         }
 
         let base = self.base;
-        let previous_len = base + self.previous.len();
-        let (first_changed, last_changed) = changed_range(&self.previous, &prepared.lines);
-        let Some(first_changed) = first_changed.map(|row| base + row) else {
+        let held = changed_range(&self.previous, &prepared.lines)
+            .map(|(first, last)| (base + first, base + last));
+        let changed = match (passed, held) {
+            (Some((first, _)), Some((_, last))) => Some((first, last)),
+            (passed, held) => passed.or(held),
+        };
+        let Some((first_changed, last_changed)) = changed else {
             self.position_hardware_cursor(prepared.cursor_position, false, out)?;
             self.width = width;
             self.height = height;
             return Ok(());
         };
-        let last_changed = base + last_changed.expect("a first changed row has a last changed row");
 
         let new_len = base + prepared.lines.len();
         let shrank = new_len < previous_len;
@@ -360,16 +363,33 @@ impl DiffRenderer {
             buffer.write_all(movement.as_bytes())?;
             buffer.write_all(if append_start { b"\r\n" } else { b"\r" })?;
 
-            for (offset, line) in prepared.lines[first_changed - base..=render_end - base]
-                .iter()
-                .enumerate()
-            {
-                if offset > 0 {
+            let mut is_first = true;
+            let mut write_row = |line: &str| -> std::io::Result<()> {
+                if !std::mem::take(&mut is_first) {
                     buffer.write_all(b"\r\n")?;
                 }
                 buffer.write_all(b"\x1b[2K")?;
                 buffer.write_all(line.as_bytes())?;
-                buffer.write_all(ROW_RESET)?;
+                buffer.write_all(ROW_RESET)
+            };
+            // Frozen rows that no frame had before.
+            if first_changed < base
+                && let Some(frozen) = frozen_rows
+            {
+                let mut written = Ok(());
+                let mut row = 0;
+                frozen.for_each_row(&mut |line| {
+                    if (first_changed..=render_end).contains(&row) && written.is_ok() {
+                        written = write_row(line);
+                    }
+                    row += 1;
+                });
+                written?;
+            }
+            for line in &prepared.lines
+                [first_changed.saturating_sub(base)..(render_end + 1).saturating_sub(base)]
+            {
+                write_row(line)?;
             }
             if shrank {
                 buffer.write_all(b"\x1b[J")?;
@@ -396,6 +416,35 @@ impl DiffRenderer {
         self.invalidated = false;
         self.position_hardware_cursor(prepared.cursor_position, true, out)?;
         Ok(())
+    }
+
+    /// Compares the frozen rows after the held-back ones with the previous frame, and stops holding
+    /// them. Answers the logical rows of the first and the last difference.
+    fn pass_frozen(&mut self, frozen: &dyn FrozenRows) -> Option<(usize, usize)> {
+        let (base, count) = (self.base, frozen.len());
+        let changed = if self.previous.is_empty() {
+            // As in the first frame of a long session: nothing to compare, and the rows are
+            // expensive to read.
+            Some((base, count - 1))
+        } else {
+            let mut changed: Option<(usize, usize)> = None;
+            let mut row = 0;
+            frozen.for_each_row(&mut |line| {
+                if row >= base
+                    && self
+                        .previous
+                        .get(row - base)
+                        .is_none_or(|held| !same_row(held, line))
+                {
+                    changed = Some((changed.map_or(row, |(first, _)| first), row));
+                }
+                row += 1;
+            });
+            changed
+        };
+        self.release_rows(count);
+        self.base = count;
+        changed
     }
 
     fn full_render(
@@ -585,17 +634,18 @@ fn prepare_lines<S: AsRef<str>>(
     }
 }
 
-fn changed_range(old: &[Arc<str>], new: &[Arc<str>]) -> (Option<usize>, Option<usize>) {
+/// The first and the last row that differ.
+fn changed_range(old: &[Arc<str>], new: &[Arc<str>]) -> Option<(usize, usize)> {
     let length = old.len().max(new.len());
     // A row that exists differs from a missing row, even when it is empty.
-    let changed = |index: usize| match (old.get(index), new.get(index)) {
+    let changed = |index: &usize| match (old.get(*index), new.get(*index)) {
         (Some(old_line), Some(new_line)) => !same_row(old_line, new_line),
         (None, None) => false,
         _ => true,
     };
-    let first = (0..length).find(|index| changed(*index));
-    let last = first.and_then(|first| (first..length).rev().find(|index| changed(*index)));
-    (first, last)
+    let first = (0..length).find(changed)?;
+    let last = (first..length).rev().find(changed)?;
+    Some((first, last))
 }
 
 fn push_vertical_move(buffer: &mut String, current_row: usize, target_row: usize) {

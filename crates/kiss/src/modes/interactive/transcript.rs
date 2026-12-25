@@ -119,9 +119,8 @@ fn frozen_rows<'a>(text: &'a str, ends: &'a [u32]) -> impl Iterator<Item = &'a s
     })
 }
 
-/// How many rows stay live while a long session renders. It is more than a terminal shows, so the
-/// rows that the renderer must hold are among them. Tests make it small.
-const LIVE_ROWS: usize = if cfg!(test) { 9 } else { 1024 };
+/// How many rows above the viewport stay live while a long session renders. Tests make it small.
+const SPARE_ROWS: usize = if cfg!(test) { 3 } else { 512 };
 
 pub(super) struct Transcript {
     cells: Vec<Cell>,
@@ -402,20 +401,22 @@ impl Transcript {
         self.rows
             .resize_with(self.cells.len(), || CellRows::Missing);
 
-        // A frame that the renderer writes from its start may contain cells that no frame had yet.
-        // So each cell of a long session freezes as soon as enough rows follow it, and the rows of
-        // all cells are never in memory together.
-        let replays =
-            self.thawed.is_empty() && renderer.is_some_and(|renderer| renderer.replays(self.epoch));
+        // Each cell of a long session freezes as soon as enough rows follow it, so the rows of all
+        // cells are never in memory together. A whole screen of rows must follow it, because the
+        // renderer holds the visible rows. After a resize the renderer writes every row and picks
+        // them itself. Thawed rows wait for a comparison with live rows.
+        let screen = renderer
+            .filter(|_| self.thawed.is_empty())
+            .map(DiffRenderer::height);
         let mut live = 0;
         for index in self.frozen..self.cells.len() {
             self.render_live(index, width, style);
             live += self.live_lines(index).len() + 1;
-            while replays && live > LIVE_ROWS {
-                let leaving = self.live_lines(self.frozen).len() + 1;
-                if live - leaving < LIVE_ROWS || !self.freeze_first(width) {
-                    break;
-                }
+            while let Some(screen) = screen
+                && let leaving = self.live_lines(self.frozen).len() + 1
+                && live >= screen + SPARE_ROWS + leaving
+                && self.freeze_first(width)
+            {
                 live -= leaving;
             }
         }
@@ -465,21 +466,26 @@ impl Transcript {
                 CellRows::Live(cached) => cached.streaming.unwrap_or_default(),
                 _ => Default::default(),
             };
-            let lines = streaming.render(style.md, text, width, style.mermaid_mode);
-            (lines, Some(streaming))
+            streaming.render(style.md, text, width, style.mermaid_mode);
+            (Vec::new(), Some(streaming))
         } else {
-            (render_cell(cell, width, style), None)
+            let lines = render_cell(cell, width, style);
+            (lines.into_iter().map(Arc::from).collect(), None)
         };
         self.rows[index] = CellRows::Live(CachedCellLines {
             width,
             key,
-            lines: lines.into_iter().map(Arc::from).collect(),
+            lines,
             streaming,
         });
     }
 
     fn live_lines(&self, index: usize) -> &[Arc<str>] {
         match &self.rows[index] {
+            CellRows::Live(CachedCellLines {
+                streaming: Some(streaming),
+                ..
+            }) => streaming.rows(),
             CellRows::Live(cached) => &cached.lines,
             _ => &[],
         }

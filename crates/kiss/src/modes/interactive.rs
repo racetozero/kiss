@@ -172,6 +172,7 @@ struct CachedCellLines {
     width: usize,
     key: u64,
     lines: Vec<Arc<str>>,
+    /// The rows of an answer that is still coming in, in place of `lines`.
     streaming: Option<StreamingMarkdownCache>,
 }
 
@@ -1291,12 +1292,15 @@ fn render_cell_lines(cell: &Cell, width: usize, style: &CellStyle<'_>) -> Vec<St
             )),
         },
         Cell::User(text) => {
+            const END: &str = "\x1b[49m";
+            let background = style.theme.color("userMessageBg").bg_code();
             for l in kiss_tui::text::wrap_text(text, width.saturating_sub(2)) {
-                lines.push(format!(
-                    "{}{}\x1b[49m",
-                    style.theme.color("userMessageBg").bg_code(),
-                    kiss_tui::text::fit_to_width(&format!(" {l}"), width)
-                ));
+                let room = background.len() + width.max(l.len() + 1) + END.len();
+                let mut line = String::with_capacity(room);
+                line.push_str(&background);
+                kiss_tui::text::push_fitted(&mut line, " ", &l, width);
+                line.push_str(END);
+                lines.push(line);
             }
         }
         Cell::AssistantStreaming(text) => {

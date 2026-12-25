@@ -12,10 +12,42 @@ pub fn display_width(s: &str) -> usize {
     let mut visible_start = 0;
     while let Some(offset) = s[visible_start..].find('\x1b') {
         let start = visible_start + offset;
-        width += s[visible_start..start].width();
+        width += plain_width(&s[visible_start..start]);
         visible_start = ansi_sequence_end(s, start);
     }
-    width + s[visible_start..].width()
+    width + plain_width(&s[visible_start..])
+}
+
+/// How many bytes of printable ASCII `bytes` starts with.
+fn printable_ascii_len(bytes: &[u8]) -> usize {
+    let is_printable = |byte: &u8| (0x20..0x7f).contains(byte);
+    let (chunks, _) = bytes.as_chunks::<16>();
+    // Without an early exit, the compiler tests the bytes of a chunk at once.
+    let whole = chunks
+        .iter()
+        .take_while(|chunk| {
+            chunk
+                .iter()
+                .fold(true, |all, byte| all & is_printable(byte))
+        })
+        .count()
+        * 16;
+    whole
+        + bytes[whole..]
+            .iter()
+            .take_while(|byte| is_printable(byte))
+            .count()
+}
+
+/// The width of text without escape sequences.
+fn plain_width(text: &str) -> usize {
+    let ascii = printable_ascii_len(text.as_bytes());
+    if ascii == text.len() {
+        return ascii;
+    }
+    // What follows can join the last printable character.
+    let counted = ascii.saturating_sub(1);
+    counted + text[counted..].width()
 }
 
 /// Remove ANSI CSI/OSC escape sequences.
@@ -90,54 +122,49 @@ fn wrap_plain_text_inner(text: &str, width: usize, nul_is_zero_width: bool) -> V
     }
     let mut lines = Vec::new();
     for raw_line in text.split('\n') {
-        if raw_line.is_empty() {
-            lines.push(String::new());
-            continue;
-        }
-        let mut current = String::new();
+        // The current line is always the part of `raw_line` from `start` to the current word.
+        let mut start = 0;
         let mut current_width = 0usize;
+        let mut end = 0;
         for word in raw_line.split_inclusive(' ') {
-            let word_width = wrap_width(word, nul_is_zero_width);
+            let word_start = end;
+            end += word.len();
+            let visible = word.trim_end_matches(' ');
+            let visible_width = wrap_width(visible, nul_is_zero_width);
             // A separator at the end of the candidate does not occupy a
             // visible cell after the line is emitted. Count it only after a
             // later word turns it into an internal separator.
-            if current_width + wrap_width(word.trim_end_matches(' '), nul_is_zero_width) <= width {
-                current.push_str(word);
-                current_width += word_width;
+            if current_width + visible_width <= width {
+                current_width += visible_width + word.len() - visible.len();
                 continue;
             }
-            if !current.is_empty() {
-                lines.push(current.trim_end().to_string());
+            if word_start > start {
+                lines.push(raw_line[start..word_start].trim_end().to_string());
             }
             // Hard-break words longer than the width.
-            let mut piece = String::new();
+            start = word_start;
             let mut piece_width = 0usize;
-            for grapheme in word.graphemes(true) {
+            for (offset, grapheme) in word.grapheme_indices(true) {
                 let gw = wrap_width(grapheme, nul_is_zero_width);
                 if piece_width + gw > width {
-                    lines.push(piece.clone());
-                    piece.clear();
+                    lines.push(raw_line[start..word_start + offset].to_string());
+                    start = word_start + offset;
                     piece_width = 0;
                 }
-                piece.push_str(grapheme);
                 piece_width += gw;
             }
-            current = piece;
             current_width = piece_width;
         }
-        lines.push(current.trim_end().to_string());
-    }
-    if lines.is_empty() {
-        lines.push(String::new());
+        lines.push(raw_line[start..].trim_end().to_string());
     }
     lines
 }
 
 fn wrap_width(text: &str, nul_is_zero_width: bool) -> usize {
     if nul_is_zero_width {
-        text.split('\0').map(UnicodeWidthStr::width).sum()
+        text.split('\0').map(plain_width).sum()
     } else {
-        text.width()
+        plain_width(text)
     }
 }
 
@@ -145,6 +172,9 @@ fn wrap_width(text: &str, nul_is_zero_width: bool) -> usize {
 /// width. Active links are closed at each line end and reopened on the next
 /// line, which avoids terminal-dependent links that span rows.
 fn wrap_styled_words(text: &str, width: usize) -> Vec<String> {
+    if let Some(line) = fits_on_one_line(text, width) {
+        return vec![line];
+    }
     let mut masked = String::with_capacity(text.len());
     let mut sequences = Vec::new();
     let mut index = 0;
@@ -184,6 +214,40 @@ fn wrap_styled_words(text: &str, width: usize) -> Vec<String> {
             rendered
         })
         .collect()
+}
+
+/// What [`wrap_styled_words`] makes of short text in ASCII, which most cells of a table and most
+/// paragraphs of an answer are.
+fn fits_on_one_line(text: &str, width: usize) -> Option<String> {
+    if width == 0 {
+        return None;
+    }
+    let mut style = StyleState::default();
+    let mut used = 0;
+    let mut index = 0;
+    let mut last_sequence_end = 0;
+    while index < text.len() {
+        if text.as_bytes()[index] == b'\x1b' {
+            let end = ansi_sequence_end(text, index);
+            if text.as_bytes().get(index + 1) == Some(&b']') {
+                style.track(&text[index..end]);
+            }
+            index = end;
+            last_sequence_end = end;
+            continue;
+        }
+        let len = printable_ascii_len(&text.as_bytes()[index..]);
+        used += len;
+        index += len;
+        if len == 0 || used > width {
+            return None;
+        }
+    }
+    let kept = text.trim_end().len().max(last_sequence_end);
+    let mut line = String::with_capacity(kept + 8);
+    line.push_str(&text[..kept]);
+    style.close(&mut line);
+    Some(line)
 }
 
 /// Hard-wrap terminal text without changing spaces, ANSI styles, links, or a
@@ -310,13 +374,33 @@ pub fn truncate_to_width(text: &str, width: usize) -> String {
     out
 }
 
+const SPACES: &str = "                                                                ";
+
 /// Pad or truncate to exactly `width` columns.
 pub fn fit_to_width(text: &str, width: usize) -> String {
-    let w = display_width(text);
-    if w > width {
-        truncate_to_width(&strip_ansi(text), width)
-    } else {
-        format!("{text}{}", " ".repeat(width - w))
+    let mut out = String::with_capacity(text.len().max(width));
+    push_fitted(&mut out, "", text, width);
+    out
+}
+
+/// Adds `indent` and `text`, padded or truncated together to exactly `width` columns. `indent` is
+/// printable ASCII.
+pub fn push_fitted(out: &mut String, indent: &str, text: &str, width: usize) {
+    let used = indent.len() + display_width(text);
+    if used > width {
+        out.push_str(&truncate_to_width(
+            &strip_ansi(&[indent, text].concat()),
+            width,
+        ));
+        return;
+    }
+    out.push_str(indent);
+    out.push_str(text);
+    let mut missing = width - used;
+    while missing > 0 {
+        let count = missing.min(SPACES.len());
+        out.push_str(&SPACES[..count]);
+        missing -= count;
     }
 }
 

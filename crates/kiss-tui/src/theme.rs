@@ -14,19 +14,44 @@ pub enum Color {
 
 impl Color {
     pub fn fg_code(&self) -> String {
-        match self {
-            Color::Default => "\x1b[39m".into(),
-            Color::Indexed(i) => format!("\x1b[38;5;{i}m"),
-            Color::Rgb(r, g, b) => format!("\x1b[38;2;{r};{g};{b}m"),
-        }
+        self.code('3', 0)
     }
 
     pub fn bg_code(&self) -> String {
-        match self {
-            Color::Default => "\x1b[49m".into(),
-            Color::Indexed(i) => format!("\x1b[48;5;{i}m"),
-            Color::Rgb(r, g, b) => format!("\x1b[48;2;{r};{g};{b}m"),
+        self.code('4', 0)
+    }
+
+    /// The sequence, with room for `more` bytes behind it. Every styled part of an answer needs one,
+    /// so it does without the formatting of the standard library.
+    fn code(&self, layer: char, more: usize) -> String {
+        let mut out = String::with_capacity("\x1b[38;2;255;255;255m".len() + more);
+        let push_number = |out: &mut String, number: u8| {
+            out.push(';');
+            if number >= 100 {
+                out.push(char::from(b'0' + number / 100));
+            }
+            if number >= 10 {
+                out.push(char::from(b'0' + number / 10 % 10));
+            }
+            out.push(char::from(b'0' + number % 10));
+        };
+        out.push_str("\x1b[");
+        out.push(layer);
+        match *self {
+            Color::Default => out.push('9'),
+            Color::Indexed(index) => {
+                out.push_str("8;5");
+                push_number(&mut out, index);
+            }
+            Color::Rgb(red, green, blue) => {
+                out.push_str("8;2");
+                for channel in [red, green, blue] {
+                    push_number(&mut out, channel);
+                }
+            }
         }
+        out.push('m');
+        out
     }
 
     fn parse(value: &str) -> Option<Color> {
@@ -80,19 +105,23 @@ impl Theme {
     }
 
     pub fn fg(&self, token: &str, text: &str) -> String {
-        format!("{}{}\x1b[39m", self.color(token).fg_code(), text)
+        const END: &str = "\x1b[39m";
+        let mut out = self.color(token).code('3', text.len() + END.len());
+        out.push_str(text);
+        out.push_str(END);
+        out
     }
 
     pub fn bold(&self, text: &str) -> String {
-        format!("\x1b[1m{text}\x1b[22m")
+        ["\x1b[1m", text, "\x1b[22m"].concat()
     }
 
     pub fn dim(&self, text: &str) -> String {
-        format!("\x1b[2m{text}\x1b[22m")
+        ["\x1b[2m", text, "\x1b[22m"].concat()
     }
 
     pub fn italic(&self, text: &str) -> String {
-        format!("\x1b[3m{text}\x1b[23m")
+        ["\x1b[3m", text, "\x1b[23m"].concat()
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Theme> {
