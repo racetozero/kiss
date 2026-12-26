@@ -5,6 +5,9 @@
 //! `message`, `handshake` and `results` hold the protocol without input or output, `client` connects
 //! callers with the task of a connection, and `manager` keeps one connection for each server.
 
+// The tests start themselves and small tools again.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod client;
 pub mod config;
 mod error;

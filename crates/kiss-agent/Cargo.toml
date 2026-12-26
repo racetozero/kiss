@@ -20,7 +20,7 @@ native-tools = [
   "portable",
   "kiss-ai/native",
   "dep:base64",
-  "dep:libc",
+  "dep:rustix",
   "dep:memchr",
   "dep:kiss-schema",
   "dep:tempfile",
@@ -45,9 +45,11 @@ tokio = { version = "1", features = ["sync"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 
 base64 = { workspace = true, optional = true }
-libc = { workspace = true, optional = true }
 memchr = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, optional = true }
 
 [dev-dependencies]
 image.workspace = true

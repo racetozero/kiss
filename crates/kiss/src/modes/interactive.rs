@@ -715,9 +715,6 @@ const ACTIVE_FRAME_INTERVAL: Duration = Duration::from_millis(33);
 const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(25);
 const RESIZE_SETTLE_DELAY: Duration = Duration::from_millis(75);
 const MAX_READY_EVENTS_PER_TICK: usize = 256;
-/// How long the session must be quiet before it returns freed memory to the
-/// operating system. Each key press and each event restarts the wait.
-const IDLE_MEMORY_RELEASE_DELAY: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 struct ResizeState {
@@ -1619,11 +1616,11 @@ async fn run_status_line_command(
 ) -> Vec<String> {
     use tokio::io::AsyncWriteExt as _;
     let mut builder = if cfg!(windows) {
-        let mut builder = tokio::process::Command::new("cmd");
+        let mut builder = tokio::process::Command::from(kiss_ai::process::command("cmd"));
         builder.args(["/C", command]);
         builder
     } else {
-        let mut builder = tokio::process::Command::new("sh");
+        let mut builder = tokio::process::Command::from(kiss_ai::process::command("sh"));
         builder.args(["-c", command]);
         builder
     };
@@ -2121,8 +2118,6 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
 
     let mut ticker = tokio::time::interval(std::time::Duration::from_millis(80));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    // Startup frees the memory that it used to read files and the catalog.
-    let mut memory_release_at = Some(Instant::now() + IDLE_MEMORY_RELEASE_DELAY);
     let mut dirty = true;
     let mut next_render_at = Instant::now();
     let mut connected = false;
@@ -2195,11 +2190,6 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
                 };
         }
 
-        // Work frees memory, and the allocator keeps it until a later
-        // allocation. An idle session makes none, so ask once after each
-        // quiet period. Only work restarts the wait, not a timer.
-        let mut worked = false;
-        let memory_release_due = memory_release_at.filter(|_| !render_is_active);
         // Until a frame that is planned already, more text of an answer changes nothing on the
         // screen, and waking for each piece costs more than drawing. The pieces wait in their
         // channels, and only the keys and the window count.
@@ -2208,12 +2198,6 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
             && !resize_state.pending()
             && Instant::now() < next_render_at);
         tokio::select! {
-            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(
-                    memory_release_due.unwrap_or_else(Instant::now))),
-                if memory_release_due.is_some() => {
-                memory_release_at = None;
-                crate::memory::release_idle();
-            }
             _ = tokio::time::sleep_until(tokio::time::Instant::from_std(notification_at)),
                 if notification_deadline.is_some() => { dirty = true; }
             // Waking re-runs maybe_refresh_status_line at the loop top.
@@ -2248,7 +2232,6 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
                 }
             }
             Some(event) = event_rx.recv(), if takes_events => {
-                worked = true;
                 handle_session_event(&mut app, event, &mut file_search, &session);
                 for _ in 1..MAX_READY_EVENTS_PER_TICK {
                     let Ok(event) = event_rx.try_recv() else { break };
@@ -2257,7 +2240,6 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
                 dirty = true;
             }
             Some(event) = command_rx.recv(), if takes_events => {
-                worked = true;
                 handle_command_event(&mut app, event, &mut file_search, &session);
                 for _ in 1..MAX_READY_EVENTS_PER_TICK {
                     let Ok(event) = command_rx.try_recv() else { break };
@@ -2266,7 +2248,6 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
                 dirty = true;
             }
             Some(result) = file_search_rx.recv(), if takes_events => {
-                worked = true;
                 apply_file_search_result(&mut app, result);
                 for _ in 1..MAX_READY_EVENTS_PER_TICK {
                     let Ok(result) = file_search_rx.try_recv() else { break };
@@ -2299,13 +2280,9 @@ async fn run_with_hosts(args: &Args, hosts: &crate::terminal_hosts::TerminalHost
                     connected = true;
                     kiss_ai::stream::open_connection(&session.model());
                 }
-                worked = true;
                 dirty = true;
                 next_render_at = Instant::now();
             }
-        }
-        if worked {
-            memory_release_at = Some(Instant::now() + IDLE_MEMORY_RELEASE_DELAY);
         }
     }
 
@@ -9310,7 +9287,7 @@ async fn share_session_async(
     }
 
     let output = tokio::select! {
-        output = tokio::process::Command::new("gh")
+        output = tokio::process::Command::from(kiss_ai::process::command("gh"))
             .args([
                 "gist",
                 "create",

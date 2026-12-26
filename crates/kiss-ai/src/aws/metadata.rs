@@ -19,10 +19,11 @@ struct Reply {
 
 impl Limits {
     fn client(&self) -> Client {
-        Client::builder()
+        kiss_net::client()
             .connect_timeout(self.connect)
-            .redirects(0)
+            .redirect(kiss_net::redirect::Policy::none())
             .build()
+            .expect("the settings of the client are valid")
     }
 
     async fn send(&self, request: RequestBuilder) -> std::result::Result<Reply, DispatchError> {

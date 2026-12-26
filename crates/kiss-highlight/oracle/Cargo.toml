@@ -12,12 +12,14 @@ kiss-highlight = { path = ".." }
 mimalloc = "0.1.52"
 miniz_oxide = { version = "0.9", default-features = false }
 onig = { version = "=6.5.3", default-features = false }
-onig_sys = { version = "=69.9.3", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 syntect = { version = "=5.3.0", default-features = false }
 two-face = { version = "=0.5.3", default-features = false, features = ["syntect-onig"] }
 zopfli = "0.8"
+
+[lints.rust]
+unsafe_code = "forbid"
 
 [profile.release]
 debug = 1

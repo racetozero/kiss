@@ -1,3 +1,4 @@
+#![allow(clippy::disallowed_methods)]
 #![cfg(feature = "native")]
 
 use base64::Engine as _;

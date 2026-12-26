@@ -177,14 +177,15 @@ fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     Some(Duration::from_secs(seconds.try_into().unwrap_or_default()))
 }
 
-/// The requests go through libcurl as all others do. The SDK follows no redirect.
+/// The SDK follows no redirect.
 fn client() -> &'static Client {
     static CLIENT: LazyLock<Client> = LazyLock::new(|| {
-        Client::builder()
+        kiss_net::client()
             .connect_timeout(Duration::from_secs(20))
             .timeout(Duration::from_secs(60))
-            .redirects(0)
+            .redirect(kiss_net::redirect::Policy::none())
             .build()
+            .expect("the settings of the client are valid")
     });
     &CLIENT
 }
@@ -422,7 +423,7 @@ async fn token_from_cli() -> Result<Token, String> {
     } else {
         ("/bin/sh", "-c", "/bin".to_owned())
     };
-    let output = tokio::process::Command::new(shell)
+    let output = tokio::process::Command::from(crate::process::command(shell))
         .arg(option)
         .arg(format!(
             "cd {folder} && az account get-access-token -o json --scope {SCOPE}"

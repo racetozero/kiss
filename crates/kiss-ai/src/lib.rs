@@ -25,6 +25,8 @@ pub mod model;
 #[cfg(feature = "native")]
 pub mod paths;
 #[cfg(feature = "native")]
+pub mod process;
+#[cfg(feature = "native")]
 pub mod provider_config;
 #[cfg(feature = "native")]
 pub mod registry;

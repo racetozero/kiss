@@ -44,6 +44,9 @@
 //! With `--no-default-features` only [`protocol`] and [`client`] are compiled,
 //! which is what the WebAssembly binding uses.
 
+// The tests start themselves and small tools again.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod client;
 pub mod protocol;
 

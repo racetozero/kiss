@@ -56,24 +56,6 @@ enum Host {
     ProgramResume { token: String },
 }
 
-/// The OSC 7577 token, taken out of the environment at startup so that no
-/// process KISS starts can replace its command or register one that later
-/// runs with the user's rights.
-pub(crate) static PROGRAM_RESUME_TOKEN: std::sync::OnceLock<Option<String>> =
-    std::sync::OnceLock::new();
-
-/// Remove `OSC7577_TOKEN` from the environment and keep it. Call this before
-/// any other thread starts.
-pub(crate) fn take_program_resume_token() {
-    let token = std::env::var("OSC7577_TOKEN")
-        .ok()
-        .filter(|token| !token.is_empty());
-    // SAFETY: `main` calls this before it starts the runtime, while it is the
-    // only thread.
-    unsafe { std::env::remove_var("OSC7577_TOKEN") };
-    let _ = PROGRAM_RESUME_TOKEN.set(token);
-}
-
 /// An OSC 7577 report of `resume`, or a report that clears the command when
 /// `resume` is `None` or the protocol cannot carry it: a program that is a
 /// bare name or an absolute path, an absolute folder, at most 64 arguments
@@ -148,10 +130,10 @@ impl TerminalHosts {
                 surface,
             });
         }
-        if let Some(Some(token)) = PROGRAM_RESUME_TOKEN.get() {
-            hosts.push(Host::ProgramResume {
-                token: token.clone(),
-            });
+        if let Ok(token) = std::env::var(kiss_ai::process::RESUME_TOKEN)
+            && !token.is_empty()
+        {
+            hosts.push(Host::ProgramResume { token });
         }
         Self::start(hosts)
     }
@@ -279,7 +261,7 @@ impl Host {
             Self::Herdr { binary, .. } | Self::Cmux { binary, .. } => binary,
             Self::ProgramResume { .. } => unreachable!("OSC 7577 runs no command"),
         };
-        let mut command = Command::new(binary);
+        let mut command = Command::from(kiss_ai::process::command(binary));
         command
             .args(args)
             .stdin(Stdio::null())

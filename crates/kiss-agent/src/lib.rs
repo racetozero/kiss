@@ -1,6 +1,9 @@
 //! kiss-agent runtime: turn loop, events, tool contract, and
 //! the four harness-core tools (read, bash, edit, write).
 
+// The tests start themselves and small tools again.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 pub mod agent_loop;
 pub mod config;
 pub mod event_json;

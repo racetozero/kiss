@@ -1,0 +1,5 @@
+# A process that kiss starts must not get the token of the terminal.
+disallowed-methods = [
+  { path = "std::process::Command::new", reason = "use kiss_ai::process::command" },
+  { path = "tokio::process::Command::new", reason = "use kiss_ai::process::command(..).into()" },
+]

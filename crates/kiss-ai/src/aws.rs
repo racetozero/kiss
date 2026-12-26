@@ -44,10 +44,11 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(3100);
 /// redirect.
 pub(crate) fn client() -> &'static Client {
     static CLIENT: LazyLock<Client> = LazyLock::new(|| {
-        Client::builder()
+        kiss_net::client()
             .connect_timeout(CONNECT_TIMEOUT)
-            .redirects(0)
+            .redirect(kiss_net::redirect::Policy::none())
             .build()
+            .expect("the settings of the client are valid")
     });
     &CLIENT
 }

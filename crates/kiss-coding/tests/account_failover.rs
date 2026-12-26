@@ -1,6 +1,8 @@
 //! Account failover through a real `AgentSession` and real pool files.
-//! Own test binary: it points HOME at a temporary directory. Unix only,
+//! It points HOME at a temporary directory. Unix only,
 //! because Windows resolves the profile directory without HOME.
+
+#![allow(clippy::disallowed_methods)]
 #![cfg(unix)]
 
 use kiss_agent::AgentMessage;
@@ -13,9 +15,18 @@ const LIMITED: &str = r#"HTTP 429 Too Many Requests: {"error":{"type":"usage_lim
 
 #[tokio::test]
 async fn rate_limited_account_fails_over_before_output() {
+    // The test runs itself again as a process with a home of its own.
+    if std::env::var_os("KISS_TEST_OWN_HOME").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "rate_limited_account_fails_over_before_output"])
+            .env("KISS_TEST_OWN_HOME", "1")
+            .env("HOME", home.path())
+            .status();
+        assert!(status.unwrap().success());
+        return;
+    }
     let home = tempfile::tempdir().unwrap();
-    // SAFETY: the only test in this binary; set before any thread reads HOME.
-    unsafe { std::env::set_var("HOME", home.path()) };
     use kiss_ai::auth::{accounts, store_api_key};
     store_api_key("xai", "key-one").unwrap();
     accounts::begin_add("xai").unwrap();

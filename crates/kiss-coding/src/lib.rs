@@ -2,6 +2,9 @@
 //! project context, skills, prompt templates, search tools, and the
 //! AgentSession facade.
 
+// The tests start themselves and small tools again.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod account_failover;
 pub mod advisor;
 mod autoresearch;

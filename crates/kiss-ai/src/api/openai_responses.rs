@@ -511,16 +511,8 @@ async fn connect_websocket(
         "http"
     })
     .map_err(|_| WebSocketFailure::protocol("cannot make Responses HTTP upgrade URL"))?;
-    static CLIENT: OnceLock<kiss_net::Client> = OnceLock::new();
-    let client = CLIENT.get_or_init(|| {
-        kiss_net::Client::builder()
-            .http1_only()
-            .redirects(0)
-            .connect_timeout(WEBSOCKET_CONNECT_TIMEOUT)
-            .build()
-    });
     let connect = async {
-        let response = client
+        let response = crate::stream::websocket_client()
             .get(url)
             .headers(request.into_parts().0.headers)
             .send()

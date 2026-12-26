@@ -10,7 +10,6 @@
 use kiss_highlight_oracle::*;
 use onig::{Regex, RegexOptions, Syntax as OnigSyntax};
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::{c_int, c_void};
 use syntect::highlighting::{Color, FontStyle, Theme};
 use two_face::theme::EmbeddedThemeName;
 
@@ -302,42 +301,14 @@ fn unicode(index: &mut Record) -> Record {
 /// Runs of letters that have a smaller letter in another case: first, last, step, and the distance
 /// down to the smallest one.
 fn fold_runs() -> Vec<[usize; 4]> {
-    unsafe extern "C" fn fold(from: u32, to: *mut u32, len: c_int, arg: *mut c_void) -> c_int {
-        if len == 1 {
-            let pairs = unsafe { &mut *arg.cast::<Vec<(u32, u32)>>() };
-            pairs.push((from, unsafe { *to }));
-        }
-        0
-    }
-    let mut pairs: Vec<(u32, u32)> = Vec::new();
-    unsafe {
-        let utf8 = &raw const onig_sys::OnigEncodingUTF8;
-        let apply = (*utf8).apply_all_case_fold.expect("UTF-8 has case folding");
-        apply(0, Some(fold), (&raw mut pairs).cast());
-    }
-    let mut key: BTreeMap<u32, u32> = BTreeMap::new();
-    for _ in 0..4 {
-        for &(a, b) in &pairs {
-            let least = (*key.get(&a).unwrap_or(&a)).min(*key.get(&b).unwrap_or(&b));
-            key.insert(a, least);
-            key.insert(b, least);
-        }
-    }
-    let mut folds: Vec<[usize; 4]> = Vec::new();
-    for (&code, &least) in key.iter().filter(|(code, least)| code != least) {
-        let (code, down) = (code as usize, (code - least) as usize);
-        if let Some(run) = folds.last_mut()
-            && run[3] == down
-            && code - run[1] <= 2
-            && (run[0] == run[1] || code - run[1] == run[2])
-        {
-            run[2] = code - run[1];
-            run[1] = code;
-        } else {
-            folds.push([code, code, 1, down]);
-        }
-    }
-    folds
+    include_str!("../../folds.txt")
+        .lines()
+        .filter(|line| !line.starts_with('#'))
+        .map(|line| {
+            let numbers: Vec<usize> = line.split(' ').map(|n| n.parse().unwrap()).collect();
+            numbers.try_into().expect("a run has four numbers")
+        })
+        .collect()
 }
 
 fn main() {

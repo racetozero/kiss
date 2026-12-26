@@ -330,7 +330,11 @@ impl DecisionClient {
 
 fn http_client() -> &'static kiss_net::Client {
     static CLIENT: OnceLock<kiss_net::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| kiss_net::Client::builder().build())
+    CLIENT.get_or_init(|| {
+        kiss_net::client()
+            .build()
+            .expect("the settings of the client are valid")
+    })
 }
 
 fn collect_interactions(messages: &[AgentMessage], pinned_start: usize) -> Vec<Interaction> {

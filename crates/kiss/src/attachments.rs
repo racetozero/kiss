@@ -137,7 +137,7 @@ pub(crate) fn read_clipboard() -> Result<ClipboardContent, String> {
     #[cfg(target_os = "linux")]
     if matches!(read, Ok(ClipboardContent::Nothing) | Err(_))
         && std::env::var_os("WAYLAND_DISPLAY").is_some()
-        && let Ok(output) = std::process::Command::new("wl-paste")
+        && let Ok(output) = kiss_ai::process::command("wl-paste")
             .args(["--no-newline", "--type", "image/png"])
             .output()
     {
@@ -156,21 +156,6 @@ pub(crate) fn read_clipboard() -> Result<ClipboardContent, String> {
     ))
 }
 
-#[cfg(target_os = "macos")]
-fn read_system_clipboard() -> Result<ClipboardContent, String> {
-    use crate::pasteboard::{Content, GENERAL, read};
-    match read(GENERAL)? {
-        Content::Files(files) => Ok(ClipboardContent::Files(files)),
-        Content::Png(png) => {
-            let pixels = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
-                .map_err(|error| error.to_string())?;
-            fit_png(pixels.to_rgba8()).map(ClipboardContent::Image)
-        }
-        Content::Nothing => Ok(ClipboardContent::Nothing),
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
 fn read_system_clipboard() -> Result<ClipboardContent, String> {
     let mut clipboard = arboard::Clipboard::new().map_err(|error| error.to_string())?;
     if let Ok(files) = clipboard.get().file_list()

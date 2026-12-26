@@ -278,13 +278,13 @@ pub(super) async fn keys_from_process(command: &str) -> Result<Keys> {
     #[cfg(windows)]
     let mut shell = {
         // `cmd.exe` takes the outer quotes off, and does not know the escapes of `arg`.
-        let mut shell = tokio::process::Command::new("cmd.exe");
+        let mut shell = tokio::process::Command::from(crate::process::command("cmd.exe"));
         shell.arg("/C").raw_arg(format!("\"{command}\""));
         shell
     };
     #[cfg(not(windows))]
     let mut shell = {
-        let mut shell = tokio::process::Command::new("sh");
+        let mut shell = tokio::process::Command::from(crate::process::command("sh"));
         shell.args(["-c", command]);
         shell
     };

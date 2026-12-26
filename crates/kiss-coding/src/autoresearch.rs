@@ -510,7 +510,7 @@ pub(crate) fn compaction_summary(cwd: &Path) -> String {
 /// outside a Git work tree, or with uncommitted changes outside `.auto/`.
 pub(crate) fn check_clean_tree(cwd: &Path) -> anyhow::Result<()> {
     let git = |args: &[&str]| {
-        std::process::Command::new("git")
+        kiss_ai::process::command("git")
             .args(args)
             .current_dir(cwd)
             .output()
@@ -1286,7 +1286,7 @@ fn add_learning(cwd: &Path, run: u64, learning: &str) -> anyhow::Result<()> {
 }
 
 async fn git(cwd: &Path, args: &[&str]) -> anyhow::Result<std::process::Output> {
-    let output = tokio::process::Command::new("git")
+    let output = tokio::process::Command::from(kiss_ai::process::command("git"))
         .args(args)
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())

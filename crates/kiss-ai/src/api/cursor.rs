@@ -746,8 +746,8 @@ fn cursor_request(
         &NEGOTIATED
     };
     let client = slot.get_or_init(|| {
-        let builder = kiss_net::Client::builder()
-            .redirects(0)
+        let builder = kiss_net::client()
+            .redirect(kiss_net::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(90));
         let builder = if transport == CursorTransport::Http1 {
@@ -755,7 +755,9 @@ fn cursor_request(
         } else {
             builder
         };
-        builder.build()
+        builder
+            .build()
+            .expect("the settings of the client are valid")
     });
     let request = client.post(url);
     // Hyper rejects an H1 connection before sending an H2-only request.

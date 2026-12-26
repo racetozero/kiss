@@ -93,7 +93,7 @@ async fn run_custom_update(template: &[String], output: CommandOutput) -> Result
     }
     let argv = update_command_argv(template, &latest);
     let shown = argv.join(" ");
-    let mut process = tokio::process::Command::new(&argv[0]);
+    let mut process = tokio::process::Command::from(kiss_ai::process::command(&argv[0]));
     process.args(&argv[1..]);
     let result = match output {
         CommandOutput::Terminal => process.status().await.map(|status| (status, String::new())),
@@ -197,10 +197,11 @@ fn parse_release_tag(tag: &str) -> Result<Version> {
 }
 
 fn http_client() -> kiss_net::Client {
-    kiss_net::Client::builder()
+    kiss_net::client()
         .timeout(StdDuration::from_secs(10))
         .user_agent(concat!("kiss/", env!("CARGO_PKG_VERSION")))
         .build()
+        .expect("the settings of the client are valid")
 }
 
 async fn fetch_latest_version(client: &kiss_net::Client) -> Result<Version> {
@@ -319,7 +320,7 @@ fn installer_command(installer: &Path) -> Result<tokio::process::Command> {
     if !powershell.is_file() {
         anyhow::bail!("PowerShell was not found at {}", powershell.display());
     }
-    let mut command = tokio::process::Command::new(powershell);
+    let mut command = tokio::process::Command::from(kiss_ai::process::command(powershell));
     command
         .arg("-NoProfile")
         .arg("-ExecutionPolicy")
@@ -331,7 +332,7 @@ fn installer_command(installer: &Path) -> Result<tokio::process::Command> {
 
 #[cfg(not(windows))]
 fn installer_command(installer: &Path) -> Result<tokio::process::Command> {
-    let mut command = tokio::process::Command::new("/bin/sh");
+    let mut command = tokio::process::Command::from(kiss_ai::process::command("/bin/sh"));
     command.arg(installer);
     Ok(command)
 }

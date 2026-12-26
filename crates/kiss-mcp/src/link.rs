@@ -97,10 +97,6 @@ struct Worker {
     is_streaming: bool,
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "it only goes from a task to the loop"
-)]
 enum Done {
     Sent(Result<Reply, HttpError>),
     /// A stream is over.

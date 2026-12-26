@@ -195,9 +195,24 @@ fn drop_foreign_thinking(model: &Model, context: &mut Context) {
 #[cfg(feature = "native")]
 pub fn http_client() -> &'static kiss_net::Client {
     static CLIENT: std::sync::LazyLock<kiss_net::Client> = std::sync::LazyLock::new(|| {
-        kiss_net::Client::builder()
+        kiss_net::client()
             .connect_timeout(std::time::Duration::from_secs(30))
             .build()
+            .expect("the settings of the client are valid")
+    });
+    &CLIENT
+}
+
+/// Shared client for requests that become a WebSocket, which needs HTTP/1.
+#[cfg(feature = "native")]
+pub fn websocket_client() -> &'static kiss_net::Client {
+    static CLIENT: std::sync::LazyLock<kiss_net::Client> = std::sync::LazyLock::new(|| {
+        kiss_net::client()
+            .http1_only()
+            .redirect(kiss_net::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .build()
+            .expect("the settings of the client are valid")
     });
     &CLIENT
 }
@@ -212,7 +227,7 @@ pub fn open_connection(model: &Model) {
         _ => http_client(),
     };
     if let Ok(url) = kiss_net::Url::parse(&model.base_url) {
-        tokio::spawn(async move { client.warm(url).await });
+        tokio::spawn(kiss_net::warm(client, url));
     }
 }
 

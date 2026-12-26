@@ -1,7 +1,7 @@
 //! Requests against scripted servers on the loopback interface.
 
 use bytes::Bytes;
-use kiss_net::{Client, Method, StatusCode};
+use kiss_net::{Method, StatusCode};
 use std::pin::Pin;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -65,7 +65,7 @@ async fn requests_reuse_the_connection_and_send_what_was_asked() {
         reply(&mut socket, "404 Not Found", "gone").await;
         (first, second)
     });
-    let client = Client::default();
+    let client = kiss_net::client().build().unwrap();
     let response = client
         .post(format!("{url}/a?x=1").as_str())
         .query(&[("q", "a b"), ("r", "&")])
@@ -98,7 +98,7 @@ async fn requests_reuse_the_connection_and_send_what_was_asked() {
         "accept: */*",
     ] {
         assert!(
-            first.contains(&format!("\r\n{line}\r\n")),
+            first.lines().any(|sent| sent.trim_end() == line),
             "{line} in {first}"
         );
     }
@@ -127,7 +127,13 @@ async fn a_body_arrives_in_pieces_while_the_server_still_sends() {
         }
         socket.write_all(b"0\r\n\r\n").await.unwrap();
     });
-    let mut response = Client::default().get(url.as_str()).send().await.unwrap();
+    let mut response = kiss_net::client()
+        .build()
+        .unwrap()
+        .get(url.as_str())
+        .send()
+        .await
+        .unwrap();
     for piece in ["one", "two", "three"] {
         assert_eq!(response.chunk().await.unwrap().unwrap(), piece);
         go.send(()).await.unwrap();
@@ -147,7 +153,9 @@ async fn a_large_body_goes_both_ways() {
         assert!(body == expected);
         reply(&mut socket, "200 OK", body).await;
     });
-    let response = Client::default()
+    let response = kiss_net::client()
+        .build()
+        .unwrap()
         .post(url.as_str())
         .body(sent.clone())
         .send()
@@ -186,7 +194,9 @@ async fn a_streamed_body_goes_out_while_the_reply_comes_in() {
         }
     }
     send.send(Ok("ping".into())).unwrap();
-    let mut response = Client::default()
+    let mut response = kiss_net::client()
+        .build()
+        .unwrap()
         .post(url.as_str())
         .body(kiss_net::Body::wrap_stream(Channel(receive)))
         .send()
@@ -219,7 +229,9 @@ async fn redirects_change_the_method_and_drop_secrets_for_another_origin() {
         reply(&mut socket, "200 OK", "there").await;
         request
     });
-    let response = Client::default()
+    let response = kiss_net::client()
+        .build()
+        .unwrap()
         .post(url.replace("http://", "http://user:secret@"))
         .bearer_auth("secret")
         .body("data")
@@ -243,7 +255,10 @@ async fn without_redirects_the_redirect_is_the_reply() {
         read_request(&mut socket).await;
         reply(&mut socket, "302 Found\r\nlocation: /elsewhere", "").await;
     });
-    let client = Client::builder().redirects(0).build();
+    let client = kiss_net::client()
+        .redirect(kiss_net::redirect::Policy::none())
+        .build()
+        .unwrap();
     assert_eq!(
         client.get(url.as_str()).send().await.unwrap().status(),
         StatusCode::FOUND
@@ -253,7 +268,7 @@ async fn without_redirects_the_redirect_is_the_reply() {
 #[tokio::test]
 async fn failures_have_the_words_of_the_earlier_client() {
     let (listener, url) = server().await;
-    let client = Client::default();
+    let client = kiss_net::client().build().unwrap();
     let closed = {
         let (gone, url) = server().await;
         drop(gone);
@@ -261,7 +276,7 @@ async fn failures_have_the_words_of_the_earlier_client() {
     };
     let error = client.get(closed.as_str()).send().await.unwrap_err();
     assert!(error.is_connect() && !error.is_timeout());
-    let refused = std::io::Error::from_raw_os_error(libc::ECONNREFUSED);
+    let refused = std::net::TcpStream::connect(closed.trim_start_matches("http://")).unwrap_err();
     assert_eq!(
         causes(&error),
         format!(
@@ -352,7 +367,13 @@ async fn a_dropped_reply_closes_its_connection() {
         let mut rest = Vec::new();
         socket.read_to_end(&mut rest).await.map(|_| rest.len())
     });
-    let mut response = Client::default().get(url.as_str()).send().await.unwrap();
+    let mut response = kiss_net::client()
+        .build()
+        .unwrap()
+        .get(url.as_str())
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.chunk().await.unwrap().unwrap(), "start");
     drop(response);
     let end = tokio::time::timeout(Duration::from_secs(5), serve)
@@ -381,7 +402,7 @@ async fn an_upgrade_gives_the_raw_connection_with_its_first_bytes() {
         read_request(&mut socket).await;
         reply(&mut socket, "403 Forbidden", "no").await;
     });
-    let client = Client::default();
+    let client = kiss_net::client().build().unwrap();
     let ask = || {
         client
             .get(url.as_str())
@@ -423,7 +444,7 @@ async fn many_requests_at_once_all_end_well() {
             });
         }
     });
-    let client = Client::default();
+    let client = kiss_net::client().build().unwrap();
     let tasks: Vec<_> = (0..64)
         .map(|task| {
             let (client, url) = (client.clone(), url.clone());
@@ -452,9 +473,10 @@ async fn many_requests_at_once_all_end_well() {
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_timeout_without_a_connection_is_an_error_of_the_connection() {
-    let client = Client::builder()
+    let client = kiss_net::client()
         .connect_timeout(Duration::from_millis(80))
-        .build();
+        .build()
+        .unwrap();
     let error = client.get("http://127.0.0.2:9/").send().await.unwrap_err();
     assert!(error.is_timeout() && error.is_connect(), "{error:?}");
 }

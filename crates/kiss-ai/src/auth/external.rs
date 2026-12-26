@@ -305,7 +305,7 @@ fn read_claude(path: &Path) -> Result<OAuthCredential> {
 
 #[cfg(target_os = "macos")]
 fn claude_keychain_secret(include_secret: bool) -> Option<String> {
-    let mut command = std::process::Command::new("/usr/bin/security");
+    let mut command = crate::process::command("/usr/bin/security");
     command.args(["find-generic-password", "-s", "Claude Code-credentials"]);
     if include_secret {
         command.arg("-w");

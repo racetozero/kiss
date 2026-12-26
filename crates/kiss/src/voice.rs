@@ -6,7 +6,7 @@ use futures::{SinkExt, StreamExt};
 use kiss_net::{HeaderValue, StatusCode};
 use serde_json::{Value, json};
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStdout};
@@ -97,7 +97,7 @@ impl Drop for Recording {
 }
 
 pub fn check_setup(backend: Backend) -> Result<()> {
-    if Command::new("ffmpeg")
+    if kiss_ai::process::command("ffmpeg")
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -118,7 +118,7 @@ pub fn check_setup(backend: Backend) -> Result<()> {
         if !model.is_file() {
             bail!("voice model not found: {}", model.display());
         }
-        if Command::new("whisper-cli")
+        if kiss_ai::process::command("whisper-cli")
             .arg("--help")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -413,7 +413,7 @@ async fn connect(backend: Backend, language: &str) -> Result<WebSocketStream<kis
     let accept = derive_accept_key(request.headers()["sec-websocket-key"].as_bytes());
     // The connection takes the proxy and the root certificates of every other request.
     let connect = async {
-        let response = kiss_ai::stream::http_client()
+        let response = kiss_ai::stream::websocket_client()
             .get(url.replacen("wss", "https", 1))
             .headers(request.headers().clone())
             .send()
@@ -435,7 +435,7 @@ async fn connect(backend: Backend, language: &str) -> Result<WebSocketStream<kis
 fn microphone() -> Result<(Child, ChildStdout)> {
     let (format, default_input) = microphone_device();
     let input = std::env::var("KISS_VOICE_INPUT").unwrap_or_else(|_| default_input.into());
-    let mut child = tokio::process::Command::new("ffmpeg")
+    let mut child = tokio::process::Command::from(kiss_ai::process::command("ffmpeg"))
         .args([
             "-hide_banner",
             "-loglevel",
@@ -491,7 +491,7 @@ fn transcribe_local(pcm: &[u8], language: &str) -> Result<String> {
     let dir = tempfile::tempdir()?;
     let wav = dir.path().join("speech.wav");
     std::fs::write(&wav, wav_bytes(pcm)?)?;
-    let output = Command::new("whisper-cli")
+    let output = kiss_ai::process::command("whisper-cli")
         .arg("-m")
         .arg(model_path()?)
         .arg("-f")

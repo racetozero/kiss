@@ -45,15 +45,14 @@ pub fn kill_group(child: &mut Child, group: Option<u32>) {
     let _ = group;
     #[cfg(unix)]
     if let Some(pid) = group.or(child.id()) {
-        // macOS signals group members one at a time. A killed child can wake
-        // its shell before the shell gets the signal, so `a; b` could start
-        // `b`. Stopping the group first narrows that race.
-        #[cfg(target_os = "macos")]
-        unsafe {
-            libc::killpg(pid as i32, libc::SIGSTOP);
-        }
-        unsafe {
-            libc::killpg(pid as i32, libc::SIGKILL);
+        use rustix::process::{Pid, Signal, kill_process_group};
+        if let Some(group) = Pid::from_raw(pid as i32) {
+            // macOS signals group members one at a time. A killed child can wake
+            // its shell before the shell gets the signal, so `a; b` could start
+            // `b`. Stopping the group first narrows that race.
+            #[cfg(target_os = "macos")]
+            let _ = kill_process_group(group, Signal::STOP);
+            let _ = kill_process_group(group, Signal::KILL);
         }
     }
     let _ = child.start_kill();
@@ -66,7 +65,7 @@ pub fn resolve(shell_path: Option<&str>) -> PathBuf {
         .unwrap_or_else(|| {
             #[cfg(windows)]
             {
-                windows_shell()
+                windows_shell(|name| std::env::var_os(name))
             }
             #[cfg(not(windows))]
             {
@@ -76,20 +75,20 @@ pub fn resolve(shell_path: Option<&str>) -> PathBuf {
 }
 
 #[cfg(any(windows, test))]
-fn windows_shell() -> PathBuf {
+fn windows_shell(environment: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
     for (variable, directory) in [
         ("ProgramFiles", "Git"),
         ("ProgramFiles(x86)", "Git"),
         ("LOCALAPPDATA", "Programs/Git"),
     ] {
-        if let Some(root) = std::env::var_os(variable) {
+        if let Some(root) = environment(variable) {
             let bash = PathBuf::from(root).join(directory).join("bin/bash.exe");
             if bash.is_file() {
                 return bash;
             }
         }
     }
-    let paths = std::env::var_os("PATH").unwrap_or_default();
+    let paths = environment("PATH").unwrap_or_default();
     let on_path = |name: &str| {
         std::env::split_paths(&paths)
             .filter(|directory| directory.is_absolute())
@@ -110,7 +109,7 @@ fn windows_shell() -> PathBuf {
         if let Some(shell) = on_path(name) {
             return shell;
         }
-        if let Some(root) = std::env::var_os(variable) {
+        if let Some(root) = environment(variable) {
             let shell = PathBuf::from(root).join(relative);
             if shell.is_file() {
                 return shell;
@@ -120,7 +119,7 @@ fn windows_shell() -> PathBuf {
     if let Some(cmd) = on_path("cmd.exe") {
         return cmd;
     }
-    if let Some(cmd) = std::env::var_os("COMSPEC").map(PathBuf::from)
+    if let Some(cmd) = environment("COMSPEC").map(PathBuf::from)
         && cmd.is_file()
         && cmd
             .file_stem()
@@ -128,7 +127,7 @@ fn windows_shell() -> PathBuf {
     {
         return cmd;
     }
-    std::env::var_os("SystemRoot")
+    environment("SystemRoot")
         .map(|root| PathBuf::from(root).join("System32/cmd.exe"))
         .filter(|path| path.is_file())
         .unwrap_or_else(|| PathBuf::from("cmd.exe"))
@@ -180,13 +179,13 @@ pub fn command(shell_path: Option<&str>, source: &str, prefix: Option<&str>) -> 
     };
     #[cfg(windows)]
     if bash_takes_command_from_environment(&shell) {
-        let mut command = Command::new(shell);
+        let mut command = Command::from(kiss_ai::process::command(shell));
         command
             .args(["-c", BASH_COMMAND_RUNNER])
             .env(BASH_COMMAND_VARIABLE, source);
         return command;
     }
-    let mut command = Command::new(shell);
+    let mut command = Command::from(kiss_ai::process::command(shell));
     #[cfg(windows)]
     if name == "cmd" {
         // cmd.exe parses command text itself; C runtime argument escaping is unsuitable.
@@ -293,31 +292,6 @@ mod tests {
 
     #[test]
     fn windows_shell_selection() {
-        if std::env::var_os("KISS_TEST_SHELL_PROBE").is_some() {
-            #[cfg(windows)]
-            for name in [
-                "ProgramFiles",
-                "ProgramFiles(x86)",
-                "LOCALAPPDATA",
-                "SystemRoot",
-                "COMSPEC",
-                "PATH",
-            ] {
-                let value = std::env::var_os(format!("KISS_TEST_{name}")).unwrap();
-                // SAFETY: Windows environment mutation is thread-safe. Keep this
-                // inside the probe process so the parent test is not affected.
-                unsafe { std::env::set_var(name, value) };
-            }
-            #[cfg(windows)]
-            let shell = command(None, "echo probe", None)
-                .as_std()
-                .get_program()
-                .to_owned();
-            #[cfg(not(windows))]
-            let shell = windows_shell().into_os_string();
-            println!("KISS_SELECTED_SHELL={}", shell.to_string_lossy());
-            return;
-        }
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let program_files = root.join("Program Files");
@@ -336,36 +310,20 @@ mod tests {
             root.join("comspec/cmd.exe"),
             windows.join("System32/cmd.exe"),
         ];
+        let environment = [
+            ("ProgramFiles", program_files.clone()),
+            ("ProgramFiles(x86)", root.join("Program Files x86")),
+            ("LOCALAPPDATA", root.join("LocalAppData")),
+            ("SystemRoot", windows.clone()),
+            ("COMSPEC", root.join("comspec/cmd.exe")),
+            ("PATH", path.clone()),
+        ];
         let probe = |expected: &std::path::Path| {
-            let mut process = std::process::Command::new(std::env::current_exe().unwrap());
-            process
-                .env_clear()
-                .args([
-                    "--exact",
-                    "tools::shell::tests::windows_shell_selection",
-                    "--nocapture",
-                ])
-                .env("KISS_TEST_SHELL_PROBE", "1");
-            for (name, value) in [
-                ("ProgramFiles", program_files.clone()),
-                ("ProgramFiles(x86)", root.join("Program Files x86")),
-                ("LOCALAPPDATA", root.join("LocalAppData")),
-                ("SystemRoot", windows.clone()),
-                ("COMSPEC", root.join("comspec/cmd.exe")),
-                ("PATH", path.clone()),
-            ] {
-                process
-                    .env(name, &value)
-                    .env(format!("KISS_TEST_{name}"), value);
-            }
-            let output = process.output().unwrap();
-            assert!(output.status.success(), "{output:?}");
-            let stdout = String::from_utf8(output.stdout).unwrap();
-            let selected = stdout
-                .lines()
-                .find_map(|line| line.strip_prefix("KISS_SELECTED_SHELL="))
-                .unwrap();
-            assert_eq!(std::path::Path::new(selected), expected, "{stdout}");
+            let selected = windows_shell(|name| {
+                let (_, value) = environment.iter().find(|(known, _)| *known == name)?;
+                Some(value.clone().into_os_string())
+            });
+            assert_eq!(selected, expected);
         };
 
         // No Bash: choose an installed native Windows shell before command submission.

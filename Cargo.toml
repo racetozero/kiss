@@ -31,6 +31,9 @@ rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/racetozero/kiss"
 
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [workspace.lints.clippy]
 dbg_macro = "warn"
 todo = "warn"
@@ -99,8 +102,18 @@ regex-automata = { version = "0.4", default-features = false, features = [
   "hybrid",
 ] }
 regex-syntax = "0.8"
+reqwest = { version = "0.13.2", default-features = false, features = [
+  "form",
+  "http2",
+  "json",
+  "query",
+  "rustls-no-provider",
+  "socks",
+  "stream",
+  "system-proxy",
+] }
 rpassword = "7"
-rustix = { version = "1", default-features = false, features = ["std", "stdio", "termios"] }
+rustix = { version = "1", default-features = false, features = ["process", "std", "stdio", "termios"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 webpki-root-certs = "1"
 semver = { version = "1", features = ["serde"] }

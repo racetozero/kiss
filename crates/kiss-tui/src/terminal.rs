@@ -256,19 +256,11 @@ mod tests {
     fn windows_panic_restores_console_modes_before_abort() {
         use crate::windows_console::WindowsConsole;
 
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn AllocConsole() -> i32;
-            fn FreeConsole() -> i32;
-            fn SetErrorMode(mode: u32) -> u32;
-        }
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_CONSOLE: u32 = 0x10;
 
         let role = std::env::var("KISS_TEST_PANIC_CONSOLE").unwrap_or_default();
         if role == "abort" {
-            // Suppress Windows crash dialogs in the child process.
-            unsafe {
-                SetErrorMode(0x0001 | 0x0002);
-            }
             std::panic::set_hook(Box::new(|_| std::process::abort()));
             Terminal::install_panic_hook();
             let _terminal = Terminal::new().unwrap();
@@ -278,11 +270,6 @@ mod tests {
         }
 
         if role == "observer" {
-            // Give the observer and aborting child a console separate from the test runner.
-            unsafe {
-                FreeConsole();
-                assert_ne!(AllocConsole(), 0);
-            }
             let mut original = WindowsConsole::snapshot().unwrap();
             for ((mode, saved), flag) in original.iter_mut().zip([0x0200, 0x0004]) {
                 *saved &= !flag;
@@ -315,6 +302,8 @@ mod tests {
                 "--nocapture",
             ])
             .env("KISS_TEST_PANIC_CONSOLE", "observer")
+            // The observer and its aborting child get a console apart from the test runner.
+            .creation_flags(CREATE_NEW_CONSOLE)
             .output()
             .unwrap();
         assert!(observer.status.success(), "{observer:?}");

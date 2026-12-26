@@ -2,7 +2,7 @@
 
 use super::addresses;
 use anyhow::{Result, anyhow, bail};
-use kiss_net::{Client, HeaderMap, Method, StatusCode, header};
+use kiss_net::{Client, ClientBuilder, HeaderMap, Method, StatusCode, header};
 use std::sync::LazyLock;
 use std::time::Duration;
 use url::Url;
@@ -12,7 +12,15 @@ const MAX_BODY: usize = 1 << 20;
 pub(super) const MAX_REDIRECTS: usize = 10;
 
 /// It follows no redirects, because each address needs its check.
-static CLIENT: LazyLock<Client> = LazyLock::new(|| Client::builder().redirects(0).build());
+static CLIENT: LazyLock<Client> = LazyLock::new(|| {
+    settings()
+        .build()
+        .expect("the settings of the client are valid")
+});
+
+fn settings() -> ClientBuilder {
+    kiss_net::client().redirect(kiss_net::redirect::Policy::none())
+}
 
 pub(super) struct Reply {
     pub status: StatusCode,
@@ -28,16 +36,18 @@ pub(super) async fn send(
     headers: HeaderMap,
     body: Option<String>,
 ) -> Result<Reply> {
-    let addresses = addresses::check(base, url, CLIENT.uses_proxy(url)).await?;
-    let mut request = CLIENT
+    let addresses = addresses::check(base, url, kiss_net::uses_proxy(url)).await?;
+    // The connection goes to an address that passed the check, and asks no name server again.
+    let client = match (addresses, url.host_str()) {
+        (Some(addresses), Some(host)) => settings().resolve_to_addrs(host, &addresses).build()?,
+        _ => CLIENT.clone(),
+    };
+    let mut request = client
         .request(method, url.clone())
         .headers(headers)
         .timeout(LIMIT);
     if let Some(body) = body {
         request = request.body(body);
-    }
-    if let Some(addresses) = addresses {
-        request = request.resolved(&addresses);
     }
     let mut response = request.send().await?;
     let mut body = Vec::new();

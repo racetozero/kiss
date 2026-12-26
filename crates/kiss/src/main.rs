@@ -1,3 +1,6 @@
+// The tests start themselves and small tools again.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod args;
 mod attachments;
 mod auth_flow;
@@ -13,10 +16,7 @@ mod modes {
     pub mod rpc;
 }
 mod mcp_cli;
-mod memory;
 mod notifications;
-#[cfg(target_os = "macos")]
-mod pasteboard;
 mod provider_cli;
 mod session_picker;
 mod session_sources;
@@ -32,13 +32,15 @@ use kiss_ai::auth::{LoginMethod, login_methods};
 use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
 
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 // KISS returns from `main` instead of calling `std::process::exit`. On
 // windows-msvc `std::process::exit` calls `ExitProcess`, which skips the C
 // runtime `atexit` handlers. The LLVM PGO instrumentation writes its counters
 // from such a handler, so an early exit leaves empty `.profraw` files and the
 // release PGO training step fails. See rust-lang/rust#77553.
 fn main() -> ExitCode {
-    terminal_hosts::take_program_resume_token();
     let args = match Args::try_parse_cli(std::env::args_os()) {
         Ok(args) => args,
         Err(stop) => {

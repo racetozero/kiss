@@ -509,6 +509,8 @@ async fn host_detection_requires_complete_inherited_context() {
             ],
             true,
         ),
+        (vec![(kiss_ai::process::RESUME_TOKEN, "")], false),
+        (vec![(kiss_ai::process::RESUME_TOKEN, "token")], true),
     ] {
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child.args(["--exact", NAME, "--nocapture"]);
@@ -519,6 +521,7 @@ async fn host_detection_requires_complete_inherited_context() {
             "HERDR_SOCKET_PATH",
             "CMUX_WORKSPACE_ID",
             "CMUX_SURFACE_ID",
+            kiss_ai::process::RESUME_TOKEN,
         ] {
             child.env_remove(variable);
         }

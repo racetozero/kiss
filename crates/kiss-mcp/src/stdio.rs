@@ -79,7 +79,7 @@ impl Server {
             which::which_in(&command, path, search_cwd)
                 .unwrap_or_else(|_| std::path::PathBuf::from(command))
         };
-        let mut process = Command::new(command);
+        let mut process = Command::from(kiss_ai::process::command(command));
         process
             .args(entry.args.iter().map(|value| expand_env(value)))
             .envs(

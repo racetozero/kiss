@@ -27,6 +27,7 @@ jiff = { workspace = true, features = [
 crossterm.workspace = true
 dirs.workspace = true
 futures.workspace = true
+arboard.workspace = true
 image.workspace = true
 kiss-agent.workspace = true
 kiss-net.workspace = true
@@ -37,7 +38,6 @@ kiss-sdk = { workspace = true, features = ["rpc"] }
 kiss-search.workspace = true
 kiss-tui.workspace = true
 kiss-webmcp.workspace = true
-libc.workspace = true
 lz4_flex.workspace = true
 mimalloc.workspace = true
 rpassword.workspace = true
@@ -54,10 +54,6 @@ xxhash-rust.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rustix.workspace = true
-
-# macOS reads the clipboard in `pasteboard.rs`, because the crate would link AppKit.
-[target.'cfg(not(target_os = "macos"))'.dependencies]
-arboard.workspace = true
 
 [dev-dependencies]
 kiss-bench.workspace = true

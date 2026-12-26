@@ -59,18 +59,18 @@ pub fn open_browser(url: &str) -> bool {
         return false;
     }
     #[cfg(target_os = "macos")]
-    let mut command = std::process::Command::new("open");
+    let mut command = kiss_ai::process::command("open");
     #[cfg(target_os = "linux")]
     let mut command = {
         if std::env::var_os("DISPLAY").is_none() && std::env::var_os("WAYLAND_DISPLAY").is_none() {
             return false;
         }
-        std::process::Command::new("xdg-open")
+        kiss_ai::process::command("xdg-open")
     };
     #[cfg(target_os = "windows")]
     let mut command = {
         // Avoid cmd.exe: it treats '&' in authentication URLs as command separators.
-        let mut command = std::process::Command::new("rundll32.exe");
+        let mut command = kiss_ai::process::command("rundll32.exe");
         command.arg("url.dll,FileProtocolHandler");
         command
     };

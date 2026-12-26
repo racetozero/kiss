@@ -1010,9 +1010,9 @@ mod tests {
 
     #[test]
     fn errors_show_the_reference_instead_of_the_expanded_secret() {
-        let name = "KISS_MCP_REDACT_TEST_TOKEN";
-        // SAFETY: the variable name is unique to this test.
-        unsafe { std::env::set_var(name, "s3cr3t-value-123") };
+        // Cargo sets this one for every test.
+        let name = "CARGO_MANIFEST_DIR";
+        let secret = std::env::var(name).unwrap();
         let server = ServerEntry {
             url: Some(format!("https://example.test/mcp?key=${{{name}}}")),
             ..Default::default()
@@ -1020,7 +1020,7 @@ mod tests {
         assert_eq!(
             redact(
                 &server,
-                "error sending request for url (https://example.test/mcp?key=s3cr3t-value-123)"
+                &format!("error sending request for url (https://example.test/mcp?key={secret})")
             ),
             format!("error sending request for url (https://example.test/mcp?key=${{{name}}})")
         );
@@ -1221,22 +1221,12 @@ done
             McpManager::with_paths(loaded(&temp, server), temp.path().join("cache.json"), None);
         let cancel = CancellationToken::new();
         manager.list_tools(Some("demo"), &cancel).await.unwrap();
-        let pid: i32 = std::fs::read_to_string(&pid_file)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let alive = || unsafe { libc::kill(pid, 0) } == 0;
-        let mut gone = false;
-        for _ in 0..250 {
-            if !alive() {
-                gone = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let gone = ends_soon(pid.trim()).await;
         if !gone {
-            unsafe { libc::kill(pid, libc::SIGKILL) };
+            let _ = std::process::Command::new("kill")
+                .args(["-9", pid.trim()])
+                .status();
         }
         assert!(
             gone,
@@ -1323,7 +1313,6 @@ done
         manager.disconnect_all().await;
     }
 
-    /// Runs `kill -0` in place of a system call, so that the test needs no `unsafe`.
     #[cfg(unix)]
     async fn ends_soon(pid: &str) -> bool {
         for _ in 0..250 {
@@ -1887,8 +1876,8 @@ done
 
     #[test]
     fn environment_and_home_expansion_are_explicit() {
-        unsafe { std::env::set_var("KISS_MCP_TEST_VALUE", "value") };
-        assert_eq!(expand_env("a-${KISS_MCP_TEST_VALUE}-b"), "a-value-b");
+        let value = std::env::var("CARGO_PKG_NAME").unwrap();
+        assert_eq!(expand_env("a-${CARGO_PKG_NAME}-b"), format!("a-{value}-b"));
         assert_eq!(expand_env("${KISS_MCP_TEST_MISSING}x${open"), "x${open");
         assert!(kiss_ai::paths::expand_home("~/work").ends_with("work"));
     }

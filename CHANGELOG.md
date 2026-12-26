@@ -4,17 +4,19 @@
 
 ### Changed
 
-- KISS is a third of its size (10 MB in place of 30 on Apple silicon), starts
+- KISS is less than half of its size (12 MB in place of 30 on Apple silicon), starts
   with less than half of the memory, and opens long sessions, searches files
   and shows streamed answers with much less processor time.
-- All connections use libcurl: the one of macOS there, and one that is a part of
-  the program on Linux and Windows. MCP sign-in now follows `HTTPS_PROXY`,
-  `NO_PROXY` and `SSL_CERT_FILE` as the providers do.
+- macOS and Windows check the certificate of each server themselves, so KISS no
+  longer reads the whole list at each start. MCP sign-in now follows
+  `HTTPS_PROXY`, `NO_PROXY` and `SSL_CERT_FILE` as the providers do.
+- The code of KISS has no `unsafe` Rust, and the compiler refuses it.
 - KISS needs macOS 13 or later, also in its Python and Node.js packages. On
   macOS 11 and 12, stay on 0.0.51.
 
 ### Fixed
 
+- A very long streamed message no longer costs more time with each piece of it.
 - A tool server that ignores the end of its input no longer stays alive after
   KISS ends.
 - A queued message with several lines no longer breaks the rows below it. It

@@ -727,9 +727,7 @@ struct VersionResponse {
 
 async fn cdp_url_from_port(port: u16) -> Result<Url> {
     let endpoint = format!("http://127.0.0.1:{port}/json/version");
-    let client = kiss_net::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build();
+    let client = kiss_net::client().timeout(Duration::from_secs(5)).build()?;
     let version = client
         .get(&endpoint)
         .send()

@@ -137,7 +137,7 @@ impl Route {
                 Ok(None)
             }
             Self::Cmux { workspace, surface } => {
-                let mut command = Command::new("cmux");
+                let mut command = Command::from(kiss_ai::process::command("cmux"));
                 command.args([
                     "notify",
                     "--workspace",
@@ -281,7 +281,7 @@ pub(crate) async fn send(mut command: Command) -> Result<()> {
 fn notification_command(notice: Notice) -> Result<Command> {
     #[cfg(target_os = "macos")]
     {
-        let mut command = Command::new("/usr/bin/osascript");
+        let mut command = Command::from(kiss_ai::process::command("/usr/bin/osascript"));
         // Only fixed application strings are interpolated, never model/user text.
         command.args([
             "-e",
@@ -294,7 +294,7 @@ fn notification_command(notice: Notice) -> Result<Command> {
     }
     #[cfg(target_os = "linux")]
     {
-        let mut command = Command::new("notify-send");
+        let mut command = Command::from(kiss_ai::process::command("notify-send"));
         command.args(["--app-name=kiss", "KISS", notice.body()]);
         Ok(command)
     }
@@ -307,7 +307,7 @@ fn notification_command(notice: Notice) -> Result<Command> {
 }
 
 fn windows_toast_command(notice: Notice) -> Command {
-    let mut command = Command::new("powershell.exe");
+    let mut command = Command::from(kiss_ai::process::command("powershell.exe"));
     #[cfg(windows)]
     command.creation_flags(0x08000000); // CREATE_NO_WINDOW
     command.args([

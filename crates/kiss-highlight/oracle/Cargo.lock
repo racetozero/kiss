@@ -128,7 +128,6 @@ dependencies = [
  "mimalloc",
  "miniz_oxide",
  "onig",
- "onig_sys",
  "serde",
  "serde_json",
  "syntect",

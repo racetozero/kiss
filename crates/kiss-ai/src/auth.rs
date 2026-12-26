@@ -625,11 +625,11 @@ fn has_google_application_credentials() -> bool {
 }
 
 async fn google_application_access_token() -> Result<String> {
-    let output = tokio::process::Command::new(if cfg!(windows) {
+    let output = tokio::process::Command::from(crate::process::command(if cfg!(windows) {
         "gcloud.cmd"
     } else {
         "gcloud"
-    })
+    }))
     .args(["auth", "application-default", "print-access-token"])
     .output()
     .await
@@ -1103,20 +1103,20 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_sends_the_value_of_a_declared_variable_key() {
-        let variable = "KISS_TEST_DECLARED_KEY_VARIABLE";
-        // SAFETY: the variable name is unique to this test.
-        unsafe { std::env::set_var(variable, "from-env") };
+        // Every system sets this one.
+        let variable = "PATH";
+        let value = std::env::var(variable).unwrap();
         let declared = BTreeMap::from([("test-provider".to_string(), format!("${variable}"))]);
         assert_eq!(
             resolve_api_key_async("test-provider", &declared)
                 .await
                 .unwrap()
                 .as_deref(),
-            Some("from-env")
+            Some(value.as_str())
         );
         assert_eq!(
             resolve_api_key_local("test-provider", &declared).as_deref(),
-            Some("from-env")
+            Some(value.as_str())
         );
     }
 
