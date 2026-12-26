@@ -1,9 +1,0 @@
-/// The deterministic workflow script language: parser, evaluator, limits, progress and controls.
-///
-/// It knows nothing about sessions, models or terminals. The host implements [[AgentRunner]].
-Package {
-    name: "workflow"
-    deps: [Dep { name: "core" }]
-    caps: [.Scheduler]
-    test_caps: [.Clock, .Scheduler]
-}

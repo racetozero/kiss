@@ -2,8 +2,7 @@
 //!
 //! The reader keeps to the YAML that such headers have used so far, with the
 //! same error texts. Its rules come from the crates `serde-saphyr` and
-//! `granit-parser`, which kiss used before; `blood/oracle/kiss-rs` compares
-//! both.
+//! `granit-parser`, which kiss used before.
 
 mod parse;
 mod scan;

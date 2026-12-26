@@ -140,7 +140,7 @@ mod tests {
     }
 
     /// Sources with what the crate draws at 80 columns, or its error. They are its own regression
-    /// corpus and cases written by hand; `blood/oracle/diagrams/golden.py` wrote the file.
+    /// corpus and cases written by hand.
     #[test]
     fn golden_sources_of_every_kind_draw_as_the_crate_draws_them() {
         let cases = include_str!("golden.txt").trim_end_matches('\n');

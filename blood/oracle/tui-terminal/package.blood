@@ -1,9 +1,0 @@
-/// Shows that `tui.Terminal` gives the terminal back in every way a process can end.
-/// `oracle/tui_terminal.py` runs it in a pseudo-terminal.
-Package {
-    name: "oracle.terminal"
-    entry: "oracle.terminal.main"
-    caps: [.Stdio, .Env, .Fs, .Clock]
-    deps: [Dep { name: "tui", caps: [.Stdio, .Env, .Fs], allow_ffi: true }]
-    ffi: Ffi {}
-}

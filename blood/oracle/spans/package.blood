@@ -1,8 +1,0 @@
-/// Prints what `highlight`'s matcher makes of every pattern on every line. `spans` in
-/// `oracle/rust-highlight` prints the same from Oniguruma, so `diff` shows every difference.
-Package {
-    name: "oracle.spans"
-    entry: "oracle.spans.main"
-    caps: [.Stdio, .Fs, .Env]
-    deps: [Dep { name: "highlight" }]
-}

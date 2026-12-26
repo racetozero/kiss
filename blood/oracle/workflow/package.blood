@@ -1,8 +1,0 @@
-/// Runs workflow scripts with the Blood package and prints everything a host can observe.
-/// `oracle/rust-workflow` prints the same for the Rust crate, so `diff` shows each difference.
-Package {
-    name: "oracle.workflow"
-    entry: "oracle.workflow.main"
-    caps: [.Stdio, .Env, .Scheduler]
-    deps: [Dep { name: "core" }, Dep { name: "workflow", caps: [.Scheduler] }]
-}

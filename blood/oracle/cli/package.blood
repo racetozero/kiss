@@ -1,9 +1,0 @@
-/// Parses the cases that `oracle/kiss-rs args` reads and prints the same records, or answers its own
-/// command line like kiss.
-Package {
-    name: "oracle.cli"
-    entry: "oracle.cmdline.main"
-    caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio]
-    deps: [Dep { name: "cli", caps: [.Clock, .Net, .Scheduler, .Env, .Fs, .Random, .Process, .Stdio], allow_ffi: true }]
-    ffi: Ffi { symbols: [] }
-}

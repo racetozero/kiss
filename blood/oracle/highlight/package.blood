@@ -1,7 +1,0 @@
-/// Highlights the samples that `render` in `oracle/rust-highlight` reads, and prints the same lines.
-Package {
-    name: "oracle.highlight"
-    entry: "oracle.highlight.main"
-    caps: [.Stdio, .Fs, .Env]
-    deps: [Dep { name: "highlight" }]
-}

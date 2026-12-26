@@ -1,8 +1,0 @@
-/// Reads NUL-separated JSON texts and prints what `core` makes of each. `oracle/rust` prints the
-/// same lines from serde_json, so `diff` shows every difference.
-Package {
-    name: "oracle.json"
-    entry: "oracle.json.main"
-    caps: [.Stdio]
-    deps: [Dep { name: "core" }]
-}

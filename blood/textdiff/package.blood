@@ -1,9 +1,0 @@
-/// Exact-text replacement and the unified diff that the edit tool stores in session files.
-///
-/// The diff repeats the Rust crate `similar` 3.2.1 (`TextDiff::from_lines`), heuristics included,
-/// because the TUI and saved sessions show its output. It works on text only and touches no files.
-Package {
-    name: "textdiff"
-    deps: [Dep { name: "core" }]
-    caps: []
-}

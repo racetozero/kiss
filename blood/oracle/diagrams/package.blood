@@ -1,8 +1,0 @@
-/// Prints what `diagrams` makes of each case on standard input. `oracle/rust-diagrams` prints the
-/// same records from the Rust crates; `compare.py` makes the cases and compares the two.
-Package {
-    name: "oracle.diagrams"
-    entry: "oracle.diagrams.main"
-    caps: [.Stdio, .Env]
-    deps: [Dep { name: "diagrams" }]
-}
