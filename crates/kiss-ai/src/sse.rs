@@ -31,13 +31,13 @@ impl SseParser {
             self.buffer.clear();
             self.pos = 0;
         }
+        // What is left from earlier chunks has no line end, so a long line is not searched again.
+        let mut search_from = self.buffer.len();
         self.buffer.extend_from_slice(chunk);
 
-        loop {
+        while let Some(found) = memchr::memchr(b'\n', &self.buffer[search_from..]) {
             let rest = &self.buffer[self.pos..];
-            let Some(newline) = rest.iter().position(|&b| b == b'\n') else {
-                break;
-            };
+            let newline = search_from + found - self.pos;
             let mut line_end = newline;
             if line_end > 0 && rest[line_end - 1] == b'\r' {
                 line_end -= 1;
@@ -45,6 +45,7 @@ impl SseParser {
             let line_start = self.pos;
             let absolute_line_end = line_start + line_end;
             self.pos += newline + 1;
+            search_from = self.pos;
             match std::str::from_utf8(&self.buffer[line_start..absolute_line_end]) {
                 Ok(line) => Self::process_line(
                     &mut self.event_name,
@@ -167,6 +168,22 @@ mod tests {
         let events = collect(&["data: par", "tial\r\n\r\n", "data: a\ndata: b\n\n"]);
         assert_eq!(events[0].data, "partial");
         assert_eq!(events[1].data, "a\nb");
+    }
+
+    #[test]
+    fn every_way_to_cut_a_stream_gives_the_same_events() {
+        let stream = "event: a\r\ndata: one\r\n\r\n: note\ndata: tw\u{f6}\ndata:\n\n\ndata: tail";
+        let whole = collect(&[stream]);
+        assert_eq!(whole.len(), 3);
+        for size in 1..stream.len() {
+            let mut parser = SseParser::new();
+            let mut events = Vec::new();
+            for chunk in stream.as_bytes().chunks(size) {
+                parser.feed(chunk, &mut events);
+            }
+            parser.finish(&mut events);
+            assert_eq!(events, whole, "in pieces of {size} bytes");
+        }
     }
 
     #[test]
