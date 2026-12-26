@@ -1,0 +1,5 @@
+# The oldest macOS that KISS supports. From version 13 on, the linker stores the pointers of the
+# program in a form that the loader reads page by page, which saves 0.5 MiB of memory at each start.
+# Keep the same version in .github/workflows/release.yml, where it names the Python packages.
+[env]
+MACOSX_DEPLOYMENT_TARGET = "13.0"

@@ -46,7 +46,7 @@ Catppuccin Mocha is the default dark theme.
 
 ## Install
 
-macOS and Linux:
+macOS 13 or later, and Linux:
 
 ```bash
 curl -LsSf https://raw.githubusercontent.com/racetozero/kiss/main/install.sh | sh

@@ -10,6 +10,8 @@
 - All connections use libcurl: the one of macOS there, and one that is a part of
   the program on Linux and Windows. MCP sign-in now follows `HTTPS_PROXY`,
   `NO_PROXY` and `SSL_CERT_FILE` as the providers do.
+- KISS needs macOS 13 or later, also in its Python and Node.js packages. On
+  macOS 11 and 12, stay on 0.0.51.
 
 ### Fixed
 

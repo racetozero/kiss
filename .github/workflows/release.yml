@@ -430,6 +430,9 @@ jobs:
         run: |
           test "$(python -c 'import tomllib; print(tomllib.load(open("crates/kiss-py/Cargo.toml", "rb"))["package"]["version"])')" = "${VERSION#v}"
       - uses: PyO3/maturin-action@v1
+        env:
+          # The same as in .cargo/config.toml, which maturin does not read for the tag of the wheel.
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
         with:
           working-directory: crates/kiss-py
           command: build
