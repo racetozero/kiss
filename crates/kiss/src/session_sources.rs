@@ -1,11 +1,15 @@
+mod agent_store;
+mod grok_updates;
+
 use anyhow::Result;
 use kiss_agent::AgentMessage;
 use kiss_ai::{AssistantMessage, ContentBlock, StopReason};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// Metadata needed for the picker without loading the full session history.
 #[derive(Debug, Clone)]
@@ -21,6 +25,13 @@ pub(crate) enum SessionSource {
     Pi(PathBuf),
     Claude(PathBuf),
     Codex(PathBuf),
+    /// The `store.db` of a Cursor CLI chat.
+    Cursor(PathBuf),
+    /// The `session.sqlite` of a Grok session from the build that Cursor
+    /// installs (2.x).
+    Grok(PathBuf),
+    /// The `updates.jsonl` of a Grok session from the build at x.ai (1.x).
+    GrokUpdates(PathBuf),
 }
 
 impl SessionSource {
@@ -30,6 +41,8 @@ impl SessionSource {
             Self::Pi(_) => "Pi",
             Self::Claude(_) => "Claude Code",
             Self::Codex(_) => "Codex",
+            Self::Cursor(_) => "Cursor",
+            Self::Grok(_) | Self::GrokUpdates(_) => "Grok Build",
         }
     }
 
@@ -87,6 +100,24 @@ pub(crate) fn discover(cwd: &Path, kiss_dir: &Path, global: bool) -> Result<Vec<
         codex_metadata,
         project_cwd,
     );
+    // Cursor and Grok let the environment move their folders.
+    let env_dir = |name| {
+        std::env::var_os(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    let cursor_config = env_dir("CURSOR_CONFIG_DIR")
+        .or_else(|| env_dir("XDG_CONFIG_HOME").map(|dir| dir.join("cursor")))
+        .unwrap_or_else(|| home.join(".cursor"));
+    let cursor_data = env_dir("CURSOR_DATA_DIR").unwrap_or_else(|| home.join(".cursor"));
+    add_cursor_records(
+        &mut records,
+        &cursor_config.join("chats"),
+        &cursor_data.join("projects"),
+        project_cwd,
+    );
+    let grok = env_dir("GROK_HOME").unwrap_or_else(|| home.join(".grok"));
+    add_grok_records(&mut records, &grok, project_cwd);
     for record in &mut records {
         record.title = compact_title(&record.title);
     }
@@ -112,6 +143,9 @@ pub(crate) fn import(source: &SessionSource) -> Result<Vec<AgentMessage>> {
         }
         SessionSource::Claude(path) => parse_jsonl(path, claude_message),
         SessionSource::Codex(path) => parse_jsonl(path, codex_message),
+        SessionSource::Cursor(path) => agent_store::cursor_messages(path),
+        SessionSource::Grok(path) => agent_store::grok_messages(path),
+        SessionSource::GrokUpdates(path) => grok_updates::messages(path),
     }
 }
 
@@ -151,6 +185,153 @@ fn add_jsonl_records(
             modified,
             entry_count: None,
         });
+    }
+}
+
+/// Lists `chats/<hash of cwd>/<id>/store.db`. `meta.json` next to the store
+/// holds the title and the folder. Older chats have no `meta.json`, so the
+/// store gives the title, and the trusted project with the chat's transcript
+/// gives the folder.
+fn add_cursor_records(
+    records: &mut Vec<SessionRecord>,
+    chats: &Path,
+    projects: &Path,
+    cwd: Option<&Path>,
+) {
+    let workspaces: Vec<(PathBuf, PathBuf)> = child_dirs(projects)
+        .filter_map(|project| {
+            let trust = read_json(&project.join(".workspace-trusted"))?;
+            let workspace = PathBuf::from(trust["workspacePath"].as_str()?);
+            Some((project.join("agent-transcripts"), workspace))
+        })
+        .collect();
+    for dir in child_dirs(chats).flat_map(|group| child_dirs(&group)) {
+        let store = dir.join("store.db");
+        let Some(id) = dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        if !store.is_file() {
+            continue;
+        }
+        let sidecar = read_json(&dir.join("meta.json"));
+        let chat_cwd = sidecar
+            .as_ref()
+            .and_then(|meta| meta["cwd"].as_str())
+            .map(PathBuf::from)
+            .or_else(|| {
+                workspaces
+                    .iter()
+                    .find(|(transcripts, _)| transcripts.join(id).is_dir())
+                    .map(|(_, workspace)| workspace.clone())
+            });
+        let Some(chat_cwd) = chat_cwd.filter(|found| cwd.is_none_or(|cwd| cwd == found)) else {
+            continue;
+        };
+        let Some(meta) = sidecar.or_else(|| agent_store::cursor_sidecar(&store).ok()) else {
+            continue;
+        };
+        if meta["hasConversation"] != true || meta["isSubagent"] == true {
+            continue;
+        }
+        records.push(SessionRecord {
+            title: meta["title"].as_str().unwrap_or(id).to_owned(),
+            id: id.to_owned(),
+            cwd: chat_cwd,
+            modified: modified_at(&meta["updatedAtMs"], &store),
+            entry_count: None,
+            source: SessionSource::Cursor(store),
+        });
+    }
+}
+
+/// Lists the sessions of both current Grok builds: 2.x saves in
+/// `agent-host/sessions/<id>`, and 1.x in `sessions/<encoded cwd>/<id>`.
+fn add_grok_records(records: &mut Vec<SessionRecord>, grok: &Path, cwd: Option<&Path>) {
+    let mut ids = HashSet::new();
+    for dir in child_dirs(&grok.join("agent-host/sessions")) {
+        let store = dir.join("session.sqlite");
+        let Some(meta) = read_json(&dir.join("meta.json")) else {
+            continue;
+        };
+        let (Some(id), Some(session_cwd)) = (
+            meta["sessionId"].as_str(),
+            meta["workspacePaths"][0].as_str().map(PathBuf::from),
+        ) else {
+            continue;
+        };
+        if !store.is_file() || cwd.is_some_and(|cwd| cwd != session_cwd) {
+            continue;
+        }
+        ids.insert(id.to_owned());
+        records.push(SessionRecord {
+            title: meta["title"].as_str().unwrap_or(id).to_owned(),
+            id: id.to_owned(),
+            cwd: session_cwd,
+            modified: modified_at(&meta["updatedAtMs"], &store),
+            entry_count: None,
+            source: SessionSource::Grok(store),
+        });
+    }
+    for dir in child_dirs(&grok.join("sessions")).flat_map(|group| child_dirs(&group)) {
+        let updates = dir.join("updates.jsonl");
+        let Some(summary) = read_json(&dir.join("summary.json")) else {
+            continue;
+        };
+        let (Some(id), Some(session_cwd)) = (
+            summary["info"]["id"].as_str(),
+            summary["info"]["cwd"].as_str().map(PathBuf::from),
+        ) else {
+            continue;
+        };
+        let hidden = summary["hidden"].as_bool().unwrap_or_else(|| {
+            summary["session_kind"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("subagent"))
+        });
+        // A session in both layouts is listed once, from 2.x.
+        if hidden
+            || ids.contains(id)
+            || !updates.is_file()
+            || cwd.is_some_and(|cwd| cwd != session_cwd)
+        {
+            continue;
+        }
+        let title = [&summary["generated_title"], &summary["session_summary"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .find(|title| !title.trim().is_empty())
+            .unwrap_or(id);
+        records.push(SessionRecord {
+            title: title.to_owned(),
+            id: id.to_owned(),
+            cwd: session_cwd,
+            modified: modified_at(&Value::Null, &updates),
+            entry_count: None,
+            source: SessionSource::GrokUpdates(updates),
+        });
+    }
+}
+
+fn child_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+}
+
+fn read_json(path: &Path) -> Option<Value> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// The recorded time of the last change, or the file time without one.
+fn modified_at(updated_ms: &Value, file: &Path) -> SystemTime {
+    match updated_ms.as_u64() {
+        Some(ms) => SystemTime::UNIX_EPOCH + Duration::from_millis(ms),
+        None => std::fs::metadata(file)
+            .and_then(|value| value.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH),
     }
 }
 
@@ -430,5 +611,112 @@ mod tests {
         assert_eq!(metadata.id, "codex-id");
         assert_eq!(metadata.title, "task");
         assert_eq!(metadata.cwd, Path::new("/other"));
+    }
+
+    #[test]
+    fn cursor_chats_use_the_sidecar_or_the_store_and_the_trusted_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let chats = dir.path().join("chats");
+        let projects = dir.path().join("projects");
+        let chat = |id: &str, sidecar: Option<Value>| {
+            let chat = chats.join("hash").join(id);
+            std::fs::create_dir_all(&chat).unwrap();
+            agent_store::fixtures::cursor_store(&chat.join("store.db"), "Old chat");
+            if let Some(sidecar) = sidecar {
+                std::fs::write(chat.join("meta.json"), sidecar.to_string()).unwrap();
+            }
+        };
+        chat(
+            "new",
+            Some(serde_json::json!({
+                "hasConversation": true, "title": "New chat", "updatedAtMs": 5000, "cwd": "/project"
+            })),
+        );
+        chat(
+            "empty",
+            Some(serde_json::json!({"hasConversation": false, "cwd": "/project"})),
+        );
+        chat("old", None);
+        chat("unknown-folder", None);
+        std::fs::create_dir_all(projects.join("other/agent-transcripts/old")).unwrap();
+        std::fs::write(
+            projects.join("other/.workspace-trusted"),
+            r#"{"workspacePath":"/other"}"#,
+        )
+        .unwrap();
+
+        let mut records = Vec::new();
+        add_cursor_records(&mut records, &chats, &projects, None);
+        records.sort_by(|left, right| left.id.cmp(&right.id));
+        let found: Vec<_> = records
+            .iter()
+            .map(|record| {
+                (
+                    record.id.as_str(),
+                    record.title.as_str(),
+                    record.cwd.as_path(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("new", "New chat", Path::new("/project")),
+                ("old", "Old chat", Path::new("/other")),
+            ]
+        );
+        assert_eq!(
+            records[0].modified,
+            SystemTime::UNIX_EPOCH + Duration::from_secs(5)
+        );
+
+        records.clear();
+        add_cursor_records(&mut records, &chats, &projects, Some(Path::new("/other")));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, "old");
+    }
+
+    #[test]
+    fn grok_lists_both_layouts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: String| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("agent-host/sessions/a/session.sqlite", String::new());
+        write(
+            "agent-host/sessions/a/meta.json",
+            serde_json::json!({
+                "sessionId": "a", "title": "Two", "updatedAtMs": 1, "workspacePaths": ["/project"]
+            })
+            .to_string(),
+        );
+        for (id, kind) in [("a", "new"), ("b", "new"), ("c", "subagent_fork")] {
+            write(
+                &format!("sessions/%2Fproject/{id}/updates.jsonl"),
+                String::new(),
+            );
+            write(
+                &format!("sessions/%2Fproject/{id}/summary.json"),
+                serde_json::json!({
+                    "info": {"id": id, "cwd": "/project"},
+                    "session_summary": "One", "generated_title": " ", "session_kind": kind
+                })
+                .to_string(),
+            );
+        }
+
+        let mut records = Vec::new();
+        add_grok_records(&mut records, dir.path(), Some(Path::new("/project")));
+        let found: Vec<_> = records
+            .iter()
+            .map(|record| (record.id.as_str(), record.title.as_str()))
+            .collect();
+        assert_eq!(found, [("a", "Two"), ("b", "One")]);
+
+        records.clear();
+        add_grok_records(&mut records, dir.path(), Some(Path::new("/other")));
+        assert!(records.is_empty());
     }
 }

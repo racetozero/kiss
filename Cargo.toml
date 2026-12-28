@@ -113,6 +113,7 @@ rmcp = { version = "3.12.1", default-features = false, features = [
   "reqwest-tls-no-provider",
 ] }
 rpassword = "7"
+rusqlite = { version = "0.44", default-features = false, features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 rustls-native-certs = "0.8"
 webpki-root-certs = "1"
