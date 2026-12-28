@@ -676,7 +676,8 @@ mod tests {
             command.args(["-c", script]);
             command
         }
-        let timeout = Duration::from_secs(5);
+        // The first PowerShell start on a Windows CI runner can take more than 5 s.
+        let timeout = Duration::from_secs(60);
         run_command(&mut shell("exit 0"), timeout).await.unwrap();
         let error = run_command(&mut shell("exit 7"), timeout)
             .await
