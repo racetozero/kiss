@@ -42,6 +42,18 @@ jobs:
           python3 scripts/check_interactive_latency.py --binary target/debug/kiss
       - name: Documentation tests
         run: cargo test --workspace --doc
+      # GitHub cancels a job that gets no macOS runner in 15 minutes, so each run
+      # asks for only one. These steps are the macOS part of the jobs below.
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        if: runner.os == 'macOS'
+        with:
+          python-version: '3.11'
+      - name: Test PGO helpers
+        if: runner.os == 'macOS'
+        run: python scripts/test_pgo.py
+      - name: Check shell installer
+        if: runner.os == 'macOS'
+        run: bash -n install.sh
 
   windows-check:
     runs-on: windows-latest
@@ -98,7 +110,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -112,7 +124,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
