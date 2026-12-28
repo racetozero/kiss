@@ -1,4 +1,5 @@
 mod agent_store;
+mod antigravity;
 mod grok_updates;
 
 use anyhow::Result;
@@ -32,6 +33,8 @@ pub(crate) enum SessionSource {
     Grok(PathBuf),
     /// The `updates.jsonl` of a Grok session from the build at x.ai (1.x).
     GrokUpdates(PathBuf),
+    /// The `conversations/<id>.db` of an Antigravity CLI conversation.
+    Antigravity(PathBuf),
 }
 
 impl SessionSource {
@@ -43,6 +46,7 @@ impl SessionSource {
             Self::Codex(_) => "Codex",
             Self::Cursor(_) => "Cursor",
             Self::Grok(_) | Self::GrokUpdates(_) => "Grok Build",
+            Self::Antigravity(_) => "Antigravity",
         }
     }
 
@@ -118,6 +122,11 @@ pub(crate) fn discover(cwd: &Path, kiss_dir: &Path, global: bool) -> Result<Vec<
     );
     let grok = env_dir("GROK_HOME").unwrap_or_else(|| home.join(".grok"));
     add_grok_records(&mut records, &grok, project_cwd);
+    add_antigravity_records(
+        &mut records,
+        &home.join(".gemini/antigravity-cli"),
+        project_cwd,
+    );
     for record in &mut records {
         record.title = compact_title(&record.title);
     }
@@ -146,6 +155,7 @@ pub(crate) fn import(source: &SessionSource) -> Result<Vec<AgentMessage>> {
         SessionSource::Cursor(path) => agent_store::cursor_messages(path),
         SessionSource::Grok(path) => agent_store::grok_messages(path),
         SessionSource::GrokUpdates(path) => grok_updates::messages(path),
+        SessionSource::Antigravity(path) => antigravity::messages(path),
     }
 }
 
@@ -308,6 +318,39 @@ fn add_grok_records(records: &mut Vec<SessionRecord>, grok: &Path, cwd: Option<&
             modified: modified_at(&Value::Null, &updates),
             entry_count: None,
             source: SessionSource::GrokUpdates(updates),
+        });
+    }
+}
+
+/// Lists `conversations/<id>.db`. A title is in `annotations/<id>.pbtxt`.
+fn add_antigravity_records(records: &mut Vec<SessionRecord>, root: &Path, cwd: Option<&Path>) {
+    let stores = std::fs::read_dir(root.join("conversations"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|extension| extension == "db"));
+    for store in stores {
+        let Some(id) = store.file_stem().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Ok(Some((session_cwd, prompt))) = antigravity::describe(&store) else {
+            continue;
+        };
+        if cwd.is_some_and(|cwd| cwd != session_cwd) {
+            continue;
+        }
+        let title = std::fs::read_to_string(root.join(format!("annotations/{id}.pbtxt")))
+            .ok()
+            .and_then(|annotations| antigravity::title(&annotations))
+            .unwrap_or(prompt);
+        records.push(SessionRecord {
+            title,
+            id: id.to_owned(),
+            cwd: session_cwd,
+            modified: modified_at(&Value::Null, &store),
+            entry_count: None,
+            source: SessionSource::Antigravity(store),
         });
     }
 }
@@ -718,5 +761,45 @@ mod tests {
         records.clear();
         add_grok_records(&mut records, dir.path(), Some(Path::new("/other")));
         assert!(records.is_empty());
+    }
+
+    #[test]
+    fn antigravity_lists_titles_or_first_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let other = dir.path().join("other");
+        for folder in ["conversations", "annotations"] {
+            std::fs::create_dir(dir.path().join(folder)).unwrap();
+        }
+        for (id, folder) in [
+            ("named", &project),
+            ("unnamed", &project),
+            ("other", &other),
+        ] {
+            let path = dir.path().join(format!("conversations/{id}.db"));
+            antigravity::fixtures::put_prompt(
+                &antigravity::fixtures::store(&path, folder),
+                "question",
+            );
+        }
+        std::fs::write(
+            dir.path().join("annotations/named.pbtxt"),
+            r#"title:"My chat"  marked_as_unread:false"#,
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("conversations/damaged.db"), "not a store").unwrap();
+
+        let mut records = Vec::new();
+        add_antigravity_records(&mut records, dir.path(), Some(&project));
+        records.sort_by(|left, right| left.id.cmp(&right.id));
+        let found: Vec<_> = records
+            .iter()
+            .map(|record| (record.id.as_str(), record.title.as_str()))
+            .collect();
+        assert_eq!(found, [("named", "My chat"), ("unnamed", "question")]);
+
+        records.clear();
+        add_antigravity_records(&mut records, dir.path(), None);
+        assert_eq!(records.len(), 3);
     }
 }

@@ -4,8 +4,8 @@
 
 ### Added
 
-- `/resume` lists and continues Cursor CLI and Grok Build sessions, from both
-  Grok Build 1.x and 2.x. KISS copies the prompts and answers into a new KISS
+- `/resume` lists and continues Cursor CLI, Grok Build, and Antigravity CLI
+  sessions, from both Grok Build 1.x and 2.x. KISS copies the prompts and answers into a new KISS
   session and does not change the original.
 
 ## 0.0.51 - 2026-12-21

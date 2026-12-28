@@ -183,7 +183,7 @@ pub(super) fn cursor_sidecar(path: &Path) -> Result<Value> {
 /// Opens a store and leaves no files behind. SQLite creates `-wal` and `-shm`
 /// files even for a reader. Without a `-wal` file, all data is in the store
 /// itself, so it can be read as an immutable file.
-fn open(path: &Path) -> Result<Connection> {
+pub(super) fn open(path: &Path) -> Result<Connection> {
     let mut wal = path.as_os_str().to_owned();
     wal.push("-wal");
     let mut uri = url::Url::from_file_path(path)

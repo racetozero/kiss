@@ -253,8 +253,8 @@ warning and runs without the advisor. Log in with `/login`, then run
 
 ## Continue work from another agent
 
-Run `/resume` to continue a KISS, Pi, Claude Code, OpenAI Codex, Cursor CLI, or
-Grok Build session.
+Run `/resume` to continue a KISS, Pi, Claude Code, OpenAI Codex, Cursor CLI,
+Grok Build, or Antigravity CLI session.
 The picker starts with sessions from the current working directory. Type to
 search titles and folders. Press `Tab` (or `Ctrl+G`) to switch between project
 and global results, and `Ctrl+R` to rename a KISS session in place. `Esc`
