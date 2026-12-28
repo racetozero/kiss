@@ -1,10 +1,12 @@
 mod agent_store;
 mod antigravity;
 mod grok_updates;
+mod opencode;
 
 use anyhow::Result;
 use kiss_agent::AgentMessage;
 use kiss_ai::{AssistantMessage, ContentBlock, StopReason};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs::File;
@@ -35,6 +37,9 @@ pub(crate) enum SessionSource {
     GrokUpdates(PathBuf),
     /// The `conversations/<id>.db` of an Antigravity CLI conversation.
     Antigravity(PathBuf),
+    OpenCode(opencode::Session),
+    /// The `events.jsonl` of a GitHub Copilot CLI session.
+    Copilot(PathBuf),
 }
 
 impl SessionSource {
@@ -47,6 +52,8 @@ impl SessionSource {
             Self::Cursor(_) => "Cursor",
             Self::Grok(_) | Self::GrokUpdates(_) => "Grok Build",
             Self::Antigravity(_) => "Antigravity",
+            Self::OpenCode(_) => "OpenCode",
+            Self::Copilot(_) => "GitHub Copilot",
         }
     }
 
@@ -104,7 +111,7 @@ pub(crate) fn discover(cwd: &Path, kiss_dir: &Path, global: bool) -> Result<Vec<
         codex_metadata,
         project_cwd,
     );
-    // Cursor and Grok let the environment move their folders.
+    // These tools let the environment move their folders.
     let env_dir = |name| {
         std::env::var_os(name)
             .filter(|value| !value.is_empty())
@@ -127,6 +134,13 @@ pub(crate) fn discover(cwd: &Path, kiss_dir: &Path, global: bool) -> Result<Vec<
         &home.join(".gemini/antigravity-cli"),
         project_cwd,
     );
+    let opencode = env_dir("XDG_DATA_HOME")
+        .unwrap_or_else(|| home.join(".local/share"))
+        .join("opencode");
+    let opencode = opencode.join(env_dir("OPENCODE_DB").unwrap_or_else(|| "opencode.db".into()));
+    add_opencode_records(&mut records, &opencode, project_cwd);
+    let copilot = env_dir("COPILOT_HOME").unwrap_or_else(|| home.join(".copilot"));
+    add_copilot_records(&mut records, &copilot.join("session-state"), project_cwd);
     for record in &mut records {
         record.title = compact_title(&record.title);
     }
@@ -156,6 +170,8 @@ pub(crate) fn import(source: &SessionSource) -> Result<Vec<AgentMessage>> {
         SessionSource::Grok(path) => agent_store::grok_messages(path),
         SessionSource::GrokUpdates(path) => grok_updates::messages(path),
         SessionSource::Antigravity(path) => antigravity::messages(path),
+        SessionSource::OpenCode(session) => opencode::messages(session),
+        SessionSource::Copilot(path) => parse_jsonl(path, copilot_message),
     }
 }
 
@@ -355,6 +371,63 @@ fn add_antigravity_records(records: &mut Vec<SessionRecord>, root: &Path, cwd: O
     }
 }
 
+fn add_opencode_records(records: &mut Vec<SessionRecord>, store: &Path, cwd: Option<&Path>) {
+    // SQLite would report a missing file as an error.
+    let listings = if store.is_file() {
+        opencode::list(store).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    for item in listings {
+        if cwd.is_some_and(|cwd| cwd != item.cwd) {
+            continue;
+        }
+        records.push(SessionRecord {
+            id: item.session.id.clone(),
+            title: item.title,
+            cwd: item.cwd,
+            modified: SystemTime::UNIX_EPOCH + Duration::from_millis(item.updated_ms),
+            entry_count: None,
+            source: SessionSource::OpenCode(item.session),
+        });
+    }
+}
+
+/// `workspace.yaml` of a Copilot CLI session.
+#[derive(Deserialize)]
+struct CopilotWorkspace {
+    cwd: PathBuf,
+    /// Absent until the first prompt.
+    name: Option<String>,
+}
+
+/// Lists `session-state/<id>`. `events.jsonl` is absent without a prompt.
+fn add_copilot_records(records: &mut Vec<SessionRecord>, sessions: &Path, cwd: Option<&Path>) {
+    for dir in child_dirs(sessions) {
+        let events = dir.join("events.jsonl");
+        let Some(id) = dir.file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(workspace) = std::fs::read_to_string(dir.join("workspace.yaml"))
+            .ok()
+            .and_then(|text| serde_saphyr::from_str::<CopilotWorkspace>(&text).ok())
+        else {
+            continue;
+        };
+        if !events.is_file() || cwd.is_some_and(|cwd| cwd != workspace.cwd) {
+            continue;
+        }
+        records.push(SessionRecord {
+            title: workspace.name.unwrap_or_else(|| id.to_owned()),
+            id: id.to_owned(),
+            cwd: workspace.cwd,
+            modified: modified_at(&Value::Null, &events),
+            entry_count: None,
+            source: SessionSource::Copilot(events),
+        });
+    }
+}
+
 fn child_dirs(dir: &Path) -> impl Iterator<Item = PathBuf> + use<> {
     std::fs::read_dir(dir)
         .into_iter()
@@ -518,6 +591,27 @@ fn codex_message(value: &Value) -> Option<AgentMessage> {
         return None;
     }
     message(role, text, "codex")
+}
+
+/// A rewind truncates the file, so all events in it are current.
+fn copilot_message(event: &Value) -> Option<AgentMessage> {
+    let data = event.get("data")?;
+    let role = match event.get("type")?.as_str()? {
+        "user.message" => "user",
+        "assistant.message" => "assistant",
+        _ => return None,
+    };
+    // These are from a subagent, a skill, another agent, or autopilot.
+    let origin = data["source"].as_str().unwrap_or_default();
+    if event.get("agentId").is_some()
+        || data.get("parentToolCallId").is_some()
+        || data["isAutopilotContinuation"] == true
+        || origin.starts_with("skill-")
+        || origin.starts_with("agent-")
+    {
+        return None;
+    }
+    message(role, data["content"].as_str()?.to_owned(), "github-copilot")
 }
 
 fn is_codex_context(text: &str) -> bool {
@@ -801,5 +895,48 @@ mod tests {
         records.clear();
         add_antigravity_records(&mut records, dir.path(), None);
         assert_eq!(records.len(), 3);
+    }
+
+    #[test]
+    fn copilot_lists_named_sessions_and_imports_only_the_main_chat() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = dir.path().join("id");
+        std::fs::create_dir(&session).unwrap();
+        std::fs::write(
+            session.join("workspace.yaml"),
+            "id: id\ncwd: /project\nclient_name: github/cli\nname: 'My chat: it''s #1'\nuser_named: true\n",
+        )
+        .unwrap();
+        let list = |cwd: &str| {
+            let mut records = Vec::new();
+            add_copilot_records(&mut records, dir.path(), Some(Path::new(cwd)));
+            records
+        };
+        assert!(list("/project").is_empty(), "no prompt yet");
+
+        // The first, second and last lines are from Copilot CLI 1.0.129, with fewer fields.
+        std::fs::write(
+            session.join("events.jsonl"),
+            r#"{"type":"session.start","data":{"sessionId":"id","version":1,"producer":"copilot-agent","copilotVersion":"1.0.129"},"id":"1"}
+{"type":"user.message","data":{"content":"first question","hasSubmittedTask":true,"transformedContent":"<current_datetime>2026-12-28</current_datetime>\n\nfirst question","delivery":"idle","turnId":"0"},"id":"2","parentId":"1"}
+{"type":"user.message","data":{"content":"skill text","source":"skill-pdf"},"id":"3"}
+{"type":"user.message","data":{"content":"continue","isAutopilotContinuation":true},"id":"4"}
+{"type":"assistant.message","data":{"content":"from a subagent"},"agentId":"a","id":"5"}
+{"type":"assistant.message","data":{"content":"from an old subagent","parentToolCallId":"t"},"id":"6"}
+{"type":"assistant.message","data":{"content":"","toolRequests":[{"name":"bash"}]},"id":"7"}
+{"type":"assistant.message","data":{"messageId":"m","model":"mock","content":"ANSWER to turn ONE","toolRequests":[],"turnId":"0","outputTokens":5},"id":"8","parentId":"2"}
+"#,
+        )
+        .unwrap();
+        assert!(list("/other").is_empty());
+        let records = list("/project");
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].title, "My chat: it's #1");
+        let messages = import(&records[0].source).unwrap();
+        assert!(matches!(
+            messages.as_slice(),
+            [AgentMessage::User(user), AgentMessage::Assistant(answer)]
+                if user.content.as_text() == "first question" && answer.text() == "ANSWER to turn ONE"
+        ));
     }
 }
