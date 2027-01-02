@@ -1,10 +1,14 @@
 # KISS
 
-[![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)](https://github.com/racetozero/kiss/blob/main/rust-toolchain.toml)
+[![CI](https://github.com/racetozero/kiss/actions/workflows/ci.yml/badge.svg)](https://github.com/racetozero/kiss/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/racetozero/kiss?sort=semver)](https://github.com/racetozero/kiss/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/racetozero/kiss/total)](https://github.com/racetozero/kiss/releases)
-[![npm SDK downloads](https://img.shields.io/npm/dm/kiss-agent-sdk?label=npm%20SDK%20downloads)](https://www.npmjs.com/package/kiss-agent-sdk)
-[![npm WASM downloads](https://img.shields.io/npm/dm/kiss-agent-sdk-wasm?label=npm%20WASM%20downloads)](https://www.npmjs.com/package/kiss-agent-sdk-wasm)
-[![crates.io SDK downloads](https://img.shields.io/crates/d/kiss-agent-sdk?label=crates.io%20SDK%20downloads)](https://crates.io/crates/kiss-agent-sdk)
+[![Homebrew](<https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2Fracetozero%2Fhomebrew-tap%2Fmain%2FFormula%2Fkiss.rb&search=version%20%22(%5B%5E%22%5D%2B)%22&replace=v%241&label=Homebrew&logo=homebrew>)](https://github.com/racetozero/homebrew-tap/blob/main/Formula/kiss.rb)
+[![crates.io SDK](https://img.shields.io/crates/v/kiss-agent-sdk?label=crates.io%20SDK)](https://crates.io/crates/kiss-agent-sdk)
+[![npm SDK](https://img.shields.io/npm/v/kiss-agent-sdk?label=npm%20SDK)](https://www.npmjs.com/package/kiss-agent-sdk)
+[![npm WASM](https://img.shields.io/npm/v/kiss-agent-sdk-wasm?label=npm%20WASM)](https://www.npmjs.com/package/kiss-agent-sdk-wasm)
+[![Rust](https://img.shields.io/badge/Rust-stable-orange?logo=rust)](https://github.com/racetozero/kiss/blob/main/rust-toolchain.toml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
 <img width="737" height="294" alt="image" src="https://github.com/user-attachments/assets/725ad3b8-9711-4700-bbf0-23e969b9dc77" />
 
